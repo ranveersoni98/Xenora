@@ -452,17 +452,16 @@ fn section_recursion(state: &ServicesState, address: u64, teb: u64) -> Option<u3
         .map(|section| section.recursion)
 }
 
-/// Release every recursion entry `teb` holds on the section, returning how
-/// many entries were released: `SleepConditionVariableCS` releases the
-/// whole recursion count, not one entry.
-fn release_section_entries(
-    state: &ServicesState,
+/// Release every recursion entry `teb` holds on the section under a synch
+/// hold the caller already owns, returning how many entries were released:
+/// `SleepConditionVariableCS` releases the whole recursion count, not one
+/// entry.
+fn release_section_entries_locked(
+    synch: &mut Synch,
     memory: &mut GuestMemory,
     address: u64,
     teb: u64,
 ) -> Result<u32, ExitReason> {
-    let thread_id = state.thread_id_of(teb);
-    let mut synch = state.synch.lock().expect("guest synchronization state");
     let section = synch.section(address)?;
     if section.owner != Some(teb) || section.recursion == 0 {
         return unsupported();
@@ -471,9 +470,9 @@ fn release_section_entries(
     let recursion = section.recursion;
     section.owner = None;
     section.recursion = 0;
-    mirror_section(memory, address, section, thread_id)?;
-    drop(synch);
-    state.wake_blocked();
+    // The section is free, so the mirror writes a zero owner field and the
+    // owning thread id is not needed.
+    mirror_section(memory, address, section, 0)?;
     Ok(recursion)
 }
 
@@ -534,15 +533,16 @@ pub(super) fn try_acquire_srw(
     Ok(acquired)
 }
 
-pub(super) fn release_srw(
-    state: &ServicesState,
-    memory: &mut GuestMemory,
+/// Release one SRW entry under a synch hold the caller already owns.
+/// Returns whether the lock became free: only the free transition can let a
+/// parked waiter proceed (a shared waiter that could run while another
+/// reader still holds is never parked), so only it needs a wake.
+fn release_srw_locked(
+    synch: &mut Synch,
     address: u64,
     teb: u64,
     mode: SrwMode,
-) -> Result<(), ExitReason> {
-    check_word(memory, address)?;
-    let mut synch = state.synch.lock().expect("guest synchronization state");
+) -> Result<bool, ExitReason> {
     let Some(lock) = synch.srw.get_mut(&address) else {
         return unsupported();
     };
@@ -557,11 +557,28 @@ pub(super) fn release_srw(
         },
         SrwMode::Exclusive => return unsupported(),
     }
-    if lock.is_free() {
+    let freed = lock.is_free();
+    if freed {
         synch.srw.remove(&address);
     }
-    drop(synch);
-    state.wake_blocked();
+    Ok(freed)
+}
+
+pub(super) fn release_srw(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    address: u64,
+    teb: u64,
+    mode: SrwMode,
+) -> Result<(), ExitReason> {
+    check_word(memory, address)?;
+    let freed = {
+        let mut synch = state.synch.lock().expect("guest synchronization state");
+        release_srw_locked(&mut synch, address, teb, mode)?
+    };
+    if freed {
+        state.wake_blocked();
+    }
     Ok(())
 }
 
@@ -577,13 +594,7 @@ pub(super) fn acquire_srw(
     teb: u64,
     mode: SrwMode,
 ) -> Result<u64, ExitReason> {
-    let ticket = {
-        let table = state.threads.lock().expect("guest thread table");
-        match table.waits.get(&teb) {
-            Some(Pending::Srw { ticket, .. }) => Some(*ticket),
-            _ => None,
-        }
-    };
+    let ticket = parked_srw_ticket(state, teb, address, mode);
     if take_srw(state, memory, address, teb, mode, ticket)? {
         if ticket.is_some() {
             let mut table = state.threads.lock().expect("guest thread table");
@@ -619,13 +630,7 @@ pub(super) fn acquire_srw_timed(
     mode: SrwMode,
     deadline: u64,
 ) -> Result<LockOutcome, ExitReason> {
-    let ticket = {
-        let table = state.threads.lock().expect("guest thread table");
-        match table.waits.get(&teb) {
-            Some(Pending::Srw { ticket, .. }) => Some(*ticket),
-            _ => None,
-        }
-    };
+    let ticket = parked_srw_ticket(state, teb, address, mode);
     if take_srw(state, memory, address, teb, mode, ticket)? {
         if ticket.is_some() {
             let mut table = state.threads.lock().expect("guest thread table");
@@ -690,12 +695,30 @@ fn take_srw(
     mode: SrwMode,
     ticket: Option<u64>,
 ) -> Result<bool, ExitReason> {
-    let behind = state
-        .threads
-        .lock()
-        .expect("guest thread table")
-        .writer_waits(address, teb, ticket.unwrap_or(u64::MAX));
+    let behind = {
+        let table = state.threads.lock().expect("guest thread table");
+        // The uncontended case has no parked wait at all: skip the
+        // per-thread scan. (Our own pending entry never counts as an older
+        // writer, so the empty and self-only cases agree.)
+        !table.waits.is_empty() && table.writer_waits(address, teb, ticket.unwrap_or(u64::MAX))
+    };
     Ok(!behind && try_acquire_srw(state, memory, address, teb, mode)?)
+}
+
+/// This thread's place in the slim-lock queue when it is already parked for
+/// exactly this lock and mode. A pending for anything else is not this
+/// call's reservation and must not influence its fairness decision.
+fn parked_srw_ticket(state: &ServicesState, teb: u64, address: u64, mode: SrwMode) -> Option<u64> {
+    let table = state.threads.lock().expect("guest thread table");
+    match table.waits.get(&teb) {
+        Some(Pending::Srw {
+            lock,
+            mode: parked,
+            ticket,
+            ..
+        }) if *lock == address && *parked == mode => Some(*ticket),
+        _ => None,
+    }
 }
 
 /// Whether `teb` could acquire the slim lock at `address` in `mode` right
@@ -1126,9 +1149,12 @@ pub(super) fn sleep_condition_variable_srw(
 
 /// Release the lock and sleep on a condition variable. Sleeping on a
 /// critical section releases every recursion entry; the stored count is
-/// reacquired on resume. A zero timeout releases and reacquires the lock
-/// within one service call, so no other guest thread can observe it, then
-/// reports the timeout.
+/// reacquired on resume. The release and the sleeper's registration happen
+/// under one synchronization-state hold: a waker acquires this lock before
+/// it can signal, so no wake can land in a window where the lock is already
+/// released but the sleeper is not yet on the variable (such a wake would be
+/// lost and the sleeper could wait forever). A zero timeout reports the
+/// timeout without releasing: the caller keeps its ownership.
 pub(super) fn sleep_condition(
     state: &ServicesState,
     memory: &mut GuestMemory,
@@ -1143,23 +1169,33 @@ pub(super) fn sleep_condition(
     if !state.hooks.is_attached() {
         return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
     }
-    let recursion = match lock {
-        SleepLock::Section(address) => release_section_entries(state, memory, address, teb)?,
-        SleepLock::Srw(address, mode) => {
-            release_srw(state, memory, address, teb, mode)?;
-            1
-        }
-    };
-    let mut table = state.threads.lock().expect("guest thread table");
-    let sleep = ConditionSleep {
-        variable,
-        lock,
-        recursion,
-        deadline: state.deadline(timeout),
-        phase: SleepPhase::Asleep,
-        ticket: table.ticket(),
-    };
-    table.waits.insert(teb, Pending::Condition(sleep));
+    if let SleepLock::Srw(address, _) = lock {
+        check_word(memory, address)?;
+    }
+    let deadline = state.deadline(timeout);
+    {
+        let mut synch = state.synch.lock().expect("guest synchronization state");
+        let recursion = match lock {
+            SleepLock::Section(address) => {
+                release_section_entries_locked(&mut synch, memory, address, teb)?
+            }
+            SleepLock::Srw(address, mode) => {
+                release_srw_locked(&mut synch, address, teb, mode)?;
+                1
+            }
+        };
+        let mut table = state.threads.lock().expect("guest thread table");
+        let sleep = ConditionSleep {
+            variable,
+            lock,
+            recursion,
+            deadline,
+            phase: SleepPhase::Asleep,
+            ticket: table.ticket(),
+        };
+        table.waits.insert(teb, Pending::Condition(sleep));
+    }
+    state.wake_blocked();
     Err(ExitReason::GuestBlocked)
 }
 
@@ -1344,6 +1380,27 @@ pub(super) fn wait_on_address(
     }
 
     let mut table = state.threads.lock().expect("guest thread table");
+    // Re-check under the thread table: WakeByAddress takes the same lock, so a
+    // store that landed before the waker scanned the table is seen here, and a
+    // store after this check is followed by a wake that finds the park below.
+    // Without this, a value change between the read above and the park would
+    // be lost and the waiter could sleep forever.
+    let mut current = [0; 8];
+    memory
+        .read_bytes(address, &mut current[..width])
+        .map_err(fault)?;
+    if current != comparing {
+        drop(table);
+        if futex_trace_wanted(FUTEX_TRACE_IMMEDIATE, address) {
+            eprintln!(
+                "[futex-trace] immediate teb={teb:#x} addr={address:#x} width={width} compare={:#x} current={:#x} gen={}",
+                futex_word(&comparing, width),
+                futex_word(&current, width),
+                state.hooks.wake_generation()
+            );
+        }
+        return Ok(true);
+    }
     let pending = AddressWait {
         address,
         deadline: state.deadline(timeout),
@@ -1414,9 +1471,31 @@ fn resume_address_wait(
         return Some(Ok(1));
     }
     if wait.woken {
-        // Woken but the word is unchanged: clear the flag and re-block
-        // (Windows re-checks the value on wake; the guest loop does too).
+        // Woken but the word looks unchanged: re-read it under the thread
+        // table before clearing the flag. A WakeByAddress for this address
+        // takes the same lock, so a change published before that wake can
+        // never be dismissed as spurious here; only a genuinely spurious
+        // wake is cleared and re-blocked (as Windows re-checks the value).
         let mut table = state.threads.lock().expect("guest thread table");
+        let mut latest = [0; 8];
+        if let Err(error) = memory.read_bytes(wait.address, &mut latest[..width]) {
+            return Some(Err(fault(error)));
+        }
+        if latest[..width] != wait.compare[..width] {
+            table.waits.remove(&teb);
+            drop(table);
+            if futex_trace_wanted(FUTEX_TRACE_VALUE_CHANGED, wait.address) {
+                eprintln!(
+                    "[futex-trace] value-changed teb={teb:#x} addr={:#x} width={width} compare={:#x} current={:#x} woken={} gen={}",
+                    wait.address,
+                    futex_word(&wait.compare, width),
+                    futex_word(&latest, width),
+                    wait.woken,
+                    state.hooks.wake_generation()
+                );
+            }
+            return Some(Ok(1));
+        }
         if let Some(Pending::Address(pending)) = table.waits.get_mut(&teb) {
             pending.woken = false;
         }
@@ -1425,7 +1504,7 @@ fn resume_address_wait(
             eprintln!(
                 "[futex-trace] woken-unchanged-reblock teb={teb:#x} addr={:#x} width={width} value={:#x} gen={}",
                 wait.address,
-                futex_word(&current, width),
+                futex_word(&latest, width),
                 state.hooks.wake_generation()
             );
         }
@@ -1508,8 +1587,20 @@ pub(super) fn init_once_begin_initialize(
     if flags & INIT_ONCE_ASYNC != 0 && flags & INIT_ONCE_CHECK_ONLY != 0 {
         return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
     }
-    let value = check_word(memory, once)?;
+    // Validate the cell without the read-modify-write `check_word` does: under
+    // a concurrent executor that write-back could clobber a completion
+    // published between the read and the write.
+    memory.check_write(once, 8).map_err(fault)?;
     let mut synch = state.synch.lock().expect("guest synchronization state");
+    // Read the cell under the same lock every transition of it takes: an
+    // unlocked read can be stale (another thread began or completed in
+    // between), and a stale zero would let two threads begin the same
+    // initialization. The pending map is authoritative for "in progress"
+    // even when this thread's memory view has not observed the cell write.
+    let mut value = memory.read_u64(once).map_err(fault)?;
+    if value & INIT_ONCE_CTX_RESERVED_MASK == 0 && synch.init_once_pending.contains_key(&once) {
+        value = INIT_ONCE_PENDING;
+    }
     let pending_here = synch.init_once_pending.contains_key(&once);
     match value & INIT_ONCE_CTX_RESERVED_MASK {
         INIT_ONCE_COMPLETE => {
@@ -1576,8 +1667,11 @@ pub(super) fn init_once_complete(
     if context & INIT_ONCE_CTX_RESERVED_MASK != 0 || (failed && context != 0) {
         return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
     }
-    let value = check_word(memory, once)?;
+    memory.check_write(once, 8).map_err(fault)?;
     let mut synch = state.synch.lock().expect("guest synchronization state");
+    // The cell is read under the lock that guards every transition of it:
+    // an unlocked read could be stale against a concurrent begin/complete.
+    let value = memory.read_u64(once).map_err(fault)?;
     if value != INIT_ONCE_PENDING || synch.init_once_pending.get(&once) != Some(&teb) {
         return state.fail(teb, ERROR_GEN_FAILURE, 0);
     }
@@ -1606,7 +1700,8 @@ pub(super) fn init_once_execute_once(
     parameter: u64,
     context: u64,
 ) -> Result<CallbackStart, ExitReason> {
-    let value = check_word(memory, once)?;
+    memory.check_write(once, 8).map_err(fault)?;
+    let value = memory.read_u64(once).map_err(fault)?;
     if value & INIT_ONCE_CTX_RESERVED_MASK == INIT_ONCE_COMPLETE {
         if context != 0 {
             memory
@@ -1617,6 +1712,14 @@ pub(super) fn init_once_execute_once(
         return Ok(CallbackStart::Return(1));
     }
     let mut synch = state.synch.lock().expect("guest synchronization state");
+    // Re-read under the lock: the unlocked value above may be stale, and a
+    // stale zero would start a second initialization of the same cell. The
+    // pending map is authoritative for "in progress" even when this thread's
+    // memory view has not observed the cell write.
+    let mut value = memory.read_u64(once).map_err(fault)?;
+    if value & INIT_ONCE_CTX_RESERVED_MASK == 0 && synch.init_once_pending.contains_key(&once) {
+        value = INIT_ONCE_PENDING;
+    }
     if value == INIT_ONCE_PENDING {
         return wait_for_once(state, synch.init_once_pending.get(&once), teb, once);
     }
@@ -1652,7 +1755,7 @@ pub(super) fn init_once_initialize(
     memory: &mut GuestMemory,
     once: u64,
 ) -> Result<(), ExitReason> {
-    check_word(memory, once)?;
+    memory.check_write(once, 8).map_err(fault)?;
     let synch = state.synch.lock().expect("guest synchronization state");
     if synch.init_once_pending.contains_key(&once) {
         return unsupported();
@@ -2988,5 +3091,516 @@ mod srw_fifo_tests {
             "completion retry must clear the InitOnce park"
         );
         state.detach_scheduler(&mut memory, None);
+    }
+}
+
+/// Concurrency and ownership tests for the synchronization services: the
+/// state lives behind `ServicesState`'s mutexes, so several host threads may
+/// call the services at once (the concurrent executor's model), and the
+/// documented Windows ownership rules must hold under that.
+#[cfg(test)]
+mod concurrent_sync_tests {
+    use super::super::threads::ThreadRequest;
+    use super::*;
+    use crate::cpu::CpuState;
+    use crate::memory::MemoryPermissions;
+    use crate::services::MockClock;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    const LOCK: u64 = 0x10000;
+    const VARIABLE: u64 = 0x11000;
+    const WORD: u64 = 0x12000;
+    const COMPARE: u64 = 0x12008;
+    const ONCE: u64 = 0x13000;
+    const PENDING_BASE: u64 = 0x13010;
+    const CONTEXT: u64 = 0x13020;
+
+    /// One memory window per host thread, as the concurrent executor gives
+    /// each guest thread its own window: the state under test is shared
+    /// through `ServicesState`, not through memory.
+    fn thread_memory() -> GuestMemory {
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(LOCK, 0x4000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory
+    }
+
+    /// A state with the main guest thread (TEB 1) attached and one created
+    /// worker, plus a clock the test can advance.
+    fn attached_two_thread_state() -> (Arc<ServicesState>, GuestMemory, u64, u64, Arc<MockClock>) {
+        let clock = Arc::new(MockClock::new(0));
+        let state = Arc::new(ServicesState::new(clock.clone()));
+        let mut memory = thread_memory();
+        let mut main = CpuState::new(0x1000, 0x2000);
+        main.gs_base = 1;
+        state.attach_scheduler(&main, &memory).unwrap();
+        assert_ne!(
+            state
+                .create_thread(
+                    main.gs_base,
+                    &mut memory,
+                    &ThreadRequest {
+                        stack: 0,
+                        start: 0x1000,
+                        parameter: 0,
+                        suspended: false,
+                        reservation: false,
+                        id_output: 0,
+                    },
+                )
+                .unwrap(),
+            0
+        );
+        let worker = {
+            let table = state.threads.lock().unwrap();
+            table
+                .threads
+                .values()
+                .map(|thread| thread.teb)
+                .filter(|teb| *teb != main.gs_base)
+                .min()
+                .expect("the created worker thread")
+        };
+        (state, memory, main.gs_base, worker, clock)
+    }
+
+    fn acquire_exclusive(
+        state: &ServicesState,
+        memory: &mut GuestMemory,
+        teb: u64,
+        deadline: Instant,
+    ) {
+        loop {
+            match acquire_srw(state, memory, LOCK, teb, SrwMode::Exclusive) {
+                Ok(0) => return,
+                Err(ExitReason::GuestBlocked) => {
+                    assert!(Instant::now() < deadline, "SRW acquire never completed");
+                    std::thread::yield_now();
+                }
+                other => panic!("unexpected SRW acquire result: {other:?}"),
+            }
+        }
+    }
+
+    fn woken_waiters(state: &ServicesState, address: u64) -> Vec<(u64, bool)> {
+        let table = state.threads.lock().unwrap();
+        let mut waiters: Vec<(u64, bool)> = table
+            .waits
+            .values()
+            .filter_map(|pending| match pending {
+                Pending::Address(wait) if wait.address == address => {
+                    Some((wait.ticket, wait.woken))
+                }
+                _ => None,
+            })
+            .collect();
+        waiters.sort_unstable();
+        waiters
+    }
+
+    /// Mutual exclusion under real contention: two host threads hammer one
+    /// SRW lock and the counter inside the critical region must never show
+    /// two holders.
+    #[test]
+    fn two_host_threads_contend_on_one_srw_lock_with_mutual_exclusion() {
+        let (state, mut setup_memory, main, worker, _) = attached_two_thread_state();
+        let rounds = 2_000;
+        let inside = AtomicUsize::new(0);
+        let acquired = AtomicUsize::new(0);
+        let deadline = Instant::now() + Duration::from_secs(120);
+        std::thread::scope(|scope| {
+            for teb in [main, worker] {
+                let state = Arc::clone(&state);
+                let inside = &inside;
+                let acquired = &acquired;
+                scope.spawn(move || {
+                    let mut memory = thread_memory();
+                    for _ in 0..rounds {
+                        acquire_exclusive(&state, &mut memory, teb, deadline);
+                        assert_eq!(
+                            inside.fetch_add(1, Ordering::SeqCst),
+                            0,
+                            "two host threads held the SRW lock at once"
+                        );
+                        acquired.fetch_add(1, Ordering::SeqCst);
+                        assert_eq!(inside.fetch_sub(1, Ordering::SeqCst), 1);
+                        release_srw(&state, &mut memory, LOCK, teb, SrwMode::Exclusive).unwrap();
+                    }
+                });
+            }
+        });
+        assert_eq!(acquired.load(Ordering::SeqCst), rounds * 2);
+        assert_eq!(inside.load(Ordering::SeqCst), 0);
+        state.detach_scheduler(&mut setup_memory, None);
+    }
+
+    /// No lost wake: the sleeper releases the lock inside the sleep and must
+    /// already be on the variable when the waker (which can only run after
+    /// that release) signals. A wake landing in the release/registration
+    /// window leaves the sleeper parked forever and trips the deadline.
+    #[test]
+    fn two_host_threads_hand_a_condition_variable_wake_across_an_srw_sleep() {
+        let (state, mut setup_memory, main, worker, _) = attached_two_thread_state();
+        let rounds = 500u64;
+        let started = AtomicU64::new(0);
+        let finished = AtomicU64::new(0);
+        let deadline = Instant::now() + Duration::from_secs(120);
+        std::thread::scope(|scope| {
+            {
+                let state = Arc::clone(&state);
+                let (started, finished) = (&started, &finished);
+                scope.spawn(move || {
+                    let mut memory = thread_memory();
+                    for round in 0..rounds {
+                        acquire_exclusive(&state, &mut memory, main, deadline);
+                        started.store(round + 1, Ordering::SeqCst);
+                        loop {
+                            match sleep_condition_variable_srw(
+                                &state,
+                                &mut memory,
+                                main,
+                                VARIABLE,
+                                LOCK,
+                                u32::MAX,
+                                0,
+                            ) {
+                                Ok(1) => break,
+                                Err(ExitReason::GuestBlocked) => {
+                                    assert!(
+                                        Instant::now() < deadline,
+                                        "condition-variable sleeper lost its wake at round {round}"
+                                    );
+                                    std::thread::yield_now();
+                                }
+                                other => {
+                                    panic!("unexpected condition-variable sleep result: {other:?}")
+                                }
+                            }
+                        }
+                        release_srw(&state, &mut memory, LOCK, main, SrwMode::Exclusive).unwrap();
+                        while finished.load(Ordering::SeqCst) != round + 1 {
+                            assert!(Instant::now() < deadline, "waker stalled at round {round}");
+                            std::thread::yield_now();
+                        }
+                    }
+                });
+            }
+            {
+                let state = Arc::clone(&state);
+                let (started, finished) = (&started, &finished);
+                scope.spawn(move || {
+                    let mut memory = thread_memory();
+                    for round in 0..rounds {
+                        while started.load(Ordering::SeqCst) != round + 1 {
+                            assert!(
+                                Instant::now() < deadline,
+                                "sleeper stalled at round {round}"
+                            );
+                            std::thread::yield_now();
+                        }
+                        acquire_exclusive(&state, &mut memory, worker, deadline);
+                        wake_condition_variable(&state, &mut memory, VARIABLE, false).unwrap();
+                        release_srw(&state, &mut memory, LOCK, worker, SrwMode::Exclusive).unwrap();
+                        finished.store(round + 1, Ordering::SeqCst);
+                    }
+                });
+            }
+        });
+        state.detach_scheduler(&mut setup_memory, None);
+    }
+
+    /// Documented SRW ownership: shared is recursive for its holder,
+    /// exclusive is not recursive, and neither mode can be taken while the
+    /// other is held by anyone.
+    #[test]
+    fn srw_ownership_and_recursion_follow_documented_semantics() {
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let mut memory = thread_memory();
+        // Shared holders may re-acquire shared, and another thread may join.
+        assert_eq!(
+            try_acquire_srw(&state, &mut memory, LOCK, 1, SrwMode::Shared),
+            Ok(true)
+        );
+        assert_eq!(
+            try_acquire_srw(&state, &mut memory, LOCK, 1, SrwMode::Shared),
+            Ok(true)
+        );
+        assert_eq!(
+            try_acquire_srw(&state, &mut memory, LOCK, 2, SrwMode::Shared),
+            Ok(true)
+        );
+        // A shared holder cannot upgrade to exclusive, even recursively.
+        assert_eq!(
+            try_acquire_srw(&state, &mut memory, LOCK, 1, SrwMode::Exclusive),
+            Ok(false)
+        );
+        assert_eq!(
+            release_srw(&state, &mut memory, LOCK, 1, SrwMode::Shared),
+            Ok(())
+        );
+        assert_eq!(
+            release_srw(&state, &mut memory, LOCK, 1, SrwMode::Shared),
+            Ok(())
+        );
+        // Exclusive is not recursive, and it excludes both modes.
+        assert_eq!(
+            try_acquire_srw(&state, &mut memory, LOCK, 1, SrwMode::Exclusive),
+            Ok(false),
+            "a reader still holds the lock"
+        );
+        assert_eq!(
+            release_srw(&state, &mut memory, LOCK, 2, SrwMode::Shared),
+            Ok(())
+        );
+        assert_eq!(
+            try_acquire_srw(&state, &mut memory, LOCK, 1, SrwMode::Exclusive),
+            Ok(true)
+        );
+        assert_eq!(
+            try_acquire_srw(&state, &mut memory, LOCK, 1, SrwMode::Exclusive),
+            Ok(false),
+            "exclusive acquisition is not recursive"
+        );
+        assert_eq!(
+            try_acquire_srw(&state, &mut memory, LOCK, 1, SrwMode::Shared),
+            Ok(false),
+            "an exclusive holder cannot also take shared"
+        );
+        assert_eq!(
+            try_acquire_srw(&state, &mut memory, LOCK, 2, SrwMode::Shared),
+            Ok(false)
+        );
+        // Releasing without ownership is a documented caller error.
+        assert!(release_srw(&state, &mut memory, LOCK, 2, SrwMode::Exclusive).is_err());
+        assert!(release_srw(&state, &mut memory, LOCK, 2, SrwMode::Shared).is_err());
+        assert_eq!(
+            release_srw(&state, &mut memory, LOCK, 1, SrwMode::Exclusive),
+            Ok(())
+        );
+        assert_eq!(
+            try_acquire_srw(&state, &mut memory, LOCK, 2, SrwMode::Exclusive),
+            Ok(true)
+        );
+        assert_eq!(
+            release_srw(&state, &mut memory, LOCK, 2, SrwMode::Exclusive),
+            Ok(())
+        );
+    }
+
+    /// Wake reservation: each `WakeConditionVariable` consumes exactly one
+    /// still-asleep waiter (oldest first here) and never re-wakes an already
+    /// woken one; `WakeAll` drains the rest. Resuming reacquires the lock.
+    #[test]
+    fn condition_variable_wakes_reserve_one_sleeper_each() {
+        let (state, mut memory, main, worker, _) = attached_two_thread_state();
+        for teb in [main, worker] {
+            assert_eq!(
+                acquire_srw(&state, &mut memory, LOCK, teb, SrwMode::Exclusive),
+                Ok(0)
+            );
+            assert_eq!(
+                sleep_condition_variable_srw(&state, &mut memory, teb, VARIABLE, LOCK, u32::MAX, 0),
+                Err(ExitReason::GuestBlocked)
+            );
+        }
+        let phase_of = |state: &ServicesState, teb: u64| {
+            let table = state.threads.lock().unwrap();
+            table.waits.get(&teb).and_then(|pending| match pending {
+                Pending::Condition(sleep) if sleep.variable == VARIABLE => Some(sleep.phase),
+                _ => None,
+            })
+        };
+        let ticket_of = |state: &ServicesState, teb: u64| {
+            let table = state.threads.lock().unwrap();
+            table.waits.get(&teb).and_then(|pending| match pending {
+                Pending::Condition(sleep) if sleep.variable == VARIABLE => Some(sleep.ticket),
+                _ => None,
+            })
+        };
+        assert!(ticket_of(&state, main) < ticket_of(&state, worker));
+        assert_eq!(phase_of(&state, main), Some(SleepPhase::Asleep));
+        assert_eq!(phase_of(&state, worker), Some(SleepPhase::Asleep));
+        // One wake: only the oldest sleeper is reserved.
+        wake_condition_variable(&state, &mut memory, VARIABLE, false).unwrap();
+        assert_eq!(phase_of(&state, main), Some(SleepPhase::Woken));
+        assert_eq!(phase_of(&state, worker), Some(SleepPhase::Asleep));
+        // A second wake skips the already-woken sleeper.
+        wake_condition_variable(&state, &mut memory, VARIABLE, false).unwrap();
+        assert_eq!(phase_of(&state, main), Some(SleepPhase::Woken));
+        assert_eq!(phase_of(&state, worker), Some(SleepPhase::Woken));
+        // A wake with nothing asleep is a documented no-op.
+        wake_condition_variable(&state, &mut memory, VARIABLE, true).unwrap();
+        // Both resume only with the lock reacquired.
+        for teb in [main, worker] {
+            assert_eq!(
+                sleep_condition_variable_srw(&state, &mut memory, teb, VARIABLE, LOCK, u32::MAX, 0),
+                Ok(1)
+            );
+            assert!(holds_srw(&state, LOCK, teb, SrwMode::Exclusive));
+            assert_eq!(
+                release_srw(&state, &mut memory, LOCK, teb, SrwMode::Exclusive),
+                Ok(())
+            );
+            state.threads.lock().unwrap().waits.remove(&teb);
+        }
+        state.detach_scheduler(&mut memory, None);
+    }
+
+    /// A timed-out sleep reacquires the lock before reporting
+    /// `ERROR_TIMEOUT`, exactly as documented.
+    #[test]
+    fn timed_out_condition_sleep_reacquires_before_reporting_timeout() {
+        let (state, mut memory, main, _, clock) = attached_two_thread_state();
+        assert_eq!(
+            acquire_srw(&state, &mut memory, LOCK, main, SrwMode::Exclusive),
+            Ok(0)
+        );
+        assert_eq!(
+            sleep_condition_variable_srw(&state, &mut memory, main, VARIABLE, LOCK, 10, 0),
+            Err(ExitReason::GuestBlocked)
+        );
+        assert!(!holds_srw(&state, LOCK, main, SrwMode::Exclusive));
+        clock.advance(1_000_000_000);
+        assert_eq!(
+            sleep_condition_variable_srw(&state, &mut memory, main, VARIABLE, LOCK, 10, 0),
+            Ok(0)
+        );
+        assert_eq!(state.last_error(main), ERROR_TIMEOUT);
+        assert!(holds_srw(&state, LOCK, main, SrwMode::Exclusive));
+        assert_eq!(
+            release_srw(&state, &mut memory, LOCK, main, SrwMode::Exclusive),
+            Ok(())
+        );
+        state.detach_scheduler(&mut memory, None);
+    }
+
+    /// Address-wait reservations: one wake reserves one waiter, a wake with
+    /// an unchanged word re-parks and clears its flag, a changed word
+    /// completes the wait, and an expired timeout completes with
+    /// `ERROR_TIMEOUT`.
+    #[test]
+    fn address_wait_wake_reservations_and_timeout() {
+        let (state, mut memory, main, worker, clock) = attached_two_thread_state();
+        memory.write_u64(WORD, 0).unwrap();
+        memory.write_u64(COMPARE, 0).unwrap();
+        for teb in [main, worker] {
+            assert_eq!(
+                wait_on_address(&state, &mut memory, teb, WORD, COMPARE, 8, u32::MAX),
+                Err(ExitReason::GuestBlocked)
+            );
+        }
+        assert_eq!(woken_waiters(&state, WORD), vec![(1, false), (2, false)]);
+        // One wake reserves only the oldest waiter.
+        wake_by_address(&state, WORD, false);
+        assert_eq!(woken_waiters(&state, WORD), vec![(1, true), (2, false)]);
+        // Unchanged word: the wake was spurious, so it re-parks and clears
+        // its reservation (Windows re-checks the value on wake).
+        assert_eq!(
+            wait_on_address(&state, &mut memory, main, WORD, COMPARE, 8, u32::MAX),
+            Err(ExitReason::GuestBlocked)
+        );
+        assert_eq!(woken_waiters(&state, WORD), vec![(1, false), (2, false)]);
+        // A timeout waiter: unregistered TEB, deadline advanced past.
+        assert_eq!(
+            wait_on_address(&state, &mut memory, 3, WORD, COMPARE, 8, 10),
+            Err(ExitReason::GuestBlocked)
+        );
+        clock.advance(1_000_000_000);
+        assert_eq!(
+            wait_on_address(&state, &mut memory, 3, WORD, COMPARE, 8, 10),
+            Ok(false)
+        );
+        assert_eq!(state.last_error(3), ERROR_TIMEOUT);
+        // Wake-all plus a changed word completes both remaining waits.
+        memory.write_u64(WORD, 1).unwrap();
+        wake_by_address(&state, WORD, true);
+        assert_eq!(woken_waiters(&state, WORD), vec![(1, true), (2, true)]);
+        for teb in [main, worker] {
+            assert_eq!(
+                wait_on_address(&state, &mut memory, teb, WORD, COMPARE, 8, u32::MAX),
+                Ok(true)
+            );
+        }
+        assert!(state.threads.lock().unwrap().waits.is_empty());
+        state.detach_scheduler(&mut memory, None);
+    }
+
+    /// Two host threads race `InitOnceBeginInitialize` on one cell: exactly
+    /// one may begin the initialization; the other must wait and later
+    /// observe completion. The synchronization-state lock is held across the
+    /// spawn so both threads read the cell before either can transition it,
+    /// which is the stale-read interleaving.
+    #[test]
+    fn concurrent_init_once_begin_reserves_exactly_one_initializer() {
+        let (state, mut setup_memory, main, worker, _) = attached_two_thread_state();
+        let mut results = Vec::new();
+        std::thread::scope(|scope| {
+            let guard = state.synch.lock().unwrap();
+            let mut handles = Vec::new();
+            for (index, teb) in [main, worker].into_iter().enumerate() {
+                let state = Arc::clone(&state);
+                let pending = PENDING_BASE + index as u64 * 8;
+                handles.push(scope.spawn(move || {
+                    let mut memory = thread_memory();
+                    let result =
+                        init_once_begin_initialize(&state, &mut memory, teb, ONCE, 0, pending, 0);
+                    let pending_value = memory.read_u32(pending).unwrap();
+                    (teb, pending, memory, result, pending_value)
+                }));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            drop(guard);
+            for handle in handles {
+                results.push(handle.join().unwrap());
+            }
+        });
+        let mut starter = None;
+        let mut waiter = None;
+        for (teb, pending, memory, result, pending_value) in results {
+            match (result, pending_value) {
+                (Ok(1), 1) => {
+                    assert!(starter.is_none(), "two threads began one initialization");
+                    starter = Some((teb, memory));
+                }
+                (Err(ExitReason::GuestBlocked), _) => {
+                    assert!(waiter.is_none(), "two threads parked on one initialization");
+                    waiter = Some((teb, pending, memory));
+                }
+                (result, pending_value) => {
+                    panic!(
+                        "unexpected InitOnceBeginInitialize outcome: {result:?} pending={pending_value}"
+                    )
+                }
+            }
+        }
+        let (starter_teb, mut starter_memory) = starter.expect("one starter");
+        let (waiter_teb, waiter_pending, mut waiter_memory) = waiter.expect("one waiter");
+        assert_eq!(
+            init_once_complete(&state, &mut starter_memory, starter_teb, ONCE, 0, 0x1230),
+            Ok(1)
+        );
+        // The cell is shared in production; the waiter's window holds its own
+        // copy, so publish the completed value there to observe completion.
+        waiter_memory
+            .write_u64(ONCE, 0x1230 | INIT_ONCE_COMPLETE)
+            .unwrap();
+        assert_eq!(
+            init_once_begin_initialize(
+                &state,
+                &mut waiter_memory,
+                waiter_teb,
+                ONCE,
+                0,
+                waiter_pending,
+                CONTEXT
+            ),
+            Ok(1)
+        );
+        assert_eq!(waiter_memory.read_u32(waiter_pending), Ok(0));
+        assert_eq!(waiter_memory.read_u64(CONTEXT), Ok(0x1230));
+        assert!(state.threads.lock().unwrap().waits.is_empty());
+        state.detach_scheduler(&mut setup_memory, None);
     }
 }

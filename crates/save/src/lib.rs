@@ -11,6 +11,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
@@ -193,16 +194,35 @@ pub struct Quota {
     pub remaining: u64,
 }
 
-#[derive(Clone, Debug, Default)]
-struct Snapshot {
+/// A validated snapshot borrowing its names and payloads from the file
+/// bytes. Reads never copy blob data into a second container; callers copy
+/// only what they return to the guest.
+#[derive(Clone, Debug)]
+struct SnapshotView<'a> {
     generation: u64,
-    display_name: String,
-    blobs: BTreeMap<String, Vec<u8>>,
+    display_name: &'a str,
+    blobs: BTreeMap<&'a str, &'a [u8]>,
 }
 
-impl Snapshot {
+impl SnapshotView<'_> {
     fn data_bytes(&self) -> u64 {
         self.blobs.values().map(|data| data.len() as u64).sum()
+    }
+}
+
+/// One serialized entry: unchanged bytes borrowed from the active snapshot,
+/// or bytes staged by this update.
+enum BlobSource<'a> {
+    Existing(&'a [u8]),
+    Written(Vec<u8>),
+}
+
+impl BlobSource<'_> {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Existing(bytes) => bytes,
+            Self::Written(bytes) => bytes,
+        }
     }
 }
 
@@ -213,24 +233,34 @@ fn snapshot_checksum(header_fields: &[u8], entries: &[u8]) -> u32 {
     !crc32_update(crc, entries)
 }
 
-fn serialize_snapshot(snapshot: &Snapshot) -> Result<Vec<u8>> {
-    if snapshot.blobs.len() > MAX_BLOBS_PER_CONTAINER {
+/// Serialize the header and every entry into exactly one buffer. Each blob
+/// payload is copied once: unchanged entries straight from the bytes already
+/// read from the active snapshot, staged entries from their update buffer.
+fn serialize_snapshot(
+    generation: u64,
+    display_name: &str,
+    blobs: &BTreeMap<Cow<'_, str>, BlobSource<'_>>,
+) -> Result<Vec<u8>> {
+    if blobs.len() > MAX_BLOBS_PER_CONTAINER {
         return Err(SaveError::TooManyBlobs);
     }
-    let data_bytes = snapshot.data_bytes();
+    let data_bytes: u64 = blobs
+        .values()
+        .map(|source| source.bytes().len() as u64)
+        .sum();
     if data_bytes > MAX_CONTAINER_BYTES {
         return Err(SaveError::ContainerTooLarge);
     }
-    if !valid_display_name(&snapshot.display_name) {
+    if !valid_display_name(display_name) {
         return Err(SaveError::InvalidContainerName);
     }
-    let entry_bytes = snapshot.blobs.iter().try_fold(
-        2u64.saturating_add(snapshot.display_name.len() as u64),
-        |total, (name, data)| {
+    let entry_bytes = blobs.iter().try_fold(
+        2u64.saturating_add(display_name.len() as u64),
+        |total, (name, source)| {
             total
                 .checked_add(6)
                 .and_then(|value| value.checked_add(name.len() as u64))
-                .and_then(|value| value.checked_add(data.len() as u64))
+                .and_then(|value| value.checked_add(source.bytes().len() as u64))
         },
     );
     let entry_bytes = entry_bytes.ok_or(SaveError::ContainerTooLarge)?;
@@ -240,25 +270,35 @@ fn serialize_snapshot(snapshot: &Snapshot) -> Result<Vec<u8>> {
     if total_bytes > MAX_CONTAINER_BYTES {
         return Err(SaveError::ContainerTooLarge);
     }
-    let mut entries = Vec::with_capacity(entry_bytes as usize);
-    entries.extend_from_slice(&(snapshot.display_name.len() as u16).to_le_bytes());
-    entries.extend_from_slice(snapshot.display_name.as_bytes());
-    for (name, data) in &snapshot.blobs {
-        entries.extend_from_slice(&(name.len() as u16).to_le_bytes());
-        entries.extend_from_slice(&(data.len() as u32).to_le_bytes());
-        entries.extend_from_slice(name.as_bytes());
-        entries.extend_from_slice(data);
-    }
-    let mut header_fields = Vec::with_capacity(24);
-    header_fields.extend_from_slice(&SNAPSHOT_VERSION.to_le_bytes());
-    header_fields.extend_from_slice(&snapshot.generation.to_le_bytes());
-    header_fields.extend_from_slice(&(snapshot.blobs.len() as u32).to_le_bytes());
-    header_fields.extend_from_slice(&(entries.len() as u64).to_le_bytes());
+    let mut header_fields = [0u8; 24];
+    header_fields[..4].copy_from_slice(&SNAPSHOT_VERSION.to_le_bytes());
+    header_fields[4..12].copy_from_slice(&generation.to_le_bytes());
+    header_fields[12..16].copy_from_slice(&(blobs.len() as u32).to_le_bytes());
+    header_fields[16..24].copy_from_slice(&entry_bytes.to_le_bytes());
     let mut out = Vec::with_capacity(total_bytes as usize);
     out.extend_from_slice(SNAPSHOT_MAGIC);
     out.extend_from_slice(&header_fields);
-    out.extend_from_slice(&snapshot_checksum(&header_fields, &entries).to_le_bytes());
-    out.extend_from_slice(&entries);
+    out.extend_from_slice(&[0; 4]);
+    let mut crc = crc32_update(!0, &header_fields);
+    let display_len = (display_name.len() as u16).to_le_bytes();
+    out.extend_from_slice(&display_len);
+    out.extend_from_slice(display_name.as_bytes());
+    crc = crc32_update(crc, &display_len);
+    crc = crc32_update(crc, display_name.as_bytes());
+    for (name, source) in blobs {
+        let data = source.bytes();
+        let name_len = (name.len() as u16).to_le_bytes();
+        let data_len = (data.len() as u32).to_le_bytes();
+        out.extend_from_slice(&name_len);
+        out.extend_from_slice(&data_len);
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(data);
+        crc = crc32_update(crc, &name_len);
+        crc = crc32_update(crc, &data_len);
+        crc = crc32_update(crc, name.as_bytes());
+        crc = crc32_update(crc, data);
+    }
+    out[32..36].copy_from_slice(&(!crc).to_le_bytes());
     Ok(out)
 }
 
@@ -271,7 +311,7 @@ fn take<'a>(bytes: &mut &'a [u8], count: usize) -> Option<&'a [u8]> {
     Some(head)
 }
 
-fn parse_snapshot(name: &str, bytes: &[u8]) -> Result<Snapshot> {
+fn parse_snapshot<'a>(name: &'a str, bytes: &'a [u8]) -> Result<SnapshotView<'a>> {
     let corrupt = || SaveError::CorruptContainer(name.to_owned());
     if bytes.len() > MAX_CONTAINER_BYTES as usize || bytes.len() < SNAPSHOT_HEADER_BYTES {
         return Err(corrupt());
@@ -299,15 +339,13 @@ fn parse_snapshot(name: &str, bytes: &[u8]) -> Result<Snapshot> {
             .map(|x| u16::from_le_bytes(x.try_into().unwrap()) as usize)
             .ok_or_else(corrupt)?;
         let display_bytes = take(&mut entries, display_len).ok_or_else(corrupt)?;
-        let display = std::str::from_utf8(display_bytes)
-            .map_err(|_| corrupt())?
-            .to_owned();
-        if !valid_display_name(&display) {
+        let display = std::str::from_utf8(display_bytes).map_err(|_| corrupt())?;
+        if !valid_display_name(display) {
             return Err(corrupt());
         }
         display
     } else {
-        name.to_owned()
+        name
     };
     let mut blobs = BTreeMap::new();
     for _ in 0..blob_count {
@@ -319,21 +357,18 @@ fn parse_snapshot(name: &str, bytes: &[u8]) -> Result<Snapshot> {
             .ok_or_else(corrupt)?;
         let name_bytes = take(&mut entries, name_len).ok_or_else(corrupt)?;
         let data = take(&mut entries, data_len).ok_or_else(corrupt)?;
-        let blob_name = std::str::from_utf8(name_bytes)
-            .map_err(|_| corrupt())?
-            .to_owned();
-        if !valid_blob_name(&blob_name)
-            || data.len() > MAX_BLOB_BYTES
-            || blobs.contains_key(&blob_name)
-        {
+        let blob_name = std::str::from_utf8(name_bytes).map_err(|_| corrupt())?;
+        if !valid_blob_name(blob_name) || data.len() > MAX_BLOB_BYTES {
             return Err(corrupt());
         }
-        blobs.insert(blob_name, data.to_vec());
+        if blobs.insert(blob_name, data).is_some() {
+            return Err(corrupt());
+        }
     }
     if !entries.is_empty() {
         return Err(corrupt());
     }
-    Ok(Snapshot {
+    Ok(SnapshotView {
         generation,
         display_name,
         blobs,
@@ -464,11 +499,11 @@ fn read_snapshot_file(
     Ok(Some((bytes, modified)))
 }
 
-fn load_snapshot(root: &Path, name: &str) -> Result<Option<(Snapshot, SystemTime)>> {
+/// Read the active snapshot bytes of one container. Callers parse the bytes
+/// into a borrowing view and copy only the data they hand out.
+fn read_active_snapshot(root: &Path, name: &str) -> Result<Option<(Vec<u8>, SystemTime)>> {
     reject_symlink_components(root, name)?;
-    read_snapshot_file(&snapshot_path(root, name), name, false)?
-        .map(|(bytes, modified)| parse_snapshot(name, &bytes).map(|snapshot| (snapshot, modified)))
-        .transpose()
+    read_snapshot_file(&snapshot_path(root, name), name, false)
 }
 
 fn validate_transfer_path(path: &Path) -> Result<()> {
@@ -681,37 +716,45 @@ fn snapshot_bytes_match(path: &Path, snapshot: &[u8]) -> Result<bool> {
     Ok(true)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_snapshot_atomic(
     root: &Path,
     name: &str,
-    snapshot: Snapshot,
-    has_existing: bool,
+    generation: u64,
+    display_name: &str,
+    blobs: &BTreeMap<Cow<'_, str>, BlobSource<'_>>,
+    current: Option<&[u8]>,
     sequence: u64,
 ) -> Result<()> {
     reject_symlink_components(root, name)?;
     let directory = container_dir(root, name);
     fs::create_dir_all(&directory).map_err(io_error)?;
     cleanup_stale_temporary_files(&directory).map_err(io_error)?;
-    let generation_saturated = snapshot.generation == u64::MAX;
-    let bytes = serialize_snapshot(&snapshot)?;
-    drop(snapshot);
+    let generation_saturated = generation == u64::MAX;
+    let bytes = serialize_snapshot(generation, display_name, blobs)?;
     let temporary = directory.join(format!(".container-{}-{sequence}.tmp", std::process::id()));
     stage_snapshot(&temporary, &bytes)?;
     drop(bytes);
     let active = directory.join(SNAPSHOT_FILE);
     let outcome = (|| {
-        if has_existing {
-            // The namespace write lock still protects the same committed file.
-            // Re-read it now so quota scans and serialization do not retain its raw bytes.
-            let (current, _) =
-                read_snapshot_file(&active, name, false)?.ok_or(SaveError::ContainerNotFound)?;
-            if generation_saturated && snapshot_bytes_match(&temporary, &current)? {
+        if let Some(current) = current {
+            // The namespace write lock still protects the same committed file;
+            // verify it was not removed behind the lock before rotating history.
+            match fs::symlink_metadata(&active) {
+                Ok(metadata) if metadata.is_file() => {}
+                Ok(_) => return Err(SaveError::CorruptContainer(name.to_owned())),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    return Err(SaveError::ContainerNotFound);
+                }
+                Err(error) => return Err(io_error(error)),
+            }
+            if generation_saturated && snapshot_bytes_match(&temporary, current)? {
                 // A byte-identical update cannot rotate the history.
                 pending_previous(&directory, name)?;
                 fs::remove_file(&temporary).map_err(io_error)?;
                 return Ok(false);
             }
-            stage_previous_snapshot(&directory, name, &current, sequence)?;
+            stage_previous_snapshot(&directory, name, current, sequence)?;
         } else {
             remove_prior_snapshots(&directory).map_err(io_error)?;
         }
@@ -725,7 +768,7 @@ fn write_snapshot_atomic(
         return Ok(());
     }
     sync_snapshot_ancestors(&directory, root)?;
-    if has_existing {
+    if current.is_some() {
         // The active snapshot is durable. A failure from here on must report
         // that it was committed, even if the history still has its pending name.
         fs::rename(
@@ -794,10 +837,10 @@ fn scan_containers(root: &Path) -> Result<Vec<ContainerInfo>> {
     Ok(out)
 }
 
-fn container_info(name: &str, snapshot: &Snapshot, modified: SystemTime) -> ContainerInfo {
+fn container_info(name: &str, snapshot: &SnapshotView<'_>, modified: SystemTime) -> ContainerInfo {
     ContainerInfo {
         name: name.to_owned(),
-        display_name: snapshot.display_name.clone(),
+        display_name: snapshot.display_name.to_owned(),
         blob_count: snapshot.blobs.len() as u32,
         total_size: snapshot.data_bytes(),
         last_modified: modified,
@@ -1197,9 +1240,11 @@ impl SaveProvider {
         if open.get(name).copied().unwrap_or(0) != 0 {
             return Err(SaveError::ContainerInUse);
         }
-        if load_snapshot(&self.inner.root, name)?.is_none() {
+        let Some((bytes, _)) = read_active_snapshot(&self.inner.root, name)? else {
             return Err(SaveError::ContainerNotFound);
-        }
+        };
+        parse_snapshot(name, &bytes)?;
+        drop(bytes);
         remove_container_storage(&self.inner.root, name)
     }
 
@@ -1259,22 +1304,24 @@ impl SaveContainer {
 
     pub fn info(&self) -> Result<ContainerInfo> {
         self.check_active()?;
-        let Some((snapshot, modified)) = load_snapshot(&self.provider.root, &self.name)? else {
+        let Some((bytes, modified)) = read_active_snapshot(&self.provider.root, &self.name)? else {
             return Err(SaveError::ContainerNotFound);
         };
+        let snapshot = parse_snapshot(&self.name, &bytes)?;
         Ok(container_info(&self.name, &snapshot, modified))
     }
 
     pub fn enumerate_blobs(&self) -> Result<Vec<BlobInfo>> {
         self.check_active()?;
-        let Some((snapshot, _)) = load_snapshot(&self.provider.root, &self.name)? else {
+        let Some((bytes, _)) = read_active_snapshot(&self.provider.root, &self.name)? else {
             return Err(SaveError::ContainerNotFound);
         };
+        let snapshot = parse_snapshot(&self.name, &bytes)?;
         Ok(snapshot
             .blobs
             .iter()
             .map(|(name, data)| BlobInfo {
-                name: name.clone(),
+                name: (*name).to_owned(),
                 size: data.len() as u64,
             })
             .collect())
@@ -1285,13 +1332,14 @@ impl SaveContainer {
         if !valid_blob_name(name) {
             return Err(SaveError::InvalidBlobName);
         }
-        let Some((snapshot, _)) = load_snapshot(&self.provider.root, &self.name)? else {
+        let Some((bytes, _)) = read_active_snapshot(&self.provider.root, &self.name)? else {
             return Err(SaveError::ContainerNotFound);
         };
+        let snapshot = parse_snapshot(&self.name, &bytes)?;
         snapshot
             .blobs
             .get(name)
-            .cloned()
+            .map(|data| (*data).to_vec())
             .ok_or(SaveError::BlobNotFound)
     }
 
@@ -1405,37 +1453,54 @@ impl SaveUpdate {
         let provider = Arc::clone(&self.container.provider);
         let _guard = provider.commit_guard()?;
         let name = self.container.name.clone();
-        let existing = load_snapshot(&provider.root, &name)?;
-        let has_existing = existing.is_some();
-        let mut snapshot = existing.map(|(snapshot, _)| snapshot).unwrap_or_default();
-        if let Some(display_name) = &self.display_name {
-            snapshot.display_name = display_name.clone();
-        } else if !has_existing {
-            snapshot.display_name = name.clone();
-        }
-        snapshot.generation = snapshot.generation.saturating_add(1);
-        let old_container_bytes = snapshot.data_bytes();
-        // Move staged bytes into the snapshot instead of cloning every blob a
-        // second time; serialization copies each payload exactly once.
-        for (name, action) in self.actions {
+        // Read the active snapshot once: the same bytes feed the merge, the
+        // quota delta and the rollback history, with no payload copy per blob.
+        let current = read_active_snapshot(&provider.root, &name)?;
+        let current_bytes = current.map(|(bytes, _)| bytes);
+        let view = match &current_bytes {
+            Some(bytes) => Some(parse_snapshot(&name, bytes)?),
+            None => None,
+        };
+        let has_existing = view.is_some();
+        let old_container_bytes = view.as_ref().map_or(0, |view| view.data_bytes());
+        let mut merged: BTreeMap<Cow<'_, str>, BlobSource<'_>> = match &view {
+            Some(view) => view
+                .blobs
+                .iter()
+                .map(|(blob, data)| (Cow::Borrowed(*blob), BlobSource::Existing(data)))
+                .collect(),
+            None => BTreeMap::new(),
+        };
+        for (blob, action) in self.actions {
             match action {
                 BlobAction::Write(data) => {
-                    snapshot.blobs.insert(name, data);
+                    merged.insert(Cow::Owned(blob), BlobSource::Written(data));
                 }
                 BlobAction::Delete => {
-                    if snapshot.blobs.remove(&name).is_none() {
+                    if merged.remove(blob.as_str()).is_none() {
                         return Err(SaveError::BlobNotFound);
                     }
                 }
             }
         }
-        if snapshot.blobs.len() > MAX_BLOBS_PER_CONTAINER {
+        if merged.len() > MAX_BLOBS_PER_CONTAINER {
             return Err(SaveError::TooManyBlobs);
         }
-        let new_container_bytes = snapshot.data_bytes();
+        let new_container_bytes: u64 = merged
+            .values()
+            .map(|source| source.bytes().len() as u64)
+            .sum();
         if new_container_bytes > MAX_CONTAINER_BYTES {
             return Err(SaveError::ContainerTooLarge);
         }
+        let display_name = match (&self.display_name, &view) {
+            (Some(display), _) => display.as_str(),
+            (None, Some(view)) => view.display_name,
+            (None, None) => name.as_str(),
+        };
+        let generation = view
+            .as_ref()
+            .map_or(1, |view| view.generation.saturating_add(1));
         let all = scan_containers(&provider.root)?;
         if !has_existing && all.len() >= MAX_CONTAINERS {
             return Err(SaveError::TooManyContainers);
@@ -1446,7 +1511,15 @@ impl SaveUpdate {
             return Err(SaveError::QuotaExceeded);
         }
         let sequence = provider.temporary_sequence.fetch_add(1, Ordering::SeqCst);
-        write_snapshot_atomic(&provider.root, &name, snapshot, has_existing, sequence)
+        write_snapshot_atomic(
+            &provider.root,
+            &name,
+            generation,
+            display_name,
+            &merged,
+            current_bytes.as_deref(),
+            sequence,
+        )
     }
 
     pub fn close(self) {}

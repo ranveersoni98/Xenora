@@ -329,6 +329,40 @@ fn logical_name_hex(name: &str) -> String {
 }
 
 #[test]
+fn committed_snapshots_keep_the_version_two_layout() {
+    let root = TempRoot::new();
+    let provider = provider(&root);
+    let container = provider.create_container("slot").unwrap();
+    let mut update = container.create_update().unwrap();
+    update.write_blob("k", b"value").unwrap();
+    update.submit().unwrap();
+    let committed = std::fs::read(snapshot_file(&root)).unwrap();
+
+    // Independent re-derivation of the documented layout: magic, version 2,
+    // generation 1, one blob, display name `slot`, then `k` -> `value`.
+    let entries = {
+        let mut entries = Vec::new();
+        entries.extend_from_slice(&4u16.to_le_bytes());
+        entries.extend_from_slice(b"slot");
+        entries.extend_from_slice(&1u16.to_le_bytes());
+        entries.extend_from_slice(&5u32.to_le_bytes());
+        entries.extend_from_slice(b"k");
+        entries.extend_from_slice(b"value");
+        entries
+    };
+    let mut header = Vec::new();
+    header.extend_from_slice(&2u32.to_le_bytes());
+    header.extend_from_slice(&1u64.to_le_bytes());
+    header.extend_from_slice(&1u32.to_le_bytes());
+    header.extend_from_slice(&(entries.len() as u64).to_le_bytes());
+    let mut expected = b"XNSAVE01".to_vec();
+    expected.extend_from_slice(&header);
+    expected.extend_from_slice(&(!crc32_update(crc32_update(!0, &header), &entries)).to_le_bytes());
+    expected.extend_from_slice(&entries);
+    assert_eq!(committed, expected);
+}
+
+#[test]
 fn abandoned_temporary_snapshot_is_ignored_before_replacement() {
     let root = TempRoot::new();
     {

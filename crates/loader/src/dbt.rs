@@ -1156,11 +1156,22 @@ impl DbtEngine {
         let profile = std::env::var_os("XENORA_MEMORY_PROFILE");
         let profile = MemoryProfile::parse(profile.as_deref())?;
         let override_mib = std::env::var_os("XENORA_JIT_CACHE_MIB");
-        let capacity = profiled_jit_capacity(
+        let mut capacity = profiled_jit_capacity(
             profile,
             host_ram,
             override_mib.as_deref().and_then(std::ffi::OsStr::to_str),
         );
+        // The concurrent executor runs one DBT engine per guest thread over
+        // one shared code arena and never reclaims it (see
+        // `disable_shared_jit_reclamation`), so the family needs the
+        // arena's full size, not the single-engine default. Size it to the
+        // documented maximum unless the operator chose a size; the
+        // publication limit starts at capacity and stays family-wide
+        // because every sibling clones this same arena.
+        if crate::scheduler::concurrent_execution() {
+            let family = hosted_jit_capacity(host_ram, Some("256"));
+            capacity = capacity.max(family);
+        }
         let mut engine = Self::new(capacity)?;
         engine.set_jit_recycling(true);
         engine.report_memory = memory_ledger::is_active();
@@ -1963,10 +1974,13 @@ impl DbtEngine {
                 let Some(dispatched) =
                     access.with_exclusive(|memory| registry.dispatch(cpu.rip, cpu, memory))
                 else {
+                    // The exclusive window stayed busy: retry this
+                    // trampoline on a later slice (the service has not run
+                    // and RIP is unchanged).
                     return ExecutionResult {
                         instructions_executed: instructions_count,
                         final_state: cpu.clone(),
-                        exit_reason: GuestAccess::exclusive_refused(cpu.rip),
+                        exit_reason: ExitReason::GuestYield,
                     };
                 };
                 // A service may change guest memory, its mappings and the
@@ -1990,10 +2004,11 @@ impl DbtEngine {
             {
                 self.metrics.service_calls += 1;
                 let Some(served) = access.with_exclusive(|memory| service(cpu, memory)) else {
+                    // Retry later, as above.
                     return ExecutionResult {
                         instructions_executed: instructions_count,
                         final_state: cpu.clone(),
-                        exit_reason: GuestAccess::exclusive_refused(cpu.rip),
+                        exit_reason: ExitReason::GuestYield,
                     };
                 };
                 self.advance_epoch();

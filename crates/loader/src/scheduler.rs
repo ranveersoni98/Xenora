@@ -1302,6 +1302,15 @@ fn parse_stall_threshold_s(cix_trace: bool, raw: Option<&str>) -> u64 {
 /// freeze it was written for, never as a default. The previous default-on
 /// (`!= "0"`) inverted that: a live run needed the env var to stop it.
 /// Whether guest slices run on host threads (`XENORA_THREADS=host`).
+/// Whether the concurrent executor overlaps pairs of guest slices. Opt-in
+/// (`XENORA_CONCURRENT_PAIR=1`) while the title aborts deterministically in a
+/// threadpool path when slices overlap; with it off, concurrent mode keeps
+/// the cooperative one-slice dispatch (which boots and presents).
+fn parallel_pairs_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("XENORA_CONCURRENT_PAIR").is_some_and(|v| v == "1"))
+}
+
 fn threads_are_hosted() -> bool {
     static HOSTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *HOSTED.get_or_init(|| std::env::var_os("XENORA_THREADS").is_some_and(|v| v == "host"))
@@ -6541,7 +6550,7 @@ impl Scheduler {
         generation_before: u64,
         report: &mut ScheduleReport,
     ) -> Option<Turn> {
-        if !self.concurrent || first == main_id {
+        if !self.concurrent || first == main_id || !parallel_pairs_enabled() {
             return None;
         }
         let SliceEngine::Dbt(main_engine) = engine else {

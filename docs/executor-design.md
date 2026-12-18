@@ -1,8 +1,10 @@
 # Concurrent guest executor: design
 
-Status: proposed. This is the remaining architectural work between Xenora and
-the account picker / Bink (see `docs/progress.md`, "The submitter lost post").
-No part of this design is wired into the scheduler yet.
+Status: in progress. The concurrent executor runs the title (concurrent mode
+boots and presents without overlap), and overlapping pairs of guest slices are
+implemented but opt-in (`XENORA_CONCURRENT_PAIR=1`) while a deterministic
+guest abort in a threadpool path remains under investigation. See
+`docs/progress.md`, "The submitter lost post".
 
 ## Why
 
@@ -58,6 +60,24 @@ stays safe; guest memory uses reserved words plus the per-thread windows.
 Phase 3: waits become Mach ULW on guest words (`GuestWord`), with
 `WordWatch` delivering the wake from the guest's own release store. HLE
 handle waits keep their existing waitable queues.
+
+## What the concurrent executor now does
+
+- `DbtEngine::run_slice` takes a `GuestAccess` handle: `Exclusive` is the
+  unchanged single-executor path (no lock); `Shared` serves reads and dense
+  writes through each region's own lock, refuses to cache inline dense spans,
+  and retries non-dense writes or locked RMWs at the next block boundary
+  through a pending-exclusive retry.
+- Exclusive windows (service callouts, exception dispatch, diagnostics) in a
+  shared slice pass a quiescence gate: other shared slices are held at block
+  boundaries for the window, blocks wait while a window is queued or held, and
+  a window that cannot quiesce within 250 ms gives up so the instruction is
+  retried on a later slice instead of deadlocking.
+- `XENORA_CONCURRENT_PAIR=1` overlaps two guest slices per scheduler turn on
+  two scoped host threads, each on its per-thread engine over the shared
+  arenas and block caches; `Scheduler::parallel_slices` counts the dispatches.
+- The shared code arena is sized for the whole engine family in concurrent
+  mode (256 MiB floor on this host) because the family never reclaims it.
 
 ## Verification plan
 

@@ -1954,10 +1954,16 @@ mod package_catalog_cleanup_tests {
         let mut registry = ImportRegistry::new();
         register_standard_services(&mut registry, Arc::clone(&state));
         let catalog = registry.module_catalog.clone();
+        // The collision is staged on the second initializer, not the first:
+        // initial images now register *before* their attach runs (so a
+        // DllMain can find its own module), which means a collision on the
+        // first image leaves nothing attached to roll back. Colliding on
+        // the second keeps the rollback's detach of the first image, which
+        // is what this test proves.
         register_dynamic_module(
             &registry,
             DynamicModuleRegistration {
-                name: "xenora_math.dll".into(),
+                name: "xenora_chain.dll".into(),
                 base: 0x7_0000_0000,
                 size: 0x1000,
                 exports: None,

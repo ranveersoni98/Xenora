@@ -350,6 +350,78 @@ fn two_guest_threads_execute_simultaneously_in_shared_slices() {
 /// slice after another on one host thread, neither can observe the peer's
 /// counter change, so neither records an observation. A "passing" overlap
 /// assertion that does not depend on real simultaneity would fail here.
+/// The title's futex handoff word, run on two simultaneous shared slices:
+/// the low dword carries a slot tag and the high dword a signed waiter
+/// count (a waiter CASes it down by one before parking, the releaser CASes
+/// it back up before posting the slot semaphore). Each thread runs
+/// `ITERS` matched decrement/increment pairs through `lock cmpxchg` retry
+/// loops; a lost or torn update would leave the word nonzero (or wedge a
+/// retry loop, which `run_guest` reports as a non-halting slice). The
+/// `-2` observation proves at least two waiters were queued at once, so
+/// the run really exercised the handoff under overlap.
+#[test]
+fn shared_futex_word_handoffs_are_never_lost() {
+    const ITERS: u32 = 100_000;
+    let mut p = Program::new();
+    mov_rbx_imm64(&mut p, SHARED_DATA);
+    p.emit(&[0x48, 0xBE]); // mov rsi, 1<<32 (one waiter)
+    p.emit(&(1u64 << 32).to_le_bytes());
+    p.emit(&[0xB9]); // mov ecx, ITERS
+    p.emit(&ITERS.to_le_bytes());
+    p.label("again");
+    p.emit(&[0x48, 0x8B, 0x03]); // mov rax, [rbx] (expected)
+    p.emit(&[0x48, 0x89, 0xC2]); // mov rdx, rax
+    p.emit(&[0x48, 0x29, 0xF2]); // sub rdx, rsi (waiter: high - 1)
+    p.emit(&[0xF0, 0x48, 0x0F, 0xB1, 0x13]); // lock cmpxchg [rbx], rdx
+    p.jcc(0x75, "again"); // jne again (CAS failed: reload)
+    // Queue-depth witness: the high dword is at most -2 when two waiters
+    // are queued at once. Plain store, same value from both threads.
+    p.emit(&[0x8B, 0x43, 0x04]); // mov eax, [rbx+4]
+    p.emit(&[0x83, 0xF8, 0xFE]); // cmp eax, -2
+    p.jcc(0x7F, "nosignal"); // jg nosignal
+    p.emit(&[0xC7, 0x43, 0x08, 0x01, 0x00, 0x00, 0x00]); // mov dword [rbx+8], 1
+    p.label("nosignal");
+    p.label("wake");
+    p.emit(&[0x48, 0x8B, 0x03]); // mov rax, [rbx]
+    p.emit(&[0x48, 0x89, 0xC2]); // mov rdx, rax
+    p.emit(&[0x48, 0x01, 0xF2]); // add rdx, rsi (wake: high + 1)
+    p.emit(&[0xF0, 0x48, 0x0F, 0xB1, 0x13]); // lock cmpxchg [rbx], rdx
+    p.jcc(0x75, "wake"); // jne wake
+    p.emit(&[0xFF, 0xC9]); // dec ecx
+    p.jcc(0x75, "again"); // jne again
+    p.emit(&[0xF4]); // hlt
+    let code = p.finish();
+
+    let mut memory = GuestMemory::new();
+    memory
+        .map_region_with_data(
+            SHARED_CODE,
+            code.len(),
+            MemoryPermissions::READ_EXECUTE,
+            &code,
+        )
+        .unwrap();
+    memory
+        .map_region(SHARED_DATA, DATA_LEN, MemoryPermissions::READ_WRITE)
+        .unwrap();
+    std::thread::scope(|scope| {
+        let memory = &memory;
+        for _ in 0..2 {
+            scope.spawn(move || run_guest(memory, SHARED_CODE, SLICE_LIMIT));
+        }
+    });
+    assert_eq!(
+        (word(&memory, 0), word(&memory, 4)),
+        (0, 0),
+        "a futex handoff was lost: the packed word did not drain"
+    );
+    assert_eq!(
+        word(&memory, 8),
+        1,
+        "the run never queued two waiters at once, so no handoff was exercised"
+    );
+}
+
 #[test]
 fn sequential_slices_never_observe_each_other() {
     let (memory, second_entry) = setup();

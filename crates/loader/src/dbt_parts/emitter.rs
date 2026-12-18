@@ -244,9 +244,7 @@ impl Emitter<'_> {
                     // The effective address is already in X1, segment base
                     // included, so the inline guard compares the address the
                     // helper would have received.
-                    Some(size) if !must_reread => {
-                        self.emit_inline_load(xd, insn, completed, size)
-                    }
+                    Some(size) if !must_reread => self.emit_inline_load(xd, insn, completed, size),
                     // No inline form, or a load refused above: the checked
                     // load helper reads current guest memory.
                     _ => {
@@ -480,7 +478,8 @@ impl Emitter<'_> {
         let miss_label = self.asm.current_offset();
         self.call_semantics(insn, completed);
         let done = self.asm.current_offset();
-        self.asm.patch_b(done_branch, done as i32 - done_branch as i32);
+        self.asm
+            .patch_b(done_branch, done as i32 - done_branch as i32);
         for (index, condition) in misses {
             self.asm
                 .patch_b_cond(index, condition, miss_label as i32 - index as i32);
@@ -554,9 +553,9 @@ impl Emitter<'_> {
             // low `size` bytes of X2, as the store helpers do.
             match size {
                 1 => asm.strb_uoff(X2, X14, 0),
-                2 => asm.emit(
-                    0x7900_0000 | ((u32::from(X14) & 0x1f) << 5) | (u32::from(X2) & 0x1f),
-                ),
+                2 => {
+                    asm.emit(0x7900_0000 | ((u32::from(X14) & 0x1f) << 5) | (u32::from(X2) & 0x1f))
+                }
                 4 => asm.str_uoff_32(X2, X14, 0),
                 _ => asm.str_uoff_64(X2, X14, 0),
             }
@@ -608,8 +607,8 @@ impl Emitter<'_> {
                 // VA watch compiled in, the helper records the transfer
                 // (`dbt-helpers` coverage) instead of an inline store the
                 // watch would have to observe after the fact.
-                let must_use_helper = self.spin_backedge.is_some_and(|head| insn.rip >= head)
-                    || va_watch_enabled();
+                let must_use_helper =
+                    self.spin_backedge.is_some_and(|head| insn.rip >= head) || va_watch_enabled();
                 match inline_store_size(insn) {
                     Some(size) if !must_use_helper => {
                         self.emit_inline_store(insn, completed, size, Some(operand))
@@ -856,8 +855,8 @@ impl Emitter<'_> {
     /// sequence below, as in `store_rm`.
     fn push(&mut self, insn: &Insn, completed: usize) {
         let rsp_offset = reg_offset(Register::Rsp as u8);
-        let must_use_helper = self.spin_backedge.is_some_and(|head| insn.rip >= head)
-            || va_watch_enabled();
+        let must_use_helper =
+            self.spin_backedge.is_some_and(|head| insn.rip >= head) || va_watch_enabled();
         if must_use_helper {
             self.asm.ldr_uoff_64(X1, X19, rsp_offset);
             self.call_helper(push_helper as *const () as u64);
@@ -1296,10 +1295,13 @@ impl Emitter<'_> {
                 // Expected accumulator into X15, source desired into X16,
                 // compared copy into X17; the CAS leaves the actual memory
                 // value in X17. One attempt is the whole instruction.
-                self.load_reg(X15, RegOperand {
-                    index: 0,
-                    high: false,
-                });
+                self.load_reg(
+                    X15,
+                    RegOperand {
+                        index: 0,
+                        high: false,
+                    },
+                );
                 self.zero_extend(X15, size);
                 self.asm.mov_reg_64(X16, X2);
                 self.asm.mov_reg_64(X17, X15);
@@ -1310,14 +1312,10 @@ impl Emitter<'_> {
                 // Initial old value into X15 (zero-extended load forms).
                 match size {
                     1 => self.asm.emit(
-                        0x3940_0000
-                            | ((u32::from(X14) & 0x1f) << 5)
-                            | (u32::from(X15) & 0x1f),
+                        0x3940_0000 | ((u32::from(X14) & 0x1f) << 5) | (u32::from(X15) & 0x1f),
                     ),
                     2 => self.asm.emit(
-                        0x7940_0000
-                            | ((u32::from(X14) & 0x1f) << 5)
-                            | (u32::from(X15) & 0x1f),
+                        0x7940_0000 | ((u32::from(X14) & 0x1f) << 5) | (u32::from(X15) & 0x1f),
                     ),
                     4 => self.asm.ldr_uoff_32(X15, X14, 0),
                     _ => self.asm.ldr_uoff_64(X15, X14, 0),
@@ -1371,7 +1369,8 @@ impl Emitter<'_> {
         self.asm.movz_64(X4, control as u16, 0);
         self.portable = false;
         self.asm.mov_reg_64(X0, X20);
-        self.asm.load_imm_64(X5, locked_rmw_helper as *const () as u64);
+        self.asm
+            .load_imm_64(X5, locked_rmw_helper as *const () as u64);
         self.asm.blr(X5);
         self.guard(insn, completed);
         if is_cmpxchg {
@@ -1470,10 +1469,13 @@ impl Emitter<'_> {
             self.asm.cmp_reg_32(X17, X15);
         }
         self.asm.cset_32(X12, Condition::Eq);
-        self.load_reg(X14, RegOperand {
-            index: 0,
-            high: false,
-        });
+        self.load_reg(
+            X14,
+            RegOperand {
+                index: 0,
+                high: false,
+            },
+        );
         match size {
             1 | 2 => {
                 let mask = if size == 1 { !0xFFu64 } else { !0xFFFFu64 };
@@ -1913,10 +1915,7 @@ impl Emitter<'_> {
                 self.asm.strb_uoff(X12, X19, CF);
             }
         }
-        if matches!(
-            insn.op,
-            Op::Shl | Op::Shr | Op::Sar | Op::Shld | Op::Shrd
-        ) {
+        if matches!(insn.op, Op::Shl | Op::Shr | Op::Sar | Op::Shld | Op::Shrd) {
             if live & ZF_BIT != 0 {
                 self.asm.cmp_reg_64(X11, XZR);
                 self.asm.cset_32(X13, Condition::Eq);
@@ -1984,7 +1983,8 @@ impl Emitter<'_> {
         }
         if let Some(skip) = skip_all {
             let end = self.asm.current_offset();
-            self.asm.patch_b_cond(skip, Condition::Hi, end as i32 - skip as i32);
+            self.asm
+                .patch_b_cond(skip, Condition::Hi, end as i32 - skip as i32);
         }
     }
 
@@ -3193,7 +3193,14 @@ impl Emitter<'_> {
                 self.asm.mvn_64(X11, X9);
                 self.store_rm(insn, X11, completed);
             }
-            Op::Shl | Op::Shr | Op::Sar | Op::Rol | Op::Ror | Op::Rcl | Op::Rcr | Op::Shld
+            Op::Shl
+            | Op::Shr
+            | Op::Sar
+            | Op::Rol
+            | Op::Ror
+            | Op::Rcl
+            | Op::Rcr
+            | Op::Shld
             | Op::Shrd => self.shift_rotate(insn, completed, live),
             Op::Mul | Op::Imul | Op::Imul2 => self.mul(insn, completed, live),
             Op::Cmpxchg => self.cmpxchg(insn, completed, live),
@@ -3574,14 +3581,8 @@ extern "C" fn locked_rmw_helper(
         if !check_guest_address(ctx, address, size) {
             return 0;
         }
-        let mem = &mut *(*ctx).memory_ptr;
-        let old = match size {
-            1 => mem.guest_read_u8(address).map(u64::from),
-            2 => mem.guest_read_u16(address).map(u64::from),
-            4 => mem.guest_read_u32(address).map(u64::from),
-            _ => mem.guest_read_u64(address),
-        };
-        let old = match old {
+        let shared = (*ctx).shared != 0;
+        let old = match helper_read(ctx, address, size) {
             Ok(value) => value,
             Err(error) => {
                 fault(ctx, ExitReason::MemoryFault(error));
@@ -3592,9 +3593,13 @@ extern "C" fn locked_rmw_helper(
         // the load helpers report it; the store half reports below.
         watch_access("load", address, &old.to_le_bytes()[..usize::from(size)]);
         note_store(ctx, address, u64::from(size));
-        if (*ctx).epoch != STOPPED_EPOCH
+        // A shared slice caches no inline proof (the span would be a bare host
+        // pointer kept without its region lock); the RMW still reads and
+        // writes through the region's own lock.
+        if !shared
+            && (*ctx).epoch != STOPPED_EPOCH
             && let Some((host_base, guest_base, guest_end)) =
-                dense_write_span(mem, address, u64::from(size))
+                dense_write_span(&*(*ctx).memory_ptr, address, u64::from(size))
         {
             (*ctx).fast_guest_base = guest_base;
             (*ctx).fast_guest_end = guest_end;
@@ -3602,12 +3607,7 @@ extern "C" fn locked_rmw_helper(
             (*ctx).fast_epoch = (*ctx).epoch;
         }
         let value = locked_rmw_result(opcode, old, src, extra, size);
-        let result = match size {
-            1 => mem.guest_write_u8(address, value as u8),
-            2 => mem.guest_write_u16(address, value as u16),
-            4 => mem.guest_write_u32(address, value as u32),
-            _ => mem.guest_write_u64(address, value),
-        };
+        let result = helper_write(ctx, address, value, size);
         match result {
             Ok(()) => {
                 watch_access("store", address, &value.to_le_bytes()[..usize::from(size)]);
@@ -3702,10 +3702,7 @@ mod inline_load_tests {
         assert_eq!(inline_load_size(&decode_one(&[0x0F, 0x28, 0x00])), None);
         // lock add [rax], eax — locked forms are never inline loads. (A
         // LOCK-prefixed MOV is architecturally invalid and does not decode.)
-        assert_eq!(
-            inline_load_size(&decode_one(&[0xF0, 0x01, 0x00])),
-            None
-        );
+        assert_eq!(inline_load_size(&decode_one(&[0xF0, 0x01, 0x00])), None);
     }
 
     #[test]
@@ -3881,10 +3878,7 @@ mod inline_load_tests {
         assert_eq!(inline_store_size(&decode_one(&[0x0F, 0x29, 0x00])), None);
         // lock add [rax], eax — locked forms are never inline stores. (A
         // LOCK-prefixed MOV is architecturally invalid and does not decode.)
-        assert_eq!(
-            inline_store_size(&decode_one(&[0xF0, 0x01, 0x00])),
-            None
-        );
+        assert_eq!(inline_store_size(&decode_one(&[0xF0, 0x01, 0x00])), None);
     }
 
     fn code_start_load_word() -> u32 {
@@ -4109,7 +4103,12 @@ mod inline_load_tests {
             .map_region_with_data(RIP, code.len(), MemoryPermissions::READ_EXECUTE, &code)
             .unwrap();
         memory
-            .map_region_with_data(0x2000, 16, MemoryPermissions::READ_WRITE, &[0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+            .map_region_with_data(
+                0x2000,
+                16,
+                MemoryPermissions::READ_WRITE,
+                &[0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            )
             .unwrap();
         let mut engine = DbtEngine::new(64 * 1024).unwrap();
         engine.set_profiling(true);
@@ -4212,7 +4211,12 @@ mod inline_load_tests {
                     0x2000,
                     16,
                     MemoryPermissions::READ_WRITE,
-                    &data.to_le_bytes().iter().chain(&[0u8; 12]).copied().collect::<Vec<_>>(),
+                    &data
+                        .to_le_bytes()
+                        .iter()
+                        .chain(&[0u8; 12])
+                        .copied()
+                        .collect::<Vec<_>>(),
                 )
                 .unwrap();
         };
@@ -4327,15 +4331,12 @@ mod inline_load_tests {
         );
 
         // xor word [rax], 1 (memory destination, narrow recompute path).
-        let (cpu, memory, fallbacks, _) = run_both(
-            &[0x66, 0x83, 0x30, 0x01, 0xF4],
-            0x0000_FFFF,
-            |cpu| {
+        let (cpu, memory, fallbacks, _) =
+            run_both(&[0x66, 0x83, 0x30, 0x01, 0xF4], 0x0000_FFFF, |cpu| {
                 cpu.set(Register::Rax, 0x2000);
                 cpu.flags.cf = true;
                 cpu.flags.of = true;
-            },
-        );
+            });
         assert_eq!(fallbacks, 0);
         assert_eq!(memory.read_u16(0x2000).unwrap(), 0xFFFE);
         assert!(!cpu.flags.cf && !cpu.flags.of && cpu.flags.sf);
@@ -4468,14 +4469,11 @@ mod inline_load_tests {
     fn locked_rmw_forms_are_native_with_exact_results() {
         // lock xadd dword [rax], ecx on the probe path (first touch):
         // memory wraps, ecx receives the old value, flags are the add's.
-        let (cpu, memory, fallbacks, calls) = run_both(
-            &[0xF0, 0x0F, 0xC1, 0x08, 0xF4],
-            0xFFFF_FFFF,
-            |cpu| {
+        let (cpu, memory, fallbacks, calls) =
+            run_both(&[0xF0, 0x0F, 0xC1, 0x08, 0xF4], 0xFFFF_FFFF, |cpu| {
                 cpu.set(Register::Rax, 0x2000);
                 cpu.set(Register::Rcx, 5);
-            },
-        );
+            });
         assert_eq!(fallbacks, 0);
         assert_eq!(calls, 1, "one checked probe for the first locked touch");
         assert_eq!(memory.read_u32(0x2000).unwrap(), 4);
@@ -4503,14 +4501,10 @@ mod inline_load_tests {
         assert!(!cpu.flags.cf && !cpu.flags.zf && !cpu.flags.sf && !cpu.flags.of);
 
         // lock add [rax], ecx: signed overflow into the sign bit.
-        let (cpu, memory, fallbacks, _) = run_both(
-            &[0xF0, 0x01, 0x08, 0xF4],
-            0x7FFF_FFFF,
-            |cpu| {
-                cpu.set(Register::Rax, 0x2000);
-                cpu.set(Register::Rcx, 1);
-            },
-        );
+        let (cpu, memory, fallbacks, _) = run_both(&[0xF0, 0x01, 0x08, 0xF4], 0x7FFF_FFFF, |cpu| {
+            cpu.set(Register::Rax, 0x2000);
+            cpu.set(Register::Rcx, 1);
+        });
         assert_eq!(fallbacks, 0);
         assert_eq!(memory.read_u32(0x2000).unwrap(), 0x8000_0000);
         assert!(cpu.flags.of && cpu.flags.sf && !cpu.flags.cf && cpu.flags.af);
@@ -4530,119 +4524,91 @@ mod inline_load_tests {
         assert!(!cpu.flags.cf && !cpu.flags.zf && !cpu.flags.of);
 
         // lock inc dword [rax] at 0xFFFFFFFF preserves the preset CF.
-        let (cpu, memory, fallbacks, _) = run_both(
-            &[0xF0, 0xFF, 0x00, 0xF4],
-            0xFFFF_FFFF,
-            |cpu| {
-                cpu.set(Register::Rax, 0x2000);
-                cpu.flags.cf = true;
-            },
-        );
+        let (cpu, memory, fallbacks, _) = run_both(&[0xF0, 0xFF, 0x00, 0xF4], 0xFFFF_FFFF, |cpu| {
+            cpu.set(Register::Rax, 0x2000);
+            cpu.flags.cf = true;
+        });
         assert_eq!(fallbacks, 0);
         assert_eq!(memory.read_u32(0x2000).unwrap(), 0);
         assert!(cpu.flags.cf && cpu.flags.zf && cpu.flags.af && !cpu.flags.of);
 
         // lock dec byte [rax] from zero sets SF and preserves a clear CF.
-        let (cpu, memory, fallbacks, _) =
-            run_both(&[0xF0, 0xFE, 0x08, 0xF4], 0, |cpu| {
-                cpu.set(Register::Rax, 0x2000);
-            });
+        let (cpu, memory, fallbacks, _) = run_both(&[0xF0, 0xFE, 0x08, 0xF4], 0, |cpu| {
+            cpu.set(Register::Rax, 0x2000);
+        });
         assert_eq!(fallbacks, 0);
         assert_eq!(memory.read_u8(0x2000).unwrap(), 0xFF);
         assert!(!cpu.flags.cf && cpu.flags.sf && !cpu.flags.of);
 
         // lock and dword [rax], 7 clears CF/OF (preset set), result 7.
-        let (cpu, memory, fallbacks, _) = run_both(
-            &[0xF0, 0x83, 0x20, 0x07, 0xF4],
-            0xFFFF_FFFF,
-            |cpu| {
+        let (cpu, memory, fallbacks, _) =
+            run_both(&[0xF0, 0x83, 0x20, 0x07, 0xF4], 0xFFFF_FFFF, |cpu| {
                 cpu.set(Register::Rax, 0x2000);
                 cpu.flags.cf = true;
                 cpu.flags.of = true;
-            },
-        );
+            });
         assert_eq!(fallbacks, 0);
         assert_eq!(memory.read_u32(0x2000).unwrap(), 7);
         assert!(!cpu.flags.cf && !cpu.flags.of && !cpu.flags.pf);
 
         // lock xor dword [rax], ecx on the probe path.
-        let (cpu, memory, fallbacks, _) = run_both(
-            &[0xF0, 0x31, 0x08, 0xF4],
-            0xFFFF_00FF,
-            |cpu| {
-                cpu.set(Register::Rax, 0x2000);
-                cpu.set(Register::Rcx, 0xFF00_FF00);
-            },
-        );
+        let (cpu, memory, fallbacks, _) = run_both(&[0xF0, 0x31, 0x08, 0xF4], 0xFFFF_00FF, |cpu| {
+            cpu.set(Register::Rax, 0x2000);
+            cpu.set(Register::Rcx, 0xFF00_FF00);
+        });
         assert_eq!(fallbacks, 0);
         assert_eq!(memory.read_u32(0x2000).unwrap(), 0x00FF_FFFF);
         assert!(!cpu.flags.sf && !cpu.flags.cf);
 
         // lock adc dword [rax], 0 with carry in wraps at 2^32.
-        let (cpu, memory, fallbacks, _) = run_both(
-            &[0xF0, 0x83, 0x10, 0x00, 0xF4],
-            0xFFFF_FFFF,
-            |cpu| {
+        let (cpu, memory, fallbacks, _) =
+            run_both(&[0xF0, 0x83, 0x10, 0x00, 0xF4], 0xFFFF_FFFF, |cpu| {
                 cpu.set(Register::Rax, 0x2000);
                 cpu.flags.cf = true;
-            },
-        );
+            });
         assert_eq!(fallbacks, 0);
         assert_eq!(memory.read_u32(0x2000).unwrap(), 0);
         assert!(cpu.flags.cf && cpu.flags.zf);
 
         // lock sbb dword [rax], ecx with borrow in: 5 - 2 - 1 = 2.
-        let (cpu, memory, fallbacks, _) = run_both(
-            &[0xF0, 0x19, 0x08, 0xF4],
-            5,
-            |cpu| {
-                cpu.set(Register::Rax, 0x2000);
-                cpu.set(Register::Rcx, 2);
-                cpu.flags.cf = true;
-            },
-        );
+        let (cpu, memory, fallbacks, _) = run_both(&[0xF0, 0x19, 0x08, 0xF4], 5, |cpu| {
+            cpu.set(Register::Rax, 0x2000);
+            cpu.set(Register::Rcx, 2);
+            cpu.flags.cf = true;
+        });
         assert_eq!(fallbacks, 0);
         assert_eq!(memory.read_u32(0x2000).unwrap(), 2);
         assert!(!cpu.flags.cf && !cpu.flags.zf);
 
         // lock neg dword [rax] from 1, and lock not dword [rax] flags-free.
-        let (cpu, memory, fallbacks, _) =
-            run_both(&[0xF0, 0xF7, 0x18, 0xF4], 1, |cpu| {
-                cpu.set(Register::Rax, 0x2000);
-            });
+        let (cpu, memory, fallbacks, _) = run_both(&[0xF0, 0xF7, 0x18, 0xF4], 1, |cpu| {
+            cpu.set(Register::Rax, 0x2000);
+        });
         assert_eq!(fallbacks, 0);
         assert_eq!(memory.read_u32(0x2000).unwrap(), 0xFFFF_FFFF);
         assert!(cpu.flags.cf && cpu.flags.sf && !cpu.flags.of);
-        let (cpu, memory, fallbacks, _) = run_both(
-            &[0xF0, 0xF7, 0x10, 0xF4],
-            0x0F0F_0F0F,
-            |cpu| {
-                cpu.set(Register::Rax, 0x2000);
-                cpu.flags.cf = true;
-                cpu.flags.zf = true;
-            },
-        );
+        let (cpu, memory, fallbacks, _) = run_both(&[0xF0, 0xF7, 0x10, 0xF4], 0x0F0F_0F0F, |cpu| {
+            cpu.set(Register::Rax, 0x2000);
+            cpu.flags.cf = true;
+            cpu.flags.zf = true;
+        });
         assert_eq!(fallbacks, 0);
         assert_eq!(memory.read_u32(0x2000).unwrap(), 0xF0F0_F0F0);
         assert!(cpu.flags.cf && cpu.flags.zf);
 
         // lock xchg dword [rax], ecx writes no flags (preset survives).
-        let (cpu, memory, fallbacks, _) = run_both(
-            &[0xF0, 0x87, 0x08, 0xF4],
-            7,
-            |cpu| {
-                cpu.set(Register::Rax, 0x2000);
-                cpu.set(Register::Rcx, 9);
-                cpu.flags = RFlags {
-                    cf: true,
-                    pf: true,
-                    af: true,
-                    zf: true,
-                    sf: true,
-                    of: true,
-                };
-            },
-        );
+        let (cpu, memory, fallbacks, _) = run_both(&[0xF0, 0x87, 0x08, 0xF4], 7, |cpu| {
+            cpu.set(Register::Rax, 0x2000);
+            cpu.set(Register::Rcx, 9);
+            cpu.flags = RFlags {
+                cf: true,
+                pf: true,
+                af: true,
+                zf: true,
+                sf: true,
+                of: true,
+            };
+        });
         assert_eq!(fallbacks, 0);
         assert_eq!(memory.read_u32(0x2000).unwrap(), 9);
         assert_eq!(cpu.get(Register::Rcx), 7);
@@ -4690,15 +4656,12 @@ mod inline_load_tests {
 
         // Mismatch (probe path): memory unchanged, accumulator receives
         // the old memory dword, flags are accumulator - old (borrow).
-        let (cpu, memory, fallbacks, calls) = run_both(
-            &[0xF0, 0x0F, 0xB1, 0x0B, 0xF4],
-            0xAABB_CCDD,
-            |cpu| {
+        let (cpu, memory, fallbacks, calls) =
+            run_both(&[0xF0, 0x0F, 0xB1, 0x0B, 0xF4], 0xAABB_CCDD, |cpu| {
                 cpu.set(Register::Rbx, 0x2000);
                 cpu.set(Register::Rax, 0x1122_3344);
                 cpu.set(Register::Rcx, 0x99);
-            },
-        );
+            });
         assert_eq!(fallbacks, 0);
         assert_eq!(calls, 1);
         assert_eq!(memory.read_u32(0x2000).unwrap(), 0xAABB_CCDD);

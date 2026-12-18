@@ -45,6 +45,7 @@ const WAIT_HINT_MIN_SLICE_INSTRUCTIONS: usize = 64;
 include!("dbt_parts/diagnostics.rs");
 include!("dbt_parts/profile.rs");
 include!("dbt_parts/cache.rs");
+include!("dbt_parts/access.rs");
 
 /// Guest RIPs registered programmatically for execution counting (see
 /// [`register_watch_rip`]), merged with the `XENORA_WATCH_RIPS` env list at
@@ -1838,7 +1839,7 @@ impl DbtEngine {
         memory: &mut GuestMemory,
         max_instructions: usize,
     ) -> ExecutionResult {
-        self.run_bounded(cpu, memory, max_instructions, true)
+        self.run_bounded(cpu, GuestAccess::Exclusive(memory), max_instructions, true)
     }
 
     /// As [`Self::run`], but stop at the first block boundary that reaches the
@@ -1852,10 +1853,10 @@ impl DbtEngine {
     pub(crate) fn run_slice(
         &mut self,
         cpu: &mut CpuState,
-        memory: &mut GuestMemory,
+        access: GuestAccess<'_>,
         max_instructions: usize,
     ) -> ExecutionResult {
-        self.run_bounded(cpu, memory, max_instructions, false)
+        self.run_bounded(cpu, access, max_instructions, false)
     }
 
     /// Both entry points go through the process-exit latch: once the guest
@@ -1864,7 +1865,7 @@ impl DbtEngine {
     fn run_bounded(
         &mut self,
         cpu: &mut CpuState,
-        memory: &mut GuestMemory,
+        mut access: GuestAccess<'_>,
         max_instructions: usize,
         exact: bool,
     ) -> ExecutionResult {
@@ -1876,12 +1877,12 @@ impl DbtEngine {
             };
         }
         if self.report_memory {
-            memory_ledger::sample(self, memory, false);
+            memory_ledger::sample(self, access.read(), false);
         }
-        let result = self.execute(cpu, memory, max_instructions, exact);
+        let result = self.execute(cpu, &mut access, max_instructions, exact);
         if let ExitReason::ProcessExit(status) = result.exit_reason {
             if self.report_memory {
-                memory_ledger::sample(self, memory, true);
+                memory_ledger::sample(self, access.read(), true);
             }
             self.exited = Some(status);
         }
@@ -1891,7 +1892,7 @@ impl DbtEngine {
     fn execute(
         &mut self,
         cpu: &mut CpuState,
-        memory: &mut GuestMemory,
+        access: &mut GuestAccess<'_>,
         max_instructions: usize,
         exact: bool,
     ) -> ExecutionResult {
@@ -1938,11 +1939,12 @@ impl DbtEngine {
                     "CTOR"
                 };
                 let desc_ptr = cpu.get(crate::cpu::Register::Rcx);
-                let ret = memory
+                let ret = access
+                    .read()
                     .read_u64(cpu.get(crate::cpu::Register::Rsp))
                     .unwrap_or(0);
                 let mut bytes = [0u8; 16];
-                let read = memory.read_bytes(desc_ptr, &mut bytes).is_ok();
+                let read = access.read().read_bytes(desc_ptr, &mut bytes).is_ok();
                 eprintln!(
                     "[validator-watch] {tag} rip={:#x} rcx={desc_ptr:#x} ret={ret:#x} read={read} bytes={:02x?}",
                     cpu.rip,
@@ -1958,7 +1960,15 @@ impl DbtEngine {
                 && registry.is_service_trampoline(cpu.rip)
             {
                 self.metrics.service_calls += 1;
-                let dispatched = registry.dispatch(cpu.rip, cpu, memory);
+                let Some(dispatched) =
+                    access.with_exclusive(|memory| registry.dispatch(cpu.rip, cpu, memory))
+                else {
+                    return ExecutionResult {
+                        instructions_executed: instructions_count,
+                        final_state: cpu.clone(),
+                        exit_reason: GuestAccess::exclusive_refused(cpu.rip),
+                    };
+                };
                 // A service may change guest memory, its mappings and the
                 // trampolines themselves.
                 self.advance_epoch();
@@ -1979,7 +1989,13 @@ impl DbtEngine {
                 && let Some(service) = self.services.get(&cpu.rip)
             {
                 self.metrics.service_calls += 1;
-                let served = service(cpu, memory);
+                let Some(served) = access.with_exclusive(|memory| service(cpu, memory)) else {
+                    return ExecutionResult {
+                        instructions_executed: instructions_count,
+                        final_state: cpu.clone(),
+                        exit_reason: GuestAccess::exclusive_refused(cpu.rip),
+                    };
+                };
                 self.advance_epoch();
                 missed_slot = std::ptr::null_mut();
                 if let Err(reason) = served {
@@ -1997,7 +2013,7 @@ impl DbtEngine {
             // with the trace off (the normal case) this costs one local
             // bool test instead of a call plus its RIP range checks.
             if hooks.predicate_trace {
-                phoenix_predicate_witness(cpu, memory);
+                phoenix_predicate_witness(cpu, access.read());
             }
 
             // Bink writeback watch at this block entry, gated by the
@@ -2006,24 +2022,24 @@ impl DbtEngine {
             // RIP, queueing spans for the scheduler-turn drain — the DBT
             // counterpart of the interpreter step hook.
             if hooks.bink_writeback_watch {
-                crate::cpu::bink_writeback_before_block(cpu, memory);
+                crate::cpu::bink_writeback_before_block(cpu, access.read());
             }
 
             // Graph node field trace at the traced block entry
             // (diagnostic, see `node_trace_before_block`).
-            node_trace_before_block(cpu, memory, hooks.node_trace);
+            node_trace_before_block(cpu, access.read(), hooks.node_trace);
 
             // Dependency-container trace at its own traced block entry
             // (diagnostic, see `dep_trace_before_block`).
-            dep_trace_before_block(cpu, memory, hooks.dep_trace);
+            dep_trace_before_block(cpu, access.read(), hooks.dep_trace);
 
             // Dependency-notification trace at its own traced block entry
             // (diagnostic, see `notify_trace_before_block`).
-            notify_trace_before_block(cpu, memory, hooks.notify_trace);
+            notify_trace_before_block(cpu, access.read(), hooks.notify_trace);
 
             // Singleton-walk trace at its own traced block entry
             // (diagnostic, see `sing_trace_before_block`).
-            sing_trace_before_block(cpu, memory, hooks.sing_trace);
+            sing_trace_before_block(cpu, access.read(), hooks.sing_trace);
 
             // Intro-splash forcing at the driver block entry, gated only
             // by its own env switch (see `intro_splash_force_armed`):
@@ -2031,7 +2047,11 @@ impl DbtEngine {
             // `XENORA_WATCH_RIPS` for the fast cycle silently disabled
             // forcing and the guest took its skip branch (black window).
             if hooks.intro_splash_force {
-                crate::cpu::force_intro_splash_before_block(memory, cpu.rip);
+                // A forcing diagnostic: with no exclusive window (a shared
+                // slice) it is skipped rather than failing the slice.
+                access.with_exclusive(|memory| {
+                    crate::cpu::force_intro_splash_before_block(memory, cpu.rip)
+                });
             }
 
             // Refresh only when a load has registered a new watch. The
@@ -2050,7 +2070,9 @@ impl DbtEngine {
                     if cpu.rip == *rip {
                         let n = counter.fetch_add(1, Relaxed);
                         crate::module_store::note_bink_real_open_hit(*rip);
-                        crate::cpu::force_intro_splash_before_block(memory, *rip);
+                        access.with_exclusive(|memory| {
+                            crate::cpu::force_intro_splash_before_block(memory, *rip)
+                        });
                         if n == 0 || n % 1000 == 999 {
                             eprintln!("[watch-rip] rip={rip:#x} hits={}", n + 1);
                         }
@@ -2071,8 +2093,9 @@ impl DbtEngine {
                             );
                             if watch_rip_deref_r8() {
                                 let r8 = cpu.get(crate::cpu::Register::R8);
-                                let words = [0u64, 8, 16, 24]
-                                    .map(|off| memory.read_u64(r8.wrapping_add(off)).unwrap_or(0));
+                                let words = [0u64, 8, 16, 24].map(|off| {
+                                    access.read().read_u64(r8.wrapping_add(off)).unwrap_or(0)
+                                });
                                 eprintln!(
                                     "[watch-rip-deref] rip={rip:#x} hits={} r8={r8:#x} words=[{:#x},{:#x},{:#x},{:#x}]",
                                     n + 1,
@@ -2098,7 +2121,7 @@ impl DbtEngine {
             let block_limit = if let Some((lo, hi, _, lo_expanded)) = phoenix_xciii {
                 if (lo_expanded..hi).contains(&cpu.rip) {
                     if (lo..hi).contains(&cpu.rip) {
-                        phoenix_xciii_record(cpu, memory);
+                        phoenix_xciii_record(cpu, access.read());
                     }
                     1
                 } else {
@@ -2127,7 +2150,7 @@ impl DbtEngine {
             // block entry, because its pending-return arm depends on
             // thread-local state this loop cannot mirror safely.
             let block_limit = if hooks.bink_writeback_watch
-                && crate::cpu::bink_writeback_single_step(cpu, memory)
+                && crate::cpu::bink_writeback_single_step(cpu, access.read())
             {
                 1
             } else {
@@ -2139,7 +2162,7 @@ impl DbtEngine {
             // the selection below re-verifies anything stamped older.
             self.observe_shared_epoch();
             let mut attempted_limit = block_limit;
-            let mut block = self.get_or_compile_block(cpu.rip, memory, attempted_limit);
+            let mut block = self.get_or_compile_block(cpu.rip, access.read(), attempted_limit);
             // A decode failure can belong to a later instruction in the block.
             // Execute the current instruction alone so earlier effects retire
             // and an earlier data fault takes precedence over speculative fetch.
@@ -2152,7 +2175,7 @@ impl DbtEngine {
                 )
             {
                 attempted_limit = 1;
-                block = self.get_or_compile_block(cpu.rip, memory, attempted_limit);
+                block = self.get_or_compile_block(cpu.rip, access.read(), attempted_limit);
             }
             if self.recycle_jit_on_exhaustion
                 && matches!(block, Err(ExitReason::JitCacheExhausted))
@@ -2164,11 +2187,11 @@ impl DbtEngine {
                 // fresh buffer. Only if the pending block still does not
                 // fit fall back to discarding every translation.
                 if self.compact_jit_cache_on_exhaustion() {
-                    block = self.get_or_compile_block(cpu.rip, memory, attempted_limit);
+                    block = self.get_or_compile_block(cpu.rip, access.read(), attempted_limit);
                 }
                 if matches!(block, Err(ExitReason::JitCacheExhausted)) && self.jit.used() != 0 {
                     self.recycle_jit();
-                    block = self.get_or_compile_block(cpu.rip, memory, attempted_limit);
+                    block = self.get_or_compile_block(cpu.rip, access.read(), attempted_limit);
                 }
             }
 
@@ -2177,9 +2200,20 @@ impl DbtEngine {
                 Err(reason) => {
                     // A fetch or decode fault of a guest instruction may be
                     // caught by the guest's own exception handlers.
-                    emit_fault_diagnostics("decode", &reason, cpu, memory);
+                    emit_fault_diagnostics("decode", &reason, cpu, access.read());
                     phoenix_xciii_dump(cpu);
-                    let dispatched = crate::exceptions::dispatch_fault(reason, true, cpu, memory);
+                    let Some(dispatched) = access.with_exclusive(|memory| {
+                        crate::exceptions::dispatch_fault(reason, true, cpu, memory)
+                    }) else {
+                        // A shared slice cannot dispatch: keep the original
+                        // reason (a Halt stays a Halt, a fault stays that
+                        // fault) instead of inventing one.
+                        return ExecutionResult {
+                            instructions_executed: instructions_count,
+                            final_state: cpu.clone(),
+                            exit_reason: reason,
+                        };
+                    };
                     self.advance_epoch();
                     missed_slot = std::ptr::null_mut();
                     let exit = match dispatched {
@@ -2221,7 +2255,8 @@ impl DbtEngine {
             }
             let headroom = headroom as u64;
             let mut ctx = BlockContext {
-                memory_ptr: memory as *mut GuestMemory,
+                memory_ptr: access.read() as *const GuestMemory as *mut GuestMemory,
+                shared: u64::from(matches!(*access, GuestAccess::Shared { .. })),
                 faulted: 0,
                 epoch: self.epoch,
                 headroom,
@@ -2309,8 +2344,18 @@ impl DbtEngine {
                 phoenix_xciii_dump(cpu);
                 // A guest instruction's fault may be caught by the guest's
                 // own exception handlers; RIP is at that instruction.
-                emit_fault_diagnostics("execute", &exit, cpu, memory);
-                let exit = match crate::exceptions::dispatch_fault(exit, false, cpu, memory) {
+                emit_fault_diagnostics("execute", &exit, cpu, access.read());
+                let Some(dispatched) = access.with_exclusive(|memory| {
+                    crate::exceptions::dispatch_fault(exit, false, cpu, memory)
+                }) else {
+                    // A shared slice cannot dispatch: keep the original reason.
+                    return ExecutionResult {
+                        instructions_executed: instructions_count,
+                        final_state: cpu.clone(),
+                        exit_reason: exit,
+                    };
+                };
+                let exit = match dispatched {
                     Ok(()) => continue,
                     Err(stop) => stop,
                 };
@@ -2814,6 +2859,7 @@ mod tests {
     }
 
     include!("dbt_parts/tests.rs");
+    include!("dbt_parts/shared_tests.rs");
 }
 
 /// Diagnose a transfer to NULL without changing guest state. A stack word
@@ -2969,7 +3015,7 @@ fn lock_cmpxchg_spin_progresses_across_coalesced_slices() {
 
     // Warm first acquisition on the free lock.
     cpu.set(Register::Rbp, 3);
-    let warm = engine.run_slice(&mut cpu, &mut memory, 1024);
+    let warm = engine.run_slice(&mut cpu, GuestAccess::Exclusive(&mut memory), 1024);
     assert_eq!(warm.exit_reason, ExitReason::Halt);
     assert_eq!(cpu.get(Register::Rax), 0x11);
     assert_eq!(memory.read_u64(LOCK).unwrap(), desired);
@@ -2980,7 +3026,7 @@ fn lock_cmpxchg_spin_progresses_across_coalesced_slices() {
     cpu.rip = BASE;
     cpu.set(Register::Rsp, STACK + 0x800);
     cpu.set(Register::Rbp, 200);
-    let first = engine.run_slice(&mut cpu, &mut memory, 4096);
+    let first = engine.run_slice(&mut cpu, GuestAccess::Exclusive(&mut memory), 4096);
     assert_eq!(first.exit_reason, ExitReason::StepLimitExceeded);
     assert!(
         first.instructions_executed >= WAIT_HINT_MIN_SLICE_INSTRUCTIONS,
@@ -3000,7 +3046,7 @@ fn lock_cmpxchg_spin_progresses_across_coalesced_slices() {
     memory.write_u64(LOCK, free).unwrap();
     let mut slices = 0;
     loop {
-        let result = engine.run_slice(&mut cpu, &mut memory, 4096);
+        let result = engine.run_slice(&mut cpu, GuestAccess::Exclusive(&mut memory), 4096);
         slices += 1;
         assert!(slices < 100, "contended spin did not acquire after release");
         if result.exit_reason == ExitReason::Halt {

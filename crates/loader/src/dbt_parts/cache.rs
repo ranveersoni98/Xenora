@@ -316,14 +316,23 @@ impl<K, V> Clone for SharedBlockCache<K, V> {
     }
 }
 
-impl<K: BlockCacheKey, V: Clone> SharedBlockCache<K, V> {
+impl<K: BlockCacheKey, V> SharedBlockCache<K, V> {
     fn new() -> Self {
         Self {
             inner: std::sync::Arc::new(std::sync::Mutex::new(BlockCacheMap::new())),
         }
     }
 
-    fn get(&self, key: &K) -> Option<V> {
+    fn len(&self) -> usize {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+}
+
+impl<K: BlockCacheKey, V> SharedBlockCache<K, V> {
+    fn get(&self, key: &K) -> Option<V>
+    where
+        V: Clone,
+    {
         self.inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -333,7 +342,10 @@ impl<K: BlockCacheKey, V: Clone> SharedBlockCache<K, V> {
 
     /// Insert `value` for `key` unless another thread already did; returns
     /// the entry that is now published (the first inserter's value wins).
-    fn insert_if_absent(&self, key: K, value: V) -> V {
+    fn insert_if_absent(&self, key: K, value: V) -> V
+    where
+        V: Clone,
+    {
         let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         match map.get(&key) {
             Some(existing) => existing.clone(),
@@ -344,8 +356,60 @@ impl<K: BlockCacheKey, V: Clone> SharedBlockCache<K, V> {
         }
     }
 
-    fn len(&self) -> usize {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).len()
+    fn is_empty(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+    }
+
+    fn contains_key(&self, key: &K) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(key)
+    }
+
+    /// Run `f` on the entry for `key` under the cache lock; `None` when
+    /// the key is absent. The closure must not call back into the cache.
+    fn with_entry_mut<R>(&self, key: &K, f: impl FnOnce(&mut V) -> R) -> Option<R> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(key)
+            .map(f)
+    }
+
+    fn insert(&self, key: K, value: V) -> Option<V> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, value)
+    }
+
+    fn clear(&self) {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
+    fn shrink_to_fit(&self) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .shrink_to_fit();
+    }
+
+    /// Visit every value under the lock (read-only; hot-block stats).
+    fn for_each(&self, mut f: impl FnMut(&V)) {
+        let map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        for value in map.values() {
+            f(value);
+        }
+    }
+
+    /// Take every entry out, leaving the cache empty.
+    fn drain_entries(&self) -> Vec<(K, V)> {
+        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::replace(&mut *map, BlockCacheMap::new()).drain_entries()
     }
 }
 
@@ -558,6 +622,15 @@ impl<K: BlockCacheKey, V> std::ops::Index<&K> for BlockCacheMap<K, V> {
 /// A cached block is only valid while those bytes are still executable at the
 /// same address. Guest stores into code (Intel SDM Vol. 3A 11.6) and a different
 /// address space at the same address both change them.
+// SAFETY: a cached block is plain owned data plus two pointers into
+// process-shared arenas: `code` into the SharedCodeArena (immutable once
+// published) and `links` into the SharedLinkArena (records mutated only
+// under its lock, by the one engine the scheduler runs at a time). The
+// cache mutex orders every map access, and block fields are only touched
+// under it; no thread-bound state is stored in a block.
+unsafe impl Send for CachedBlock {}
+
+#[derive(Clone)]
 struct CachedBlock {
     code: *const u8,
     start: u64,

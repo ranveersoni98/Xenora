@@ -315,55 +315,63 @@ impl WaveFormat {
 
     /// Decode a bounded contiguous span of uncompressed frames without allocating per frame.
     pub(crate) fn decode_linear(&self, bytes: &[u8]) -> Result<Vec<f32>, Error> {
+        let mut samples = Vec::new();
+        self.decode_linear_into(bytes, &mut samples)?;
+        Ok(samples)
+    }
+
+    /// Decode a linear span into an existing buffer, keeping its allocation.
+    /// The samples are exactly the ones [`Self::decode_linear`] produces.
+    pub(crate) fn decode_linear_into(
+        &self,
+        bytes: &[u8],
+        samples: &mut Vec<f32>,
+    ) -> Result<(), Error> {
         self.validate()?;
         if !bytes.len().is_multiple_of(usize::from(self.block_align)) {
             return Err(Error::InvalidArg(
                 "the linear audio span has an incomplete frame",
             ));
         }
+        samples.clear();
         match self.format {
-            SampleFormat::Pcm8 => Ok(bytes
-                .iter()
-                .map(|&byte| (f32::from(byte) - 128.0) / 128.0)
-                .collect()),
-            SampleFormat::Pcm16 => Ok(bytes
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|b| f32::from(i16::from_le_bytes(*b)) / 32_768.0)
-                .collect()),
-            SampleFormat::Pcm24 => Ok(bytes
-                .as_chunks::<3>()
-                .0
-                .iter()
-                .map(|b| {
-                    let signed = i32::from_le_bytes([0, b[0], b[1], b[2]]) >> 8;
-                    signed as f32 / 8_388_608.0
-                })
-                .collect()),
-            SampleFormat::Float32 => bytes
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|b| {
+            SampleFormat::Pcm8 => {
+                samples.extend(bytes.iter().map(|&byte| (f32::from(byte) - 128.0) / 128.0))
+            }
+            SampleFormat::Pcm16 => samples.extend(
+                bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|b| f32::from(i16::from_le_bytes(*b)) / 32_768.0),
+            ),
+            SampleFormat::Pcm24 => samples.extend(bytes.as_chunks::<3>().0.iter().map(|b| {
+                let signed = i32::from_le_bytes([0, b[0], b[1], b[2]]) >> 8;
+                signed as f32 / 8_388_608.0
+            })),
+            SampleFormat::Float32 => {
+                for b in bytes.as_chunks::<4>().0 {
                     let sample = f32::from_le_bytes(*b);
-                    if sample.is_finite() {
-                        Ok(sample)
-                    } else {
-                        Err(Error::InvalidArg("the float sample is not finite"))
+                    if !sample.is_finite() {
+                        return Err(Error::InvalidArg("the float sample is not finite"));
                     }
-                })
-                .collect(),
-            SampleFormat::Pcm32 => Ok(bytes
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|b| i32::from_le_bytes(*b) as f32 / 2_147_483_648.0)
-                .collect()),
-            SampleFormat::MsAdpcm { .. } => Err(Error::InvalidArg(
-                "linear audio decoding requires PCM or IEEE float",
-            )),
+                    samples.push(sample);
+                }
+            }
+            SampleFormat::Pcm32 => samples.extend(
+                bytes
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|b| i32::from_le_bytes(*b) as f32 / 2_147_483_648.0),
+            ),
+            SampleFormat::MsAdpcm { .. } => {
+                return Err(Error::InvalidArg(
+                    "linear audio decoding requires PCM or IEEE float",
+                ));
+            }
         }
+        Ok(())
     }
 }
 

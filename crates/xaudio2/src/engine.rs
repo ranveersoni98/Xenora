@@ -70,6 +70,9 @@ pub(crate) struct Engine {
     pub processing_pass: bool,
     /// Device-rate timeline retained across render spans.
     pub rendered_frames: u64,
+    /// Reusable mixer buffers, retained between render intervals so a steady
+    /// graph stops allocating per block.
+    pub scratch: crate::mixer::RenderScratch,
 }
 
 impl Runtime {
@@ -99,6 +102,7 @@ impl Runtime {
             next_pass: Vec::new(),
             processing_pass: false,
             rendered_frames: 0,
+            scratch: crate::mixer::RenderScratch::default(),
         };
         let (slot, generation) = self.engines.insert(engine);
         Ok(EngineId::new(slot, generation))

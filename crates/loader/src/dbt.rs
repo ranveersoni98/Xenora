@@ -957,8 +957,8 @@ pub struct DbtEngine {
     // Open-addressing FxHash maps (see `BlockCacheMap` in
     // `dbt_parts/cache.rs`): the dispatcher probes these on every block
     // entry, so the key hash is one multiply-shift instead of SipHash.
-    block_cache: BlockCacheMap<u64, CachedBlock>,
-    limited_block_cache: BlockCacheMap<(u64, usize), CachedBlock>,
+    block_cache: SharedBlockCache<u64, CachedBlock>,
+    limited_block_cache: SharedBlockCache<(u64, usize), CachedBlock>,
     /// Monotonic dispatcher access counter stamped into cached blocks for
     /// approximate-LRU compaction victim choice.
     cache_access_stamp: u64,
@@ -1028,8 +1028,8 @@ impl DbtEngine {
             pressure_polls: 0,
             #[cfg(test)]
             pressure_retires_pending_link: false,
-            block_cache: BlockCacheMap::new(),
-            limited_block_cache: BlockCacheMap::new(),
+            block_cache: SharedBlockCache::new(),
+            limited_block_cache: SharedBlockCache::new(),
             cache_access_stamp: 0,
             assembler: Arm64Assembler::new(),
             fault_guard_scratch: Vec::new(),
@@ -1628,6 +1628,11 @@ impl DbtEngine {
                 (numerator * 1_000_000 / u128::from(denominator)) as u64
             }
         };
+        let mut cached_source_bytes = 0usize;
+        self.block_cache
+            .for_each(|block| cached_source_bytes += block.source.len());
+        self.limited_block_cache
+            .for_each(|block| cached_source_bytes += block.source.len());
         DbtProfileSnapshot {
             block_selection_ns: p.block_selection_ns,
             translation_ns: p.translation_ns,
@@ -1645,12 +1650,7 @@ impl DbtEngine {
             code_cache_used_bytes: used,
             code_cache_capacity_bytes: capacity,
             code_cache_publication_limit_bytes: self.jit.publication_limit(),
-            cached_source_bytes: self
-                .block_cache
-                .values()
-                .chain(self.limited_block_cache.values())
-                .map(|block| block.source.len())
-                .sum(),
+            cached_source_bytes,
             retained_instruction_bytes: self
                 .decoded_blocks
                 .iter()
@@ -2294,8 +2294,9 @@ impl DbtEngine {
                 },
                 Miss,
             }
-            let outcome = match self.block_cache.get_mut(&rip) {
-                Some(cached) => {
+            let outcome = self
+                .block_cache
+                .with_entry_mut(&rip, |cached| {
                     cached.last_used = stamp;
                     // Epoch 0 is RETIRED_EPOCH, never a live epoch: a block
                     // stamped 0 (direct `select_block` use outside `run`, or
@@ -2318,9 +2319,8 @@ impl DbtEngine {
                             links: cached.links,
                         }
                     }
-                }
-                None => Outcome::Miss,
-            };
+                })
+                .unwrap_or(Outcome::Miss);
             match outcome {
                 Outcome::Hit {
                     code,
@@ -2390,8 +2390,9 @@ impl DbtEngine {
             Stale,
             Miss,
         }
-        let outcome = match self.limited_block_cache.get_mut(&key) {
-            Some(cached) => {
+        let outcome = self
+            .limited_block_cache
+            .with_entry_mut(&key, |cached| {
                 cached.last_used = stamp;
                 let epoch_fresh = epoch != RETIRED_EPOCH && cached.verified_epoch == epoch;
                 let compared = !epoch_fresh;
@@ -2408,9 +2409,8 @@ impl DbtEngine {
                 } else {
                     LimitedOutcome::Stale
                 }
-            }
-            None => LimitedOutcome::Miss,
-        };
+            })
+            .unwrap_or(LimitedOutcome::Miss);
         match outcome {
             LimitedOutcome::Hit {
                 code,

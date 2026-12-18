@@ -4362,6 +4362,26 @@ impl PrivateRuntimeApi {
                             }
                             let result =
                                 async_complete(&shared, &state_ref, args, memory, args.rdx);
+                            if matches!(result, Ok(0))
+                                && let Some(state) = state_ref.upgrade()
+                            {
+                                // The picker is the engagement path: the
+                                // picked offline user becomes signed in and
+                                // the association/change callbacks a menu
+                                // registered are delivered (idempotent with
+                                // the XUserAddResult trigger).
+                                let (associations, changes) = state
+                                    .xusers
+                                    .lock()
+                                    .expect("XUser state")
+                                    .note_picker_selection();
+                                super::super::xuser::submit_association_deliveries(
+                                    &state,
+                                    memory,
+                                    associations,
+                                );
+                                super::super::xuser::submit_change_deliveries(&state, changes);
+                            }
                             if xuserdev_claim_line() {
                                 xuserdev_emit(format!(
                                     "[xuserdev] phase=exit class=game-ui slot=11 \
@@ -6826,12 +6846,36 @@ mod tests {
         // Default fixture is the legacy profile, whose XUID derivation
         // is the literal below (synthetic_id legacy branch, local id 1).
         assert_ne!(expected_xuid, handle);
+        // A menu registers for user change events before showing the
+        // picker; the picker's selection is the engagement event it waits
+        // for. Nothing is pending before the pick.
+        let user_object = acquire_pair(&registry, &mut memory, &USER_CLASS, &USER_IID);
+        assert_eq!(
+            dispatch_slot(
+                &registry,
+                &mut memory,
+                user_object,
+                33,
+                0,
+                0xabc,
+                0x5000,
+                0x10110
+            ),
+            S_OK
+        );
+        let change_token = memory.read_u64(0x10110).unwrap();
+        assert_ne!(change_token, 0);
+        assert_eq!(state.xusers.lock().unwrap().change_pending(change_token), 0);
         // Slot 11 (0x58) picker async completes at once; the prompt and
         // player-list arguments are not dereferenced offline.
         assert_eq!(
             dispatch_slot(&registry, &mut memory, object, 11, 0x10180, 0, 0, 0),
             S_OK
         );
+        // The pick signs the offline user in and queues the registered
+        // change callback (`SignedInAgain`), which is what lets the menu
+        // mark itself engaged.
+        assert_eq!(state.xusers.lock().unwrap().change_pending(change_token), 1);
         // Slot 12 (0x60) result count: the one picked player.
         assert_eq!(
             dispatch_slot(&registry, &mut memory, object, 12, 0x10180, 0x10190, 0, 0),

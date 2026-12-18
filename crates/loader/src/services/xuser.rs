@@ -594,6 +594,20 @@ impl XUsers {
         deliveries
     }
 
+    /// The Game-UI player picker handed the title its user: mark the
+    /// offline user signed in (idempotent with the `XUserAddResult`
+    /// trigger) and produce the association and change deliveries, so a
+    /// menu that reached its user only through the picker still receives
+    /// the engagement callbacks it registered for.
+    pub(crate) fn note_picker_selection(
+        &mut self,
+    ) -> (Vec<AssociationDelivery>, Vec<ChangeDelivery>) {
+        match self.paired_local_id() {
+            Ok(local_id) => self.note_signed_in(local_id),
+            Err(_) => (Vec::new(), Vec::new()),
+        }
+    }
+
     /// Undo a change delivery whose submission failed, so a later trigger
     /// point can deliver it again instead of losing it.
     fn unannounce_change(&mut self, token: u64, tag: u64, local_id: u64) {
@@ -609,6 +623,13 @@ impl XUsers {
         self.change_callbacks
             .get(&token)
             .map(|registration| (registration.callback, registration.context))
+    }
+
+    /// Queued change invocations still pending for one registration.
+    pub(crate) fn change_pending(&self, token: u64) -> usize {
+        self.change_callbacks
+            .get(&token)
+            .map_or(0, |registration| registration.pending.len())
     }
 
     /// Undo one delivery's announced mark after its submission failed

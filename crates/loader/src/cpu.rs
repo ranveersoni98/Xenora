@@ -3164,7 +3164,11 @@ impl<'a> Interpreter<'a> {
         // self-modifying store to this instruction misses and re-decodes
         // (no epoch needed). Decode failures are never cached.
         let slot = ((rip >> 2) & (DECODE_CACHE_ENTRIES as u64 - 1)) as usize;
-        let decoded = if let Some(code) = self.memory.instruction_bytes(rip) {
+        let decoded = if let Some((code, code_len)) = self.memory.instruction_bytes(rip) {
+            // SAFETY: the span points into the dense region's storage, which
+            // does not move while this decode runs (no exclusive mutation),
+            // and is only read here.
+            let code = unsafe { std::slice::from_raw_parts(code, code_len) };
             let hit = match self.decode_cache[slot] {
                 Some(entry) if entry.rip == rip => {
                     let len = entry.len as usize;

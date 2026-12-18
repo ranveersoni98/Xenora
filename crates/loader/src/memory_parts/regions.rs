@@ -55,9 +55,7 @@ impl GuestMemory {
         let overlaps = self.regions[group_start..position]
             .iter()
             .chain(self.regions.get(position))
-            .any(|region| {
-                base < region.base + region.data.len() as u64 && region.base < end
-            });
+            .any(|region| base < region.base + region.data.len() as u64 && region.base < end);
         if overlaps {
             return Err(MemoryError::OverlappingRegion {
                 base,
@@ -97,7 +95,7 @@ impl GuestMemory {
             bytes.resize(size, 0);
             let copy_len = size.min(initial_data.len());
             bytes[..copy_len].copy_from_slice(&initial_data[..copy_len]);
-            RegionData::Dense(bytes)
+            RegionData::Dense(DenseRegion::new(bytes))
         };
 
         // The table is already sorted. Insert at the sorted position computed
@@ -420,11 +418,16 @@ impl GuestMemory {
         let mut next = 0u64;
         let mut views = Vec::with_capacity(tokens.len());
         for &token in tokens {
-            let view = self.phoenix_physical_bindings.entry(token)
+            let view = self
+                .phoenix_physical_bindings
+                .entry(token)
                 .or_insert_with(|| {
                     let offset = next;
                     next += PHOENIX_PHYSICAL_PAGE as u64;
-                    PhoenixPhysicalSlice { store: Arc::clone(&store), offset }
+                    PhoenixPhysicalSlice {
+                        store: Arc::clone(&store),
+                        offset,
+                    }
                 });
             views.push(view.clone());
         }
@@ -462,8 +465,7 @@ impl GuestMemory {
         for region in &self.regions {
             if let RegionData::PhoenixPhysical { views } = &region.data {
                 for view in views {
-                    region_slices
-                        .insert((Arc::as_ptr(&view.store) as usize, view.offset));
+                    region_slices.insert((Arc::as_ptr(&view.store) as usize, view.offset));
                 }
             }
         }
@@ -473,8 +475,7 @@ impl GuestMemory {
             .filter(|(token, slice)| {
                 !self.cxxvii_mapped_tokens.contains(token)
                     && !self.cxiv_physical_pages.contains_key(token)
-                    && !region_slices
-                        .contains(&(Arc::as_ptr(&slice.store) as usize, slice.offset))
+                    && !region_slices.contains(&(Arc::as_ptr(&slice.store) as usize, slice.offset))
             })
             .map(|(&token, _)| token)
             .collect();
@@ -598,7 +599,9 @@ impl GuestMemory {
         }
         self.phoenix_physical_compact_stores();
         let views = self.phoenix_physical_views(&ordered);
-        let region = self.regions.iter_mut()
+        let region = self
+            .regions
+            .iter_mut()
             .find(|r| r.base == base && r.allocation == AllocationKind::Wave49Committed)
             .expect("physical region just inserted");
         region.data = RegionData::PhoenixPhysical { views };
@@ -652,21 +655,18 @@ impl GuestMemory {
             .map_err(|_| 998u32)?;
 
         let mut requested = Vec::new();
-        requested.try_reserve_exact(count as usize)
+        requested
+            .try_reserve_exact(count as usize)
             .map_err(|_| 8u32)?;
 
         let mut tokens = std::collections::BTreeSet::new();
         let mut unmaps: Vec<u64> = Vec::new();
 
         for i in 0..count {
-            let addr = self.read_u64(addresses + i * 8)
-                .map_err(|_| 998u32)?;
-            let token = self.read_u64(pages + i * 8)
-                .map_err(|_| 998u32)?;
+            let addr = self.read_u64(addresses + i * 8).map_err(|_| 998u32)?;
+            let token = self.read_u64(pages + i * 8).map_err(|_| 998u32)?;
 
-            if addr == 0 || addr % PAGE != 0
-                || addr.checked_add(PAGE).is_none()
-            {
+            if addr == 0 || addr % PAGE != 0 || addr.checked_add(PAGE).is_none() {
                 eprintln!("[XMEM-SCATTER-REJECT] index={i} invalid address={addr:#x}");
                 return Err(87);
             }
@@ -674,7 +674,9 @@ impl GuestMemory {
             if token == 0 {
                 // Unmap entry: the page must be a live PhoenixPhysical
                 // mapping or an already-free reservation hole (no-op).
-                let in_hole = self.wave48_sparse.iter()
+                let in_hole = self
+                    .wave48_sparse
+                    .iter()
                     .any(|&(lo, hi)| addr >= lo && addr + PAGE <= hi);
                 let in_phys = self.regions.iter().any(|r| {
                     matches!(r.data, RegionData::PhoenixPhysical { .. })
@@ -682,7 +684,9 @@ impl GuestMemory {
                         && addr + PAGE <= r.base + r.data.len() as u64
                 });
                 if !in_hole && !in_phys {
-                    eprintln!("[XMEM-SCATTER-REJECT] index={i} unmap outside mapping address={addr:#x}");
+                    eprintln!(
+                        "[XMEM-SCATTER-REJECT] index={i} unmap outside mapping address={addr:#x}"
+                    );
                     return Err(487);
                 }
                 unmaps.push(addr);
@@ -701,7 +705,9 @@ impl GuestMemory {
             if self.cxxvii_mapped_tokens.contains(&token)
                 && !self.phoenix_physical_bindings.contains_key(&token)
             {
-                eprintln!("[XMEM-SCATTER-REJECT] index={i} token={token:#x} missing canonical backing");
+                eprintln!(
+                    "[XMEM-SCATTER-REJECT] index={i} token={token:#x} missing canonical backing"
+                );
                 return Err(50);
             }
             // Duplicate tokens are valid aliases at distinct virtual addresses.
@@ -723,11 +729,9 @@ impl GuestMemory {
         let mut runs: Vec<Run> = Vec::new();
 
         for (addr, token) in requested {
-            let index = self.wave48_sparse
-                .partition_point(|&(lo, _)| lo <= addr);
+            let index = self.wave48_sparse.partition_point(|&(lo, _)| lo <= addr);
 
-            let Some(&(lo, hi)) = index.checked_sub(1)
-                .and_then(|i| self.wave48_sparse.get(i))
+            let Some(&(lo, hi)) = index.checked_sub(1).and_then(|i| self.wave48_sparse.get(i))
             else {
                 eprintln!("[XMEM-SCATTER-REJECT] unreserved address={addr:#x}");
                 return Err(487);
@@ -738,19 +742,17 @@ impl GuestMemory {
                 return Err(487);
             }
 
-            let protect = self.cxxvi_placeholders.get(&lo)
-                .and_then(|&(end, prot)| {
-                    if end == hi { prot } else { None }
-                })
+            let protect = self
+                .cxxvi_placeholders
+                .get(&lo)
+                .and_then(|&(end, prot)| if end == hi { prot } else { None })
                 .unwrap_or(4);
 
             if let Some(last) = runs.last_mut() {
                 if addr < last.end {
                     return Err(87);
                 }
-                if addr == last.end
-                    && last.reservation == (lo, hi)
-                {
+                if addr == last.end && last.reservation == (lo, hi) {
                     last.end += PAGE;
                     last.tokens.push(token);
                     continue;
@@ -809,9 +811,7 @@ impl GuestMemory {
 
             let old = placeholders.get(&lo).copied();
 
-            for run in runs.iter()
-                .filter(|r| r.reservation == (lo, hi))
-            {
+            for run in runs.iter().filter(|r| r.reservation == (lo, hi)) {
                 affected = true;
 
                 if cursor < run.base {
@@ -829,7 +829,8 @@ impl GuestMemory {
                 placeholders.remove(&lo);
 
                 if let Some((_, protection)) = old {
-                    for &(start, stop) in holes.iter()
+                    for &(start, stop) in holes
+                        .iter()
                         .filter(|&&(start, stop)| start >= lo && stop <= hi)
                     {
                         placeholders.insert(start, (stop, protection));
@@ -865,10 +866,8 @@ impl GuestMemory {
 
             self.scatter_regions.insert(run.base);
 
-            self.cxxvii_mapped_ranges.insert(
-                run.base,
-                (run.end, run.protect, run.tokens),
-            );
+            self.cxxvii_mapped_ranges
+                .insert(run.base, (run.end, run.protect, run.tokens));
         }
 
         self.regions.sort_by_key(|r| r.base);
@@ -911,7 +910,9 @@ impl GuestMemory {
         if k > 0 {
             self.regions.push(MappedRegion {
                 base,
-                data: RegionData::PhoenixPhysical { views: views[..k].to_vec() },
+                data: RegionData::PhoenixPhysical {
+                    views: views[..k].to_vec(),
+                },
                 permissions: region.permissions,
                 guard: false,
                 allocation: region.allocation,
@@ -930,7 +931,9 @@ impl GuestMemory {
             let rbase = addr + PAGE;
             self.regions.push(MappedRegion {
                 base: rbase,
-                data: RegionData::PhoenixPhysical { views: views[k + 1..].to_vec() },
+                data: RegionData::PhoenixPhysical {
+                    views: views[k + 1..].to_vec(),
+                },
                 permissions: region.permissions,
                 guard: false,
                 allocation: region.allocation,
@@ -954,14 +957,14 @@ impl GuestMemory {
         if merge_prev {
             start = self.wave48_sparse[pos - 1].0;
         }
-        let merge_next = pos < self.wave48_sparse.len()
-            && self.wave48_sparse[pos].0 == stop;
+        let merge_next = pos < self.wave48_sparse.len() && self.wave48_sparse[pos].0 == stop;
         if merge_next {
             stop = self.wave48_sparse[pos].1;
         }
         let remove_from = if merge_prev { pos - 1 } else { pos };
         let remove_to = if merge_next { pos + 1 } else { pos };
-        self.wave48_sparse.splice(remove_from..remove_to, [(start, stop)]);
+        self.wave48_sparse
+            .splice(remove_from..remove_to, [(start, stop)]);
         if merge_prev {
             if let Some((ph_end, _)) = self.cxxvi_placeholders.get_mut(&start) {
                 *ph_end = stop;

@@ -605,9 +605,82 @@ fn phoenix_physical_fill(view: &PhoenixPhysicalSlice, offset: usize, len: usize,
     }
 }
 
+/// Dense region bytes with interior mutability: the shared (concurrent)
+/// executor reads and writes them through `&self` under a per-region
+/// reader-writer lock, while the exclusive single-threaded path uses
+/// [`Self::get_mut`] and pays no lock at all.
+pub(crate) struct DenseRegion {
+    bytes: std::sync::RwLock<Vec<u8>>,
+}
+
+impl Clone for DenseRegion {
+    fn clone(&self) -> Self {
+        Self::new(self.bytes.read().unwrap_or_else(|e| e.into_inner()).clone())
+    }
+}
+
+impl DenseRegion {
+    pub(crate) fn new(bytes: Vec<u8>) -> Self {
+        Self {
+            bytes: std::sync::RwLock::new(bytes),
+        }
+    }
+
+    fn guard(&self) -> std::sync::RwLockReadGuard<'_, Vec<u8>> {
+        self.bytes.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.guard().len()
+    }
+
+    /// Base pointer of the bytes. Valid while the region is not exclusively
+    /// mutated (the DBT fast-cache contract already requires that).
+    pub(crate) fn as_ptr(&self) -> *const u8 {
+        self.guard().as_ptr()
+    }
+
+    /// Exclusive access for the single-executor path: no lock is taken.
+    pub(crate) fn get_mut(&mut self) -> &mut Vec<u8> {
+        self.bytes.get_mut().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Shared read of `range` into `dst`, safe from several host threads.
+    pub(crate) fn read(&self, range: std::ops::Range<usize>, dst: &mut [u8]) {
+        dst.copy_from_slice(&self.guard()[range]);
+    }
+
+    /// Shared write of `src` into `range`, safe from several host threads
+    /// (the per-region lock serializes conflicting accesses).
+    pub(crate) fn write(&self, range: std::ops::Range<usize>, src: &[u8]) {
+        self.bytes.write().unwrap_or_else(|e| e.into_inner())[range].copy_from_slice(src);
+    }
+
+    /// Whether `range` equals `expected` (one shared read).
+    pub(crate) fn equals(&self, range: std::ops::Range<usize>, expected: &[u8]) -> bool {
+        self.guard()[range] == *expected
+    }
+
+    /// Host pointer and remaining length from `start`. Valid while the
+    /// region is not exclusively mutated, like [`Self::as_ptr`].
+    pub(crate) fn span(&self, start: usize) -> Option<(*const u8, usize)> {
+        let guard = self.guard();
+        let len = guard.len().checked_sub(start)?;
+        Some((guard.as_ptr().wrapping_add(start), len))
+    }
+
+    pub(crate) fn slice_to_vec(&self, range: std::ops::Range<usize>) -> Vec<u8> {
+        self.guard()[range].to_vec()
+    }
+
+    pub(crate) fn into_bytes(self) -> Vec<u8> {
+        self.bytes.into_inner().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
 #[derive(Clone)]
 enum RegionData {
-    Dense(Vec<u8>),
+    Dense(DenseRegion),
     Wave49 {
         len: usize,
         pages: std::collections::BTreeMap<usize, Box<[u8; W49_PAGE]>>,
@@ -641,10 +714,7 @@ impl RegionData {
     fn read(&self, offset: usize, dst: &mut [u8]) {
         debug_assert!(offset <= self.len() && dst.len() <= self.len() - offset);
         match self {
-            Self::Dense(bytes) => {
-                let len = dst.len();
-                dst.copy_from_slice(&bytes[offset..offset + len]);
-            }
+            Self::Dense(bytes) => bytes.read(offset..offset + dst.len(), dst),
             Self::Wave49 { pages, .. } => {
                 let mut done = 0;
                 while done < dst.len() {
@@ -778,7 +848,7 @@ impl RegionData {
     fn write_planned(&mut self, offset: usize, src: &[u8], plan: &RegionWritePlan) {
         debug_assert!(offset <= self.len() && src.len() <= self.len() - offset);
         match self {
-            Self::Dense(bytes) => bytes[offset..offset + src.len()].copy_from_slice(src),
+            Self::Dense(bytes) => bytes.get_mut()[offset..offset + src.len()].copy_from_slice(src),
             Self::Wave49 { pages, .. } => {
                 let mut done = 0;
                 let mut chunk_index = 0usize;
@@ -946,7 +1016,7 @@ impl RegionData {
         }
         let end = offset + len;
         match self {
-            Self::Dense(bytes) => bytes[offset..end].fill(byte),
+            Self::Dense(bytes) => bytes.get_mut()[offset..end].fill(byte),
             Self::PhoenixPhysical { views } => {
                 // One store lock per 64 KiB view segment; the constant
                 // byte needs no per-chunk materialization buffer.
@@ -997,7 +1067,7 @@ impl RegionData {
 
     fn dense_mut(&mut self) -> &mut Vec<u8> {
         match self {
-            Self::Dense(bytes) => bytes,
+            Self::Dense(bytes) => bytes.get_mut(),
             Self::Wave49 { .. } | Self::MappedView { .. } | Self::PhoenixPhysical { .. } => {
                 unreachable!("only ordinary heap allocations can resize")
             }

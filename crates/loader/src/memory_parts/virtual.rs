@@ -91,7 +91,9 @@ impl GuestMemory {
     /// is what partial decommit relies on to free them).
     pub(super) fn virtual_piece_data(data: &RegionData, offset: usize, len: usize) -> RegionData {
         match data {
-            RegionData::Dense(bytes) => RegionData::Dense(bytes[offset..offset + len].to_vec()),
+            RegionData::Dense(bytes) => {
+                RegionData::Dense(DenseRegion::new(bytes.slice_to_vec(offset..offset + len)))
+            }
             RegionData::Wave49 { pages, .. } => RegionData::Wave49 {
                 len,
                 pages: Self::virtual_wave49_slice(pages, offset, len),
@@ -194,7 +196,8 @@ impl GuestMemory {
         // counts only dense Virtual/XMem regions).
         const DENSE_DIRECT_MAX: u64 = 4 << 20;
         let dense_remaining = clxviii_dynamic_budget(AllocationKind::Virtual)
-            .saturating_sub(self.dynamic_bytes(AllocationKind::Virtual)) as u64;
+            .saturating_sub(self.dynamic_bytes(AllocationKind::Virtual))
+            as u64;
         let mut dense_bytes = 0u64;
         let mut sparse_bytes = 0u64;
         let mut sparse_gaps: Vec<(u64, usize)> = Vec::new();
@@ -383,7 +386,7 @@ impl GuestMemory {
                 pos,
                 MappedRegion {
                     base: gap_start,
-                    data: RegionData::Dense(bytes),
+                    data: RegionData::Dense(DenseRegion::new(bytes)),
                     permissions,
                     guard,
                     allocation: AllocationKind::Virtual,
@@ -427,7 +430,8 @@ impl GuestMemory {
         const DENSE_DIRECT_MAX: u64 = 4 << 20;
         if span <= DENSE_DIRECT_MAX {
             let remaining = clxviii_dynamic_budget(AllocationKind::Virtual)
-                .saturating_sub(self.dynamic_bytes(AllocationKind::Virtual)) as u64;
+                .saturating_sub(self.dynamic_bytes(AllocationKind::Virtual))
+                as u64;
             if span > remaining {
                 return Err(VirtualError::OutOfMemory);
             }

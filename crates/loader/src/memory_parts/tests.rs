@@ -1825,7 +1825,7 @@ mod region_lookup_contract_tests {
     fn direct_region(base: u64, data: &[u8], permissions: P) -> MappedRegion {
         MappedRegion {
             base,
-            data: RegionData::Dense(data.to_vec()),
+            data: RegionData::Dense(DenseRegion::new(data.to_vec())),
             permissions,
             guard: false,
             allocation: AllocationKind::ImageOrStatic,

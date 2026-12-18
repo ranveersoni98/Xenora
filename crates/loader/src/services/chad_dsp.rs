@@ -607,7 +607,12 @@ mod tests {
         state.submit(&mut m, h, p + 64, 0).unwrap();
         assert_eq!(m.read_u64(status).unwrap(), 0);
         assert_eq!(f32_at(&m, p + 256), 0.0);
-        assert_eq!(f32_at(&m, p + 256 + 2040), 2.0 * (511.0 / 512.0));
+        // The ramp is gain(i) = i / frames, so the two last samples are
+        // 510/512 and 511/512 of the 2.0 input. (The second offset was
+        // written as 2040 for the 511/512 expectation, which asserted the
+        // 510th sample against the 511th sample's gain.)
+        assert_eq!(f32_at(&m, p + 256 + 2040), 2.0 * (510.0 / 512.0));
+        assert_eq!(f32_at(&m, p + 256 + 2044), 2.0 * (511.0 / 512.0));
         assert_eq!(state.deactivate(&mut m, h), Ok(0));
         assert_eq!(state.deactivate(&mut m, h), Err(INVALID));
         assert_eq!(state.disconnect(1), Ok(0));

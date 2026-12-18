@@ -426,10 +426,18 @@ mod tests {
 
             // Leave enough heap space for one string's page, but not both.
             // Heap commits are page granular, so each string costs one page
-            // whatever its byte length is.
-            let pressure = memory
-                .map_heap_allocation(PROCESS_HEAP, DYNAMIC_BUDGET as usize - 4096)
-                .unwrap();
+            // whatever its byte length is. The pressure is applied in dense
+            // chunks: a single block above the sparse-heap threshold
+            // (4 MiB) is demand-backed and charges no dense budget at all,
+            // so it would not constrain these small allocations.
+            const DENSE_CHUNK: usize = 4 << 20;
+            let mut pressure = Vec::new();
+            let mut unfilled = DYNAMIC_BUDGET as usize - 4096;
+            while unfilled > 0 {
+                let size = unfilled.min(DENSE_CHUNK);
+                pressure.push(memory.map_heap_allocation(PROCESS_HEAP, size).unwrap());
+                unfilled -= size;
+            }
             assert_eq!(
                 state.get_startup_info(&mut memory, OUTPUT, encoding),
                 Err(MemoryError::AllocationFailed)
@@ -442,7 +450,9 @@ mod tests {
                 .map_heap_allocation(PROCESS_HEAP, desktop.len())
                 .expect("the failed call must leave the original heap capacity available");
             assert!(memory.release_heap_allocation(PROCESS_HEAP, remaining));
-            assert!(memory.release_heap_allocation(PROCESS_HEAP, pressure));
+            for base in pressure {
+                assert!(memory.release_heap_allocation(PROCESS_HEAP, base));
+            }
 
             state
                 .get_startup_info(&mut memory, OUTPUT, encoding)

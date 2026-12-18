@@ -4822,7 +4822,10 @@ mod phoenix_iv_tests {
             &mut cpu,
             &mut m,
         );
-        assert!(err.is_err());
+        // QueueExecuteX answers a refused submit with E_FAIL (a guest
+        // HRESULT it handles), not a host-side fault; QueueExecute
+        // above keeps the fault path.
+        assert_eq!(err, Ok(0x8000_4005));
         assert_eq!(call(&r, PRIVATE, "ListReset", &mut m, [l1, alloc, 0, 0]), 0);
         assert_eq!(call(&r, PRIVATE, "ListClose", &mut m, [l1, 0, 0, 0]), 0);
         for ptr in [l2, l1, heap, tex, alloc, q, d] {
@@ -5037,7 +5040,10 @@ mod phoenix_iv_tests {
             &mut cpu,
             &mut m,
         );
-        assert!(err.is_err());
+        // QueueExecuteX answers a refused submit with E_FAIL (a guest
+        // HRESULT it handles), not a host-side fault; QueueExecute
+        // above keeps the fault path.
+        assert_eq!(err, Ok(0x8000_4005));
         assert_eq!(call(&r, PRIVATE, "ListReset", &mut m, [l1, alloc, 0, 0]), 0);
         assert_eq!(call(&r, PRIVATE, "ListClose", &mut m, [l1, 0, 0, 0]), 0);
         for ptr in [l2, l1, heap, tex, alloc, q, d] {
@@ -5285,7 +5291,10 @@ mod phoenix_iv_tests {
             &mut cpu,
             &mut m,
         );
-        assert!(err.is_err());
+        // QueueExecuteX answers a refused submit with E_FAIL (a guest
+        // HRESULT it handles), not a host-side fault; QueueExecute
+        // above keeps the fault path.
+        assert_eq!(err, Ok(0x8000_4005));
         assert_eq!(call(&r, PRIVATE, "ListReset", &mut m, [l1, alloc, 0, 0]), 0);
         assert_eq!(call(&r, PRIVATE, "ListClose", &mut m, [l1, 0, 0, 0]), 0);
         for ptr in [l2, l1, heap, tex, alloc, q, d] {

@@ -24,8 +24,8 @@
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use std::{fmt, io};
@@ -498,7 +498,7 @@ struct StorageWorkers {
 }
 
 impl StorageWorkers {
-    fn new(count: usize, decode_cache: Arc<Mutex<DecodedCache>>) -> io::Result<Self> {
+    fn new(count: usize, decode_cache: Arc<SharedDecodeCache>) -> io::Result<Self> {
         let (send_work, receive_work) = mpsc::sync_channel::<Work>(count);
         let (send_result, receive_result) = mpsc::sync_channel(count);
         let receive_work = Arc::new(Mutex::new(receive_work));
@@ -555,12 +555,29 @@ pub const MAX_DECODE_CACHE_BYTES: usize = 256 * 1024 * 1024;
 /// One decoded entry larger than this is not retained, whatever the budget.
 const MAX_DECODE_CACHE_ENTRY_BYTES: usize = 16 * 1024 * 1024;
 
+fn decode_cache_budget_from_env() -> usize {
+    match std::env::var("XENORA_DS_DECODE_CACHE_MB") {
+        Ok(value) => value
+            .trim()
+            .parse::<usize>()
+            .map_or(DEFAULT_DECODE_CACHE_BYTES, |mb| {
+                mb.min(MAX_DECODE_CACHE_BYTES >> 20) << 20
+            }),
+        Err(_) => DEFAULT_DECODE_CACHE_BYTES,
+    }
+}
+
 /// Observable counters of the decoded-storage cache. Operation counts only:
 /// they say how often a decode was avoided, not how much wall time that saved.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct DecodeCacheStats {
+    /// Requests answered from a completed entry.
     pub hits: u64,
+    /// Requests that had to start a decode (no entry and no decode in flight).
     pub misses: u64,
+    /// Requests that waited for another request's in-progress decode instead
+    /// of starting a second decode of the same bytes.
+    pub shared: u64,
     pub evictions: u64,
     pub bytes: usize,
     pub entries: usize,
@@ -612,6 +629,51 @@ impl std::hash::Hash for DecodedKey {
     }
 }
 
+/// One decode in progress, shared by every identical concurrent request.
+/// Waiters take the shared result and copy it after releasing the flight lock;
+/// the decode itself runs without any cache lock held.
+struct DecodeFlight {
+    result: Mutex<Option<Result<Arc<Vec<u8>>, StorageFailure>>>,
+    ready: Condvar,
+}
+
+impl DecodeFlight {
+    fn new() -> Self {
+        Self {
+            result: Mutex::new(None),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn wait(&self) -> Result<Vec<u8>, StorageFailure> {
+        // Leave the flight lock before copying the payload out.
+        let shared = {
+            let mut result = self
+                .result
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            loop {
+                if let Some(done) = result.as_ref() {
+                    break done.clone();
+                }
+                result = self
+                    .ready
+                    .wait(result)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+        };
+        shared.map(|bytes| bytes.as_ref().clone())
+    }
+
+    fn complete(&self, result: &Result<Arc<Vec<u8>>, StorageFailure>) {
+        *self
+            .result
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(result.clone());
+        self.ready.notify_all();
+    }
+}
+
 /// Bounded oldest-first cache of decoded request payloads.
 ///
 /// Only compressed memory-source requests are cacheable: a file source can
@@ -619,13 +681,17 @@ impl std::hash::Hash for DecodedKey {
 /// A hit returns a copy of the decoded bytes, so callers still own their
 /// result. Entries are charged the decoded length plus the compressed source
 /// slice they pin; the oldest entry is evicted until the budget holds.
+/// `flights` holds decodes in progress so identical concurrent requests share
+/// one decode instead of repeating it.
 struct DecodedCache {
     budget: usize,
     bytes: usize,
-    entries: HashMap<DecodedKey, Vec<u8>>,
+    entries: HashMap<DecodedKey, Arc<Vec<u8>>>,
     order: VecDeque<DecodedKey>,
+    flights: HashMap<DecodedKey, Arc<DecodeFlight>>,
     hits: u64,
     misses: u64,
+    shared: u64,
     evictions: u64,
 }
 
@@ -636,29 +702,19 @@ impl DecodedCache {
             bytes: 0,
             entries: HashMap::new(),
             order: VecDeque::new(),
+            flights: HashMap::new(),
             hits: 0,
             misses: 0,
+            shared: 0,
             evictions: 0,
         }
-    }
-
-    fn from_env() -> Self {
-        let budget = match std::env::var("XENORA_DS_DECODE_CACHE_MB") {
-            Ok(value) => value
-                .trim()
-                .parse::<usize>()
-                .map_or(DEFAULT_DECODE_CACHE_BYTES, |mb| {
-                    mb.min(MAX_DECODE_CACHE_BYTES >> 20) << 20
-                }),
-            Err(_) => DEFAULT_DECODE_CACHE_BYTES,
-        };
-        Self::new(budget)
     }
 
     fn stats(&self) -> DecodeCacheStats {
         DecodeCacheStats {
             hits: self.hits,
             misses: self.misses,
+            shared: self.shared,
             evictions: self.evictions,
             bytes: self.bytes,
             entries: self.entries.len(),
@@ -671,32 +727,19 @@ impl DecodedCache {
         self.trim();
     }
 
-    fn lookup(&mut self, key: &DecodedKey) -> Option<Vec<u8>> {
-        match self.entries.get(key) {
-            Some(value) => {
-                self.hits = self.hits.saturating_add(1);
-                Some(value.clone())
-            }
-            None => {
-                self.misses = self.misses.saturating_add(1);
-                None
-            }
-        }
-    }
-
-    fn insert(&mut self, key: DecodedKey, value: Vec<u8>) {
+    fn insert(&mut self, key: &DecodedKey, value: Arc<Vec<u8>>) {
         let charge = value.len().saturating_add(key.source_bytes());
         if self.budget == 0 || charge > self.budget || value.len() > MAX_DECODE_CACHE_ENTRY_BYTES {
             return;
         }
-        if let Some(previous) = self.entries.remove(&key) {
+        if let Some(previous) = self.entries.remove(key) {
             self.bytes = self
                 .bytes
                 .saturating_sub(previous.len().saturating_add(key.source_bytes()));
-            self.order.retain(|held| held != &key);
+            self.order.retain(|held| held != key);
         }
         self.entries.insert(key.clone(), value);
-        self.order.push_back(key);
+        self.order.push_back(key.clone());
         self.bytes = self.bytes.saturating_add(charge);
         self.trim();
     }
@@ -714,6 +757,144 @@ impl DecodedCache {
                 self.evictions = self.evictions.saturating_add(1);
             }
         }
+    }
+}
+
+/// Outcome of starting a cacheable request.
+enum CacheLookup<'a> {
+    /// A completed entry answered the request. The payload is copied after
+    /// the cache lock is released.
+    Hit(Arc<Vec<u8>>),
+    /// An identical decode is already running; wait for its result.
+    Joined(Arc<DecodeFlight>),
+    /// This request owns the decode and must publish it.
+    Lead(DecodeLeader<'a>),
+}
+
+/// Owns an in-progress decode until it publishes a result. If the decode
+/// unwinds, `Drop` resolves waiters with a failure instead of leaving them
+/// blocked forever.
+struct DecodeLeader<'a> {
+    cache: &'a SharedDecodeCache,
+    key: DecodedKey,
+    flight: Arc<DecodeFlight>,
+    finished: bool,
+}
+
+impl Drop for DecodeLeader<'_> {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        let mut cache = self.cache.lock();
+        if cache
+            .flights
+            .get(&self.key)
+            .is_some_and(|held| Arc::ptr_eq(held, &self.flight))
+        {
+            cache.flights.remove(&self.key);
+        }
+        self.flight.complete(&Err(StorageFailure::WorkerPanicked));
+        drop(cache);
+    }
+}
+
+/// The decoded-request cache shared by the scheduler and its workers.
+///
+/// `budget` mirrors the cache budget so a disabled cache costs no lock at
+/// all. Entries and in-progress decodes live under one mutex, which is held
+/// only for bookkeeping: decompression always runs outside it.
+struct SharedDecodeCache {
+    budget: AtomicUsize,
+    cache: Mutex<DecodedCache>,
+    #[cfg(test)]
+    acquisitions: AtomicU64,
+}
+
+impl SharedDecodeCache {
+    fn new(budget: usize) -> Self {
+        let cache = DecodedCache::new(budget);
+        Self {
+            budget: AtomicUsize::new(cache.budget),
+            cache: Mutex::new(cache),
+            #[cfg(test)]
+            acquisitions: AtomicU64::new(0),
+        }
+    }
+
+    fn from_env() -> Self {
+        Self::new(decode_cache_budget_from_env())
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, DecodedCache> {
+        #[cfg(test)]
+        self.acquisitions.fetch_add(1, Ordering::Relaxed);
+        self.cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// False when the cache is disabled (zero budget), so callers can decode
+    /// without touching the lock.
+    fn enabled(&self) -> bool {
+        self.budget.load(Ordering::Relaxed) != 0
+    }
+
+    fn stats(&self) -> DecodeCacheStats {
+        self.lock().stats()
+    }
+
+    fn set_budget(&self, budget: usize) {
+        let mut cache = self.lock();
+        cache.set_budget(budget);
+        self.budget.store(cache.budget, Ordering::Relaxed);
+    }
+
+    fn begin(&self, key: &DecodedKey) -> CacheLookup<'_> {
+        let mut cache = self.lock();
+        if let Some(bytes) = cache.entries.get(key).cloned() {
+            cache.hits = cache.hits.saturating_add(1);
+            return CacheLookup::Hit(bytes);
+        }
+        let joined = cache.flights.get(key).cloned();
+        if let Some(flight) = joined {
+            cache.shared = cache.shared.saturating_add(1);
+            return CacheLookup::Joined(flight);
+        }
+        cache.misses = cache.misses.saturating_add(1);
+        let flight = Arc::new(DecodeFlight::new());
+        cache.flights.insert(key.clone(), Arc::clone(&flight));
+        CacheLookup::Lead(DecodeLeader {
+            cache: self,
+            key: key.clone(),
+            flight,
+            finished: false,
+        })
+    }
+
+    fn complete(&self, leader: &mut DecodeLeader<'_>, result: &Result<Vec<u8>, StorageFailure>) {
+        // Copy the payload once, before taking the lock; the entry and the
+        // flight then share it instead of each cloning the bytes.
+        let shared = match result {
+            Ok(bytes) => Ok(Arc::new(bytes.clone())),
+            Err(error) => Err(error.clone()),
+        };
+        let mut cache = self.lock();
+        if cache
+            .flights
+            .get(&leader.key)
+            .is_some_and(|held| Arc::ptr_eq(held, &leader.flight))
+        {
+            cache.flights.remove(&leader.key);
+        }
+        if let Ok(bytes) = &shared {
+            cache.insert(&leader.key, Arc::clone(bytes));
+        }
+        // Publish while the cache lock is still held, so a request arriving
+        // after the flight disappears can only find the completed entry.
+        leader.flight.complete(&shared);
+        drop(cache);
+        leader.finished = true;
     }
 }
 
@@ -745,8 +926,8 @@ pub struct StorageFactory {
     pending_output_bytes: usize,
     staging_buffer_size: usize,
     /// Shared with the async workers, so an inline and a worker decode of the
-    /// same request see one cache.
-    decode_cache: Arc<Mutex<DecodedCache>>,
+    /// same request see one cache and one in-progress decode.
+    decode_cache: Arc<SharedDecodeCache>,
     workers: Option<StorageWorkers>,
 }
 
@@ -764,7 +945,7 @@ impl StorageFactory {
             pending_source_bytes: 0,
             pending_output_bytes: 0,
             staging_buffer_size: DEFAULT_STAGING_BUFFER_SIZE,
-            decode_cache: Arc::new(Mutex::new(DecodedCache::from_env())),
+            decode_cache: Arc::new(SharedDecodeCache::from_env()),
             workers: None,
         }
     }
@@ -779,7 +960,7 @@ impl StorageFactory {
                 "storage worker count outside the bounded range",
             ));
         }
-        let decode_cache = Arc::new(Mutex::new(DecodedCache::from_env()));
+        let decode_cache = Arc::new(SharedDecodeCache::from_env());
         Ok(Self {
             workers: Some(StorageWorkers::new(
                 worker_count,
@@ -825,19 +1006,13 @@ impl StorageFactory {
     /// memory-source requests with identical bytes, range and parameters are
     /// decoded once and served from memory afterwards.
     pub fn decode_cache_stats(&self) -> DecodeCacheStats {
-        self.decode_cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .stats()
+        self.decode_cache.stats()
     }
 
     /// Resize (or disable, with zero) the decoded-request cache. Evicts
     /// oldest entries immediately when the new budget is smaller.
     pub fn set_decode_cache_budget(&mut self, bytes: usize) {
-        self.decode_cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .set_budget(bytes);
+        self.decode_cache.set_budget(bytes);
     }
 
     pub fn create_queue(&mut self, desc: StorageQueueDesc) -> Result<StorageQueueId, StorageError> {
@@ -1313,44 +1488,74 @@ impl StorageFactory {
 
     fn execute_request(
         request: &StorageRequest,
-        decode_cache: &Mutex<DecodedCache>,
+        decode_cache: &SharedDecodeCache,
     ) -> Result<Vec<u8>, StorageFailure> {
         let cache_key = decode_cache_key(request);
-        let cached = match &cache_key {
-            Some(key) => decode_cache
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .lookup(key),
-            None => None,
-        };
-        if let Some(bytes) = cached {
-            return Ok(bytes);
+        let mut leader = None;
+        if let Some(key) = &cache_key
+            && decode_cache.enabled()
+        {
+            match decode_cache.begin(key) {
+                CacheLookup::Hit(bytes) => return Ok(bytes.as_ref().clone()),
+                CacheLookup::Joined(flight) => return flight.wait(),
+                CacheLookup::Lead(guard) => leader = Some(guard),
+            }
         }
-        let encoded = match &request.source {
+        let decoded = Self::decode_request(request);
+        if let Some(mut guard) = leader {
+            decode_cache.complete(&mut guard, &decoded);
+        }
+        decoded
+    }
+
+    /// Decode one request without touching the cache. A compressed memory
+    /// source is decoded in place instead of first being copied; an
+    /// uncompressed result is always owned because it becomes the completion
+    /// payload.
+    fn decode_request(request: &StorageRequest) -> Result<Vec<u8>, StorageFailure> {
+        if request.compression == Compression::None {
+            return match &request.source {
+                RequestSource::File { file, offset } => {
+                    // Purely advisory; errors ignored, `pread` unchanged.
+                    file.file.advise_range(*offset, request.source_len as u64);
+                    file.file
+                        .read_range(*offset, request.source_len)
+                        .map_err(StorageFailure::Read)
+                }
+                RequestSource::Memory { bytes, offset } => {
+                    let slice = memory_range(bytes, *offset, request.source_len)?;
+                    let mut copied = Vec::new();
+                    copied
+                        .try_reserve_exact(slice.len())
+                        .map_err(|_| StorageFailure::Allocation)?;
+                    copied.extend_from_slice(slice);
+                    Ok(copied)
+                }
+            };
+        }
+        let owned;
+        let encoded: &[u8] = match &request.source {
             RequestSource::File { file, offset } => {
                 // Re-advise immediately before the read: pages primed at
                 // submit may have aged out while the request waited.
                 // Purely advisory; errors ignored, `pread` unchanged.
                 file.file.advise_range(*offset, request.source_len as u64);
-                file.file
+                owned = file
+                    .file
                     .read_range(*offset, request.source_len)
-                    .map_err(StorageFailure::Read)?
+                    .map_err(StorageFailure::Read)?;
+                &owned
             }
             RequestSource::Memory { bytes, offset } => {
-                let slice = bytes
-                    .get(*offset..*offset + request.source_len)
-                    .ok_or(StorageFailure::Read(AssetReadError::Range))?;
-                let mut copied = allocate(slice.len())?;
-                copied.copy_from_slice(slice);
-                copied
+                memory_range(bytes, *offset, request.source_len)?
             }
         };
-        let decoded = match request.compression {
-            Compression::None => Ok(encoded),
+        match request.compression {
+            Compression::None => unreachable!("uncompressed requests return above"),
             Compression::Zlib | Compression::Deflate => {
                 let mut output = allocate(request.uncompressed_size + 1)?;
                 if !decode::inflate(
-                    &encoded,
+                    encoded,
                     &mut output,
                     matches!(request.compression, Compression::Zlib),
                 ) {
@@ -1361,33 +1566,26 @@ impl StorageFactory {
             }
             Compression::Lz4Block => {
                 let mut output = allocate(request.uncompressed_size)?;
-                if !decode::lz4(&encoded, &mut output) {
+                if !decode::lz4(encoded, &mut output) {
                     return Err(StorageFailure::Lz4Block);
                 }
                 Ok(output)
             }
             Compression::Lz4Frame => {
-                let output = decode_lz4_frame(&encoded).map_err(StorageFailure::Lz4Frame)?;
+                let output = decode_lz4_frame(encoded).map_err(StorageFailure::Lz4Frame)?;
                 if output.len() != request.uncompressed_size {
                     return Err(StorageFailure::SizeMismatch);
                 }
                 Ok(output)
             }
             Compression::GDeflate => {
-                let output = decode_gdeflate(&encoded).map_err(StorageFailure::GDeflate)?;
+                let output = decode_gdeflate(encoded).map_err(StorageFailure::GDeflate)?;
                 if output.len() != request.uncompressed_size {
                     return Err(StorageFailure::SizeMismatch);
                 }
                 Ok(output)
             }
-        };
-        if let (Some(key), Ok(bytes)) = (cache_key, &decoded) {
-            decode_cache
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(key, bytes.clone());
         }
-        decoded
     }
 
     /// Complete the next submitted command. Payloads are returned to the
@@ -1443,6 +1641,14 @@ fn worker_output_charge(request: &StorageRequest) -> usize {
         Compression::Zlib | Compression::Deflate => request.uncompressed_size + 1,
         Compression::None | Compression::Lz4Block => request.uncompressed_size,
     }
+}
+
+/// The checked source range of a memory-backed request.
+fn memory_range(bytes: &[u8], offset: usize, len: usize) -> Result<&[u8], StorageFailure> {
+    offset
+        .checked_add(len)
+        .and_then(|end| bytes.get(offset..end))
+        .ok_or(StorageFailure::Read(AssetReadError::Range))
 }
 
 fn allocate(len: usize) -> Result<Vec<u8>, StorageFailure> {
@@ -1745,6 +1951,131 @@ mod tests {
         assert_eq!((stats.hits, stats.misses), (1, 1));
     }
 
+    #[test]
+    fn disabled_decode_cache_never_locks() {
+        let source: Arc<[u8]> = Arc::from(ZLIB_SOURCE);
+        let cache = SharedDecodeCache::new(0);
+        let decoded = StorageFactory::execute_request(&zlib_request(&source), &cache).unwrap();
+        assert_eq!(decoded, zlib_payload());
+        // A zero budget is checked before the lock: the miss path decodes
+        // without entering the cache at all.
+        assert_eq!(cache.acquisitions.load(Ordering::Relaxed), 0);
+        let stats = cache.stats();
+        assert_eq!(stats, DecodeCacheStats::default());
+    }
+
+    #[test]
+    fn cacheable_miss_takes_only_lookup_and_publish_locks() {
+        let source: Arc<[u8]> = Arc::from(ZLIB_SOURCE);
+        let cache = SharedDecodeCache::new(DEFAULT_DECODE_CACHE_BYTES);
+        StorageFactory::execute_request(&zlib_request(&source), &cache).unwrap();
+        // One acquisition to look up (and register the flight), one to
+        // publish. No lock spans the decompression itself.
+        assert_eq!(cache.acquisitions.load(Ordering::Relaxed), 2);
+        StorageFactory::execute_request(&zlib_request(&source), &cache).unwrap();
+        assert_eq!(cache.acquisitions.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn uncacheable_requests_never_touch_the_cache() {
+        let cache = SharedDecodeCache::new(DEFAULT_DECODE_CACHE_BYTES);
+        let source: Arc<[u8]> = Arc::from(ZLIB_SOURCE);
+        // Uncompressed: there is no decode to save.
+        let plain = StorageRequest::memory(
+            Arc::clone(&source),
+            0,
+            source.len(),
+            Compression::None,
+            source.len(),
+        );
+        StorageFactory::execute_request(&plain, &cache).unwrap();
+
+        // File-backed: contents can change between reads.
+        let dir = std::env::temp_dir().join(format!("xenora-ds-flight-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("source.bin");
+        std::fs::write(&path, ZLIB_SOURCE).unwrap();
+        let factory = StorageFactory::new();
+        let file = factory
+            .open_file(std::fs::File::open(&path).unwrap())
+            .unwrap();
+        StorageFactory::execute_request(
+            &StorageRequest::file(
+                file,
+                0,
+                ZLIB_SOURCE.len(),
+                Compression::Zlib,
+                ZLIB_DECODED_LEN,
+            ),
+            &cache,
+        )
+        .unwrap();
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+
+        assert_eq!(cache.acquisitions.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            cache.stats(),
+            DecodeCacheStats {
+                budget: DEFAULT_DECODE_CACHE_BYTES,
+                ..DecodeCacheStats::default()
+            }
+        );
+    }
+
+    #[test]
+    fn identical_concurrent_worker_requests_decode_once() {
+        let workers = MAX_STORAGE_WORKERS;
+        let mut factory = StorageFactory::new_async(workers).unwrap();
+        factory.set_decode_cache_budget(DEFAULT_DECODE_CACHE_BYTES);
+        let queue = memory_queue(&mut factory);
+        let source: Arc<[u8]> = Arc::from(ZLIB_SOURCE);
+        for _ in 0..workers {
+            factory
+                .enqueue_request(queue, zlib_request(&source))
+                .unwrap();
+        }
+        factory.submit(queue).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut results = Vec::new();
+        while results.len() < workers {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "workers did not settle"
+            );
+            if let Some(StorageCompletion::Request { result, .. }) = factory.poll_next() {
+                results.push(result.unwrap());
+            } else {
+                std::thread::yield_now();
+            }
+        }
+        assert!(results.iter().all(|bytes| bytes == &zlib_payload()));
+        let stats = factory.decode_cache_stats();
+        // Exactly one decode ran; the other workers either joined it or hit
+        // its published entry.
+        assert_eq!(stats.misses, 1);
+        assert_eq!(stats.hits + stats.shared, (workers - 1) as u64);
+    }
+
+    #[test]
+    fn failed_decode_is_not_cached_and_leaves_no_flight() {
+        let cache = SharedDecodeCache::new(DEFAULT_DECODE_CACHE_BYTES);
+        let bad = StorageRequest::memory(
+            Arc::from(b"not zlib".as_slice()),
+            0,
+            8,
+            Compression::Zlib,
+            19,
+        );
+        assert!(StorageFactory::execute_request(&bad, &cache).is_err());
+        let stats = cache.stats();
+        assert_eq!((stats.entries, stats.misses), (0, 1));
+        assert!(cache.lock().flights.is_empty());
+        // A later attempt decodes again instead of joining a stale flight.
+        assert!(StorageFactory::execute_request(&bad, &cache).is_err());
+        assert_eq!(cache.stats().misses, 2);
+    }
+
     /// Timing benchmark, not a correctness test: run with
     /// `cargo test -p xenora-streaming --release --lib decode_cache_timing -- --ignored --nocapture`.
     /// One small stream understates a real request's decode cost; the ratio
@@ -1756,7 +2087,7 @@ mod tests {
         let request = zlib_request(&source);
         let reps = 20_000;
         let uncached = {
-            let cache = Mutex::new(DecodedCache::new(0));
+            let cache = SharedDecodeCache::new(0);
             let start = std::time::Instant::now();
             for _ in 0..reps {
                 StorageFactory::execute_request(&request, &cache).unwrap();
@@ -1764,7 +2095,7 @@ mod tests {
             start.elapsed()
         };
         let cached = {
-            let cache = Mutex::new(DecodedCache::new(DEFAULT_DECODE_CACHE_BYTES));
+            let cache = SharedDecodeCache::new(DEFAULT_DECODE_CACHE_BYTES);
             let start = std::time::Instant::now();
             for _ in 0..reps {
                 StorageFactory::execute_request(&request, &cache).unwrap();

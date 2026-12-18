@@ -163,6 +163,59 @@ impl QueueHandles {
         self.submit(handle, 1, callback)
     }
 
+    /// Queue one `XUserChangeEventCallback` invocation
+    /// `(context, local id, event)` on the completion port of the queue
+    /// the title registered it with, the same submission shape as
+    /// [`Self::schedule_association`]. The documented callback takes
+    /// three arguments, so the fourth register word carries the
+    /// delivery tag unregister matches on.
+    pub(super) fn schedule_user_change(
+        &mut self,
+        handle: u64,
+        entry: u64,
+        context: u64,
+        local_id: u64,
+        event: u32,
+        tag: u64,
+    ) -> Result<(), u32> {
+        if !self.queues.contains_key(&handle) {
+            return Err(ERROR_INVALID_HANDLE);
+        }
+        let callback = ScheduledCallback {
+            owner: 0,
+            termination: false,
+            kind: CallbackKind::Standard,
+            ready_at: Instant::now(),
+            ready_ticks: None,
+            invoke_args: Some([context, local_id, u64::from(event), tag]),
+            callback: GuestCallback {
+                entry,
+                context,
+                cancelled: false,
+            },
+        };
+        self.submit(handle, 1, callback)
+    }
+
+    /// Drop every still-pending user-change invocation of one
+    /// registration, matched by the callback entry and the delivery tag
+    /// in the unused fourth register word. Unregister calls this so no
+    /// callback for the removed registration runs after it returns.
+    /// Returns how many queued callbacks were removed; deliveries
+    /// already taken by a dispatch or the pump are running and are
+    /// unaffected.
+    pub(super) fn cancel_user_change(&mut self, entry: u64, tag: u64) -> usize {
+        let mut removed = 0;
+        for pending in self.pending.values_mut() {
+            let before = pending.len();
+            pending.retain(|item| {
+                item.callback.entry != entry || item.invoke_args.is_none_or(|args| args[3] != tag)
+            });
+            removed += before - pending.len();
+        }
+        removed
+    }
+
     /// Drop every still-pending association invocation for one
     /// registration (exact entry, context, and change-record pointer).
     /// Unregistering releases the registration's change buffer, so a
@@ -170,18 +223,12 @@ impl QueueHandles {
     /// freed (and possibly reused) allocation. Returns how many queued
     /// callbacks were removed; deliveries already taken by a dispatch
     /// or the pump are running and are unaffected.
-    pub(super) fn cancel_association(
-        &mut self,
-        entry: u64,
-        context: u64,
-        change: u64,
-    ) -> usize {
+    pub(super) fn cancel_association(&mut self, entry: u64, context: u64, change: u64) -> usize {
         let mut removed = 0;
         for pending in self.pending.values_mut() {
             let before = pending.len();
             pending.retain(|item| {
-                item.invoke_args != Some([context, change, 0, 0])
-                    || item.callback.entry != entry
+                item.invoke_args != Some([context, change, 0, 0]) || item.callback.entry != entry
             });
             removed += before - pending.len();
         }

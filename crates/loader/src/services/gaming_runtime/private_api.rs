@@ -3325,6 +3325,20 @@ impl PrivateRuntimeApi {
                         .service_index(USER_SLOTS, name)
                         .ok_or("interface slot registration missing")?
                 }
+                "XUserRegisterForChangeEvent" if registry.service_index(DLL, name).is_some() => {
+                    // The named export stores the callback and delivers the
+                    // sign-in change event; the slot shape is the same four
+                    // arguments after `this` (queue, context, callback,
+                    // &token), so alias instead of discarding them.
+                    registry
+                        .register_method_alias(USER_SLOTS, name, DLL, name, 4, Arc::clone(&guard))
+                        .map_err(|_| "interface slot registration conflict")?
+                }
+                "XUserUnregisterForChangeEvent" if registry.service_index(DLL, name).is_some() => {
+                    registry
+                        .register_method_alias(USER_SLOTS, name, DLL, name, 2, Arc::clone(&guard))
+                        .map_err(|_| "interface slot registration conflict")?
+                }
                 "XUserRegisterForChangeEvent" => {
                     let shared = Arc::clone(&self.inner);
                     registry.register_with_status(
@@ -6716,6 +6730,48 @@ mod tests {
         let mut family = [0u8; 4];
         memory.read_bytes(0x10110 + 16, &mut family).unwrap();
         assert_eq!(&family, b"Xbox");
+    }
+
+    /// The user class's change-event slots reach the same registration the
+    /// named export stores (the menu's engagement path), instead of
+    /// discarding the callback.
+    #[test]
+    fn user_change_event_slots_store_and_release_the_guest_registration() {
+        let (state, registry, _private, mut memory) = setup();
+        let object = acquire_pair(&registry, &mut memory, &USER_CLASS, &USER_IID);
+        assert_vtable_complete(&memory, object, USER_VTABLE_SLOTS);
+        let token_out = 0x10110;
+        assert_eq!(
+            dispatch_slot(
+                &registry,
+                &mut memory,
+                object,
+                33,
+                0,
+                0xabc,
+                0x5000,
+                token_out
+            ),
+            S_OK
+        );
+        let token = memory.read_u64(token_out).unwrap();
+        assert_ne!(token, 0);
+        {
+            let users = state.xusers.lock().unwrap();
+            assert_eq!(users.change_registration(token), Some((0x5000, 0xabc)));
+        }
+        assert_eq!(
+            dispatch_slot(&registry, &mut memory, object, 34, token, 0, 0, 0),
+            1
+        );
+        assert!(
+            state
+                .xusers
+                .lock()
+                .unwrap()
+                .change_registration(token)
+                .is_none()
+        );
     }
 
     #[test]

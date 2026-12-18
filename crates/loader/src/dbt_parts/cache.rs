@@ -77,6 +77,65 @@ struct LinkArena {
 
 const LINK_CHUNK: usize = 64;
 
+// SAFETY: the chunks are plain heap allocations of `BlockLinks` records.
+// Once an arena is shared, every access happens under its mutex, and the
+// records themselves are only mutated by the engine that owns them while
+// the scheduler runs one guest thread at a time; moving the arena between
+// threads therefore moves no thread-bound state.
+unsafe impl Send for LinkArena {}
+
+/// Link records shared by guest engines: one [`LinkArena`] behind a lock.
+/// Chunks live for the arena's life, so a record handed to an engine stays
+/// valid while it holds it.
+#[derive(Clone)]
+struct SharedLinkArena {
+    inner: std::sync::Arc<std::sync::Mutex<LinkArena>>,
+}
+
+impl SharedLinkArena {
+    fn new() -> Self {
+        Self {
+            inner: std::sync::Arc::new(std::sync::Mutex::new(LinkArena::default())),
+        }
+    }
+
+    fn allocate(&self, start: u64, native_branch_publication: bool) -> *mut BlockLinks {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .allocate(start, native_branch_publication)
+    }
+
+    fn finish_publication<T>(
+        &self,
+        links: *mut BlockLinks,
+        publication: Result<T, JitError>,
+    ) -> Result<T, ExitReason> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .finish_publication(links, publication)
+    }
+}
+
+impl SharedLinkArena {
+    /// Test-only view of the arena's chunk count.
+    #[cfg(test)]
+    fn chunks_len(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .chunks
+            .len()
+    }
+
+    /// Test-only view of the arena's record cursor.
+    #[cfg(test)]
+    fn used(&self) -> usize {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).used
+    }
+}
+
 impl LinkArena {
     fn allocate(&mut self, start: u64, native_branch_publication: bool) -> *mut BlockLinks {
         if self.chunks.is_empty() || self.used == LINK_CHUNK {

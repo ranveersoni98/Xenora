@@ -337,35 +337,80 @@ pub struct GraphicsResource {
     pub dxgi_format: u32,
 }
 
-/// Sampled-texture hash check at use (diagnostics only; adapted from
-/// larp's `texevents::fed_check`/`check` cadence, which re-hashes at most
-/// 64 MiB per frame round-robin and at most once per frame per address at
-/// a use, then follows a mismatch for 120 frames). Purpose is
-/// diagnosability of stale planes, never behavior: the check never
-/// alters the bytes a sampled read returns, so guest-backed planes keep
-/// their live-read semantics exactly (a Bink plane's bytes are whatever
-/// guest memory holds at the read, as before).
+/// Sampled-texture hash check and first-write tracking at use (adapted
+/// from larp's `texevents::fed_check`/`check` cadence, which re-hashes at
+/// most 64 MiB per frame round-robin and at most once per frame per
+/// address at a use, then follows a mismatch for 120 frames). The check
+/// never alters the bytes a sampled read returns, so guest-backed planes
+/// keep their live-read semantics exactly (a Bink plane's bytes are
+/// whatever guest memory holds at the read).
 ///
 /// Per-resource state lives in a bounded side registry rather than as
 /// fields on [`GraphicsResource`]/`GraphicsContext`: the sampled-read
 /// paths borrow `&self`, so plain fields could not be updated at the use
 /// site without re-signaturing every caller, and literal constructors in
 /// `resources.rs`/`recording.rs`/`pipelines.rs` would all have to change
-/// in lockstep. Entries are keyed by (context address, handle); a key
-/// miss only re-runs the check as a first sight, it can never make
-/// matching bytes look changed within one context lifetime. The frame
-/// is the context's present sequence.
+/// in lockstep. Entries are keyed by (context identity, handle), where
+/// the identity is the context's `last_presentation` Arc address: a
+/// context can move while its entries stay keyed, and a later context at
+/// the same address must not inherit them. The frame is the context's
+/// present sequence.
+///
+/// First-write tracking: the state also remembers the first content hash
+/// seen (and whether those bytes were blank), the frame of every later
+/// change, and how many changes were observed. A texture that has not
+/// changed yet, or changed within [`TEX_HASH_HOT_FRAMES`], is *hot* and
+/// is hashed on every sampled use - subject to the per-frame probe
+/// rotation below - so a plane the guest rewrites in place without an
+/// epoch-visible store is seen at its next sample instead of waiting for
+/// the once-per-frame cadence. Observed changes are published into the
+/// owning resource's `guest_write_epoch` at the next scheduler slice
+/// (`with_guest_write_epochs`) and folded into
+/// `GraphicsContext::sampled_texture_freshness_key`, so caches keyed on
+/// either invalidate even when no counted store saw the write. The shape
+/// guess (one mip, one or two bytes a texel, no unordered-access view)
+/// is adapted from the native reference port's `textures::awaits_first_write`; the hot
+/// window and probe rotation follow its `hot_keys` notes and the the Metal reference port
+/// movie-plane notes.
 pub(crate) const TEX_HASH_FRAME_BYTE_BUDGET: u64 = 64 << 20;
 /// Frames a mismatch is followed (its `doubt_until_frame` stays ahead)
 /// before it stops being current evidence.
 pub(crate) const TEX_HASH_DOUBT_FRAMES: u64 = 120;
 /// Mismatch log lines emitted process-wide; the counter always advances.
 pub(crate) const TEX_HASH_SAID_BOUND: u64 = 16;
-/// Registry entries kept at once; on overflow the (diagnostics-only)
-/// states are dropped and rebuilt, counters survive.
+/// Registry entries kept at once; on overflow the states are dropped and
+/// rebuilt, counters survive.
 const TEX_HASH_MAX_STATES: usize = 8192;
+/// Frames a texture stays hot after its last observed content change
+/// (the native reference port's `HOT`, 600 submissions). A plane rewritten every frame
+/// keeps renewing it; one never written stays hot through `written`.
+pub(crate) const TEX_HASH_HOT_FRAMES: u64 = 600;
+/// Textures the first-write/hot rotation probes per present frame
+/// (`XENORA_TEX_FIRST_WRITE_PROBES`; 0 turns the rotation off and keeps
+/// the pre-existing cadence exactly). Each admitted probe still spends
+/// the shared [`TEX_HASH_FRAME_BYTE_BUDGET`]. The rotation resumes after
+/// the last admitted key, so a hot set larger than the budget is covered
+/// over successive frames (the reference's resuming probe cursor).
+pub(crate) const TEX_HASH_FIRST_WRITE_PROBES_DEFAULT: u64 = 64;
 
-/// One resource's last sampled-read hash and check cadence.
+/// Per-frame first-write probe limit, latched once from
+/// `XENORA_TEX_FIRST_WRITE_PROBES` (default
+/// [`TEX_HASH_FIRST_WRITE_PROBES_DEFAULT`], 0 disables).
+pub(crate) fn tex_hash_first_write_probe_limit() -> u64 {
+    static LIMIT: OnceLock<u64> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var_os("XENORA_TEX_FIRST_WRITE_PROBES")
+            .and_then(|value| value.to_str().and_then(|text| text.parse::<u64>().ok()))
+            .unwrap_or(TEX_HASH_FIRST_WRITE_PROBES_DEFAULT)
+    })
+}
+
+/// Whether the first-write/hot rotation is enabled at all.
+pub(crate) fn tex_hash_first_write_enabled() -> bool {
+    tex_hash_first_write_probe_limit() != 0
+}
+
+/// One resource's sampled-read check cadence and first-write tracking.
 pub(crate) struct SampledHashCheckState {
     /// Hash of the level bytes at the last completed check (`None`
     /// before the first completed check).
@@ -382,6 +427,60 @@ pub(crate) struct SampledHashCheckState {
     pub last_check_frame: u64,
     /// Frame through which the last mismatch is followed.
     pub doubt_until_frame: u64,
+    /// Hash of the first budget-admitted check, and whether those bytes
+    /// were all zero (a plane realized before its decode).
+    pub first_hash: Option<(u64, u64)>,
+    pub first_blank: bool,
+    /// A content change after the first sight was observed, so the
+    /// texture is no longer "hot until first write".
+    pub written: bool,
+    /// Present frame of the first observed change (test/report surface;
+    /// the hot window uses `last_write_frame`).
+    #[allow(dead_code)] // reporting/test API
+    pub first_write_frame: Option<u64>,
+    /// Present frame of the latest observed change.
+    pub last_write_frame: u64,
+    /// Budget-admitted checks so far (test/report surface).
+    #[allow(dead_code)] // reporting/test API
+    pub probes: u64,
+    /// Observed content changes, monotonic.
+    pub observed_writes: u64,
+    /// `observed_writes` already published into the resource's
+    /// `guest_write_epoch` (see `publish_observed_guest_writes`).
+    pub published_writes: u64,
+    /// A descriptor heap named this resource through a UAV: a dispatch
+    /// may rewrite it, so it is never treated as a movie plane again.
+    pub uav_seen: bool,
+    /// Last present frame that consumed a first-write probe slot.
+    pub last_probe_frame: u64,
+}
+
+impl SampledHashCheckState {
+    fn new(frame: u64) -> Self {
+        Self {
+            last_hash: None,
+            last_epoch: None,
+            last_check_frame: frame,
+            doubt_until_frame: 0,
+            first_hash: None,
+            first_blank: false,
+            written: false,
+            first_write_frame: None,
+            last_write_frame: 0,
+            probes: 0,
+            observed_writes: 0,
+            published_writes: 0,
+            uav_seen: false,
+            last_probe_frame: u64::MAX,
+        }
+    }
+
+    /// Hot while no write was seen, or within [`TEX_HASH_HOT_FRAMES`] of
+    /// the last one; a UAV-named texture is never hot.
+    fn hot(&self, frame: u64) -> bool {
+        !self.uav_seen
+            && (!self.written || frame.saturating_sub(self.last_write_frame) < TEX_HASH_HOT_FRAMES)
+    }
 }
 
 /// Outcome of recording one at-use check.
@@ -392,10 +491,149 @@ pub(crate) enum TexHashOutcome {
     BudgetSkipped,
 }
 
+/// What one recorded check learned, for the caller's bounded logging.
+pub(crate) struct TexHashRecord {
+    pub outcome: TexHashOutcome,
+    /// This check was the first admitted one for the resource.
+    #[allow(dead_code)] // reporting/test API
+    pub first_sight: bool,
+    /// The bytes of this read were all zero.
+    #[allow(dead_code)] // reporting/test API
+    pub blank: bool,
+    /// The first content change after the first sight.
+    pub first_write: bool,
+    /// Whether the first sight was blank.
+    pub first_blank: bool,
+    pub observed_writes: u64,
+}
+
+/// Round-robin admission of first-write/hot probes: at most `limit` keys
+/// per present frame and context, one probe per key per frame, resuming
+/// after the last admitted key so a hot set larger than the limit is
+/// covered over successive frames.
+struct FirstWriteProbeBudget {
+    context: usize,
+    frame: u64,
+    limit: Option<u64>,
+    cursor: Option<(usize, u64)>,
+    admitted: Vec<(usize, u64)>,
+}
+
+impl FirstWriteProbeBudget {
+    const fn new() -> Self {
+        Self {
+            context: 0,
+            frame: u64::MAX,
+            limit: None,
+            cursor: None,
+            admitted: Vec::new(),
+        }
+    }
+
+    fn limit(&mut self) -> u64 {
+        *self
+            .limit
+            .get_or_insert_with(tex_hash_first_write_probe_limit)
+    }
+
+    fn begin(
+        &mut self,
+        frame: u64,
+        context: usize,
+        states: &BTreeMap<(usize, u64), SampledHashCheckState>,
+        eligible: impl Fn(u64) -> bool,
+    ) {
+        if self.frame == frame && self.context == context {
+            return;
+        }
+        if self.context != context {
+            self.context = context;
+            self.cursor = None;
+        }
+        self.frame = frame;
+        self.admitted.clear();
+        let limit = self.limit();
+        if limit == 0 {
+            return;
+        }
+        let keys: Vec<(usize, u64)> = states
+            .range((context, 0)..=(context, u64::MAX))
+            .map(|(&key, _)| key)
+            .collect();
+        if keys.is_empty() {
+            return;
+        }
+        // Resume after the last admitted key, wrapping to the first.
+        let start = self
+            .cursor
+            .map(|cursor| keys.partition_point(|&key| key <= cursor))
+            .unwrap_or(0)
+            % keys.len();
+        for step in 0..keys.len() {
+            if self.admitted.len() as u64 >= limit {
+                break;
+            }
+            let key = keys[(start + step) % keys.len()];
+            let state = &states[&key];
+            if state.last_probe_frame == frame || !state.hot(frame) || !eligible(key.1) {
+                continue;
+            }
+            self.admitted.push(key);
+            self.cursor = Some(key);
+        }
+    }
+
+    fn wants(
+        &self,
+        key: (usize, u64),
+        states: &BTreeMap<(usize, u64), SampledHashCheckState>,
+    ) -> bool {
+        self.admitted.contains(&key)
+            && states
+                .get(&key)
+                .is_none_or(|state| state.last_probe_frame != self.frame)
+    }
+}
+
+/// Per-frame cache of the resources named by unordered-access views: the
+/// view-level write watch. Rebuilt from the descriptor heaps when a
+/// descriptor slot changed (`descriptor_slot_generation`), at most
+/// [`UAV_WATCH_SCANS_PER_FRAME`] times a present frame, so repeated
+/// sampled reads of one resource cost one binary search and a descriptor
+/// rewrite burst is still seen promptly. A resource named by a UAV is
+/// never a movie plane (the native reference port's "no unordered-access flag" rule).
+struct UavWatch {
+    context: usize,
+    generation: u64,
+    frame: u64,
+    scans: u32,
+    resources: Vec<u64>,
+}
+
+/// Heap rescans the UAV watch may run in one present frame. The first scan
+/// of a frame covers everything already written; the rest catch views
+/// created while the frame runs. Beyond them the index is at most one
+/// frame stale, which only costs a wasted probe of a UAV-written texture.
+const UAV_WATCH_SCANS_PER_FRAME: u32 = 4;
+
+impl UavWatch {
+    const fn new() -> Self {
+        Self {
+            context: 0,
+            generation: u64::MAX,
+            frame: u64::MAX,
+            scans: 0,
+            resources: Vec::new(),
+        }
+    }
+}
+
 struct TexHashRegistry {
     states: BTreeMap<(usize, u64), SampledHashCheckState>,
     budget_frame: u64,
     budget_spent: u64,
+    first_write: FirstWriteProbeBudget,
+    uav_watch: UavWatch,
 }
 
 impl TexHashRegistry {
@@ -406,6 +644,51 @@ impl TexHashRegistry {
             .is_some_and(|state| state.last_check_frame == frame && state.last_epoch == Some(epoch))
     }
 
+    /// Admission for a first-write/hot probe of `key` in `frame`. Builds
+    /// the frame's rotating admitted set on the first call (bounded by the
+    /// configured limit), then admits each key at most once per frame.
+    fn wants_first_write_probe(
+        &mut self,
+        key: (usize, u64),
+        frame: u64,
+        eligible: impl Fn(u64) -> bool,
+    ) -> bool {
+        self.first_write.begin(frame, key.0, &self.states, eligible);
+        self.first_write.wants(key, &self.states)
+    }
+
+    /// Resources a live UAV view names, cached per frame and descriptor
+    /// generation; `rebuild` scans the heaps only when the cache misses.
+    fn uav_resources(
+        &mut self,
+        context: usize,
+        generation: u64,
+        frame: u64,
+        rebuild: impl FnOnce() -> Vec<u64>,
+    ) -> &[u64] {
+        let watch = &mut self.uav_watch;
+        if watch.context != context {
+            watch.context = context;
+            watch.generation = u64::MAX;
+            watch.frame = u64::MAX;
+            watch.scans = 0;
+        }
+        if watch.frame != frame {
+            watch.frame = frame;
+            watch.scans = 0;
+        }
+        if watch.generation != generation && watch.scans < UAV_WATCH_SCANS_PER_FRAME {
+            let mut resources = rebuild();
+            resources.sort_unstable();
+            resources.dedup();
+            watch.resources = resources;
+            watch.generation = generation;
+            watch.scans += 1;
+        }
+        &watch.resources
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn record(
         &mut self,
         key: (usize, u64),
@@ -413,45 +696,96 @@ impl TexHashRegistry {
         len: u64,
         hash: (u64, u64),
         epoch: u64,
-    ) -> TexHashOutcome {
+        blank: bool,
+        probe: bool,
+        uav: bool,
+    ) -> TexHashRecord {
+        use std::sync::atomic::Ordering::Relaxed;
         if self.budget_frame != frame {
             self.budget_frame = frame;
             self.budget_spent = 0;
         }
         if self.states.len() >= TEX_HASH_MAX_STATES && !self.states.contains_key(&key) {
             self.states.clear();
+            // Every pending publication lived in the cleared states.
+            OBSERVED_WRITES_PENDING.store(0, Relaxed);
         }
-        let state = self.states.entry(key).or_insert(SampledHashCheckState {
-            last_hash: None,
-            last_epoch: None,
-            last_check_frame: frame,
-            doubt_until_frame: 0,
-        });
+        let state = self
+            .states
+            .entry(key)
+            .or_insert_with(|| SampledHashCheckState::new(frame));
         state.last_check_frame = frame;
+        if uav {
+            state.uav_seen = true;
+        }
         if self.budget_spent.saturating_add(len) > TEX_HASH_FRAME_BYTE_BUDGET {
-            TEX_HASH_SKIPPED_BUDGET.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return TexHashOutcome::BudgetSkipped;
+            TEX_HASH_SKIPPED_BUDGET.fetch_add(1, Relaxed);
+            return TexHashRecord {
+                outcome: TexHashOutcome::BudgetSkipped,
+                first_sight: false,
+                blank,
+                first_write: false,
+                first_blank: state.first_blank,
+                observed_writes: state.observed_writes,
+            };
         }
         self.budget_spent = self.budget_spent.saturating_add(len);
-        TEX_HASH_CHECKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        TEX_HASH_CHECKS.fetch_add(1, Relaxed);
         // The stored hash now stands for (hash, epoch): publish the
         // epoch only together with an admitted hash, so a budget skip
         // above leaves `last_epoch` stale and the next use re-checks.
         state.last_epoch = Some(epoch);
-        match state.last_hash {
-            None => {
-                state.last_hash = Some(hash);
-                TexHashOutcome::FirstSight
+        state.probes = state.probes.saturating_add(1);
+        if probe {
+            state.last_probe_frame = frame;
+        }
+        if state.first_hash.is_none() {
+            state.first_hash = Some(hash);
+            state.first_blank = blank;
+            state.last_hash = Some(hash);
+            if blank {
+                TEX_HASH_BLANK_SIGHTS.fetch_add(1, Relaxed);
             }
-            Some(previous) if previous == hash => TexHashOutcome::Match,
-            Some(_) => {
-                state.last_hash = Some(hash);
-                state.doubt_until_frame = frame.saturating_add(TEX_HASH_DOUBT_FRAMES);
-                TEX_HASH_MISMATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                TexHashOutcome::Mismatch {
-                    doubt_until_frame: state.doubt_until_frame,
-                }
-            }
+            return TexHashRecord {
+                outcome: TexHashOutcome::FirstSight,
+                first_sight: true,
+                blank,
+                first_write: false,
+                first_blank: blank,
+                observed_writes: 0,
+            };
+        }
+        if state.last_hash == Some(hash) {
+            return TexHashRecord {
+                outcome: TexHashOutcome::Match,
+                first_sight: false,
+                blank,
+                first_write: false,
+                first_blank: state.first_blank,
+                observed_writes: state.observed_writes,
+            };
+        }
+        state.last_hash = Some(hash);
+        state.observed_writes = state.observed_writes.saturating_add(1);
+        OBSERVED_WRITES_PENDING.fetch_add(1, Relaxed);
+        let first_write = !state.written;
+        state.written = true;
+        state.first_write_frame.get_or_insert(frame);
+        state.last_write_frame = frame;
+        state.doubt_until_frame = frame.saturating_add(TEX_HASH_DOUBT_FRAMES);
+        TEX_HASH_MISMATCHES.fetch_add(1, Relaxed);
+        if first_write {
+            TEX_HASH_FIRST_WRITES.fetch_add(1, Relaxed);
+        }
+        TexHashRecord {
+            outcome: TexHashOutcome::Mismatch {
+                doubt_until_frame: state.doubt_until_frame,
+            },
+            first_sight: false,
+            blank,
+            first_write,
+            first_blank: state.first_blank,
+            observed_writes: state.observed_writes,
         }
     }
 }
@@ -460,6 +794,8 @@ static TEX_HASH_REGISTRY: Mutex<TexHashRegistry> = Mutex::new(TexHashRegistry {
     states: BTreeMap::new(),
     budget_frame: u64::MAX,
     budget_spent: 0,
+    first_write: FirstWriteProbeBudget::new(),
+    uav_watch: UavWatch::new(),
 });
 /// At-use checks completed (budget-admitted), process-wide.
 static TEX_HASH_CHECKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -469,6 +805,52 @@ static TEX_HASH_MISMATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::At
 static TEX_HASH_SKIPPED_BUDGET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Mismatch lines emitted so far (bounded by [`TEX_HASH_SAID_BOUND`]).
 static TEX_HASH_SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// First content changes after a first sight (a movie plane's first decode).
+static TEX_HASH_FIRST_WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// First-write lines emitted so far (bounded by [`TEX_HASH_SAID_BOUND`]).
+static TEX_HASH_FIRST_WRITE_SAID: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+/// First sights whose bytes were all zero (planes made before their decode).
+static TEX_HASH_BLANK_SIGHTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Observed content changes not yet published into a resource epoch.
+static OBSERVED_WRITES_PENDING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+impl Drop for GraphicsContext {
+    /// Retire this context's sampled-hash entries. Keys are the context's
+    /// `last_presentation` Arc address, which a later context can reuse
+    /// once this one is gone; removing them here keeps a reused address
+    /// from inheriting another context's hashes or observed writes (which
+    /// would otherwise be published into this one's resources).
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let context = self.sampled_registry_context();
+        let mut unpublished = 0u64;
+        {
+            let mut registry = TEX_HASH_REGISTRY
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let keys: Vec<(usize, u64)> = registry
+                .states
+                .range((context, 0)..=(context, u64::MAX))
+                .map(|(&key, _)| key)
+                .collect();
+            for key in keys {
+                if let Some(state) = registry.states.remove(&key) {
+                    unpublished = unpublished.saturating_add(
+                        state.observed_writes.saturating_sub(state.published_writes),
+                    );
+                }
+            }
+        }
+        if unpublished != 0 {
+            OBSERVED_WRITES_PENDING
+                .try_update(Relaxed, Relaxed, |pending| {
+                    Some(pending.saturating_sub(unpublished))
+                })
+                .ok();
+        }
+    }
+}
 
 /// Completed at-use hash checks so far in this process.
 #[allow(dead_code)] // reporting/test API; counters advance regardless
@@ -486,6 +868,25 @@ pub(crate) fn sampled_hash_mismatch_count() -> u64 {
 #[allow(dead_code)] // reporting/test API; counters advance regardless
 pub(crate) fn sampled_hash_budget_skipped_count() -> u64 {
     TEX_HASH_SKIPPED_BUDGET.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// First content changes after a first sight so far (a movie plane's
+/// first decode, or any other in-place rewrite the check saw).
+#[allow(dead_code)] // reporting/test API; counters advance regardless
+pub(crate) fn sampled_first_write_count() -> u64 {
+    TEX_HASH_FIRST_WRITES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// First sights whose bytes were all zero so far.
+#[allow(dead_code)] // reporting/test API; counters advance regardless
+pub(crate) fn sampled_blank_first_sight_count() -> u64 {
+    TEX_HASH_BLANK_SIGHTS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Observed content changes not yet published into a resource epoch.
+#[allow(dead_code)] // reporting/test API; counters advance regardless
+pub(crate) fn sampled_observed_writes_pending() -> u64 {
+    OBSERVED_WRITES_PENDING.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 impl GraphicsResource {
@@ -712,6 +1113,10 @@ impl GraphicsContext {
         // 1024-instruction scheduler slice.
         let mut ranges: Vec<CpuWriteRange> = {
             let mut graphics = graphics.lock().unwrap_or_else(|e| e.into_inner());
+            // Content changes the sampled-read check observed since the last
+            // slice become epochs here, at the one &mut graphics point on the
+            // guest execution path (the read path holds &self).
+            graphics.publish_observed_guest_writes();
             let key = (
                 graphics.range_table_version,
                 graphics.resources.len(),
@@ -864,23 +1269,97 @@ impl GraphicsContext {
         self.resources.get(&handle).map(|r| r.guest_write_epoch)
     }
 
+    /// Identity of this context in the process-global sampled-hash
+    /// registry. The `last_presentation` Arc address, not the context's
+    /// own address: a context can move (into a `Mutex`, between frames)
+    /// while its registry entries stay keyed, and a later context at the
+    /// same stack or heap address must not inherit them.
+    fn sampled_registry_context(&self) -> usize {
+        Arc::as_ptr(&self.last_presentation) as usize
+    }
+
+    /// Publish content changes observed at sampled reads into their
+    /// resources' `guest_write_epoch`. Runs at scheduler-slice entry
+    /// (`with_guest_write_epochs`, under the graphics lock) and only when
+    /// the pending counter says some observed change has not been
+    /// published. The epoch only ever advances: a change the counted-store
+    /// scope also saw is bumped twice at worst, never missed, and caches
+    /// keyed on `(handle, epoch)` invalidate either way. Entries for
+    /// destroyed resources are retired without touching a resource.
+    fn publish_observed_guest_writes(&mut self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if OBSERVED_WRITES_PENDING.load(Relaxed) == 0 {
+            return;
+        }
+        let context = self.sampled_registry_context();
+        let mut publications: Vec<(GraphicsHandle, u64)> = Vec::new();
+        let published = {
+            let mut registry = TEX_HASH_REGISTRY
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let keys: Vec<(usize, u64)> = registry
+                .states
+                .range((context, 0)..=(context, u64::MAX))
+                .map(|(&key, _)| key)
+                .collect();
+            let mut published = 0u64;
+            for key in keys {
+                let Some(state) = registry.states.get_mut(&key) else {
+                    continue;
+                };
+                let pending = state.observed_writes.saturating_sub(state.published_writes);
+                if pending == 0 {
+                    continue;
+                }
+                state.published_writes = state.observed_writes;
+                published = published.saturating_add(pending);
+                publications.push((GraphicsHandle::from_u64(key.1), pending));
+            }
+            published
+        };
+        for (handle, pending) in publications {
+            if let Some(resource) = self.resources.get_mut(&handle) {
+                resource.guest_write_epoch = resource.guest_write_epoch.saturating_add(pending);
+            }
+        }
+        OBSERVED_WRITES_PENDING
+            .try_update(Relaxed, Relaxed, |pending| {
+                Some(pending.saturating_sub(published))
+            })
+            .ok();
+    }
+
     /// Freshness key for a CPU-written (guest-backed) sampled texture:
     /// `(handle, guest_write_epoch, effective_backing)`. A guest-wave
     /// rewrite of the plane (Bink writeback stores counted by
     /// `with_guest_write_epochs`, or an explicit `note_guest_write`
     /// span) bumps the epoch, so a cache entry keyed on this value is
     /// invalidated and the next sampled read re-uploads instead of
-    /// serving the previous frame's texture. `None` when the resource
-    /// is unknown or has no effective backing (bound or proven
-    /// mapped); unbacked resources keep content-hash keying.
+    /// serving the previous frame's texture. Content changes observed at
+    /// sampled reads but missed by both write channels are folded in
+    /// from the side registry once the first-write rotation is enabled
+    /// (see `TEX_HASH_REGISTRY`), so a plane the Bink decoder rewrites in
+    /// place still advances the key. `None` when the resource is unknown
+    /// or has no effective backing (bound or proven mapped); unbacked
+    /// resources keep content-hash keying.
     pub fn sampled_texture_freshness_key(
         &self,
         handle: GraphicsHandle,
     ) -> Option<SampledTextureFreshnessKey> {
         let resource = self.resources.get(&handle)?;
+        let observed = if tex_hash_first_write_enabled() {
+            TEX_HASH_REGISTRY
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .states
+                .get(&(self.sampled_registry_context(), handle.to_u64()))
+                .map_or(0, |state| state.observed_writes)
+        } else {
+            0
+        };
         Some(SampledTextureFreshnessKey {
             handle,
-            guest_write_epoch: resource.guest_write_epoch,
+            guest_write_epoch: resource.guest_write_epoch.saturating_add(observed),
             guest_backing_addr: self.effective_guest_backing_addr(handle)?,
         })
     }
@@ -1521,6 +2000,210 @@ fn note_guest_write_cpu_misses_do_not_publish() {
         CPU_WRITES.with_borrow(|slot| assert!(!slot.as_ref().unwrap().dirty));
     });
     CPU_WRITES.with_borrow(|slot| assert!(slot.is_none()));
+}
+
+#[test]
+fn first_write_budget_rotates_and_resumes() {
+    let mut budget = FirstWriteProbeBudget::new();
+    budget.limit = Some(2);
+    let mut states = BTreeMap::new();
+    for id in 1..=3u64 {
+        states.insert((7usize, id), SampledHashCheckState::new(0));
+    }
+    budget.begin(0, 7, &states, |_| true);
+    assert_eq!(budget.admitted, vec![(7, 1), (7, 2)]);
+    assert!(budget.wants((7, 1), &states));
+    assert!(!budget.wants((7, 3), &states));
+    for id in 1..=2u64 {
+        states.get_mut(&(7, id)).unwrap().last_probe_frame = 0;
+    }
+    // The next frame resumes after the last admitted key and wraps.
+    budget.begin(1, 7, &states, |_| true);
+    assert_eq!(budget.admitted, vec![(7, 3), (7, 1)]);
+    budget.begin(2, 7, &states, |_| true);
+    assert_eq!(budget.admitted, vec![(7, 2), (7, 3)]);
+    // An ineligible key is skipped, not admitted.
+    budget.begin(3, 7, &states, |handle| handle != 2);
+    assert_eq!(budget.admitted, vec![(7, 1), (7, 3)]);
+    // A zero limit admits nothing.
+    budget.limit = Some(0);
+    budget.begin(4, 7, &states, |_| true);
+    assert!(budget.admitted.is_empty());
+}
+
+#[test]
+fn hot_window_follows_observed_writes() {
+    let mut state = SampledHashCheckState::new(0);
+    // Never written: hot however long it lives.
+    assert!(state.hot(0));
+    assert!(state.hot(TEX_HASH_HOT_FRAMES * 10));
+    state.written = true;
+    state.last_write_frame = 100;
+    assert!(state.hot(100 + TEX_HASH_HOT_FRAMES - 1));
+    assert!(!state.hot(100 + TEX_HASH_HOT_FRAMES));
+    // A UAV-named texture is never hot.
+    state.uav_seen = true;
+    assert!(!state.hot(100));
+}
+
+#[test]
+fn first_write_tracking_counts_blank_sight_and_changes() {
+    let mut registry = TexHashRegistry {
+        states: BTreeMap::new(),
+        budget_frame: u64::MAX,
+        budget_spent: 0,
+        first_write: FirstWriteProbeBudget::new(),
+        uav_watch: UavWatch::new(),
+    };
+    let key = (11usize, 0x1_0000_0001u64);
+    let blank = (1u64, 2u64);
+    let first = (3u64, 4u64);
+    let second = (5u64, 6u64);
+    let recorded = registry.record(key, 0, 16, blank, 0, true, true, false);
+    assert!(recorded.first_sight && recorded.blank && !recorded.first_write);
+    {
+        let state = &registry.states[&key];
+        assert_eq!(state.first_hash, Some(blank));
+        assert!(state.first_blank && !state.written);
+        assert_eq!(state.probes, 1);
+        assert_eq!(state.last_probe_frame, 0);
+    }
+    let recorded = registry.record(key, 1, 16, first, 0, false, true, false);
+    assert!(recorded.first_write);
+    assert_eq!(recorded.observed_writes, 1);
+    {
+        let state = &registry.states[&key];
+        assert!(state.written);
+        assert_eq!(state.first_write_frame, Some(1));
+        assert_eq!(state.last_write_frame, 1);
+        assert_eq!(state.probes, 2);
+    }
+    // Unchanged bytes are not a write; a second change is not a first one.
+    assert!(matches!(
+        registry
+            .record(key, 2, 16, first, 0, false, true, false)
+            .outcome,
+        TexHashOutcome::Match
+    ));
+    let recorded = registry.record(key, 3, 16, second, 0, false, true, false);
+    assert!(!recorded.first_write);
+    assert_eq!(recorded.observed_writes, 2);
+    // A UAV-named texture leaves the hot rotation.
+    registry.record(key, 4, 16, second, 0, false, true, true);
+    assert!(!registry.states[&key].hot(4));
+}
+
+#[test]
+fn uav_watch_rescans_are_bounded_per_frame() {
+    let mut registry = TexHashRegistry {
+        states: BTreeMap::new(),
+        budget_frame: u64::MAX,
+        budget_spent: 0,
+        first_write: FirstWriteProbeBudget::new(),
+        uav_watch: UavWatch::new(),
+    };
+    let scans = std::cell::Cell::new(0u64);
+    let ask = |registry: &mut TexHashRegistry, generation: u64, frame: u64| {
+        registry
+            .uav_resources(9, generation, frame, || {
+                scans.set(scans.get() + 1);
+                vec![scans.get()]
+            })
+            .to_vec()
+    };
+    assert_eq!(ask(&mut registry, 1, 0), vec![1]);
+    // The same generation is served from the cache.
+    assert_eq!(ask(&mut registry, 1, 0), vec![1]);
+    assert_eq!(scans.get(), 1);
+    // A changed generation rescans within the frame, up to the cap...
+    assert_eq!(ask(&mut registry, 2, 0), vec![2]);
+    assert_eq!(ask(&mut registry, 3, 0), vec![3]);
+    assert_eq!(ask(&mut registry, 4, 0), vec![4]);
+    assert_eq!(scans.get(), 4);
+    // ...past it the index is at most one frame stale...
+    assert_eq!(ask(&mut registry, 5, 0), vec![4]);
+    assert_eq!(scans.get(), 4);
+    // ...and the next frame resumes scanning.
+    assert_eq!(ask(&mut registry, 5, 1), vec![5]);
+}
+
+#[test]
+fn descriptor_slot_generation_advances_on_writes() {
+    let mut slots = DescriptorSlots::new(4).unwrap();
+    let before = descriptor_slot_generation();
+    slots.set(0, Some(Descriptor::NullCbv)).unwrap();
+    assert!(descriptor_slot_generation() > before);
+}
+
+#[test]
+fn observed_sampled_writes_publish_into_epoch_at_slice_entry() {
+    use crate::memory::MemoryPermissions;
+    let mut memory = GuestMemory::new();
+    memory
+        .map_region(0x80000, 4096, MemoryPermissions::READ_WRITE)
+        .unwrap();
+    let mut g = GraphicsContext::new();
+    let device = g.create_device().unwrap();
+    let plane = g
+        .create_committed_texture2d(device, 2, 2, 61, ResourceStates::COMMON, None)
+        .unwrap();
+    g.reserve_gpu_address(device, 0x80000, 4).unwrap();
+    g.map_gpu_address(device, 0x80000, 4, plane, 0).unwrap();
+    let graphics = Mutex::new(g);
+    let read = |memory: &GuestMemory| {
+        graphics
+            .lock()
+            .unwrap()
+            .read_sampled_texture_level(plane, memory, TextureFormat::R8Unorm, 0)
+            .unwrap()
+            .3
+    };
+    let observed = |graphics: &Mutex<GraphicsContext>| {
+        let g = graphics.lock().unwrap();
+        let context = g.sampled_registry_context();
+        TEX_HASH_REGISTRY
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .states
+            .get(&(context, plane.to_u64()))
+            .map_or(0, |state| state.observed_writes)
+    };
+    let epoch = |graphics: &Mutex<GraphicsContext>| {
+        graphics.lock().unwrap().guest_write_epoch(plane).unwrap()
+    };
+
+    // First sample: a blank plane, first sight.
+    assert_eq!(read(&memory), vec![0; 4]);
+    assert_eq!(observed(&graphics), 0);
+    assert_eq!(epoch(&graphics), 0);
+
+    // The guest decodes a frame into the plane with no counted store.
+    memory.write_bytes(0x80000, &[1, 2, 3, 4]).unwrap();
+    assert_eq!(read(&memory), vec![1, 2, 3, 4]);
+    assert_eq!(observed(&graphics), 1);
+    // Observed but not yet published: the epoch moves at the next slice.
+    assert_eq!(epoch(&graphics), 0);
+    assert_eq!(
+        graphics
+            .lock()
+            .unwrap()
+            .sampled_texture_freshness_key(plane)
+            .unwrap()
+            .guest_write_epoch,
+        1
+    );
+
+    GraphicsContext::with_guest_write_epochs(&graphics, &mut memory, |_| {});
+    assert_eq!(epoch(&graphics), 1);
+    // Publishing is once per observed write.
+    GraphicsContext::with_guest_write_epochs(&graphics, &mut memory, |_| {});
+    assert_eq!(epoch(&graphics), 1);
+
+    memory.write_bytes(0x80000, &[5, 6, 7, 8]).unwrap();
+    assert_eq!(read(&memory), vec![5, 6, 7, 8]);
+    assert_eq!(observed(&graphics), 2);
+    GraphicsContext::with_guest_write_epochs(&graphics, &mut memory, |_| {});
+    assert_eq!(epoch(&graphics), 2);
 }
 
 /// Index size of an index buffer view, as `D3D12_INDEX_BUFFER_VIEW::Format`.
@@ -3067,6 +3750,7 @@ impl DescriptorSlots {
         if index >= self.len() {
             return Err(GraphicsError::InvalidDescriptor);
         }
+        DESCRIPTOR_SLOT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         match self {
             Self::Dense(slots) => slots[index] = value,
             Self::Sparse { filled, .. } => {
@@ -3091,6 +3775,26 @@ impl DescriptorSlots {
             Self::Sparse { filled, .. } => filled.values().copied().any(predicate),
         }
     }
+
+    /// Call `visit` for every filled slot (dense: in index order; sparse:
+    /// in map order). Used by the UAV write watch.
+    fn visit(&self, mut visit: impl FnMut(Descriptor)) {
+        match self {
+            Self::Dense(slots) => slots.iter().flatten().copied().for_each(&mut visit),
+            Self::Sparse { filled, .. } => filled.values().copied().for_each(&mut visit),
+        }
+    }
+}
+
+/// Monotonic count of descriptor-slot writes, process-wide. The UAV
+/// write watch caches its heap scan against it: any descriptor rewrite (a
+/// new unordered-access view included) invalidates the cache.
+static DESCRIPTOR_SLOT_GENERATION: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Current descriptor-slot generation (see [`DESCRIPTOR_SLOT_GENERATION`]).
+pub(crate) fn descriptor_slot_generation() -> u64 {
+    DESCRIPTOR_SLOT_GENERATION.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 #[test]

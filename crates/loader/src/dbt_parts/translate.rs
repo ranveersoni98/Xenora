@@ -23,7 +23,11 @@ fn decode_block(
         // instruction instead of per byte); every other shape keeps the
         // per-byte fetch. Both closures record the fetched bytes in order,
         // so the source slice below is unaffected.
-        let insn = if let Some(code) = memory.instruction_bytes(rip) {
+        let insn = if let Some((code, code_len)) = memory.instruction_bytes(rip) {
+            // SAFETY: the span points into the dense region's storage, which
+            // does not move while this decode runs (no exclusive mutation),
+            // and is only read here.
+            let code = unsafe { std::slice::from_raw_parts(code, code_len) };
             let start = rip;
             decode(rip, |address| {
                 let index = address.wrapping_sub(start) as usize;
@@ -303,9 +307,8 @@ fn is_memory_indirect_dispatch(insn: &Insn) -> bool {
 /// experiment for debugging.
 fn clzero_native_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        std::env::var_os("XENORA_CLZERO_NATIVE").is_some_and(|value| value == "1")
-    })
+    *ENABLED
+        .get_or_init(|| std::env::var_os("XENORA_CLZERO_NATIVE").is_some_and(|value| value == "1"))
 }
 
 fn polling_loop_head(insns: &[Insn]) -> Option<usize> {
@@ -541,10 +544,7 @@ fn emit_link_exit(
     asm.br(X13);
     let exit = asm.current_offset();
     asm.patch_cbz_64(no_target, X12, exit as i32 - no_target as i32);
-    for (branch, condition) in [
-        (unverified, Condition::Ne),
-        (over_budget, Condition::Cc),
-    ] {
+    for (branch, condition) in [(unverified, Condition::Ne), (over_budget, Condition::Cc)] {
         asm.patch_b_cond(branch, condition, exit as i32 - branch as i32);
     }
     if let Some(site) = backedge_exit {
@@ -651,10 +651,7 @@ fn crc32_native_available() -> bool {
 /// unobservable); every other form requires `insn.lock`, because its
 /// unlocked memory form already has a cheaper non-atomic lowering.
 fn locked_rmw_native(insn: &Insn) -> bool {
-    if insn.vex.is_some()
-        || !matches!(insn.size, 1 | 2 | 4 | 8)
-        || insn.rm_size != insn.size
-    {
+    if insn.vex.is_some() || !matches!(insn.size, 1 | 2 | 4 | 8) || insn.rm_size != insn.size {
         return false;
     }
     let Some(operand) = insn.memory() else {
@@ -667,9 +664,7 @@ fn locked_rmw_native(insn: &Insn) -> bool {
         Op::Add | Op::Adc | Op::Sub | Op::Sbb | Op::And | Op::Or | Op::Xor => {
             insn.lock && matches!(insn.encoding, Encoding::RmReg | Encoding::RmImm)
         }
-        Op::Inc | Op::Dec | Op::Neg | Op::Not => {
-            insn.lock && insn.encoding == Encoding::Rm
-        }
+        Op::Inc | Op::Dec | Op::Neg | Op::Not => insn.lock && insn.encoding == Encoding::Rm,
         Op::Bts | Op::Btr | Op::Btc => insn.lock && insn.encoding == Encoding::RmImm,
         Op::Xadd | Op::Cmpxchg => insn.encoding == Encoding::RmReg,
         Op::Xchg => insn.lock && insn.encoding == Encoding::RmReg,

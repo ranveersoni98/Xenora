@@ -541,7 +541,7 @@ impl GuestMemory {
             // other backing keeps the planned path unchanged.
             if matches!(self.regions[index].data, RegionData::Dense(_)) {
                 if let RegionData::Dense(bytes) = &mut self.regions[index].data {
-                    bytes[range].copy_from_slice(src);
+                    bytes.get_mut()[range].copy_from_slice(src);
                 }
             } else {
                 let plan = self.regions[index].data.plan_write(range.start, src);
@@ -646,7 +646,7 @@ impl GuestMemory {
             return None;
         }
         if let RegionData::Dense(bytes) = &region.data {
-            return Some(&bytes[range] == expected);
+            return Some(bytes.equals(range, expected));
         }
         let mut scratch = [0; MAX];
         let dst = &mut scratch[..expected.len()];
@@ -704,7 +704,7 @@ impl GuestMemory {
     /// following region) — returns `None` and the caller fetches bytewise
     /// through [`Self::fetch_instruction_byte`], preserving its region
     /// selection and faults exactly.
-    pub(crate) fn instruction_bytes(&self, address: u64) -> Option<&[u8]> {
+    pub(crate) fn instruction_bytes(&self, address: u64) -> Option<(*const u8, usize)> {
         address.checked_add(1)?;
         let region = self
             .first_ending_after(address)
@@ -717,10 +717,11 @@ impl GuestMemory {
             return None;
         };
         let start = (address - region.base) as usize;
-        if bytes.len().checked_sub(start)? < crate::x86_decode::MAX_INSTRUCTION_LEN {
+        let (code, len) = bytes.span(start)?;
+        if len < crate::x86_decode::MAX_INSTRUCTION_LEN {
             return None;
         }
-        Some(&bytes[start..])
+        Some((code, len))
     }
 
     /// Read a 64-bit integer (little endian) from guest memory.
@@ -847,7 +848,7 @@ impl GuestMemory {
                 && !region.guard
                 && let RegionData::Dense(bytes) = &mut region.data
             {
-                bytes[range].copy_from_slice(src);
+                bytes.get_mut()[range].copy_from_slice(src);
                 crate::graphics::note_cpu_store(self, address, src.len());
                 crate::host_threads::note_guest_store(address, src.len() as u64);
                 if interp_va_watch_possible() {
@@ -948,7 +949,9 @@ impl GuestMemory {
             if len != 0 {
                 pieces.push(MappedRegion {
                     base: piece_base,
-                    data: RegionData::Dense(data[offset..offset + len].to_vec()),
+                    data: RegionData::Dense(DenseRegion::new(
+                        data.slice_to_vec(offset..offset + len),
+                    )),
                     permissions,
                     guard: piece_guard,
                     allocation,

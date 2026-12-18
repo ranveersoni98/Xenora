@@ -299,7 +299,10 @@ fn collatz_steps(mut value: u64) -> u64 {
 fn concurrent_mode_runs_worker_threads_on_their_own_engines() {
     // SAFETY: this binary holds exactly this one test, so no other thread
     // reads or writes the environment while it runs.
-    unsafe { std::env::set_var("XENORA_THREADS", "concurrent") };
+    unsafe {
+        std::env::set_var("XENORA_THREADS", "concurrent");
+        std::env::set_var("XENORA_CONCURRENT_PAIR", "1");
+    }
     let run = run_with("main_independent", DEFAULT_QUANTUM, BUDGET).halted();
     // Same guest results as the cooperative run in `runtime_threads.rs`:
     // per-thread engines must not change what the guest observes.

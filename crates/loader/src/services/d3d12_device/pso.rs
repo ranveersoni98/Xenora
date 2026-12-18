@@ -468,6 +468,112 @@ fn slot86_pipeline_cache_put(key: Vec<u8>, entry: Slot86PipelineCacheEntry) {
     }
 }
 
+// SLOT86_SINGLE_FLIGHT: coalesce identical in-flight pipeline creations.
+// Two guest threads creating the same (vertex, pixel, state) pipeline at
+// once both miss the exact-content cache above and both run the full
+// native compile -- duplicate Metal work on the same content, competing
+// for the bounded compile permits. The first thread becomes the leader
+// and compiles; an identical requester waits for the leader and then
+// takes the exact-content cache hit (AddRef of the leader's COM object,
+// the only sharing shape the cache's ownership contract allows). The
+// flight is keyed by the same content key as the cache; the map is only
+// consulted after a cache miss, so the default hot path (a hit) never
+// touches it. A leader that fails removes the flight and wakes its
+// followers, which retry (and one becomes the next leader), so a failure
+// never strands a wait. The guard's Drop runs on panic unwind too.
+
+struct Slot86Flight {
+    done: Mutex<bool>,
+    released: std::sync::Condvar,
+}
+
+impl Slot86Flight {
+    fn wait(&self) {
+        let mut done = self.done.lock().unwrap_or_else(|e| e.into_inner());
+        while !*done {
+            done = self.released.wait(done).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+enum Slot86FlightTicket {
+    Leader(Slot86FlightGuard),
+    Follower(Arc<Slot86Flight>),
+}
+
+struct Slot86FlightGuard {
+    key: Vec<u8>,
+    flight: Arc<Slot86Flight>,
+}
+
+impl Drop for Slot86FlightGuard {
+    fn drop(&mut self) {
+        if let Ok(mut flights) = SLOT86_FLIGHTS.lock() {
+            if flights
+                .get(&self.key)
+                .is_some_and(|flight| Arc::ptr_eq(flight, &self.flight))
+            {
+                flights.remove(&self.key);
+            }
+        }
+        let mut done = self.flight.done.lock().unwrap_or_else(|e| e.into_inner());
+        *done = true;
+        drop(done);
+        self.flight.released.notify_all();
+    }
+}
+
+static SLOT86_FLIGHTS: Mutex<BTreeMap<Vec<u8>, Arc<Slot86Flight>>> = Mutex::new(BTreeMap::new());
+
+fn slot86_flight_enter(key: &[u8]) -> Slot86FlightTicket {
+    let mut flights = SLOT86_FLIGHTS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(flight) = flights.get(key) {
+        return Slot86FlightTicket::Follower(Arc::clone(flight));
+    }
+    let flight = Arc::new(Slot86Flight {
+        done: Mutex::new(false),
+        released: std::sync::Condvar::new(),
+    });
+    flights.insert(key.to_vec(), Arc::clone(&flight));
+    Slot86FlightTicket::Leader(Slot86FlightGuard {
+        key: key.to_vec(),
+        flight,
+    })
+}
+
+/// Reuses the exact-content cache entry for `key` by COM AddRef under
+/// the Objects lock. `Ok(None)` covers a miss, a stale entry, a full
+/// object table or an exhausted reference count -- every case falls
+/// through to a fresh creation exactly as a plain miss did.
+fn slot86_pipeline_cache_reuse(
+    objects: &Mutex<Objects>,
+    key: &[u8],
+    parent: u64,
+) -> Result<Option<Slot86PipelineCacheEntry>, ExitReason> {
+    let Some(entry) = slot86_pipeline_cache_get(key) else {
+        return Ok(None);
+    };
+    let mut o = objects.lock().map_err(|_| FAULT)?;
+    let reused = o.0.len() < PHOENIX_CXXIII_MAX_COM_OBJECTS
+        && match o.0.get_mut(&entry.pointer) {
+            Some(obj)
+                if obj.kind == Kind::Rdna2Pipeline
+                    && obj.handle == entry.handle
+                    && obj.parent == Some(parent) =>
+            {
+                match obj.references.checked_add(1) {
+                    Some(next) => {
+                        obj.references = next;
+                        true
+                    }
+                    None => false,
+                }
+            }
+            _ => false,
+        };
+    Ok(reused.then_some(entry))
+}
+
 // SLOT86_EARLY_OUTCOME_MEMO (D3D12 audit #2a): exact-repeat shortcut
 // at the top of `slot86_create_pipeline_state`. The exact-content
 // pipeline cache further below can only be reached after the caller
@@ -656,7 +762,8 @@ fn slot86_lazy_pso_compile_from(var: Option<std::ffi::OsString>) -> bool {
 /// the shared snapshot here rather than a fresh env read.
 fn slot86_lazy_pso_compile() -> bool {
     static LAZY_PSO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *LAZY_PSO.get_or_init(|| slot86_lazy_pso_compile_from(std::env::var_os("XENORA_LAZY_PSO_COMPILE")))
+    *LAZY_PSO
+        .get_or_init(|| slot86_lazy_pso_compile_from(std::env::var_os("XENORA_LAZY_PSO_COMPILE")))
 }
 
 /// Outcome-affecting env-branch bits for the early memo key, in a
@@ -1925,6 +2032,15 @@ struct Slot86DeferredRetryEntry {
     parked_seq: Option<u64>,
     in_flight: bool,
     attempts: u32,
+    /// When a bind first observed this entry's compile in flight (or the
+    /// bind itself queued it): the guest-visible pipeline-miss wait
+    /// start. Folded into the hitch counters when the wait resolves
+    /// (a promotion or an observed failure), then cleared.
+    wait_started: Option<Instant>,
+    /// When the in-flight compile was claimed: claim-to-parked latency,
+    /// folded into the compile-time counters on completion. Cleared with
+    /// the claim.
+    claimed_at: Option<Instant>,
 }
 
 /// `(objects-table identity, guest pipeline pointer)`: the table identity
@@ -1963,6 +2079,212 @@ static SLOT86_PREWARM_PROMOTIONS: std::sync::atomic::AtomicU64 =
 /// invocations" counter, as opposed to guest requests or cache hits.
 static SLOT86_COMPILER_INVOCATIONS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
+
+// SLOT86_HITCH_STATS: pipeline-path hitch accounting for the periodic
+// `[SLOT86-LIVE]` milestone and the finish-time `[SLOT86-CREATION-COUNTS]`
+// line. Every counter is a relaxed atomic updated on a path that already
+// runs; nothing here feeds a decision, and the live line's throttle is a
+// single atomic load when it is not due (no lock on the hot path).
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+
+/// Nanoseconds spent inside native pipeline compiles (synchronous
+/// creation and prewarm workers), their count, and the worst one.
+static SLOT86_HITCH_COMPILE_NS: AtomicU64 = AtomicU64::new(0);
+static SLOT86_HITCH_COMPILE_MAX_NS: AtomicU64 = AtomicU64::new(0);
+static SLOT86_HITCH_COMPILE_COUNT: AtomicU64 = AtomicU64::new(0);
+static SLOT86_HITCH_COMPILE_FAILURES: AtomicU64 = AtomicU64::new(0);
+/// Binds that arrived while a compile for their pipeline was in flight
+/// (pipeline-miss stalls), the wait they accumulated, the worst one, and
+/// the subset that resolved in a failure instead of a promotion.
+static SLOT86_HITCH_BIND_WAITS: AtomicU64 = AtomicU64::new(0);
+static SLOT86_HITCH_BIND_WAIT_NS: AtomicU64 = AtomicU64::new(0);
+static SLOT86_HITCH_BIND_WAIT_MAX_NS: AtomicU64 = AtomicU64::new(0);
+static SLOT86_HITCH_BIND_WAIT_FAILED: AtomicU64 = AtomicU64::new(0);
+static SLOT86_HITCH_BIND_WAIT_FAILED_NS: AtomicU64 = AtomicU64::new(0);
+/// Prewarm compiles that landed a parked handle (warm from the guest's
+/// point of view: the bind promotes instead of compiling).
+static SLOT86_HITCH_PREWARM_LANDED: AtomicU64 = AtomicU64::new(0);
+
+/// Minimum spacing of the live milestone line.
+const SLOT86_LIVE_INTERVAL_MS: u64 = 5_000;
+
+fn slot86_now_ms() -> u64 {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    let start = START.get_or_init(Instant::now);
+    start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
+}
+
+fn slot86_ns_of(elapsed: Duration) -> u64 {
+    elapsed.as_nanos().min(u128::from(u64::MAX)) as u64
+}
+
+fn slot86_hitch_record_compile(elapsed: Duration, succeeded: bool) {
+    let ns = slot86_ns_of(elapsed);
+    SLOT86_HITCH_COMPILE_NS.fetch_add(ns, AtomicOrdering::Relaxed);
+    SLOT86_HITCH_COMPILE_MAX_NS.fetch_max(ns, AtomicOrdering::Relaxed);
+    SLOT86_HITCH_COMPILE_COUNT.fetch_add(1, AtomicOrdering::Relaxed);
+    if !succeeded {
+        SLOT86_HITCH_COMPILE_FAILURES.fetch_add(1, AtomicOrdering::Relaxed);
+    }
+}
+
+fn slot86_hitch_record_bind_wait(elapsed: Duration, resolved: bool) {
+    let ns = slot86_ns_of(elapsed);
+    SLOT86_HITCH_BIND_WAIT_NS.fetch_add(ns, AtomicOrdering::Relaxed);
+    SLOT86_HITCH_BIND_WAIT_MAX_NS.fetch_max(ns, AtomicOrdering::Relaxed);
+    if !resolved {
+        SLOT86_HITCH_BIND_WAIT_FAILED.fetch_add(1, AtomicOrdering::Relaxed);
+        SLOT86_HITCH_BIND_WAIT_FAILED_NS.fetch_add(ns, AtomicOrdering::Relaxed);
+    }
+}
+
+/// Whether the live milestone is due. Pure so the throttle is testable.
+fn slot86_live_due(last_ms: u64, now_ms: u64) -> bool {
+    now_ms.saturating_sub(last_ms) >= SLOT86_LIVE_INTERVAL_MS
+}
+
+/// One live view of the pipeline path, read from atomics (plus the two
+/// registries at print cadence only).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Slot86LiveSnapshot {
+    guest_requests: u64,
+    compiler_invocations: u64,
+    early_memo_hits: u64,
+    pipeline_cache_hits: u64,
+    prewarm_promotions: u64,
+    compile_ns: u64,
+    compile_max_ns: u64,
+    compile_failures: u64,
+    bind_waits: u64,
+    bind_wait_ns: u64,
+    bind_wait_max_ns: u64,
+    bind_wait_failed: u64,
+    bind_wait_failed_ns: u64,
+    prewarm_landed: u64,
+    gate_waits: u64,
+    gate_wait_ns: u64,
+    gate_hold_ns: u64,
+    gate_hold_max_ns: u64,
+    queued: usize,
+    bind_queued: usize,
+    priority_queued: usize,
+    screen_queued: usize,
+    parked: usize,
+}
+
+/// Warm/cold split, guest's point of view: a warm bind resolves from an
+/// already-compiled pipeline (any cache or a landed prewarm), a cold one
+/// starts a native compiler invocation.
+fn slot86_live_warm_hits(snapshot: &Slot86LiveSnapshot) -> u64 {
+    snapshot.early_memo_hits + snapshot.pipeline_cache_hits + snapshot.prewarm_promotions
+}
+
+fn slot86_live_snapshot() -> Slot86LiveSnapshot {
+    let (queued, bind_queued, priority_queued, screen_queued) =
+        SLOT86_PREWARM_INNER.lock().map_or((0, 0, 0, 0), |inner| {
+            (
+                inner.queue.len(),
+                inner.bind_queue.len(),
+                inner.priority_queue.len(),
+                inner.screen_queue.len(),
+            )
+        });
+    let parked = SLOT86_DEFERRED_RETRIES.lock().map_or(0, |retries| {
+        retries
+            .values()
+            .filter(|entry| entry.prewarmed.is_some())
+            .count()
+    });
+    let (gate_waits, gate_wait_ns, gate_hold_ns, gate_hold_max_ns) =
+        crate::graphics::pso_compile_gate_stats();
+    Slot86LiveSnapshot {
+        guest_requests: SLOT86_CREATION_ATTEMPTS.load(AtomicOrdering::Relaxed),
+        compiler_invocations: SLOT86_COMPILER_INVOCATIONS.load(AtomicOrdering::Relaxed),
+        early_memo_hits: SLOT86_EARLY_MEMO_HITS.load(AtomicOrdering::Relaxed),
+        pipeline_cache_hits: SLOT86_PIPELINE_CACHE_HITS.load(AtomicOrdering::Relaxed),
+        prewarm_promotions: SLOT86_PREWARM_PROMOTIONS.load(AtomicOrdering::Relaxed),
+        compile_ns: SLOT86_HITCH_COMPILE_NS.load(AtomicOrdering::Relaxed),
+        compile_max_ns: SLOT86_HITCH_COMPILE_MAX_NS.load(AtomicOrdering::Relaxed),
+        compile_failures: SLOT86_HITCH_COMPILE_FAILURES.load(AtomicOrdering::Relaxed),
+        bind_waits: SLOT86_HITCH_BIND_WAITS.load(AtomicOrdering::Relaxed),
+        bind_wait_ns: SLOT86_HITCH_BIND_WAIT_NS.load(AtomicOrdering::Relaxed),
+        bind_wait_max_ns: SLOT86_HITCH_BIND_WAIT_MAX_NS.load(AtomicOrdering::Relaxed),
+        bind_wait_failed: SLOT86_HITCH_BIND_WAIT_FAILED.load(AtomicOrdering::Relaxed),
+        bind_wait_failed_ns: SLOT86_HITCH_BIND_WAIT_FAILED_NS.load(AtomicOrdering::Relaxed),
+        prewarm_landed: SLOT86_HITCH_PREWARM_LANDED.load(AtomicOrdering::Relaxed),
+        gate_waits,
+        gate_wait_ns,
+        gate_hold_ns,
+        gate_hold_max_ns,
+        queued,
+        bind_queued,
+        priority_queued,
+        screen_queued,
+        parked,
+    }
+}
+
+fn slot86_live_ms(ns: u64) -> u64 {
+    ns / 1_000_000
+}
+
+fn slot86_live_line(snapshot: &Slot86LiveSnapshot) -> String {
+    format!(
+        "[SLOT86-LIVE] requests={} compiles={} warm={} (early_memo={} pipeline_cache={} prewarm_promotions={}) compile_ms={} compile_max_ms={} compile_failures={} bind_waits={} bind_wait_ms={} bind_wait_max_ms={} bind_wait_failed={} bind_wait_failed_ms={} prewarm_landed={} gate_waits={} gate_wait_ms={} gate_hold_ms={} gate_hold_max_ms={} queued={} bind_queued={} priority_queued={} screen_queued={} parked={}",
+        snapshot.guest_requests,
+        snapshot.compiler_invocations,
+        slot86_live_warm_hits(snapshot),
+        snapshot.early_memo_hits,
+        snapshot.pipeline_cache_hits,
+        snapshot.prewarm_promotions,
+        slot86_live_ms(snapshot.compile_ns),
+        slot86_live_ms(snapshot.compile_max_ns),
+        snapshot.compile_failures,
+        snapshot.bind_waits,
+        slot86_live_ms(snapshot.bind_wait_ns),
+        slot86_live_ms(snapshot.bind_wait_max_ns),
+        snapshot.bind_wait_failed,
+        slot86_live_ms(snapshot.bind_wait_failed_ns),
+        snapshot.prewarm_landed,
+        snapshot.gate_waits,
+        slot86_live_ms(snapshot.gate_wait_ns),
+        slot86_live_ms(snapshot.gate_hold_ns),
+        slot86_live_ms(snapshot.gate_hold_max_ns),
+        snapshot.queued,
+        snapshot.bind_queued,
+        snapshot.priority_queued,
+        snapshot.screen_queued,
+        snapshot.parked,
+    )
+}
+
+/// Prints the live milestone at most once per `SLOT86_LIVE_INTERVAL_MS`
+/// when `XENORA_SLOT86_TRACE` is set. Not due: one atomic load and an
+/// already-initialized env latch, no lock. Due: the two registries are
+/// sampled briefly (never across a compile) and the line is formatted.
+fn slot86_live_milestone() {
+    static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*TRACE.get_or_init(|| std::env::var_os("XENORA_SLOT86_TRACE").is_some()) {
+        return;
+    }
+    let now = slot86_now_ms();
+    let last = SLOT86_LAST_LIVE_MS.load(AtomicOrdering::Relaxed);
+    if !slot86_live_due(last, now) {
+        return;
+    }
+    if SLOT86_LAST_LIVE_MS
+        .compare_exchange(last, now, AtomicOrdering::Relaxed, AtomicOrdering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    eprintln!("{}", slot86_live_line(&slot86_live_snapshot()));
+}
+
+/// Last live-line timestamp (ms, see `slot86_now_ms`); 0 before the
+/// first print. The first print therefore happens 5 s into the process
+/// (or at the first pipeline event after that), not at the first event.
+static SLOT86_LAST_LIVE_MS: AtomicU64 = AtomicU64::new(0);
 
 fn slot86_deferred_retry_key(objects: &Mutex<Objects>, pipeline: u64) -> Slot86DeferredRetryKey {
     (std::ptr::addr_of!(*objects) as usize, pipeline)
@@ -2026,6 +2348,8 @@ fn slot86_register_deferred_refused(objects: &Mutex<Objects>, pipeline: u64, rea
                         parked_seq: None,
                         in_flight: false,
                         attempts: 0,
+                        wait_started: None,
+                        claimed_at: None,
                     },
                 )
                 .and_then(|old| old.prewarmed)
@@ -2317,6 +2641,8 @@ fn slot86_register_deferred_retry(
                         parked_seq: None,
                         in_flight: false,
                         attempts: 0,
+                        wait_started: None,
+                        claimed_at: None,
                     },
                 )
                 .and_then(|old| old.prewarmed);
@@ -2356,7 +2682,7 @@ fn slot86_register_deferred_retry(
         // first bind (`slot86_retry_deferred_on_bind`), exactly like a
         // shed enqueue.
         if !terminal && (priority || !slot86_prewarm_used_only()) {
-            slot86_prewarm_try_enqueue(objects, pipeline, shared, graphics, priority);
+            slot86_prewarm_try_enqueue(objects, pipeline, shared, graphics, priority, false);
         }
     }
 }
@@ -2688,13 +3014,22 @@ pub fn slot86_flush_used_pipelines() {
         .lock()
         .map_or(0, |cache| cache.map.len());
     eprintln!(
-        "[SLOT86-CREATION-COUNTS] guest_pso_requests={guest_pso_requests} unique_native_pipelines={unique_native_pipelines} compiler_invocations={} cache_hits={} early_memo_hits={early_memo_hits} pipeline_cache_hits={pipeline_cache_hits} prewarm_promotions={prewarm_promotions} deferred_registrations={} sharing_hits={} sharing_misses={} sharing_no_key={}",
+        "[SLOT86-CREATION-COUNTS] guest_pso_requests={guest_pso_requests} unique_native_pipelines={unique_native_pipelines} compiler_invocations={} cache_hits={} early_memo_hits={early_memo_hits} pipeline_cache_hits={pipeline_cache_hits} prewarm_promotions={prewarm_promotions} deferred_registrations={} sharing_hits={} sharing_misses={} sharing_no_key={} compile_ms={} compile_max_ms={} compile_failures={} bind_waits={} bind_wait_ms={} bind_wait_max_ms={} bind_wait_failed={} bind_wait_failed_ms={} prewarm_landed={}",
         SLOT86_COMPILER_INVOCATIONS.load(Relaxed),
         early_memo_hits + pipeline_cache_hits + prewarm_promotions,
         SLOT86_DEFERRED_REGISTRATIONS.load(Relaxed),
         SLOT86_SHARING_HITS.load(Relaxed),
         SLOT86_SHARING_MISSES.load(Relaxed),
         SLOT86_SHARING_NO_KEY.load(Relaxed),
+        slot86_live_ms(SLOT86_HITCH_COMPILE_NS.load(Relaxed)),
+        slot86_live_ms(SLOT86_HITCH_COMPILE_MAX_NS.load(Relaxed)),
+        SLOT86_HITCH_COMPILE_FAILURES.load(Relaxed),
+        SLOT86_HITCH_BIND_WAITS.load(Relaxed),
+        slot86_live_ms(SLOT86_HITCH_BIND_WAIT_NS.load(Relaxed)),
+        slot86_live_ms(SLOT86_HITCH_BIND_WAIT_MAX_NS.load(Relaxed)),
+        SLOT86_HITCH_BIND_WAIT_FAILED.load(Relaxed),
+        slot86_live_ms(SLOT86_HITCH_BIND_WAIT_FAILED_NS.load(Relaxed)),
+        SLOT86_HITCH_PREWARM_LANDED.load(Relaxed),
     );
     if !slot86_prewarm_enabled() {
         return;
@@ -2803,16 +3138,17 @@ fn slot86_note_used_digest(digest: [u8; 32]) {
 // bind-requested enqueues shed, so deferred binds drop loudly and
 // retry at later binds instead of ever compiling on the guest thread.
 //
-// Priority lanes: the queue is two FIFO lanes popped priority-first.
-// Jobs for pipelines already requested at bind (the waiting loop in
-// `dxil.rs` re-enters `slot86_retry_deferred_on_bind`, which promotes
-// its still-queued job to the priority lane) and jobs whose cache key
-// a previous run bound successfully (SLOT86_USED_PIPELINES above) jump
-// ahead of creation-only prewarm jobs, instead of a drawn pipeline's
-// compile sitting behind hundreds of never-drawn creations while the
-// bind waits out its bounded budget. Promotion only moves an
-// already-admitted job between lanes; claims, dedup, and shedding of
-// new enqueues are unchanged.
+// Priority lanes: the queue is three FIFO lanes popped in order
+// bind-waited, priority (used-hint), creation-only. Jobs for pipelines
+// already requested at bind (the waiting loop in `dxil.rs` re-enters
+// `slot86_retry_deferred_on_bind`, which promotes its still-queued job to
+// the bind-waited lane) jump ahead of used-hint and creation-only jobs,
+// and used-hint jobs (whose cache key a previous run bound successfully,
+// SLOT86_USED_PIPELINES above) jump ahead of creation-only ones, instead
+// of a drawn pipeline's compile sitting behind hundreds of never-drawn
+// creations while the bind waits out its bounded budget. Promotion only
+// moves an already-admitted job between lanes; claims, dedup, and
+// shedding of new enqueues are unchanged.
 //
 // Priority-lane QoS: a UTILITY worker that pops a priority-lane job
 // promotes itself to DEFAULT QoS for that compile, then demotes back
@@ -2910,8 +3246,14 @@ struct Slot86PrewarmJob {
 struct Slot86PrewarmInner {
     /// Creation-only prewarm jobs, FIFO.
     queue: VecDeque<Slot86PrewarmJob>,
-    /// Bind-requested (promoted at bind) and previously-used jobs,
-    /// FIFO, always popped before `queue`.
+    /// Bind-requested jobs: a bind is blocked on these right now (the
+    /// waiting loop in `dxil.rs`), FIFO in bind order. Popped before
+    /// `priority_queue`, because a bind-waited compile is the next
+    /// pipeline the guest actually needs, while a priority entry may
+    /// only be a speculative used-pipeline hint.
+    bind_queue: VecDeque<Slot86PrewarmJob>,
+    /// Used-pipeline hint and other bind-requested jobs, FIFO, popped
+    /// after `bind_queue`.
     priority_queue: VecDeque<Slot86PrewarmJob>,
     /// Prefix of the screen queue promoted by live binds, in bind order.
     screen_requested: usize,
@@ -2939,6 +3281,7 @@ struct Slot86PrewarmInner {
 
 static SLOT86_PREWARM_INNER: Mutex<Slot86PrewarmInner> = Mutex::new(Slot86PrewarmInner {
     queue: VecDeque::new(),
+    bind_queue: VecDeque::new(),
     priority_queue: VecDeque::new(),
     screen_requested: 0,
     screen_queue: VecDeque::new(),
@@ -2946,19 +3289,56 @@ static SLOT86_PREWARM_INNER: Mutex<Slot86PrewarmInner> = Mutex::new(Slot86Prewar
     succeeded_cache_keys: BTreeMap::new(),
 });
 
-/// Pops the next UTILITY-pool job: priority lane first, then the
-/// normal lane. The screen lane is deliberately not popped here; it
-/// belongs exclusively to the dedicated screen worker. The returned
-/// flag is the popped job's lane origin (`true` = priority lane) so
-/// the worker can promote its QoS for exactly that compile (see the
-/// SLOT86_PREWARM_POOL priority-lane QoS note); it is a pure function
-/// of which lane was popped.
-fn slot86_prewarm_pop_front(inner: &mut Slot86PrewarmInner) -> Option<(Slot86PrewarmJob, bool)> {
-    if let Some(job) = inner.priority_queue.pop_front() {
-        Some((job, true))
+/// Which queue a prewarm job should come from next (see
+/// `slot86_prewarm_pop_front`). `bool` is the QoS-promotion class:
+/// bind-waited and priority-lane jobs are latency-critical, normal-lane
+/// jobs are speculative.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Slot86PrewarmLane {
+    Bind,
+    Priority,
+    Normal,
+}
+
+/// Lane precedence given each lane's depth, in fifo order: a bind is
+/// blocked on the first lane, a used-pipeline hint or creation-priority
+/// job on the second, speculative creation on the last. Pure so the
+/// ordering is pinned without building jobs.
+fn slot86_prewarm_next_lane(
+    bind: usize,
+    priority: usize,
+    normal: usize,
+) -> Option<(Slot86PrewarmLane, bool)> {
+    if bind > 0 {
+        Some((Slot86PrewarmLane::Bind, true))
+    } else if priority > 0 {
+        Some((Slot86PrewarmLane::Priority, true))
+    } else if normal > 0 {
+        Some((Slot86PrewarmLane::Normal, false))
     } else {
-        inner.queue.pop_front().map(|job| (job, false))
+        None
     }
+}
+
+/// Pops the next UTILITY-pool job: bind-waited lane first, then the
+/// used-hint priority lane, then the normal lane. The screen lane is
+/// deliberately not popped here; it belongs exclusively to the
+/// dedicated screen worker. The returned flag is the popped job's
+/// priority origin (`true` = bind or priority lane) so the worker can
+/// promote its QoS for exactly that compile (see the SLOT86_PREWARM_POOL
+/// priority-lane QoS note).
+fn slot86_prewarm_pop_front(inner: &mut Slot86PrewarmInner) -> Option<(Slot86PrewarmJob, bool)> {
+    let (lane, prioritized) = slot86_prewarm_next_lane(
+        inner.bind_queue.len(),
+        inner.priority_queue.len(),
+        inner.queue.len(),
+    )?;
+    let job = match lane {
+        Slot86PrewarmLane::Bind => inner.bind_queue.pop_front(),
+        Slot86PrewarmLane::Priority => inner.priority_queue.pop_front(),
+        Slot86PrewarmLane::Normal => inner.queue.pop_front(),
+    }?;
+    Some((job, prioritized))
 }
 
 /// Pops the next screen-lane job (dedicated worker only).
@@ -2983,18 +3363,30 @@ fn slot86_promote_screen(inner: &mut Slot86PrewarmInner, key: &Slot86DeferredRet
     true
 }
 
-/// Moves `key`'s queued job from the normal lane to the back of the
-/// priority lane. Returns false when no normal-lane job matches (the
-/// job is already prioritized, already running, or was never queued);
-/// the entry's `in_flight` claim is untouched either way.
+/// Moves `key`'s queued job to the back of the bind-waited lane (bind
+/// order preserved: the first bind to promote is the first served).
+/// Returns false when no queued job matches (already running or never
+/// queued); the entry's `in_flight` claim is untouched either way.
 fn slot86_prewarm_promote_in(inner: &mut Slot86PrewarmInner, key: &Slot86DeferredRetryKey) -> bool {
-    let Some(at) = inner.queue.iter().position(|job| job.key == *key) else {
+    if inner.bind_queue.iter().any(|job| job.key == *key) {
+        return false;
+    }
+    let job = inner
+        .queue
+        .iter()
+        .position(|job| job.key == *key)
+        .and_then(|at| inner.queue.remove(at))
+        .or_else(|| {
+            inner
+                .priority_queue
+                .iter()
+                .position(|job| job.key == *key)
+                .and_then(|at| inner.priority_queue.remove(at))
+        });
+    let Some(job) = job else {
         return false;
     };
-    let Some(job) = inner.queue.remove(at) else {
-        return false;
-    };
-    inner.priority_queue.push_back(job);
+    inner.bind_queue.push_back(job);
     true
 }
 
@@ -3068,12 +3460,13 @@ fn slot86_prewarm_ensure_pool() {
 }
 
 /// Claims the retry entry for `pipeline` and queues its snapshot for
-/// background compilation, on the priority lane when `priority` (the
-/// cache key was bound successfully before; see
-/// SLOT86_USED_PIPELINES) and the normal lane otherwise. A
+/// background compilation. `priority` marks a used-pipeline hint (the
+/// cache key was bound successfully before; see SLOT86_USED_PIPELINES)
+/// and `bind_waited` marks a bind blocked on this compile right now;
+/// the latter takes the front-most bind-waited lane. A
 /// screen-class snapshot (`snapshot.screen`) instead takes the
 /// dedicated screen lane when that worker is running -- ahead of
-/// the priority lane -- and the priority lane when it is not.
+/// both -- and the bind/priority lane when it is not.
 /// Returns false
 /// (entry left unclaimed, so the bind drops loudly / retries at a
 /// later bind) when prewarm is disabled, the target lane is full, or
@@ -3087,6 +3480,7 @@ fn slot86_prewarm_try_enqueue(
     snapshot: Arc<Slot86DeferredRetrySnapshot>,
     graphics: &Arc<Mutex<crate::graphics::GraphicsContext>>,
     priority: bool,
+    bind_waited: bool,
 ) -> bool {
     if !slot86_prewarm_enabled() {
         return false;
@@ -3148,6 +3542,8 @@ fn slot86_prewarm_try_enqueue(
         .unwrap_or_else(|e| e.into_inner());
     let lane_full = if screen_lane {
         inner.screen_queue.len() >= SLOT86_PREWARM_QUEUE_MAX
+    } else if bind_waited {
+        inner.bind_queue.len() >= SLOT86_PREWARM_QUEUE_MAX
     } else if priority {
         inner.priority_queue.len() >= SLOT86_PREWARM_QUEUE_MAX
     } else {
@@ -3184,6 +3580,13 @@ fn slot86_prewarm_try_enqueue(
             }
             entry.in_flight = true;
             entry.attempts += 1;
+            entry.claimed_at = Some(Instant::now());
+            if bind_waited {
+                // A bind is blocked on this compile: its wait clock
+                // starts now if an earlier bind did not already start it.
+                SLOT86_HITCH_BIND_WAITS.fetch_add(1, AtomicOrdering::Relaxed);
+                entry.wait_started.get_or_insert_with(Instant::now);
+            }
             true
         });
         if !claimed {
@@ -3200,6 +3603,8 @@ fn slot86_prewarm_try_enqueue(
     };
     if screen_lane {
         inner.screen_queue.push_back(job);
+    } else if bind_waited {
+        inner.bind_queue.push_back(job);
     } else if priority {
         inner.priority_queue.push_back(job);
     } else {
@@ -3211,6 +3616,7 @@ fn slot86_prewarm_try_enqueue(
     } else {
         SLOT86_PREWARM_CV.notify_one();
     }
+    slot86_live_milestone();
     true
 }
 
@@ -3321,13 +3727,24 @@ fn slot86_prewarm_run_job(job: Slot86PrewarmJob) {
         if matched {
             let entry = retries.get_mut(&job.key).expect("matched above");
             entry.in_flight = false;
+            let claimed_at = entry.claimed_at.take();
             if let Ok(handle) = compiled {
                 entry.prewarmed = Some(handle);
                 entry.parked_seq =
                     Some(SLOT86_PARKED_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1);
                 parked_now = true;
+                SLOT86_HITCH_PREWARM_LANDED.fetch_add(1, AtomicOrdering::Relaxed);
+                if let Some(claimed_at) = claimed_at {
+                    slot86_hitch_record_compile(claimed_at.elapsed(), true);
+                }
             } else if let Err(error) = &compiled {
                 entry.last_failure = Some(Instant::now());
+                if let Some(claimed_at) = claimed_at {
+                    slot86_hitch_record_compile(claimed_at.elapsed(), false);
+                }
+                if let Some(started) = entry.wait_started.take() {
+                    slot86_hitch_record_bind_wait(started.elapsed(), false);
+                }
                 // Terminal caching (wave two): a deterministic
                 // refusal, or a transient-class refusal at the
                 // attempt cap, is remembered with its reason and
@@ -3384,6 +3801,7 @@ fn slot86_prewarm_run_job(job: Slot86PrewarmJob) {
             inner.succeeded_cache_keys.insert(dedup_key.clone(), ());
         }
     }
+    slot86_live_milestone();
 }
 
 /// Reclaims excess parked-undrawn prewarm handles
@@ -3666,6 +4084,16 @@ fn slot86_compile_with_graphics(
     snapshot: &Slot86DeferredRetrySnapshot,
 ) -> Result<GraphicsHandle, GraphicsError> {
     SLOT86_COMPILER_INVOCATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let started = Instant::now();
+    let result = slot86_compile_with_graphics_inner(graphics, snapshot);
+    slot86_hitch_record_compile(started.elapsed(), result.is_ok());
+    result
+}
+
+fn slot86_compile_with_graphics_inner(
+    graphics: &Mutex<crate::graphics::GraphicsContext>,
+    snapshot: &Slot86DeferredRetrySnapshot,
+) -> Result<GraphicsHandle, GraphicsError> {
     let numeric = &snapshot.numeric;
     let mut g = graphics
         .lock()
@@ -3767,7 +4195,7 @@ fn slot86_requeue_screen_after_pending_drop(
         }
         snapshot
     };
-    slot86_prewarm_try_enqueue(objects, pipeline, snapshot, &state.graphics, true)
+    slot86_prewarm_try_enqueue(objects, pipeline, snapshot, &state.graphics, true, true)
 }
 
 /// First-use retry for the deferred pipeline bound at `pipeline` on a list
@@ -3819,6 +4247,9 @@ fn slot86_retry_deferred_on_bind(
         // attempt cap); answer from the recorded reason without
         // queueing, waiting out, or re-compiling anything.
         if let Some(reason) = &entry.terminal_refusal {
+            if let Some(started) = entry.wait_started.take() {
+                slot86_hitch_record_bind_wait(started.elapsed(), false);
+            }
             return Slot86RetryOutcome::RefusedPermanent(reason.clone());
         }
         // SLOT86_PREWARM_POOL: a background compile already landed --
@@ -3830,6 +4261,9 @@ fn slot86_retry_deferred_on_bind(
             // entry is never an eviction candidate while promoting.
             entry.parked_seq = None;
             entry.in_flight = true;
+            if let Some(started) = entry.wait_started.take() {
+                slot86_hitch_record_bind_wait(started.elapsed(), true);
+            }
             Some((snapshot, Some(handle)))
         } else if entry.in_flight || !slot86_retry_guard_allows(entry.last_failure, Instant::now())
         {
@@ -3844,6 +4278,13 @@ fn slot86_retry_deferred_on_bind(
             // creation-only work queued before it instead of leaving
             // this bind to wait behind that work.
             promote_queued = entry.in_flight;
+            if entry.in_flight && entry.wait_started.is_none() {
+                // A compile queued at creation is now bind-waited: start
+                // its guest-visible wait clock (an enqueue from a bind
+                // already started it).
+                SLOT86_HITCH_BIND_WAITS.fetch_add(1, AtomicOrdering::Relaxed);
+                entry.wait_started = Some(Instant::now());
+            }
             None
         } else {
             // No compile in flight and no guard: do NOT claim here and
@@ -3858,6 +4299,7 @@ fn slot86_retry_deferred_on_bind(
         if promote_queued {
             slot86_prewarm_promote(&key);
         }
+        slot86_live_milestone();
         return Slot86RetryOutcome::RefusedRecent;
     };
     // Re-validate the device and the still-deferred object under a brief
@@ -3898,7 +4340,8 @@ fn slot86_retry_deferred_on_bind(
         // by this call and a later bind retries the enqueue -- the
         // caller drops this bind loudly either way, never silently
         // and never with a phantom pipeline.
-        let queued = slot86_prewarm_try_enqueue(objects, pipeline, snapshot, &state.graphics, true);
+        let queued =
+            slot86_prewarm_try_enqueue(objects, pipeline, snapshot, &state.graphics, true, true);
         if !queued && std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
             eprintln!(
                 "[SLOT86-RETRY] pipeline={pipeline:#x} bind-requested prewarm enqueue shed; bind drops, later bind retries"
@@ -3935,7 +4378,7 @@ fn slot86_retry_deferred_on_bind(
             _ => Promote::Gone,
         }
     };
-    match promote {
+    let outcome = match promote {
         Promote::Installed => {
             SLOT86_PREWARM_PROMOTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if let Ok(mut retries) = SLOT86_DEFERRED_RETRIES.lock() {
@@ -3998,7 +4441,9 @@ fn slot86_retry_deferred_on_bind(
             slot86_note_retry_failure(key, Instant::now());
             Slot86RetryOutcome::Failed("pipeline object changed during retry promotion".into())
         }
-    }
+    };
+    slot86_live_milestone();
+    outcome
 }
 
 fn phoenix_v8_compute_pso(
@@ -4585,9 +5030,9 @@ fn slot86_create_pipeline_state(
                         metadata.architecture
                     );
                 }
-                let early_layout = layout_raw.as_ref().and_then(|(count, bytes)| {
-                                slot86_early_layout_fp_from_bytes(*count, bytes)
-                            });
+                let early_layout = layout_raw
+                    .as_ref()
+                    .and_then(|(count, bytes)| slot86_early_layout_fp_from_bytes(*count, bytes));
                 let result = allocate_deferred_pipeline(
                     objects,
                     vt,
@@ -4609,9 +5054,9 @@ fn slot86_create_pipeline_state(
                 if trace {
                     eprintln!("[SLOT86] stages disagree on the user SGPR count");
                 }
-                let early_layout = layout_raw.as_ref().and_then(|(count, bytes)| {
-                                slot86_early_layout_fp_from_bytes(*count, bytes)
-                            });
+                let early_layout = layout_raw
+                    .as_ref()
+                    .and_then(|(count, bytes)| slot86_early_layout_fp_from_bytes(*count, bytes));
                 let result = allocate_deferred_pipeline(
                     objects,
                     vt,
@@ -4653,9 +5098,9 @@ fn slot86_create_pipeline_state(
                         "[SLOT86] root signature {pointer:#x} is not a live object of this device"
                     );
                 }
-                let early_layout = layout_raw.as_ref().and_then(|(count, bytes)| {
-                                slot86_early_layout_fp_from_bytes(*count, bytes)
-                            });
+                let early_layout = layout_raw
+                    .as_ref()
+                    .and_then(|(count, bytes)| slot86_early_layout_fp_from_bytes(*count, bytes));
                 let early_root = slot86_early_root_fp_resolved(&parsed, v36_root_signature);
                 let result = allocate_deferred_pipeline(
                     objects,
@@ -4724,9 +5169,9 @@ fn slot86_create_pipeline_state(
                 }
                 eprintln!("[SLOT86] pipeline state rejected: {error}");
             }
-            let early_layout = layout_raw.as_ref().and_then(|(count, bytes)| {
-                                slot86_early_layout_fp_from_bytes(*count, bytes)
-                            });
+            let early_layout = layout_raw
+                .as_ref()
+                .and_then(|(count, bytes)| slot86_early_layout_fp_from_bytes(*count, bytes));
             let early_root = slot86_early_root_fp_resolved(&parsed, v36_root_signature);
             let result = allocate_deferred_pipeline(
                 objects,
@@ -4817,9 +5262,9 @@ fn slot86_create_pipeline_state(
                     xenora_shader::phoenix_v52_census_report("VS", vertex_code);
                     xenora_shader::phoenix_v52_census_report("PS", pixel_code);
                 }
-                let early_layout = layout_raw.as_ref().and_then(|(count, bytes)| {
-                                slot86_early_layout_fp_from_bytes(*count, bytes)
-                            });
+                let early_layout = layout_raw
+                    .as_ref()
+                    .and_then(|(count, bytes)| slot86_early_layout_fp_from_bytes(*count, bytes));
                 let early_root = slot86_early_root_fp_resolved(&parsed, v36_root_signature);
                 let result = allocate_deferred_pipeline(
                     objects,
@@ -4922,74 +5367,47 @@ fn slot86_create_pipeline_state(
     // the stored per-stage code digests, so creation (the common
     // case) pays no spec re-encoding and no second key digest.
     if let Some(key) = &pipeline_cache_key {
-        if let Some(entry) = slot86_pipeline_cache_get(key) {
-            let reused = {
-                let mut o = objects.lock().map_err(|_| FAULT)?;
-                let bumped = o.0.len() < PHOENIX_CXXIII_MAX_COM_OBJECTS
-                    && match o.0.get_mut(&entry.pointer) {
-                        Some(obj)
-                            if obj.kind == Kind::Rdna2Pipeline
-                                && obj.handle == entry.handle
-                                && obj.parent == Some(a.rcx) =>
-                        {
-                            match obj.references.checked_add(1) {
-                                Some(next) => {
-                                    obj.references = next;
-                                    true
-                                }
-                                None => false,
-                            }
-                        }
-                        _ => false,
-                    };
-                bumped
-            };
-            if reused {
-                SLOT86_PIPELINE_CACHE_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if trace {
-                    eprintln!(
-                        "[SLOT86-CACHE] identical pipeline reused pointer={:#x} handle={}",
-                        entry.pointer,
-                        entry.handle.to_u64()
+        if let Some(entry) = slot86_pipeline_cache_reuse(objects, key, a.rcx)? {
+            SLOT86_PIPELINE_CACHE_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if trace {
+                eprintln!(
+                    "[SLOT86-CACHE] identical pipeline reused pointer={:#x} handle={}",
+                    entry.pointer,
+                    entry.handle.to_u64()
+                );
+            }
+            m.write_u64(a.r9, entry.pointer)
+                .map_err(ExitReason::MemoryFault)?;
+            // SLOT86_USED_PIPELINES: binds of an already-compiled
+            // pipeline never re-enter this file (the Rdna2 bind
+            // path returns in dxil.rs), so a successful cache-hit
+            // creation is the reachable success signal here. The
+            // LRU cap bounds never-drawn pollution; writes are
+            // throttled in `slot86_note_used_digest`.
+            let used_digest = slot86_used_digest_parts(
+                &vertex_code_digest,
+                &pixel_code_digest,
+                &spec_bytes,
+                &records_bytes,
+                pipeline_depth_stencil,
+            );
+            slot86_note_used_digest(used_digest);
+            if let (Some(key), Some((count, bytes))) = (&early_key, &layout_raw) {
+                if let Some(early_layout) = slot86_early_layout_fp_from_bytes(*count, bytes) {
+                    slot86_early_memo_put(
+                        key.clone(),
+                        Slot86EarlyMemoEntry {
+                            pointer: entry.pointer,
+                            handle: entry.handle,
+                            root: Some(slot86_early_root_fp_resolved(&parsed, v36_root_signature)),
+                            layout: Some(early_layout),
+                            used_digest: Some(used_digest),
+                        },
                     );
                 }
-                m.write_u64(a.r9, entry.pointer)
-                    .map_err(ExitReason::MemoryFault)?;
-                // SLOT86_USED_PIPELINES: binds of an already-compiled
-                // pipeline never re-enter this file (the Rdna2 bind
-                // path returns in dxil.rs), so a successful cache-hit
-                // creation is the reachable success signal here. The
-                // LRU cap bounds never-drawn pollution; writes are
-                // throttled in `slot86_note_used_digest`.
-                let used_digest = slot86_used_digest_parts(
-                    &vertex_code_digest,
-                    &pixel_code_digest,
-                    &spec_bytes,
-                    &records_bytes,
-                    pipeline_depth_stencil,
-                );
-                slot86_note_used_digest(used_digest);
-                if let (Some(key), Some((count, bytes))) = (&early_key, &layout_raw) {
-                    if let Some(early_layout) =
-                        slot86_early_layout_fp_from_bytes(*count, bytes)
-                    {
-                        slot86_early_memo_put(
-                            key.clone(),
-                            Slot86EarlyMemoEntry {
-                                pointer: entry.pointer,
-                                handle: entry.handle,
-                                root: Some(slot86_early_root_fp_resolved(
-                                    &parsed,
-                                    v36_root_signature,
-                                )),
-                                layout: Some(early_layout),
-                                used_digest: Some(used_digest),
-                            },
-                        );
-                    }
-                }
-                return Ok(0);
             }
+            slot86_live_milestone();
+            return Ok(0);
         }
     }
     // Lazy compile-on-first-bind (larp model): record the retry snapshot
@@ -5080,9 +5498,9 @@ fn slot86_create_pipeline_state(
                     }
                 }
             }
-            let early_layout = layout_raw.as_ref().and_then(|(count, bytes)| {
-                slot86_early_layout_fp_from_bytes(*count, bytes)
-            });
+            let early_layout = layout_raw
+                .as_ref()
+                .and_then(|(count, bytes)| slot86_early_layout_fp_from_bytes(*count, bytes));
             let early_root = slot86_early_root_fp_resolved(&parsed, v36_root_signature);
             return slot86_early_memo_remember_deferred(
                 &early_key,
@@ -5094,9 +5512,34 @@ fn slot86_create_pipeline_state(
             );
         }
     }
+    // SLOT86_SINGLE_FLIGHT: only reached on a pipeline-cache miss, so
+    // the default hot path never touches the flight map. A follower
+    // waits for the identical leader and then retries the cache: a
+    // successful leader leaves a hit (AddRef of its COM object), a
+    // failed one leaves nothing and this thread tries to lead next.
+    let _flight_guard = match &pipeline_cache_key {
+        None => None,
+        Some(key) => loop {
+            match slot86_flight_enter(key) {
+                Slot86FlightTicket::Follower(flight) => {
+                    flight.wait();
+                    if let Some(entry) = slot86_pipeline_cache_reuse(objects, key, a.rcx)? {
+                        SLOT86_PIPELINE_CACHE_HITS
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        m.write_u64(a.r9, entry.pointer)
+                            .map_err(ExitReason::MemoryFault)?;
+                        slot86_live_milestone();
+                        return Ok(0);
+                    }
+                }
+                Slot86FlightTicket::Leader(guard) => break Some(guard),
+            }
+        },
+    };
     let native_outcome = {
         SLOT86_COMPILER_INVOCATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut g = state.graphics.lock().map_err(|_| FAULT)?;
+        let started = Instant::now();
         let native_result = if numeric.len() == 2 && numeric.iter().any(|p| !p.record.wave32) {
             if !std::env::var_os("XENORA_PHOENIX_V36_GRAPHICS").is_some_and(|v| v == "1")
                 || numeric.iter().any(|p| p.record.wave32)
@@ -5141,6 +5584,7 @@ fn slot86_create_pipeline_state(
         } else {
             g.create_rdna2_pipeline_from_native(dev_handle, vertex_code, pixel_code, &spec.abi)
         };
+        slot86_hitch_record_compile(started.elapsed(), native_result.is_ok());
         native_result
     };
     let pipeline_handle = match native_outcome {
@@ -5355,6 +5799,7 @@ fn slot86_create_pipeline_state(
                     );
                 }
             }
+            slot86_live_milestone();
             Ok(0)
         }
         result => {
@@ -6400,11 +6845,7 @@ mod pso_tests {
         SLOT86_TEST_GUARD.with(|g| {
             let mut slot = g.borrow_mut();
             if slot.is_none() {
-                *slot = Some(
-                    SLOT86_TEST_SERIAL
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner()),
-                );
+                *slot = Some(SLOT86_TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner()));
             }
         });
         let mut retries = SLOT86_DEFERRED_RETRIES
@@ -7241,6 +7682,7 @@ mod pso_tests {
             deferred,
             entry_snapshot,
             &state.graphics,
+            true,
             true
         ));
         wait_prewarm_settled(&objects, deferred);
@@ -7338,9 +7780,11 @@ mod pso_tests {
             graphics: Arc::clone(&state.graphics),
         };
 
-        // Priority lane pops before every queued normal-lane job.
+        // Bind-waited lane pops first, then the used-hint priority lane,
+        // then every queued normal-lane job.
         let mut inner = Slot86PrewarmInner {
             queue: VecDeque::from([make_job(101), make_job(102)]),
+            bind_queue: VecDeque::from([make_job(105)]),
             priority_queue: VecDeque::from([make_job(103)]),
             screen_requested: 0,
             screen_queue: VecDeque::from([make_job(104)]),
@@ -7353,6 +7797,16 @@ mod pso_tests {
             slot86_prewarm_pop_screen(&mut inner).unwrap().key,
             (0, 104),
             "screen job is served by the dedicated screen worker"
+        );
+        let (job, priority_lane) = slot86_prewarm_pop_front(&mut inner).unwrap();
+        assert_eq!(
+            job.key,
+            (0, 105),
+            "bind-waited job runs before the used-hint priority lane"
+        );
+        assert!(
+            priority_lane,
+            "bind-lane pop is tagged so its worker promotes to DEFAULT QoS"
         );
         let (job, priority_lane) = slot86_prewarm_pop_front(&mut inner).unwrap();
         assert_eq!(
@@ -7372,7 +7826,9 @@ mod pso_tests {
         assert!(!priority_lane, "normal-lane pop stays at UTILITY QoS");
         assert!(slot86_prewarm_pop_front(&mut inner).is_none());
 
-        inner.screen_queue.extend([make_job(105), make_job(106), make_job(107)]);
+        inner
+            .screen_queue
+            .extend([make_job(105), make_job(106), make_job(107)]);
         assert!(slot86_promote_screen(&mut inner, &(0, 107)));
         assert!(slot86_promote_screen(&mut inner, &(0, 106)));
         assert!(slot86_promote_screen(&mut inner, &(0, 107)));
@@ -7382,10 +7838,11 @@ mod pso_tests {
         }
         assert_eq!(inner.screen_requested, 0);
 
-        // Bind-time promotion moves a still-queued normal job behind
-        // no other normal work, ahead of jobs queued before it.
+        // Bind-time promotion moves a still-queued job onto the
+        // bind-waited lane, ahead of jobs queued before it.
         let mut inner = Slot86PrewarmInner {
             queue: VecDeque::from([make_job(201), make_job(202), make_job(203)]),
+            bind_queue: VecDeque::new(),
             priority_queue: VecDeque::new(),
             screen_requested: 0,
             screen_queue: VecDeque::new(),
@@ -7395,7 +7852,7 @@ mod pso_tests {
         assert!(slot86_prewarm_promote_in(&mut inner, &(0, 202)));
         assert!(
             !slot86_prewarm_promote_in(&mut inner, &(0, 202)),
-            "already on the priority lane"
+            "already on the bind-waited lane"
         );
         assert!(
             !slot86_prewarm_promote_in(&mut inner, &(0, 999)),
@@ -7615,13 +8072,15 @@ mod pso_tests {
             "cap reason names the refusal: {capped}"
         );
         // The V36 env gate is live-read at compile time: transient.
-        assert!(slot86_terminal_refusal_for(
-            &GraphicsError::Unsupported(
-                "V36 Wave64 graphics not enabled or mixed stage widths"
-            ),
-            0
-        )
-        .is_none());
+        assert!(
+            slot86_terminal_refusal_for(
+                &GraphicsError::Unsupported(
+                    "V36 Wave64 graphics not enabled or mixed stage widths"
+                ),
+                0
+            )
+            .is_none()
+        );
         // Deterministic refusals terminalize on the first attempt,
         // with the error text preserved verbatim for bind replay.
         for error in [
@@ -8359,5 +8818,139 @@ mod pso_tests {
                 .references,
             2
         );
+    }
+
+    #[test]
+    fn slot86_live_due_uses_the_five_second_interval() {
+        assert!(!slot86_live_due(0, 0));
+        assert!(!slot86_live_due(0, 4_999));
+        assert!(slot86_live_due(0, 5_000));
+        assert!(slot86_live_due(1_000, 6_500));
+        // A clock reset (backwards timestamp) must not spin the line.
+        assert!(!slot86_live_due(10_000, 1));
+    }
+
+    #[test]
+    fn slot86_live_line_splits_warm_and_cold() {
+        let snapshot = Slot86LiveSnapshot {
+            guest_requests: 10,
+            compiler_invocations: 3,
+            early_memo_hits: 2,
+            pipeline_cache_hits: 4,
+            prewarm_promotions: 1,
+            compile_ns: 2_500_000,
+            compile_max_ns: 1_500_000,
+            compile_failures: 1,
+            bind_waits: 2,
+            bind_wait_ns: 400_000_000,
+            bind_wait_max_ns: 300_000_000,
+            bind_wait_failed: 1,
+            bind_wait_failed_ns: 100_000_000,
+            prewarm_landed: 1,
+            gate_waits: 3,
+            gate_wait_ns: 40_000_000,
+            gate_hold_ns: 2_000_000,
+            gate_hold_max_ns: 1_000_000,
+            queued: 1,
+            bind_queued: 2,
+            priority_queued: 3,
+            screen_queued: 4,
+            parked: 5,
+        };
+        // Warm (guest's view: no compile) = early memo + exact cache +
+        // landed prewarm promotions; cold = compiler invocations.
+        assert_eq!(slot86_live_warm_hits(&snapshot), 7);
+        let line = slot86_live_line(&snapshot);
+        assert!(line.starts_with("[SLOT86-LIVE] "), "{line}");
+        assert!(line.contains("requests=10 compiles=3 warm=7 "), "{line}");
+        assert!(
+            line.contains("compile_ms=2 compile_max_ms=1 compile_failures=1"),
+            "{line}"
+        );
+        assert!(
+            line.contains("bind_waits=2 bind_wait_ms=400 bind_wait_max_ms=300"),
+            "{line}"
+        );
+        assert!(
+            line.contains("bind_wait_failed=1 bind_wait_failed_ms=100"),
+            "{line}"
+        );
+        assert!(
+            line.contains(
+                "prewarm_landed=1 gate_waits=3 gate_wait_ms=40 gate_hold_ms=2 gate_hold_max_ms=1"
+            ),
+            "{line}"
+        );
+        assert!(
+            line.contains("queued=1 bind_queued=2 priority_queued=3 screen_queued=4 parked=5"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn slot86_prewarm_lane_order_is_bind_then_priority_then_normal() {
+        use Slot86PrewarmLane::{Bind, Normal, Priority};
+        assert_eq!(slot86_prewarm_next_lane(0, 0, 0), None);
+        assert_eq!(slot86_prewarm_next_lane(0, 0, 2), Some((Normal, false)));
+        assert_eq!(slot86_prewarm_next_lane(0, 2, 2), Some((Priority, true)));
+        assert_eq!(slot86_prewarm_next_lane(2, 2, 2), Some((Bind, true)));
+        // A bind-waited job outranks every speculative class.
+        assert_eq!(slot86_prewarm_next_lane(1, 9, 9), Some((Bind, true)));
+    }
+
+    #[test]
+    fn slot86_flight_single_flights_identical_keys() {
+        let key = b"slot86-flight-test-key-a".to_vec();
+        let leader = match slot86_flight_enter(&key) {
+            Slot86FlightTicket::Leader(guard) => guard,
+            Slot86FlightTicket::Follower(_) => panic!("first entrant must lead"),
+        };
+        let follower = match slot86_flight_enter(&key) {
+            Slot86FlightTicket::Follower(flight) => flight,
+            Slot86FlightTicket::Leader(_) => panic!("second entrant must follow"),
+        };
+        assert!(!*follower.done.lock().unwrap(), "leader still running");
+        // A different key never shares the flight.
+        match slot86_flight_enter(b"slot86-flight-test-key-b") {
+            Slot86FlightTicket::Leader(guard) => drop(guard),
+            Slot86FlightTicket::Follower(_) => panic!("distinct key must lead"),
+        }
+        drop(leader);
+        assert!(
+            *follower.done.lock().unwrap(),
+            "leader completion marks done"
+        );
+        follower.wait(); // returns immediately after completion
+        // The completed flight is removed: the next entrant leads.
+        match slot86_flight_enter(&key) {
+            Slot86FlightTicket::Leader(guard) => drop(guard),
+            Slot86FlightTicket::Follower(_) => panic!("completed flight must be removed"),
+        }
+    }
+
+    #[test]
+    fn slot86_flight_follower_wakes_when_leader_finishes() {
+        let key = b"slot86-flight-test-key-wake".to_vec();
+        let leader = match slot86_flight_enter(&key) {
+            Slot86FlightTicket::Leader(guard) => guard,
+            Slot86FlightTicket::Follower(_) => panic!("first entrant must lead"),
+        };
+        let follower = match slot86_flight_enter(&key) {
+            Slot86FlightTicket::Follower(flight) => flight,
+            Slot86FlightTicket::Leader(_) => panic!("second entrant must follow"),
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            follower.wait();
+            tx.send(()).expect("test receiver alive");
+        });
+        assert!(
+            rx.recv_timeout(Duration::from_millis(30)).is_err(),
+            "follower must block while the leader runs"
+        );
+        drop(leader);
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("leader completion must wake the follower");
+        waiter.join().unwrap();
     }
 }

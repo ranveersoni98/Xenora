@@ -764,26 +764,50 @@ struct ContentView: View {
             LibrarySidebarView(model: app.library)
                 .navigationSplitViewColumnWidth(min: 230, ideal: 280, max: 380)
         } detail: {
-            Form {
-                LibraryDetailSection(app: app)
-                InspectorView(model: inspection)
-                ProgramRunView(url: inspection.url, model: app.programRun, hud: app.hud, profileStore: app.launchProfiles)
-                AuthoredPESessionView(
-                    inspectionURL: inspection.url,
-                    inspectedExecutable: inspection.busy || inspection.failed ? nil : inspection.url,
-                    model: authoredSession
-                )
-                HudSettingsSection(hud: app.hud)
-                TrustedFixtureSection(model: app.fixtures, hud: app.hud, connected: app.runtime.connected)
-                AudioVfsFixtureView(model: app.audio, connected: app.runtime.connected, hud: app.hud)
-                FrameLoopSection(loop: app.frameLoop, hud: app.hud, connected: app.runtime.connected)
-                RuntimeProbeSection(probe: app.runtime)
+            VStack(spacing: 0) {
+                DetailHeader(inspection: inspection)
+                Form {
+                    LibraryDetailSection(app: app)
+                    InspectorView(model: inspection)
+                    ProgramRunView(url: inspection.url, model: app.programRun, hud: app.hud, profileStore: app.launchProfiles)
+                    AuthoredPESessionView(
+                        inspectionURL: inspection.url,
+                        inspectedExecutable: inspection.busy || inspection.failed ? nil : inspection.url,
+                        model: authoredSession
+                    )
+                    Section {
+                        EmptyView()
+                    } header: {
+                        Label("Fixtures, frame loop & runtime", systemImage: "testtube.2")
+                    }
+                    HudSettingsSection(hud: app.hud)
+                    TrustedFixtureSection(model: app.fixtures, hud: app.hud, connected: app.runtime.connected)
+                    AudioVfsFixtureView(model: app.audio, connected: app.runtime.connected, hud: app.hud)
+                    FrameLoopSection(loop: app.frameLoop, hud: app.hud, connected: app.runtime.connected)
+                    RuntimeProbeSection(probe: app.runtime)
+                }
+                .formStyle(.grouped)
+                .dropDestination(for: URL.self) { urls, _ in
+                    guard let url = urls.first, url.isFileURL else { return false }
+                    inspection.inspect(url)
+                    return true
+                }
             }
-            .formStyle(.grouped)
-            .dropDestination(for: URL.self) { urls, _ in
-                guard let url = urls.first, url.isFileURL else { return false }
-                inspection.inspect(url)
-                return true
+        }
+        .toolbar {
+            ToolbarItemGroup(placement: .primaryAction) {
+                Button {
+                    inspection.requestImport()
+                } label: {
+                    Label("Open Executable", systemImage: "folder")
+                }
+                .help("Open an executable (⌘O)")
+                Button {
+                    app.library.requestAddExecutables()
+                } label: {
+                    Label("Add to Library", systemImage: "plus")
+                }
+                .help("Add executables to the library (⇧⌘O)")
             }
         }
         .fileImporter(isPresented: Bindable(inspection).importing, allowedContentTypes: [.item]) { result in
@@ -951,80 +975,6 @@ struct RuntimeProbeSection: View {
         LabeledContent("Trusted fixture entry RVA", value: String(format: "0x%X", probe.entryRVA))
         Text("Run Program shows executable output. Authored PE Session displays verified frames from guests that implement its session protocol.")
             .foregroundStyle(.secondary)
-    }
-}
-
-/// Settings window (⌘,): app-wide graphics, audio environment, HUD, host
-/// capabilities, and the resolved bundled helpers. Audio choices apply to
-/// subprocess environments only; "Follow launch environment" leaves the
-/// CLI's own default resolution untouched.
-struct XenoraSettingsView: View {
-    let app: AppModel
-
-    var body: some View {
-        Form {
-            Section("Graphics") {
-                Picker("Guest presentation upscaling", selection: Bindable(app.graphics).settings.presentationUpscaling) {
-                    Text("Off").tag(UpscalingMode.off)
-                    Text("Automatic").tag(UpscalingMode.automatic)
-                    Text("Spatial").tag(UpscalingMode.metalFXSpatial)
-                    Text("Temporal").tag(UpscalingMode.metalFXTemporal)
-                }
-                Toggle("MetalFX Temporal Upscaling", isOn: Bindable(app.graphics).settings.metalfxTemporal)
-                    .help("Same choice as the CLI's --metalfx temporal (off by default). Temporal scaling needs depth, motion vectors and jitter from the renderer; the guest presentation stream supplies color only, so the guest window falls back to spatial scaling and says why.")
-                if let message = app.graphics.loadResult.message {
-                    Text(message).font(.caption).foregroundStyle(.secondary)
-                }
-                Button("Reset graphics settings") { app.graphics.resetToDefaults() }
-            }
-            Section("Audio (environment for runs and tools)") {
-                Picker("Audio output", selection: audioOutputBinding) {
-                    Text("Follow launch environment").tag("")
-                    Text("Core Audio").tag("coreaudio")
-                    Text("Offline (capture only)").tag("offline")
-                }
-                Picker("Interpolation", selection: audioInterpolationBinding) {
-                    Text("Follow launch environment").tag("")
-                    Text("Linear").tag("linear")
-                    Text("Cubic").tag("cubic")
-                }
-                Text("Invalid values are reported by Doctor as a FAIL check; the app only offers the documented values.")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-            Section("Display") {
-                Toggle("Show Metal HUD", isOn: Bindable(app.hud).enabled)
-            }
-            Section("Host capabilities") {
-                if let capabilities = app.capabilities {
-                    ForEach(capabilities.summaryLines, id: \.self) { line in
-                        Text(line).font(.caption)
-                    }
-                } else {
-                    Text("No Metal device was detected at launch.")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-            }
-            Section("Bundled helpers") {
-                LabeledContent("xenora-cli", value: BundledTools.cli()?.path ?? "not found")
-                LabeledContent("xenora-pe-session", value: BundledTools.peSession()?.path ?? "not found")
-                LabeledContent("xenora-session", value: BundledTools.session()?.path ?? "not found")
-                LabeledContent("Launch profiles saved", value: "\(app.launchProfiles.profiles.count)")
-                Text("Helpers resolve from $XENORA_CLI / $XENORA_PE_SESSION / $XENORA_SESSION when set, else next to the app executable.")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-        }
-        .formStyle(.grouped)
-        .frame(width: 520)
-    }
-
-    private var audioOutputBinding: Binding<String> {
-        Binding(get: { app.audioSettings.output ?? "" },
-                set: { app.audioSettings.output = $0.isEmpty ? nil : $0 })
-    }
-
-    private var audioInterpolationBinding: Binding<String> {
-        Binding(get: { app.audioSettings.interpolation ?? "" },
-                set: { app.audioSettings.interpolation = $0.isEmpty ? nil : $0 })
     }
 }
 
@@ -1371,6 +1321,21 @@ if CommandLine.arguments.contains("--smoke-inspection-order") {
         exit(failures.isEmpty ? 0 : 1)
     }
     dispatchMain()
+}
+
+// `--smoke-manifest` verifies that the bundled CLI flag manifest decodes and
+// that the generic editors have options to render. It needs no GPU.
+if CommandLine.arguments.contains("--smoke-manifest") {
+    let catalog = CLIFlagCatalog.shared
+    let manifest = catalog.manifest
+    let advanced = catalog.options(surface: .advanced).count
+    let settings = catalog.options(surface: .settings).count
+    if let error = catalog.loadError {
+        print("smoke-manifest: FAILED \(error)")
+        exit(1)
+    }
+    print("smoke-manifest: schema=\(manifest?.schemaVersion ?? 0) options=\(manifest?.options.count ?? 0) groups=\(manifest?.groups.count ?? 0) advanced=\(advanced) settings=\(settings)")
+    exit(manifest?.schemaVersion == 1 && !(manifest?.options.isEmpty ?? true) ? 0 : 1)
 }
 
 // `--smoke-import-result` checks how a file-importer result reaches the inspector:

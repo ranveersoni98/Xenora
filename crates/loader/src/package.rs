@@ -27,7 +27,7 @@ use std::sync::Arc;
 use crate::cpu::{CpuState, ExecutionResult, ExitReason, Register};
 use crate::dbt::{DbtEngine, DbtMetrics};
 use crate::import_table::ImportName;
-use crate::imports::{ImportRegistry, ServiceStatus};
+use crate::imports::{ImportRegistry, ServiceDescriptor, ServiceStatus};
 use crate::memory::{GuestMemory, MemoryError, MemoryPermissions};
 use crate::module_binding::{BindingOutcome, ModuleBindingPlan, UnresolvedBindingReason};
 use crate::module_exceptions::{
@@ -552,7 +552,8 @@ pub fn run_package_startup_with_entry_observer(
     let bases = plan
         .base_addresses()
         .ok_or_else(|| PackageStartupError::InvalidLayout("a planned image has no base".into()))?;
-    if std::env::var_os("XENORA_MODULE_TRACE").is_some_and(|v| v == "1") {
+    let module_trace = std::env::var_os("XENORA_MODULE_TRACE").is_some_and(|v| v == "1");
+    if module_trace {
         eprintln!(
             "[module-layout] bases={bases:x?} arena={:#x}+{:#x} stack={stack_base:#x}..{stack_top:#x} teb={teb_base:#x}..{teb_end:#x} tls={:#x}..{tls_array_end:#x}",
             layout.arena.base,
@@ -571,9 +572,13 @@ pub fn run_package_startup_with_entry_observer(
         .map(|(module, _, _)| module.to_ascii_lowercase())
         .collect();
     let mut diagnostics = StartupDiagnostics::default();
-    let mut service_bindings: Vec<ServiceBinding> = Vec::new();
+    diagnostics.imports.reserve(binding_plan.slots().len());
+    // Each service binding remembers its slot position, which is also its
+    // index in `diagnostics.imports` (one diagnostic per slot, in order), so
+    // the later address fix-up is a direct index instead of a linear search.
+    let mut service_bindings: Vec<(usize, ServiceBinding)> = Vec::new();
     let mut unresolved = 0usize;
-    for resolution in binding_plan.slots() {
+    for (position, resolution) in binding_plan.slots().iter().enumerate() {
         let image_index = resolution.consumer.index;
         let slot_address = bases[image_index]
             .checked_add(u64::from(resolution.slot_rva))
@@ -608,7 +613,7 @@ pub fn run_package_startup_with_entry_observer(
                 match resolved_service {
                     Ok(Some(mut service)) => {
                         service.image_index = image_index;
-                        service_bindings.push(service.clone());
+                        service_bindings.push((position, service.clone()));
                         ImportDisposition::Service {
                             module: service.module.clone(),
                             symbol: service.symbol.clone(),
@@ -645,9 +650,9 @@ pub fn run_package_startup_with_entry_observer(
         });
     }
 
-    diagnostics.modules =
-        module_diagnostics(&graph, &bases, &plan, &diagnostics.imports, None, None);
     if unresolved != 0 {
+        diagnostics.modules =
+            module_diagnostics(&graph, &bases, &plan, &diagnostics.imports, None, None);
         return Err(PackageStartupError::UnresolvedImports(Box::new(
             diagnostics,
         )));
@@ -673,7 +678,7 @@ pub fn run_package_startup_with_entry_observer(
     // allocates module storage): stack, TEB, TLS array and the
     // return-sentinel page must already own their ranges, exactly as the
     // synthetic startup path reserves them before binding imports.
-    if std::env::var_os("XENORA_MODULE_TRACE").is_some_and(|v| v == "1") {
+    if module_trace {
         eprintln!(
             "[module-layout] pre-harness teb_overlap={:?} tls_overlap={:?} regions={:?} reservations={reservations:?}",
             memory.first_region_overlap(teb_base, teb_end),
@@ -758,7 +763,7 @@ pub fn run_package_startup_with_entry_observer(
         Ok(report) => report,
         Err(error) => return Err(PackageStartupError::Bind(error)),
     };
-    for service in &service_bindings {
+    for (position, service) in &service_bindings {
         match imports.bind_slot(
             &service.module,
             &service.import_name,
@@ -766,9 +771,8 @@ pub fn run_package_startup_with_entry_observer(
             &mut memory,
         ) {
             Ok(binding) => {
-                if let Some(import) = diagnostics.imports.iter_mut().find(|import| {
-                    import.image_index == service.image_index && import.iat_rva == service.slot_rva
-                }) && let ImportDisposition::Service { address, .. } = &mut import.disposition
+                if let Some(import) = diagnostics.imports.get_mut(*position)
+                    && let ImportDisposition::Service { address, .. } = &mut import.disposition
                 {
                     *address = binding.address();
                 }
@@ -1232,36 +1236,55 @@ pub(crate) fn resolve_service(
     slot_address: u64,
     slot_rva: u32,
 ) -> Result<Option<ServiceBinding>, ImportFailure> {
-    let mut candidates: Vec<(String, ImportName)> = Vec::new();
+    // Try the last forwarder target before the direct key. Each candidate is
+    // built only when its lookup hits, so a miss allocates nothing.
     if let Some(step) = forwarders.last() {
-        candidates.push((
-            step.target_module.clone(),
-            export_key_to_import_name(&step.target_export),
-        ));
-    }
-    candidates.push((requested_module.to_owned(), requested_name.clone()));
-    for (module, name) in candidates {
-        let Some(descriptor) = imports.binding_key(&module, &name) else {
-            continue;
-        };
-        if descriptor.status == ServiceStatus::Stub {
-            return Err(ImportFailure::StubService {
-                module: descriptor.module.clone(),
-                symbol: descriptor.symbol.clone(),
-            });
+        let name = export_key_to_import_name(&step.target_export);
+        if let Some(descriptor) = imports.binding_key(&step.target_module, &name) {
+            return service_binding(
+                descriptor,
+                step.target_module.clone(),
+                name,
+                slot_address,
+                slot_rva,
+            );
         }
-        return Ok(Some(ServiceBinding {
-            image_index: 0,
-            module,
-            symbol: name.to_string(),
-            import_name: name,
-            status: descriptor.status,
-            data: descriptor.data_import,
+    }
+    if let Some(descriptor) = imports.binding_key(requested_module, requested_name) {
+        return service_binding(
+            descriptor,
+            requested_module.to_owned(),
+            requested_name.clone(),
             slot_address,
             slot_rva,
-        }));
+        );
     }
     Ok(None)
+}
+
+fn service_binding(
+    descriptor: &ServiceDescriptor,
+    module: String,
+    name: ImportName,
+    slot_address: u64,
+    slot_rva: u32,
+) -> Result<Option<ServiceBinding>, ImportFailure> {
+    if descriptor.status == ServiceStatus::Stub {
+        return Err(ImportFailure::StubService {
+            module: descriptor.module.clone(),
+            symbol: descriptor.symbol.clone(),
+        });
+    }
+    Ok(Some(ServiceBinding {
+        image_index: 0,
+        module,
+        symbol: name.to_string(),
+        import_name: name,
+        status: descriptor.status,
+        data: descriptor.data_import,
+        slot_address,
+        slot_rva,
+    }))
 }
 
 pub(crate) fn classify_unresolved(
@@ -1421,7 +1444,36 @@ pub(crate) fn module_diagnostics(
     reservations: Option<&[ModuleReservation]>,
     tls: Option<&[ModuleTlsReport]>,
 ) -> Vec<ModuleDiagnostic> {
-    let mut result = Vec::with_capacity(graph.modules().len());
+    let module_count = graph.modules().len();
+    // Accumulate the per-module counters once instead of rescanning every
+    // import, dependency edge and TLS report for each module.
+    let mut import_counts = vec![(0usize, 0usize); module_count];
+    for import in imports {
+        if let Some(counts) = import_counts.get_mut(import.image_index) {
+            counts.0 += 1;
+            if import.is_resolved() {
+                counts.1 += 1;
+            }
+        }
+    }
+    let mut dependencies: Vec<Vec<usize>> = vec![Vec::new(); module_count];
+    for edge in graph.dependency_edges() {
+        if let Some(list) = dependencies.get_mut(edge.consumer) {
+            list.push(edge.provider);
+        }
+    }
+    // First report for an image wins, as the previous linear search did;
+    // filling in reverse leaves the earliest report in place.
+    let mut tls_indexes = vec![None; module_count];
+    if let Some(reports) = tls {
+        for report in reports.iter().rev() {
+            if let Some(slot) = tls_indexes.get_mut(report.image_index) {
+                *slot = report.prepared.as_ref().map(|prepared| prepared.tls_index);
+            }
+        }
+    }
+
+    let mut result = Vec::with_capacity(module_count);
     for (index, node) in graph.modules().iter().enumerate() {
         let entry = match reservations
             .and_then(|reservations| reservations.get(index))
@@ -1431,27 +1483,7 @@ pub(crate) fn module_diagnostics(
             Some(address) if node.is_dll => ModuleInitializationEntry::DllMain { address },
             Some(address) => ModuleInitializationEntry::ProcessEntry { address },
         };
-        let dependencies = graph
-            .dependency_edges()
-            .iter()
-            .filter(|edge| edge.consumer == index)
-            .map(|edge| edge.provider)
-            .collect();
-        let import_count = imports
-            .iter()
-            .filter(|import| import.image_index == index)
-            .count();
-        let resolved = imports
-            .iter()
-            .filter(|import| import.image_index == index && import.is_resolved())
-            .count();
-        let tls_index = tls.and_then(|reports| {
-            reports
-                .iter()
-                .find(|report| report.image_index == index)
-                .and_then(|report| report.prepared.as_ref())
-                .map(|prepared| prepared.tls_index)
-        });
+        let (import_count, resolved) = import_counts[index];
         result.push(ModuleDiagnostic {
             index,
             file_name: node.file_name.clone(),
@@ -1459,8 +1491,8 @@ pub(crate) fn module_diagnostics(
             size_of_image: plan.images()[index].descriptor.size_of_image,
             is_dll: node.is_dll,
             entry,
-            tls_index,
-            dependencies,
+            tls_index: tls_indexes[index],
+            dependencies: std::mem::take(&mut dependencies[index]),
             imports: import_count,
             resolved_imports: resolved,
         });
@@ -1485,10 +1517,8 @@ fn initialization_order(
         .components
         .iter()
         .flat_map(|component| match component {
-            ModuleInitializationComponent::Acyclic(metadata) => {
-                vec![metadata]
-            }
-            ModuleInitializationComponent::Circular(members) => members.iter().collect(),
+            ModuleInitializationComponent::Acyclic(metadata) => std::slice::from_ref(metadata),
+            ModuleInitializationComponent::Circular(members) => members.as_slice(),
         })
         .collect())
 }

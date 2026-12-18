@@ -98,6 +98,12 @@ const NOT_MODELLED: ExitReason = ExitReason::IllegalInstruction(0xFE);
 
 type Outcome<T> = Result<T, ExitReason>;
 
+/// Opt-in diagnostic, resolved once instead of on every COM call.
+pub(super) fn module_trace() -> bool {
+    static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *TRACE.get_or_init(|| std::env::var_os("XENORA_MODULE_TRACE").is_some())
+}
+
 fn fault(error: MemoryError) -> ExitReason {
     ExitReason::MemoryFault(error)
 }
@@ -443,9 +449,11 @@ pub(crate) fn string_from_guid2(
     }
     let mut bytes = [0u8; 16];
     context.memory.read_bytes(guid, &mut bytes).map_err(fault)?;
+    let mut units = [0u16; GUID_TEXT_UNITS as usize];
+    write_guid_units(&bytes, &mut units);
     let mut encoded = [0u8; GUID_TEXT_BYTES];
-    for (index, unit) in format_guid(&bytes).encode_utf16().enumerate() {
-        encoded[index * 2..index * 2 + 2].copy_from_slice(&unit.to_le_bytes());
+    for (chunk, unit) in encoded.chunks_exact_mut(2).zip(units) {
+        chunk.copy_from_slice(&unit.to_le_bytes());
     }
     context.memory.write_bytes(text, &encoded).map_err(fault)?;
     Ok(GUID_TEXT_UNITS)
@@ -461,22 +469,24 @@ pub(crate) fn clsid_from_string(
         clsid.store(context.memory, [0; 16]).map_err(fault)?;
         return Ok(S_OK);
     }
-    let mut units = Vec::new();
+    let mut units = [0u16; MAX_GUID_TEXT_UNITS];
+    let mut len = 0;
     let mut at = text;
     loop {
         let unit = context.memory.read_u16(at).map_err(fault)?;
         if unit == 0 {
             break;
         }
-        if units.len() >= MAX_GUID_TEXT_UNITS {
+        if len >= MAX_GUID_TEXT_UNITS {
             return Ok(CO_E_CLASSSTRING);
         }
-        units.push(unit);
+        units[len] = unit;
+        len += 1;
         at = at
             .checked_add(2)
             .ok_or_else(|| fault(MemoryError::Overflow))?;
     }
-    match parse_guid(&units) {
+    match parse_guid(&units[..len]) {
         Some(bytes) => {
             clsid.store(context.memory, bytes).map_err(fault)?;
             Ok(S_OK)
@@ -592,7 +602,7 @@ pub(crate) fn co_create_instance(
         .memory
         .read_bytes(iid, &mut interface)
         .map_err(fault)?;
-    if std::env::var_os("XENORA_MODULE_TRACE").is_some() {
+    if module_trace() {
         eprintln!(
             "[com-activate] clsid={} iid={} context={class_context:#x} outer={outer:#x} teb={:#x}",
             format_guid(&class),
@@ -639,7 +649,7 @@ pub(crate) fn co_create_instance(
         return Ok(result);
     }
     // An outer object is refused only after a class is found.
-    if std::env::var_os("XENORA_MODULE_TRACE").is_some() {
+    if module_trace() {
         eprintln!(
             "[com-activate] class-not-registered clsid={} iid={}",
             format_guid(&class),
@@ -878,6 +888,41 @@ fn format_guid(bytes: &[u8; 16]) -> String {
     push_hex(&mut text, &bytes[10..16]);
     text.push('}');
     text
+}
+
+/// Write one byte as two uppercase hex UTF-16 units.
+fn write_hex(units: &mut [u16], at: &mut usize, bytes: &[u8]) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    for &byte in bytes {
+        units[*at] = u16::from(HEX[(byte >> 4) as usize]);
+        units[*at + 1] = u16::from(HEX[(byte & 0x0f) as usize]);
+        *at += 2;
+    }
+}
+
+/// Render a GUID into fixed UTF-16 storage, including the terminator, without
+/// a heap allocation on the StringFromGUID2 path.
+fn write_guid_units(bytes: &[u8; 16], units: &mut [u16; GUID_TEXT_UNITS as usize]) {
+    let mut at = 0;
+    units[at] = u16::from(b'{');
+    at += 1;
+    write_hex(units, &mut at, &[bytes[3], bytes[2], bytes[1], bytes[0]]);
+    units[at] = u16::from(b'-');
+    at += 1;
+    write_hex(units, &mut at, &[bytes[5], bytes[4]]);
+    units[at] = u16::from(b'-');
+    at += 1;
+    write_hex(units, &mut at, &[bytes[7], bytes[6]]);
+    units[at] = u16::from(b'-');
+    at += 1;
+    write_hex(units, &mut at, &[bytes[8], bytes[9]]);
+    units[at] = u16::from(b'-');
+    at += 1;
+    write_hex(units, &mut at, &bytes[10..16]);
+    units[at] = u16::from(b'}');
+    at += 1;
+    debug_assert_eq!(at, GUID_TEXT_UNITS as usize - 1);
+    units[at] = 0;
 }
 
 fn push_hex(text: &mut String, bytes: &[u8]) {

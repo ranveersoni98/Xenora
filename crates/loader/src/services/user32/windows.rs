@@ -34,6 +34,12 @@ const WM_SHOWWINDOW: u64 = 0x0018;
 const WM_NCCREATE: u64 = 0x0081;
 const WM_NCDESTROY: u64 = 0x0082;
 
+/// Opt-in diagnostic, resolved once instead of on every window call.
+fn cxv_trace() -> bool {
+    static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *TRACE.get_or_init(|| std::env::var_os("XENORA_CXV_WINDOW_TRACE").is_some())
+}
+
 struct WindowClass {
     cxv_style: u32,
     cxv_brush: u64,
@@ -227,7 +233,7 @@ fn register_class(
             .into_iter()
             .any(|offset| read_u64(&bytes, offset) != 0)
     {
-        if std::env::var_os("XENORA_CXV_WINDOW_TRACE").is_some() {
+        if cxv_trace() {
             eprintln!(
                 "[phoenix-cxv] RegisterClassExA unsupported style={style:#x} brush={brush:#x}"
             );
@@ -263,7 +269,7 @@ fn register_class(
             entry,
         },
     );
-    if std::env::var_os("XENORA_CXV_WINDOW_TRACE").is_some() {
+    if cxv_trace() {
         let c = &windows.classes[&atom];
         eprintln!(
             "[phoenix-cxv] RegisterClassExA atom={atom:#x} style={:#x} brush={:#x} instance={instance:#x} wndproc={entry:#x}",
@@ -286,20 +292,28 @@ impl Desktop {
             memory.release_heap_allocation(PROCESS_HEAP, scratch);
         }
         let mut retired = Vec::new();
-        {
-            let threads = state.threads.lock().expect("guest thread table");
-            let scheduled = state.hooks.is_attached();
-            windows.windows.retain(|&hwnd, window| {
-                let live = if scheduled {
-                    threads.threads.contains_key(&window.owner)
-                } else {
-                    window.owner == state.thread_id
-                };
-                if !live {
-                    retired.push(hwnd);
-                }
-                live
-            });
+        if !windows.windows.is_empty() {
+            if state.hooks.is_attached() {
+                let threads = state.threads.lock().expect("guest thread table");
+                windows.windows.retain(|&hwnd, window| {
+                    let live = threads.threads.contains_key(&window.owner);
+                    if !live {
+                        retired.push(hwnd);
+                    }
+                    live
+                });
+            } else {
+                // Without a scheduler there is one guest thread, so the
+                // thread-table lock is unnecessary to know the only owner.
+                let owner = state.thread_id;
+                windows.windows.retain(|&hwnd, window| {
+                    let live = window.owner == owner;
+                    if !live {
+                        retired.push(hwnd);
+                    }
+                    live
+                });
+            }
         }
         windows.phoenix_prune();
         if !retired.is_empty() {
@@ -384,7 +398,7 @@ impl CallbackTask for CreateTask {
         };
         match self.phase {
             CreatePhase::Nonclient => {
-                if std::env::var_os("XENORA_CXV_WINDOW_TRACE").is_some() {
+                if cxv_trace() {
                     eprintln!(
                         "[phoenix-cxv] WM_NCCREATE rejected hwnd={:#x} result={result:#x}",
                         self.window.hwnd
@@ -401,7 +415,7 @@ impl CallbackTask for CreateTask {
             }
             CreatePhase::Client => {
                 self.committed = true;
-                if std::env::var_os("XENORA_CXV_WINDOW_TRACE").is_some() {
+                if cxv_trace() {
                     eprintln!(
                         "[phoenix-cxv] CreateWindowExA committed hwnd={:#x}",
                         self.window.hwnd
@@ -483,7 +497,7 @@ fn start_creation(
         return Err(ExitReason::MemoryFault(error));
     }
     let entry = windows.classes[&atom].entry;
-    if std::env::var_os("XENORA_CXV_WINDOW_TRACE").is_some() {
+    if cxv_trace() {
         eprintln!(
             "[phoenix-cxv] CreateWindowExA begin hwnd={hwnd:#x} atom={atom:#x} style={style:#x} width={} height={}",
             width as i32, height as i32
@@ -900,9 +914,9 @@ pub(super) fn register(
             let fields = [
                 44i32, 0, 1, -1, -1, -1, -1, rect[0], rect[1], rect[2], rect[3],
             ];
-            let mut bytes = Vec::with_capacity(44);
-            for field in fields {
-                bytes.extend_from_slice(&field.to_le_bytes());
+            let mut bytes = [0u8; 44];
+            for (index, field) in fields.into_iter().enumerate() {
+                bytes[index * 4..index * 4 + 4].copy_from_slice(&field.to_le_bytes());
             }
             if !m.can_write(a.rdx, 44) || m.write_bytes(a.rdx, &bytes).is_err() {
                 return st.fail(c.gs_base, ERROR_NOACCESS, 0);

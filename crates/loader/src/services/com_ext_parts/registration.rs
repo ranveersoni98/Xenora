@@ -1,3 +1,14 @@
+/// UTF-16 units of the WinRT buffer runtime class name, without a
+/// terminator. Fixed storage keeps class-name queries allocation-free.
+fn buffer_class_name_units() -> ([u16; 28], usize) {
+    const NAME: &[u8] = b"Windows.Storage.Streams.Buffer";
+    let mut units = [0u16; 28];
+    for (unit, byte) in units.iter_mut().zip(NAME) {
+        *unit = u16::from(*byte);
+    }
+    (units, NAME.len())
+}
+
 fn query_interface(
     state: &Arc<ServicesState>,
     args: &Win64Args,
@@ -31,12 +42,20 @@ fn stream_args(
     memory: &mut GuestMemory,
     write: bool,
 ) -> Outcome<u64> {
-    if write { let t=ext(state); if canonical_address(&t,args.rcx).ok().is_some_and(|p|t.readonly202.contains(&p)){return Ok(0x80030005);} }
+    // One extension lock covers the read-only check, the object lookup and
+    // the stream fields; it is never taken twice on this path.
+    let mut ext = ext(state);
+    if write
+        && canonical_address(&ext, args.rcx)
+            .ok()
+            .is_some_and(|p| ext.readonly202.contains(&p))
+    {
+        return Ok(0x80030005);
+    }
     let (buffer, count, transferred) = (args.rdx, args.r8 as u32, args.r9);
     if count != 0 && buffer == 0 {
         return Ok(STG_E_INVALIDPOINTER as u32 as u64);
     }
-    let mut ext = ext(state);
     let object = object_mut(&mut ext, args.rcx)?;
     let Data::Stream {
         base,
@@ -68,8 +87,10 @@ fn stream_args(
             None => return Ok(E_INVALIDARG as u32 as u64),
         };
         if end > *capacity as u64 {
-            let Some(grown) = end.checked_next_power_of_two()
-                .and_then(|value| usize::try_from(value.max(256)).ok()) else {
+            let Some(grown) = end
+                .checked_next_power_of_two()
+                .and_then(|value| usize::try_from(value.max(256)).ok())
+            else {
                 return Ok(E_OUTOFMEMORY as u32 as u64);
             };
             match memory.resize_heap_allocation(PROCESS_HEAP, *base, grown, false) {
@@ -80,10 +101,7 @@ fn stream_args(
                 Err(_) => return Ok(E_OUTOFMEMORY as u32 as u64),
             }
         }
-        let mut bytes = vec![0; count as usize];
-        if memory.read_bytes(buffer, &mut bytes).is_err()
-            || memory.write_bytes(*base + *position, &bytes).is_err()
-        {
+        if !transfer_bytes(memory, buffer, *base + *position, count as usize) {
             return Ok(STG_E_INVALIDPOINTER as u32 as u64);
         }
         *position = end;
@@ -91,10 +109,7 @@ fn stream_args(
         count
     } else {
         let available = size.saturating_sub(*position).min(count);
-        let mut bytes = vec![0; available as usize];
-        if memory.read_bytes(*base + *position, &mut bytes).is_err()
-            || memory.write_bytes(buffer, &bytes).is_err()
-        {
+        if !transfer_bytes(memory, *base + *position, buffer, available as usize) {
             return Ok(STG_E_INVALIDPOINTER as u32 as u64);
         }
         *position += available;
@@ -181,7 +196,12 @@ pub(crate) fn register_object_methods(registry: &mut ImportRegistry, state: &Arc
                 }
                 "StreamSetSize" => {
                     let mut ext = ext(&state);
-                    if canonical_address(&ext,args.rcx).ok().is_some_and(|p|ext.readonly202.contains(&p)){return Ok(0x80030005);}
+                    if canonical_address(&ext, args.rcx)
+                        .ok()
+                        .is_some_and(|p| ext.readonly202.contains(&p))
+                    {
+                        return Ok(0x80030005);
+                    }
                     let object = object_mut(&mut ext, args.rcx)?;
                     let Data::Stream {
                         base,
@@ -194,8 +214,10 @@ pub(crate) fn register_object_methods(registry: &mut ImportRegistry, state: &Arc
                     };
                     let new_size = args.rdx;
                     if new_size > *capacity as u64 {
-                        let Some(grown) = new_size.checked_next_power_of_two()
-                            .and_then(|value| usize::try_from(value.max(256)).ok()) else {
+                        let Some(grown) = new_size
+                            .checked_next_power_of_two()
+                            .and_then(|value| usize::try_from(value.max(256)).ok())
+                        else {
                             return Ok(E_OUTOFMEMORY as u32 as u64);
                         };
                         match memory.resize_heap_allocation(PROCESS_HEAP, *base, grown, false) {
@@ -212,8 +234,10 @@ pub(crate) fn register_object_methods(registry: &mut ImportRegistry, state: &Arc
                 }
                 "StreamCopyTo" => {
                     let written = args.get(4, memory).map_err(fault)?;
-                    copy_stream_to(&state, memory, args.rcx, args.rdx, args.r8, args.r9, written)
-                        .map(|hr| hr as u32 as u64)
+                    copy_stream_to(
+                        &state, memory, args.rcx, args.rdx, args.r8, args.r9, written,
+                    )
+                    .map(|hr| hr as u32 as u64)
                 }
                 "StreamCommit" | "StreamRevert" => Ok(0),
                 "StreamStat" => {
@@ -317,28 +341,27 @@ pub(crate) fn register_object_methods(registry: &mut ImportRegistry, state: &Arc
                     let Some(object) = ext.objects.get(&canonical) else {
                         return Err(ExitReason::IllegalInstruction(0xfe));
                     };
-                    let iids: Vec<[u8; 16]> = match object.kind {
-                        Kind::ActivationFactory => vec![IID_ACTIVATION_FACTORY, IID_BUFFER_FACTORY],
-                        Kind::Buffer => vec![IID_BUFFER],
+                    let (iids, count): ([[u8; 16]; 2], usize) = match object.kind {
+                        Kind::ActivationFactory => {
+                            ([IID_ACTIVATION_FACTORY, IID_BUFFER_FACTORY], 2)
+                        }
+                        Kind::Buffer => ([IID_BUFFER, [0; 16]], 1),
                         _ => return Ok(E_INVALIDARG as u32 as u64),
                     };
                     drop(ext);
                     let Some(heap) = super::com::task_heap(&state, memory) else {
                         return Ok(E_OUTOFMEMORY as u32 as u64);
                     };
-                    let bytes = 16 * iids.len();
-                    let allocation = memory.map_heap_allocation(heap, bytes).unwrap_or(0);
+                    let allocation = memory.map_heap_allocation(heap, 16 * count).unwrap_or(0);
                     if allocation == 0 {
                         return Ok(E_OUTOFMEMORY as u32 as u64);
                     }
-                    for (index, iid) in iids.iter().enumerate() {
+                    for (index, iid) in iids[..count].iter().enumerate() {
                         memory
                             .write_bytes(allocation + (16 * index) as u64, iid)
                             .map_err(fault)?;
                     }
-                    memory
-                        .write_u32(args.rdx, iids.len() as u32)
-                        .map_err(fault)?;
+                    memory.write_u32(args.rdx, count as u32).map_err(fault)?;
                     memory.write_u64(args.r8, allocation).map_err(fault)?;
                     Ok(0)
                 }
@@ -347,9 +370,9 @@ pub(crate) fn register_object_methods(registry: &mut ImportRegistry, state: &Arc
                         return Ok(E_POINTER as u32 as u64);
                     }
                     memory.write_u64(args.rdx, 0).map_err(fault)?;
-                    let units: Vec<u16> = "Windows.Storage.Streams.Buffer".encode_utf16().collect();
-                    let string =
-                        super::winrt::create_owned_hstring(&state, memory, &units).unwrap_or(0);
+                    let (units, len) = buffer_class_name_units();
+                    let string = super::winrt::create_owned_hstring(&state, memory, &units[..len])
+                        .unwrap_or(0);
                     if string == 0 {
                         return Ok(E_OUTOFMEMORY as u32 as u64);
                     }
@@ -417,9 +440,9 @@ pub(crate) fn register_object_methods(registry: &mut ImportRegistry, state: &Arc
                         return Ok(E_POINTER as u32 as u64);
                     }
                     memory.write_u64(args.rdx, 0).map_err(fault)?;
-                    let units: Vec<u16> = "Windows.Storage.Streams.Buffer".encode_utf16().collect();
-                    let string =
-                        super::winrt::create_owned_hstring(&state, memory, &units).unwrap_or(0);
+                    let (units, len) = buffer_class_name_units();
+                    let string = super::winrt::create_owned_hstring(&state, memory, &units[..len])
+                        .unwrap_or(0);
                     if string == 0 {
                         return Ok(E_OUTOFMEMORY as u32 as u64);
                     }
@@ -514,20 +537,85 @@ pub(crate) fn register_object_methods(registry: &mut ImportRegistry, state: &Arc
     ext(state).methods = Some(methods);
 }
 
-
 // PHOENIX 202: read-only snapshot of a guest-provisioned file. Never opens a host path.
-pub(super) fn register_file_stream202(r:&mut ImportRegistry,s:&Arc<ServicesState>){
-    let st=s.clone();let module="api-ms-win-shcore-stream-l1-1-0.dll";
-    if r.binding(module,"SHCreateStreamOnFileW").is_some(){return;}
-    r.register_with_status(module,"SHCreateStreamOnFileW",ServiceStatus::Partial,move |a,_,m|{
-        if a.r8==0||a.rcx==0{return Ok(0x80070057);}m.check_write(a.r8,8).map_err(fault)?;m.write_u64(a.r8,0).map_err(fault)?;
-        // Read-only, deny-none or deny-write sharing; no create, truncate or host I/O.
-        if !matches!(a.rdx as u32,0x20|0x40){return Ok(0x80030001);}
-        let mut units=Vec::new();let mut ended=false;for i in 0..32768u64{let Some(p)=a.rcx.checked_add(2*i)else{return Ok(0x80070057);};let v=m.read_u16(p).map_err(fault)?;if v==0{ended=true;break;}units.push(v);}if !ended{return Ok(0x80070057);}let Ok(path)=String::from_utf16(&units)else{return Ok(0x80070057);};
-        let Some(data)=st.file_contents(&path)else{return Ok(0x80070002);};if data.len()>16*1024*1024{return Ok(0x8007000e);}
-        let cap=data.len().max(1);let Ok(base)=m.map_heap_allocation(PROCESS_HEAP,cap)else{return Ok(0x8007000e);};if let Err(e)=m.write_bytes(base,&data){m.release_heap_allocation(PROCESS_HEAP,base);return Err(fault(e));}
-        let obj=match allocate_object(&st,m,Kind::Stream,Data::Stream{base,capacity:cap,size:data.len() as u64,position:0,release_memory:true}){Ok(v) if v!=0=>v,Ok(_)=>{m.release_heap_allocation(PROCESS_HEAP,base);return Ok(0x8007000e);},Err(e)=>{m.release_heap_allocation(PROCESS_HEAP,base);return Err(e);}};
-        ext(&st).readonly202.insert(obj);m.write_u64(a.r8,obj).map_err(fault)?;Ok(0)
-    });
+pub(super) fn register_file_stream202(r: &mut ImportRegistry, s: &Arc<ServicesState>) {
+    let st = s.clone();
+    let module = "api-ms-win-shcore-stream-l1-1-0.dll";
+    if r.binding(module, "SHCreateStreamOnFileW").is_some() {
+        return;
+    }
+    r.register_with_status(
+        module,
+        "SHCreateStreamOnFileW",
+        ServiceStatus::Partial,
+        move |a, _, m| {
+            if a.r8 == 0 || a.rcx == 0 {
+                return Ok(0x80070057);
+            }
+            m.check_write(a.r8, 8).map_err(fault)?;
+            m.write_u64(a.r8, 0).map_err(fault)?;
+            // Read-only, deny-none or deny-write sharing; no create, truncate or host I/O.
+            if !matches!(a.rdx as u32, 0x20 | 0x40) {
+                return Ok(0x80030001);
+            }
+            let mut units = Vec::new();
+            let mut ended = false;
+            for i in 0..32768u64 {
+                let Some(p) = a.rcx.checked_add(2 * i) else {
+                    return Ok(0x80070057);
+                };
+                let v = m.read_u16(p).map_err(fault)?;
+                if v == 0 {
+                    ended = true;
+                    break;
+                }
+                units.push(v);
+            }
+            if !ended {
+                return Ok(0x80070057);
+            }
+            let Ok(path) = String::from_utf16(&units) else {
+                return Ok(0x80070057);
+            };
+            let Some(data) = st.file_contents(&path) else {
+                return Ok(0x80070002);
+            };
+            if data.len() > 16 * 1024 * 1024 {
+                return Ok(0x8007000e);
+            }
+            let cap = data.len().max(1);
+            let Ok(base) = m.map_heap_allocation(PROCESS_HEAP, cap) else {
+                return Ok(0x8007000e);
+            };
+            if let Err(e) = m.write_bytes(base, &data) {
+                m.release_heap_allocation(PROCESS_HEAP, base);
+                return Err(fault(e));
+            }
+            let obj = match allocate_object(
+                &st,
+                m,
+                Kind::Stream,
+                Data::Stream {
+                    base,
+                    capacity: cap,
+                    size: data.len() as u64,
+                    position: 0,
+                    release_memory: true,
+                },
+            ) {
+                Ok(v) if v != 0 => v,
+                Ok(_) => {
+                    m.release_heap_allocation(PROCESS_HEAP, base);
+                    return Ok(0x8007000e);
+                }
+                Err(e) => {
+                    m.release_heap_allocation(PROCESS_HEAP, base);
+                    return Err(e);
+                }
+            };
+            ext(&st).readonly202.insert(obj);
+            m.write_u64(a.r8, obj).map_err(fault)?;
+            Ok(0)
+        },
+    );
 }
-

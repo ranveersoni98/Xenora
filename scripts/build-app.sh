@@ -82,7 +82,8 @@ swift build --package-path app -c release --arch arm64 \
 
 bundle="$root/build/Xenora.app"
 rm -rf "$bundle"
-mkdir -p "$bundle/Contents/MacOS"
+mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources"
+cp "$root/app/Resources/AppIcon.icns" "$bundle/Contents/Resources/AppIcon.icns"
 cp "$(swift build --package-path app -c release --arch arm64 --show-bin-path)/Xenora" "$bundle/Contents/MacOS/Xenora"
 cp "$rust_release/xenora" "$bundle/Contents/MacOS/xenora-cli"
 cp "$rust_release/xenora-pe-session" "$bundle/Contents/MacOS/xenora-pe-session"
@@ -93,6 +94,8 @@ cat > "$bundle/Contents/Info.plist" <<PLIST
 <plist version="1.0">
 <dict>
     <key>CFBundleExecutable</key><string>Xenora</string>
+    <key>CFBundleIconFile</key><string>AppIcon</string>
+    <key>CFBundleIconName</key><string>AppIcon</string>
     <key>CFBundleIdentifier</key><string>local.xenora.Xenora</string>
     <key>CFBundleName</key><string>Xenora</string>
     <key>CFBundlePackageType</key><string>APPL</string>

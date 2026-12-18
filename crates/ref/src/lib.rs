@@ -5,6 +5,7 @@
 pub mod blend;
 pub mod depth;
 pub mod indexed;
+pub mod memory_model;
 pub mod texture_sampling;
 
 use std::fmt;

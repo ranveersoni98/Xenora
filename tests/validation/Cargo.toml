@@ -16,6 +16,7 @@ path = "../mutation/semantic.rs"
 required-features = ["native-mutation"]
 
 [dev-dependencies]
+xenora-loader = { path = "../../crates/loader" }
 xenora-metal = { path = "../../crates/metal" }
 xenora-ref = { path = "../../crates/ref" }
 xenora-shader = { path = "../../crates/shader" }

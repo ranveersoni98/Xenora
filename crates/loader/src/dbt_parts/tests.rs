@@ -6369,17 +6369,8 @@ fn engines_sharing_arenas_reuse_each_others_translations() {
     memory
         .map_region_with_data(ENTRY, code.len(), MemoryPermissions::READ_EXECUTE, &code)
         .unwrap();
-    let arena = SharedCodeArena::new(64 * 1024).unwrap();
-    let links = SharedLinkArena::new();
-    let blocks = SharedBlockCache::new();
-    let limited = SharedBlockCache::new();
-    let mut first = DbtEngine::new_shared(
-        arena.clone(),
-        links.clone(),
-        blocks.clone(),
-        limited.clone(),
-    );
-    let mut second = DbtEngine::new_shared(arena, links, blocks, limited);
+    let mut first = DbtEngine::new(64 * 1024).unwrap();
+    let mut second = first.sibling();
     let published = first
         .select_block(ENTRY, &memory, MAX_BLOCK_INSTRUCTIONS)
         .unwrap()
@@ -6396,4 +6387,60 @@ fn engines_sharing_arenas_reuse_each_others_translations() {
     let result = second.run(&mut cpu, &mut memory, 8);
     assert_eq!(result.exit_reason, ExitReason::Halt);
     assert_eq!(cpu.get(Register::Rax), 1);
+}
+
+#[test]
+fn a_sibling_epoch_advance_reverifies_shared_translations() {
+    // The shared block cache stamps each entry with the verifying engine's
+    // epoch. With private epoch counters two engines would produce the same
+    // numbers by coincidence and each would trust the other's verification
+    // of possibly stale code; the shared counter makes the two engines'
+    // epochs distinct and lets an engine notice a sibling's advance.
+    let code = [0xB8, 0x01, 0x00, 0x00, 0x00, 0xF4]; // mov eax, 1; hlt
+    let mut memory = GuestMemory::new();
+    memory
+        .map_region_with_data(
+            ENTRY,
+            code.len(),
+            MemoryPermissions::READ_WRITE_EXECUTE,
+            &code,
+        )
+        .unwrap();
+    let mut first = DbtEngine::new(64 * 1024).unwrap();
+    let mut second = first.sibling();
+    // A slice boundary gives each engine a live epoch, as in `run`.
+    first.advance_epoch();
+    second.advance_epoch();
+    assert_ne!(
+        first.epoch, second.epoch,
+        "sibling epochs must come from one counter, never collide"
+    );
+    // First publishes a translation under its epoch.
+    let published = first
+        .select_block(ENTRY, &memory, MAX_BLOCK_INSTRUCTIONS)
+        .unwrap()
+        .code;
+    // Second rewrites the guest bytes and advances (a code-page store does
+    // both in the dispatcher): the shared entry is now stale.
+    memory
+        .write_bytes(ENTRY, &[0xB8, 0x02, 0x00, 0x00, 0x00])
+        .unwrap();
+    second.advance_epoch();
+    // First must adopt the sibling's epoch before selecting again; without
+    // it, first still considers its own older epoch current and executes
+    // the stale `mov eax, 1`.
+    first.observe_shared_epoch();
+    assert_eq!(first.epoch, second.epoch);
+    let second_code = first
+        .select_block(ENTRY, &memory, MAX_BLOCK_INSTRUCTIONS)
+        .unwrap()
+        .code;
+    assert_ne!(
+        second_code, published,
+        "a sibling's epoch advance must force re-verification of the shared entry"
+    );
+    let mut cpu = CpuState::new(ENTRY, 0);
+    let result = first.run(&mut cpu, &mut memory, 8);
+    assert_eq!(result.exit_reason, ExitReason::Halt);
+    assert_eq!(cpu.get(Register::Rax), 2);
 }

@@ -986,6 +986,19 @@ pub struct DbtEngine {
     links: SharedLinkArena,
     /// Current verification epoch; see the type documentation.
     epoch: u64,
+    /// The counter `epoch` is drawn from. An engine with no siblings owns
+    /// a private counter; `sibling` hands every per-guest-thread engine the
+    /// same one, so an epoch number never means different verification
+    /// states in two engines sharing a block cache. A cached block's
+    /// `verified_epoch` (and a link target's) is stamped by whichever
+    /// engine verified it last; with private counters those numbers would
+    /// collide by coincidence and one engine would trust another's
+    /// verification of stale code.
+    epoch_source: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// Whether this engine has a sibling (set for every engine of a
+    /// shared family at the first `sibling` call). Gates the per-block
+    /// shared-epoch observation, so a lone engine never pays it.
+    epoch_shared: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Guest addresses that every cached block was translated from lie in
     /// `code_start..code_end`. Empty while nothing is cached.
     code_start: u64,
@@ -1001,7 +1014,10 @@ pub struct DbtEngine {
     native_branch_publications: usize,
     hot_profiler: HotBlockProfiler,
     services: HashMap<u64, HostServiceFn>,
-    pub import_registry: Option<crate::imports::ImportRegistry>,
+    /// The guest import registry. Shared by reference: sibling engines
+    /// dispatch the same services, and the registry owns per-registry
+    /// module state that must not be duplicated per engine.
+    pub import_registry: Option<std::sync::Arc<crate::imports::ImportRegistry>>,
     pub metrics: DbtMetrics,
     /// Cumulative per-class fallback counts (see `fallback_class` in
     /// `dbt_parts/runtime.rs`). Only accumulated while the
@@ -1034,16 +1050,52 @@ impl DbtEngine {
         ))
     }
 
-    /// A per-guest-thread engine over another engine's shared arenas and
-    /// caches: it sees translations published by its siblings.
-    #[cfg(test)]
-    pub(crate) fn new_shared(
-        code: SharedCodeArena,
-        links: SharedLinkArena,
-        block_cache: SharedBlockCache<u64, CachedBlock>,
-        limited_block_cache: SharedBlockCache<(u64, usize), CachedBlock>,
-    ) -> Self {
-        Self::with_parts(code, links, block_cache, limited_block_cache)
+    /// A per-guest-thread engine over this engine's shared code arena,
+    /// link arena and block caches, for the concurrent executor
+    /// (`XENORA_THREADS=concurrent`): it sees translations and links
+    /// published by its siblings, and every engine of the family draws its
+    /// verification epoch from one shared counter so a cached block's
+    /// epoch stamp is meaningful across engines.
+    ///
+    /// Configuration a guest thread can observe is copied: host services
+    /// and the import registry are shared by reference, and the linking
+    /// preferences, memory reporting and profiling flag match the
+    /// original. The persistent translation cache, host-pressure observer,
+    /// hot-block profiler and metrics stay per engine; the sibling starts
+    /// with a fresh watch snapshot (the RIP registry itself is global) and
+    /// with JIT reclamation disabled, because both reclamation paths
+    /// discard the shared code arena that siblings may still point into
+    /// (see `disable_shared_jit_reclamation`).
+    pub(crate) fn sibling(&self) -> Self {
+        use std::sync::atomic::Ordering;
+        self.epoch_shared.store(true, Ordering::Relaxed);
+        let mut sibling = Self::with_parts(
+            self.jit.clone(),
+            self.links.clone(),
+            self.block_cache.clone(),
+            self.limited_block_cache.clone(),
+        );
+        sibling.epoch_source = std::sync::Arc::clone(&self.epoch_source);
+        sibling.epoch_shared = std::sync::Arc::clone(&self.epoch_shared);
+        sibling.services = self.services.clone();
+        sibling.import_registry = self.import_registry.clone();
+        sibling.linking = self.linking;
+        sibling.native_branch_publication = self.native_branch_publication;
+        sibling.report_memory = self.report_memory;
+        sibling.profiling = self.profiling;
+        sibling
+    }
+
+    /// Prepare this engine to lead a family of per-guest-thread engines:
+    /// disable the two JIT-reclamation paths (cache-exhaustion recycling
+    /// and host-pressure retirement) that discard the shared code arena.
+    /// A sibling may hold cached blocks and link targets into that arena
+    /// across the discard, and nothing rewrites those references, so the
+    /// family must never reclaim while it exists. The capacity is the
+    /// hosted multi-GiB arena; exhaustion is reported instead of recycled.
+    pub(crate) fn disable_shared_jit_reclamation(&mut self) {
+        self.recycle_jit_on_exhaustion = false;
+        self.cache_pressure = None;
     }
 
     fn with_parts(
@@ -1074,6 +1126,8 @@ impl DbtEngine {
             decoded_blocks: Vec::new(),
             links,
             epoch: RETIRED_EPOCH,
+            epoch_source: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            epoch_shared: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             code_start: u64::MAX,
             code_end: 0,
             code_pages: CodePages::default(),
@@ -1716,19 +1770,53 @@ impl DbtEngine {
     /// Make every link target unverified until the dispatcher selects and
     /// checks it again.
     fn advance_epoch(&mut self) {
-        // A u64 does not wrap back to RETIRED_EPOCH within any real run.
-        self.epoch += 1;
+        // The counter is shared with sibling engines, so the new epoch is
+        // unique across the whole family: a value another engine stamped
+        // into the shared block cache can never be mistaken for this
+        // engine's own verification. A u64 does not wrap back to
+        // RETIRED_EPOCH within any real run.
+        use std::sync::atomic::Ordering;
+        self.epoch = self.epoch_source.fetch_add(1, Ordering::AcqRel) + 1;
         self.link_metrics.epochs += 1;
+    }
+
+    /// Adopt a sibling's epoch advance before selecting the next block.
+    /// With a shared counter every advance means guest code may have
+    /// changed since this engine's last verification, so cached blocks and
+    /// link targets stamped with the older value must be re-verified (the
+    /// dispatcher byte-compares on a stale epoch). No-op for a lone engine,
+    /// which never sees a foreign advance.
+    fn observe_shared_epoch(&mut self) {
+        use std::sync::atomic::Ordering;
+        if !self.epoch_shared.load(Ordering::Relaxed) {
+            return;
+        }
+        let shared = self.epoch_source.load(Ordering::Acquire);
+        if shared != self.epoch {
+            self.epoch = shared;
+        }
     }
 
     /// Attach an import registry for automatic IAT trampoline dispatch.
     pub fn set_import_registry(&mut self, registry: crate::imports::ImportRegistry) {
+        self.import_registry = Some(std::sync::Arc::new(registry));
+    }
+
+    /// Attach an already shared import registry (a sibling engine's, or a
+    /// registry moved on from a latched engine during package cleanup).
+    pub(crate) fn set_shared_import_registry(
+        &mut self,
+        registry: std::sync::Arc<crate::imports::ImportRegistry>,
+    ) {
         self.import_registry = Some(registry);
     }
 
     /// Detach the import registry so a fresh engine can continue process
-    /// cleanup after the guest ended its process.
-    pub(crate) fn take_import_registry(&mut self) -> Option<crate::imports::ImportRegistry> {
+    /// cleanup after the guest ended its process. Returns the shared
+    /// handle: cleanup engines take it as-is (the original engine is done).
+    pub(crate) fn take_import_registry(
+        &mut self,
+    ) -> Option<std::sync::Arc<crate::imports::ImportRegistry>> {
         self.import_registry.take()
     }
 
@@ -1737,7 +1825,7 @@ impl DbtEngine {
     where
         F: Fn(&mut CpuState, &mut GuestMemory) -> Result<(), ExitReason> + Send + Sync + 'static,
     {
-        self.services.insert(address, Box::new(handler));
+        self.services.insert(address, std::sync::Arc::new(handler));
     }
 
     /// Execute guest code starting at CPU RIP until HLT, budget exhaustion, or fault.
@@ -2045,6 +2133,11 @@ impl DbtEngine {
             } else {
                 block_limit
             };
+            // A sibling engine may have advanced the shared verification
+            // epoch since the last block entry (a code-page store or a
+            // service call that could write anywhere): adopt it first, so
+            // the selection below re-verifies anything stamped older.
+            self.observe_shared_epoch();
             let mut attempted_limit = block_limit;
             let mut block = self.get_or_compile_block(cpu.rip, memory, attempted_limit);
             // A decode failure can belong to a later instruction in the block.

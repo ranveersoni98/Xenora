@@ -445,6 +445,17 @@ pub struct Scheduler {
     /// Persistent host worker for guest slices (`XENORA_THREADS=host`);
     /// created on first use, joined when the scheduler drops.
     host_worker: Mutex<Option<HostSliceWorker>>,
+    /// Per-guest-thread DBT engines (`XENORA_THREADS=concurrent`, see
+    /// `threads_are_concurrent`): each guest thread executes its slices on
+    /// its own engine while translations, links and block caches stay
+    /// shared. Only guest threads other than the main thread are entered
+    /// here; the main thread keeps the engine the caller passed.
+    thread_engines: Mutex<std::collections::BTreeMap<u32, DbtEngine>>,
+    /// Latched `XENORA_THREADS=concurrent` for this scheduler.
+    concurrent: bool,
+    /// Per-thread engines minted so far (diagnostic: proves the concurrent
+    /// path actually dispatched a thread onto its own engine).
+    thread_engines_minted: std::sync::atomic::AtomicUsize,
     stall_breaker_enabled: bool,
     // Latch-stall alarm state (see `LatchStallState`): episodes tracked
     // across `cix_snapshot` samples, one-shot per episode. Only fed from
@@ -1292,6 +1303,19 @@ fn threads_are_hosted() -> bool {
     *HOSTED.get_or_init(|| std::env::var_os("XENORA_THREADS").is_some_and(|v| v == "host"))
 }
 
+/// Whether guest threads execute on per-thread DBT engines over one shared
+/// code arena, link arena and block cache (`XENORA_THREADS=concurrent`).
+/// The guest scheduler is still cooperative - one guest thread executes at
+/// a time - but every guest thread keeps its own engine, so translations and
+/// links are shared while engine state (epoch, metrics, watch snapshot) is
+/// not. This is the prerequisite for letting two threads run at once, and
+/// the mode also attaches the hybrid parker like `host` does.
+fn threads_are_concurrent() -> bool {
+    static CONCURRENT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CONCURRENT
+        .get_or_init(|| std::env::var_os("XENORA_THREADS").is_some_and(|v| v == "concurrent"))
+}
+
 /// Exclusive-access wrapper for values that cross host threads while only
 /// one thread may touch them. The scheduler hands the wrapped payload to a
 /// single host thread and joins it before reuse, so no data race is
@@ -1832,7 +1856,7 @@ enum SliceEngine<'a> {
 impl SliceEngine<'_> {
     fn imports(&self) -> Option<&ImportRegistry> {
         match self {
-            Self::Dbt(engine) => engine.import_registry.as_ref(),
+            Self::Dbt(engine) => engine.import_registry.as_deref(),
             Self::Interpreter { registry, .. } => Some(registry),
         }
     }
@@ -1923,7 +1947,11 @@ impl Scheduler {
         let cix_trace = std::env::var_os("XENORA_CIX_SCHED_TRACE").is_some();
         // Hybrid parking is opt-in (`XENORA_THREADS=host`): idle waits then
         // return on the next guest signal instead of after a timed sleep.
-        if threads_are_hosted() {
+        // The concurrent executor keeps that parking too: a guest thread
+        // parked on a host object must not sleep-poll while another thread
+        // runs on its own engine.
+        let concurrent = threads_are_concurrent();
+        if threads_are_hosted() || concurrent {
             state.hooks.attach_parker();
         }
         let stall_s =
@@ -1973,6 +2001,9 @@ impl Scheduler {
             forced_semaphore_turn: Mutex::new(std::collections::BTreeMap::new()),
             word_armed: std::sync::Arc::new(Mutex::new(std::collections::BTreeSet::new())),
             host_worker: Mutex::new(None),
+            thread_engines: Mutex::new(std::collections::BTreeMap::new()),
+            concurrent,
+            thread_engines_minted: std::sync::atomic::AtomicUsize::new(0),
             stall_breaker_enabled: stall_breaker_enabled_from(
                 std::env::var("XENORA_STALL_BREAKER").ok().as_deref(),
             ),
@@ -1983,6 +2014,15 @@ impl Scheduler {
             watchdog_feed: Mutex::new(WatchdogFeedState::default()),
             pump_scratch: Mutex::new(PumpScratch::default()),
         }
+    }
+
+    /// Per-guest-thread DBT engines minted by this scheduler so far
+    /// (`XENORA_THREADS=concurrent`; zero in every other mode). Diagnostic
+    /// for tests and run reports: the main thread keeps the caller's engine,
+    /// so a run with N peak guest threads mints at most N - 1.
+    pub fn concurrent_engines_minted(&self) -> usize {
+        self.thread_engines_minted
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Run `main` and every thread it creates. Only one scheduler may be
@@ -2033,6 +2073,15 @@ impl Scheduler {
     ) -> Result<ScheduleReport, ExitReason> {
         print_build_provenance();
         let main_id = self.state.attach_scheduler(main, memory)?;
+        // Per-thread engines share one code arena: the two reclaiming paths
+        // (cache-exhaustion recycling, host-pressure retirement) discard it,
+        // and a sibling may hold cached blocks and link targets into it. The
+        // family therefore never reclaims; exhaustion is reported instead.
+        if self.concurrent
+            && let SliceEngine::Dbt(engine) = engine
+        {
+            engine.disable_shared_jit_reclamation();
+        }
         let mut report = ScheduleReport {
             outcome: Outcome::BudgetExhausted,
             instructions: 0,
@@ -2142,6 +2191,10 @@ impl Scheduler {
             eprintln!("[xenora-watchdog] fed the title heartbeat {feeds} times during this run");
         }
         let continues = report.outcome == Outcome::BudgetExhausted;
+        // Thread engines live only for this run: clearing drops their shared
+        // handles (the import registry included) before the caller's engine
+        // hands its own on to cleanup.
+        self.thread_engines.lock().expect("thread engines").clear();
         self.state
             .detach_scheduler(memory, continues.then_some(&report.main));
         self.state.detach_audio_pump(continues);
@@ -6030,7 +6083,35 @@ impl Scheduler {
         // CPU at a time - and the completion is received before anything
         // below reuses them.
         let hosted = threads_are_hosted();
-        let result = if hosted {
+        // Concurrent executor, cooperative phase (`XENORA_THREADS=
+        // concurrent`): each guest thread other than the main thread runs
+        // its slice on its own DBT engine, minted from the main engine's
+        // shared arenas and caches on first dispatch. The engine is taken
+        // out of the map for the slice so no scheduler lock is held across
+        // guest execution; it goes back afterwards (entries are kept for
+        // the run's lifetime, bounded by the peak thread count).
+        let mut thread_engine = if self.concurrent && id != main_id {
+            match &mut *engine {
+                SliceEngine::Dbt(main) => {
+                    let mut engines = self.thread_engines.lock().expect("thread engines");
+                    Some(engines.remove(&id).unwrap_or_else(|| {
+                        self.thread_engines_minted
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        main.sibling()
+                    }))
+                }
+                SliceEngine::Interpreter { .. } => None,
+            }
+        } else {
+            None
+        };
+        let result = if let Some(thread_engine) = thread_engine.as_mut() {
+            crate::graphics::GraphicsContext::with_guest_write_epochs(
+                &self.state.graphics,
+                memory,
+                |memory| thread_engine.run_slice(&mut cpu, memory, limit),
+            )
+        } else if hosted {
             let mut slot = self.host_worker.lock().expect("host slice worker");
             let worker = slot.get_or_insert_with(HostSliceWorker::new);
             worker.run(engine, memory, &mut cpu, &self.state.graphics, limit)
@@ -6041,6 +6122,12 @@ impl Scheduler {
                 |memory| engine.run_slice(&mut cpu, memory, limit),
             )
         };
+        if let Some(thread_engine) = thread_engine.take() {
+            self.thread_engines
+                .lock()
+                .expect("thread engines")
+                .insert(id, thread_engine);
+        }
         // Apply any Bink writeback plane spans the return watch queued
         // during this slice (interpreter step or DBT block entries):
         // the counted-store scope above publishes stores against the

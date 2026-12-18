@@ -1667,7 +1667,7 @@ fn run_detach(
         .ok_or_else(|| "package cleanup has no import registry".to_owned())?;
     let mut cleanup = DbtEngine::new(1024 * 1024)
         .map_err(|error| format!("could not create the package cleanup executor: {error}"))?;
-    cleanup.set_import_registry(registry);
+    cleanup.set_shared_import_registry(registry);
     let mut cpu = CpuState::new(0, stack_top);
     cpu.gs_base = teb_base;
     for &order_index in attached.iter().rev() {

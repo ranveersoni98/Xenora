@@ -51,9 +51,11 @@ fn hosted_ram_bytes() -> Option<u64> {
     None
 }
 
-/// Registered guest host-service handler function.
+/// Registered guest host-service handler function. Shared by reference so
+/// sibling engines of one guest (see `DbtEngine::sibling`) dispatch the
+/// same handlers without duplicating or moving them.
 pub type HostServiceFn =
-    Box<dyn Fn(&mut CpuState, &mut GuestMemory) -> Result<(), ExitReason> + Send + Sync>;
+    std::sync::Arc<dyn Fn(&mut CpuState, &mut GuestMemory) -> Result<(), ExitReason> + Send + Sync>;
 
 /// Diagnostic execution counters for DBT runtime profiling.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -360,4 +362,3 @@ impl HotBlockProfiler {
         }
     }
 }
-

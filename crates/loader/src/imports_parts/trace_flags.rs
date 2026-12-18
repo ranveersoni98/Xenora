@@ -15,14 +15,16 @@ fn trace_flag_enabled(name: &str) -> bool {
     std::env::var_os(name).is_some_and(|value| value.as_os_str() != "0")
 }
 
-fn service_trace_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| trace_flag_enabled("XENORA_SERVICE_TRACE"))
-}
-
-fn cxciii_graphics_trace_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| trace_flag_enabled("XENORA_CXCIII_GRAPHICS_TRACE"))
+/// The two dispatch trace gates, parsed once: service trace and CXCIII
+/// graphics trace. One cached load covers both on the per-call path.
+fn dispatch_trace_enabled() -> (bool, bool) {
+    static ENABLED: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        (
+            trace_flag_enabled("XENORA_SERVICE_TRACE"),
+            trace_flag_enabled("XENORA_CXCIII_GRAPHICS_TRACE"),
+        )
+    })
 }
 
 fn config_trace_enabled() -> bool {
@@ -40,6 +42,7 @@ std::thread_local! {
         std::cell::RefCell::new(std::collections::VecDeque::new());
 }
 
+#[inline]
 fn record_service_provenance(
     module: &str,
     symbol: &str,

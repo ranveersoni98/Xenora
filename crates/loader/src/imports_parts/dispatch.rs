@@ -79,7 +79,7 @@ impl ImportRegistry {
         // the dispatcher recognizes them when execution reaches them. Any
         // other entry must be backed by guest memory, exactly as jumping to
         // unmapped memory faults on Windows.
-        let trampoline = self.trampoline_to_service.contains_key(&entry)
+        let trampoline = self.trampoline_to_service.get(entry).is_some()
             || self.dynamic_trampolines.get(entry).is_some();
         if !trampoline {
             memory
@@ -146,12 +146,16 @@ impl ImportRegistry {
                 || rip == crate::services::threads::THREAD_RETURN;
         }
         let offset = rip - IMPORT_TRAMPOLINE_BASE_VA;
-        if offset % IMPORT_TRAMPOLINE_STRIDE != 0
-            || offset / IMPORT_TRAMPOLINE_STRIDE >= self.handlers.len() as u64
-        {
+        if offset % IMPORT_TRAMPOLINE_STRIDE != 0 {
             return false;
         }
-        self.trampoline_to_service.contains_key(&rip) || self.dynamic_trampolines.get(rip).is_some()
+        let Ok(index) = usize::try_from(offset / IMPORT_TRAMPOLINE_STRIDE) else {
+            return false;
+        };
+        if index >= self.handlers.len() {
+            return false;
+        }
+        self.trampoline_to_service.contains(index) || self.dynamic_trampolines.contains_index(index)
     }
 
     /// Dispatch a service call when guest RIP hits a service trampoline.
@@ -162,6 +166,11 @@ impl ImportRegistry {
         memory: &mut GuestMemory,
     ) -> Result<(), ExitReason> {
         CURRENT_TEB.with(|cell| cell.set(cpu.gs_base));
+        // Every return sentinel lives in the reserved page below the
+        // trampoline base, so a service call skips this chain entirely.
+        if rip >= IMPORT_TRAMPOLINE_BASE_VA {
+            return self.dispatch_trampoline(rip, cpu, memory);
+        }
         if rip == ENTRY_RETURN {
             // The entry point returned. Its result is the exit status, and it
             // goes through ExitProcess when that is registered so both ways of
@@ -172,7 +181,7 @@ impl ImportRegistry {
             else {
                 return Err(exit);
             };
-            if self.callback_tasks.contains_key(&index) {
+            if self.has_callback_task(index) {
                 // RET popped the root return slot. Restore the Win64 call
                 // frame so a callback-driven ExitProcess can use the same
                 // dispatch path as an explicit guest call.
@@ -259,15 +268,26 @@ impl ImportRegistry {
                 }
             };
         }
+        Err(ExitReason::IllegalInstruction(0xFF))
+    }
+
+    /// Dispatch a call that landed on a synthetic service trampoline: the
+    /// per-call hot path after the range check.
+    fn dispatch_trampoline(
+        &self,
+        rip: u64,
+        cpu: &mut CpuState,
+        memory: &mut GuestMemory,
+    ) -> Result<(), ExitReason> {
         let service_idx = self
             .trampoline_to_service
-            .get(&rip)
-            .copied()
+            .get(rip)
             .or_else(|| self.dynamic_trampolines.get(rip))
             .ok_or(ExitReason::IllegalInstruction(0xFF))?;
         let descriptor = &self.handlers[service_idx];
 
-        let cxciii_trace = cxciii_graphics_trace_enabled()
+        let (service_trace, graphics_trace) = dispatch_trace_enabled();
+        let cxciii_trace = graphics_trace
             && (descriptor.module.contains("d3d12")
                 || descriptor.module.contains("dxgi")
                 || descriptor.module.contains("D3D12")
@@ -281,7 +301,7 @@ impl ImportRegistry {
                 || descriptor.module.contains("gameinput")
                 || descriptor.module.contains("xinput"));
 
-        if service_trace_enabled() || cxciii_trace {
+        if service_trace || cxciii_trace {
             // Sampled trace: one decision per call (first 200 per symbol,
             // then every 10,000th) gates enter/leave and the nested
             // CXCIII/phoenix-lv lines together, so pairs stay correlated.
@@ -458,7 +478,7 @@ impl ImportRegistry {
             .ok_or(ExitReason::MemoryFault(MemoryError::Overflow))?;
 
         let mut args = Win64Args::new(cpu);
-        if let Some(entry) = self.method_services.get(&service_idx) {
+        if let Some(entry) = self.method_entry(service_idx) {
             if let Err(value) = (entry.guard)(args.rcx, memory) {
                 cpu.set(Register::Rax, value);
                 cpu.set(Register::Rsp, after);
@@ -467,11 +487,11 @@ impl ImportRegistry {
             }
             args = method_arguments(&args, memory, entry.arity)?;
         }
-        if self.context_services.contains(&service_idx) {
+        if self.is_context_service(service_idx) {
             return (descriptor.handler)(&args, cpu, memory).map(|_| ());
         }
         let preserved = Nonvolatile::of(cpu);
-        if let Some(start) = self.callback_tasks.get(&service_idx) {
+        if let Some(start) = self.callback_task(service_idx) {
             let slot = after
                 .checked_sub(TASK_FRAME)
                 .ok_or(ExitReason::MemoryFault(MemoryError::Overflow))?;
@@ -507,7 +527,7 @@ impl ImportRegistry {
             return Ok(());
         }
         let value = (descriptor.handler)(&args, cpu, memory)?;
-        if Nonvolatile::of(cpu) != preserved {
+        if !preserved.matches(cpu) {
             return Err(ExitReason::ServiceAbiViolation);
         }
         record_service_provenance(
@@ -525,6 +545,7 @@ impl ImportRegistry {
     }
 
     /// Stop a guest thread whose completed call asked the scheduler for a turn.
+    #[inline]
     fn end_call(&self) -> Result<(), ExitReason> {
         if self.hooks.as_ref().is_some_and(|h| h.switch_requested()) {
             return Err(ExitReason::GuestYield);

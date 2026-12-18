@@ -5,9 +5,9 @@ pub(super) fn allocate_object(
     data: Data,
 ) -> Outcome<u64> {
     let mut ext = ext(state);
-    let Some(methods) = ext.methods.clone() else {
+    if ext.methods.is_none() {
         return Ok(0);
-    };
+    }
     let heap = match ext.heap.filter(|heap| memory.has_heap(*heap)) {
         Some(heap) => heap,
         None => {
@@ -30,94 +30,89 @@ pub(super) fn allocate_object(
     let Ok(address) = memory.map_heap_allocation(heap, bytes) else {
         return Ok(0);
     };
-    let mut image = vec![0u8; bytes];
+    // The largest vtable is the 14-slot stream; keep the image on the stack
+    // instead of allocating one Vec per created object.
+    let mut storage = [0u8; 8 + 14 * 8];
+    let image = &mut storage[..bytes];
     image[..8].copy_from_slice(&(address + 8).to_le_bytes());
-    let method = |name: &str| *methods.get(name).unwrap_or(&0);
-    let entries: Vec<u64> = match kind {
-        Kind::Stream => vec![
-            method("QueryInterface"),
-            method("AddRef"),
-            method("Release"),
-            method("StreamRead"),
-            method("StreamWrite"),
-            method("StreamSeek"),
-            method("StreamSetSize"),
-            method("StreamCopyTo"),
-            method("StreamCommit"),
-            method("StreamRevert"),
-            method("Unsupported"),
-            method("Unsupported"),
-            method("StreamStat"),
-            method("Unsupported"),
+    let names: &[&str] = match kind {
+        Kind::Stream => &[
+            "QueryInterface",
+            "AddRef",
+            "Release",
+            "StreamRead",
+            "StreamWrite",
+            "StreamSeek",
+            "StreamSetSize",
+            "StreamCopyTo",
+            "StreamCommit",
+            "StreamRevert",
+            "Unsupported",
+            "Unsupported",
+            "StreamStat",
+            "Unsupported",
         ],
-        Kind::AgileReference => vec![
-            method("QueryInterface"),
-            method("AddRef"),
-            method("Release"),
-            method("AgileResolve"),
+        Kind::AgileReference => &["QueryInterface", "AddRef", "Release", "AgileResolve"],
+        Kind::RestrictedError => &[
+            "QueryInterface",
+            "AddRef",
+            "Release",
+            "RestrictedGetErrorDetails",
         ],
-        Kind::RestrictedError => vec![
-            method("QueryInterface"),
-            method("AddRef"),
-            method("Release"),
-            method("RestrictedGetErrorDetails"),
+        Kind::ActivationFactory => &[
+            "QueryInterface",
+            "AddRef",
+            "Release",
+            "InspectableGetIids",
+            "FactoryRuntimeClassName",
+            "BufferTrustLevel",
+            "FactoryActivateInstance",
         ],
-        Kind::ActivationFactory => vec![
-            method("QueryInterface"),
-            method("AddRef"),
-            method("Release"),
-            method("InspectableGetIids"),
-            method("FactoryRuntimeClassName"),
-            method("BufferTrustLevel"),
-            method("FactoryActivateInstance"),
+        Kind::BufferFactory => &[
+            "QueryInterface",
+            "AddRef",
+            "Release",
+            "InspectableGetIids",
+            "FactoryRuntimeClassName",
+            "BufferTrustLevel",
+            "BufferFactoryCreate",
         ],
-        Kind::BufferFactory => vec![
-            method("QueryInterface"),
-            method("AddRef"),
-            method("Release"),
-            method("InspectableGetIids"),
-            method("FactoryRuntimeClassName"),
-            method("BufferTrustLevel"),
-            method("BufferFactoryCreate"),
+        Kind::Buffer => &[
+            "QueryInterface",
+            "AddRef",
+            "Release",
+            "InspectableGetIids",
+            "BufferRuntimeClassName",
+            "BufferTrustLevel",
+            "BufferGetCapacity",
+            "BufferGetLength",
+            "BufferPutLength",
         ],
-        Kind::Buffer => vec![
-            method("QueryInterface"),
-            method("AddRef"),
-            method("Release"),
-            method("InspectableGetIids"),
-            method("BufferRuntimeClassName"),
-            method("BufferTrustLevel"),
-            method("BufferGetCapacity"),
-            method("BufferGetLength"),
-            method("BufferPutLength"),
+        Kind::BufferByteAccess => &[
+            "QueryInterface",
+            "AddRef",
+            "Release",
+            "BufferByteAccessBuffer",
         ],
-        Kind::BufferByteAccess => vec![
-            method("QueryInterface"),
-            method("AddRef"),
-            method("Release"),
-            method("BufferByteAccessBuffer"),
+        Kind::BufferMarshaler => &[
+            "QueryInterface",
+            "AddRef",
+            "Release",
+            "Unsupported",
+            "Unsupported",
+            "Unsupported",
+            "Unsupported",
+            "Unsupported",
+            "Unsupported",
         ],
-        Kind::BufferMarshaler => vec![
-            method("QueryInterface"),
-            method("AddRef"),
-            method("Release"),
-            method("Unsupported"),
-            method("Unsupported"),
-            method("Unsupported"),
-            method("Unsupported"),
-            method("Unsupported"),
-            method("Unsupported"),
-        ],
-        Kind::FreeThreadedMarshaler => vec![
-            method("QueryInterface"),
-            method("AddRef"),
-            method("Release"),
-        ],
+        Kind::FreeThreadedMarshaler => &["QueryInterface", "AddRef", "Release"],
     };
-    for (index, entry) in entries.iter().enumerate() {
+    let methods = ext.methods.as_ref().expect("methods preflighted");
+    for (index, name) in names.iter().enumerate() {
+        let entry = methods.get(name).copied().unwrap_or(0);
         image[8 + index * 8..16 + index * 8].copy_from_slice(&entry.to_le_bytes());
     }
-    if let Err(error) = memory.write_bytes(address, &image) {
+    if let Err(error) = memory.write_bytes(address, image) {
         memory.release_heap_allocation(heap, address);
         return Err(fault(error));
     }
@@ -201,7 +196,9 @@ fn requested_interface(kind: Kind, iid: &[u8; 16]) -> Option<Option<Kind>> {
         return Some(None);
     }
     match kind {
-        Kind::Stream => (*iid == IID_STREAM || *iid == IID_SEQUENTIAL_STREAM).then_some(Some(Kind::Stream)),
+        Kind::Stream => {
+            (*iid == IID_STREAM || *iid == IID_SEQUENTIAL_STREAM).then_some(Some(Kind::Stream))
+        }
         Kind::FreeThreadedMarshaler => {
             (*iid == IID_MARSHAL).then_some(Some(Kind::FreeThreadedMarshaler))
         }
@@ -294,13 +291,9 @@ pub(super) fn release_object(
             .objects
             .remove(&canonical)
             .expect("object still present");
-        let mut views = ext
-            .aliases
-            .remove(&canonical)
-            .unwrap_or_default()
-            .into_iter()
-            .collect::<Vec<_>>();
-        views.sort_unstable();
+        // The alias set is already ordered; iterate it directly instead of
+        // collecting and sorting a Vec on every final release.
+        let views = ext.aliases.remove(&canonical).unwrap_or_default();
         for view in &views {
             ext.objects.remove(view);
         }
@@ -335,4 +328,3 @@ pub(super) fn release_object(
     }
     Ok(remaining)
 }
-

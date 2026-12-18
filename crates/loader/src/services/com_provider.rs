@@ -261,7 +261,7 @@ fn lookup_provider(
         Some(entry) if entry.contexts & request.class_context == 0 => (None, "context-mismatch"),
         Some(entry) => (Some(Arc::clone(&entry.provider)), "selected"),
     };
-    if std::env::var_os("XENORA_MODULE_TRACE").is_some() {
+    if super::com::module_trace() {
         eprintln!(
             "[com-provider] reason={reason} clsid-bytes={:02x?} iid-bytes={:02x?} context={:#x} factory={}",
             request.clsid, request.iid, request.class_context, request.factory
@@ -302,7 +302,7 @@ pub(super) fn activate(
             // host pointer, NULL success or an unreadable/unexecutable vtable.
             let valid = validate_interface(context.memory, pointer, &request.iid);
             if !valid {
-                if std::env::var_os("XENORA_MODULE_TRACE").is_some() {
+                if super::com::module_trace() {
                     eprintln!(
                         "[com-provider] reason=invalid-interface iid-bytes={:02x?} required-slots={}",
                         request.iid,
@@ -1183,7 +1183,7 @@ fn begin_inproc_resolved(
         .write_u64(output, 0)
         .map_err(ExitReason::MemoryFault)?;
     let Some(entry) = resolve(&clsid, memory) else {
-        if std::env::var_os("XENORA_MODULE_TRACE").is_some() {
+        if super::com::module_trace() {
             eprintln!(
                 "[com-inproc] mapped class unavailable or DLL not loaded clsid-bytes={:02x?} context={:#x}",
                 clsid, contexts
@@ -1196,7 +1196,7 @@ fn begin_inproc_resolved(
         return Ok(callback_hr(0x8004_0110u32 as i32));
     }
     if memory.fetch_instruction_byte(entry).is_err() {
-        if std::env::var_os("XENORA_MODULE_TRACE").is_some() {
+        if super::com::module_trace() {
             eprintln!(
                 "[com-inproc] DllGetClassObject is not executable clsid-bytes={:02x?}",
                 clsid

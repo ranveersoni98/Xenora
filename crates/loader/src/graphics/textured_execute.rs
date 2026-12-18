@@ -1,3 +1,10 @@
+/// `XENORA_PHOENIX_V36_8_SAMPLERS=1`, latched: it was read per table
+/// resolution (per shader input per draw).
+fn console_samplers_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("XENORA_PHOENIX_V36_8_SAMPLERS").is_some_and(|v| v == "1"))
+}
+
 impl GraphicsContext {
     /// Explicit host-selected standard GFX10 tiled RGBA8 backing.
     /// Only one mip and one slice. No Scarlett enum or resource flag is inferred.
@@ -190,7 +197,9 @@ impl GraphicsContext {
                 }
 
                 let h = if linear_surface {
-                    self.create_borrowed_linear_texture(device, memory, base, width, height, format)?
+                    self.create_borrowed_linear_texture(
+                        device, memory, base, width, height, format,
+                    )?
                 } else {
                     self.create_borrowed_standard_texture(
                         device, memory, base, width, height, format,
@@ -283,9 +292,7 @@ impl GraphicsContext {
             .ok_or(GraphicsError::InvalidDescriptor)?;
 
         memory.validate_access(base, size, "read").map_err(|e| {
-            eprintln!(
-                "[borrowed-texture] reject reason=span base={base:#x} size={size} err={e:?}"
-            );
+            eprintln!("[borrowed-texture] reject reason=span base={base:#x} size={size} err={e:?}");
             GraphicsError::from(e)
         })?;
 
@@ -397,9 +404,7 @@ impl GraphicsContext {
             .ok_or(GraphicsError::InvalidDescriptor)?;
 
         memory.validate_access(base, size, "read").map_err(|e| {
-            eprintln!(
-                "[borrowed-linear] reject reason=span base={base:#x} size={size} err={e:?}"
-            );
+            eprintln!("[borrowed-linear] reject reason=span base={base:#x} size={size} err={e:?}");
             GraphicsError::from(e)
         })?;
 
@@ -709,11 +714,7 @@ impl GraphicsContext {
     /// at a multiple of eight bytes so only the last chunk can carry
     /// one. A non-final remainder is a programming error and refuses
     /// loudly instead of silently dropping bytes from the hash.
-    fn sampled_hash_update(
-        state: (u64, u64),
-        bytes: &[u8],
-        final_chunk: bool,
-    ) -> (u64, u64) {
+    fn sampled_hash_update(state: (u64, u64), bytes: &[u8], final_chunk: bool) -> (u64, u64) {
         let (mut lo, mut hi) = state;
         let mut chunks = bytes.chunks_exact(8);
         for chunk in &mut chunks {
@@ -1080,17 +1081,16 @@ impl GraphicsContext {
                         61 | 65
                     )
                 {
-                    let detile_layout = xenora_texture::TiledSurfaceLayout::new(
-                        xenora_texture::TiledSurfaceDesc {
+                    let detile_layout =
+                        xenora_texture::TiledSurfaceLayout::new(xenora_texture::TiledSurfaceDesc {
                             width: w as usize,
                             height: h as usize,
                             element: xenora_texture::ElementLayout::from_bytes(1)
                                 .map_err(|_| GraphicsError::InvalidDescriptor)?,
                             swizzle: xenora_texture::SwizzleMode::Block4KBS,
                             pipe_bank_xor: 0,
-                        },
-                    )
-                    .map_err(|_| GraphicsError::Unsupported("tiled surface layout"))?;
+                        })
+                        .map_err(|_| GraphicsError::Unsupported("tiled surface layout"))?;
                     let tiled_len = detile_layout.tiled_byte_len();
                     if tiled_len > entry.desc.bytes as usize {
                         return Err(GraphicsError::InvalidDescriptor);
@@ -1235,9 +1235,10 @@ impl GraphicsContext {
         }
         let size = format.level_size(width, height);
         let offset = format.level_offset(full_width, full_height, level);
-        if offset.checked_add(size).is_none_or(|end| {
-            end > (texture.data.len() as u64).max(texture.shadow_len) as usize
-        }) {
+        if offset
+            .checked_add(size)
+            .is_none_or(|end| end > (texture.data.len() as u64).max(texture.shadow_len) as usize)
+        {
             return Err(GraphicsError::IndexOutOfRange);
         }
         // Copy+hash fusion for the linear level: when a hash is
@@ -1259,9 +1260,7 @@ impl GraphicsContext {
                 size,
                 GraphicsError::Unsupported("sample allocation"),
                 |buf| {
-                    for (index, chunk) in
-                        buf.chunks_mut(SAMPLED_COPY_HASH_CHUNK).enumerate()
-                    {
+                    for (index, chunk) in buf.chunks_mut(SAMPLED_COPY_HASH_CHUNK).enumerate() {
                         Self::read_resource_with_backing(
                             texture,
                             memory,
@@ -1269,11 +1268,8 @@ impl GraphicsContext {
                             chunk,
                             backing,
                         )?;
-                        hash_state = Self::sampled_hash_update(
-                            hash_state,
-                            chunk,
-                            index + 1 == chunk_count,
-                        );
+                        hash_state =
+                            Self::sampled_hash_update(hash_state, chunk, index + 1 == chunk_count);
                     }
                     Ok(())
                 },
@@ -1482,13 +1478,7 @@ impl GraphicsContext {
                 _height: height,
             } => {
                 let (format, width, height, bytes) = Self::read_sparse_texture_srv_level(
-                    memory,
-                    address,
-                    bytes_len,
-                    tex_format,
-                    dimension,
-                    width,
-                    height,
+                    memory, address, bytes_len, tex_format, dimension, width, height,
                 )?;
                 (format, width, height, bytes, None)
             }
@@ -1919,13 +1909,7 @@ impl GraphicsContext {
                 _height: height,
             } => {
                 let (format, width, height, bytes) = Self::read_sparse_texture_srv_level(
-                    memory,
-                    address,
-                    bytes_len,
-                    tex_format,
-                    dimension,
-                    width,
-                    height,
+                    memory, address, bytes_len, tex_format, dimension, width, height,
                 )?;
                 (format, width, height, bytes, None)
             }
@@ -2058,9 +2042,7 @@ impl GraphicsContext {
             .slots
             .get(index)
             .ok_or(GraphicsError::InvalidDescriptor)?;
-        if self.backend_id == GraphicsBackendId::MetalNative
-            && std::env::var_os("XENORA_PHOENIX_V36_8_SAMPLERS").is_some_and(|v| v == "1")
-        {
+        if self.backend_id == GraphicsBackendId::MetalNative && console_samplers_enabled() {
             if let Descriptor::ConsoleSampler { _words, .. } = &d {
                 return Ok(Descriptor::Sampler(phoenix_v368_sampler(_words)?));
             }
@@ -2518,11 +2500,8 @@ mod proven_guest_backing_tests {
             let mut state = GraphicsContext::sampled_hash_seed(len);
             let chunk_count = len.div_ceil(CHUNK);
             for (index, chunk) in bytes.chunks(CHUNK).enumerate() {
-                state = GraphicsContext::sampled_hash_update(
-                    state,
-                    chunk,
-                    index + 1 == chunk_count,
-                );
+                state =
+                    GraphicsContext::sampled_hash_update(state, chunk, index + 1 == chunk_count);
             }
             assert_eq!(
                 GraphicsContext::sampled_hash_finish(state),
@@ -2930,14 +2909,10 @@ mod proven_guest_backing_tests {
         let strip: Vec<u8> = (0..128u8).collect();
         m.write_bytes(0x100000, &strip).unwrap();
 
-        let (format, width, height, bytes) = GraphicsContext::read_sparse_texture_srv_level(
-            &m, 0x100000, 128, 65, 2, 128, 1,
-        )
-        .unwrap();
-        assert_eq!(
-            (format, width, height),
-            (TextureFormat::Rgba8Unorm, 128, 1)
-        );
+        let (format, width, height, bytes) =
+            GraphicsContext::read_sparse_texture_srv_level(&m, 0x100000, 128, 65, 2, 128, 1)
+                .unwrap();
+        assert_eq!((format, width, height), (TextureFormat::Rgba8Unorm, 128, 1));
         assert_eq!(bytes.len(), 128 * 4);
         // A8 expansion preserves alpha and keeps RGB zero (the V36.9 rule).
         assert_eq!(&bytes[0..4], &[0, 0, 0, 0]);
@@ -3037,14 +3012,8 @@ mod proven_guest_backing_tests {
         ];
         {
             let data = &mut g.resources.get_mut(&vertices).unwrap().data;
-            for (slot, (position, texcoord)) in
-                positions.iter().zip(&texcoords).enumerate()
-            {
-                for (word, value) in position
-                    .iter()
-                    .chain(texcoord.iter())
-                    .enumerate()
-                {
+            for (slot, (position, texcoord)) in positions.iter().zip(&texcoords).enumerate() {
+                for (word, value) in position.iter().chain(texcoord.iter()).enumerate() {
                     let at = slot * 32 + word * 4;
                     data[at..at + 4].copy_from_slice(&value.to_le_bytes());
                 }
@@ -3073,11 +3042,12 @@ mod proven_guest_backing_tests {
         bindings.srv_heap = Some(srv_heap.id);
         bindings.sampler_heap = Some(sampler_heap.id);
         bindings.tables[0] = Some(g.gpu_descriptor_handle_for_heap_start(srv_heap).unwrap());
-        bindings.tables[1] =
-            Some(g.gpu_descriptor_handle_for_heap_start(sampler_heap).unwrap());
+        bindings.tables[1] = Some(
+            g.gpu_descriptor_handle_for_heap_start(sampler_heap)
+                .unwrap(),
+        );
         bindings.table_revisions[0] = Some(g.descriptor_heap_revision(srv_heap).unwrap());
-        bindings.table_revisions[1] =
-            Some(g.descriptor_heap_revision(sampler_heap).unwrap());
+        bindings.table_revisions[1] = Some(g.descriptor_heap_revision(sampler_heap).unwrap());
 
         g.validate_sampled_texture_binding(&bindings, &signature, device, None)
             .unwrap();

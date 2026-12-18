@@ -321,6 +321,11 @@ pub struct Scheduler {
     // `cix_snapshot`, like the tier-pick counters; the increments are
     // the only cost when the trace is off.
     wake_pass_runs: std::sync::atomic::AtomicUsize,
+    /// Turn of the last generation-driven wake pass (see
+    /// `wake_pass_due`): passes are coalesced to one per
+    /// `WAKE_PASS_MIN_INTERVAL` turns so bursts of signals do not each pay a
+    /// full waiter scan. Forced passes (nothing ready) are never delayed.
+    last_wake_pass_turn: std::sync::atomic::AtomicUsize,
     wake_gate_skips: std::sync::atomic::AtomicUsize,
     // First guest-clock tick each parked finite `Sleep` was observed
     // deferred by `blocked` (see `sleep_coalesce_defer`): while another
@@ -1947,6 +1952,7 @@ impl Scheduler {
             wake_last_dispatch_turn: Mutex::new(std::collections::BTreeMap::new()),
             wake_gate_cache: Mutex::new(WakeGateCache::default()),
             wake_pass_runs: std::sync::atomic::AtomicUsize::new(0),
+            last_wake_pass_turn: std::sync::atomic::AtomicUsize::new(0),
             wake_gate_skips: std::sync::atomic::AtomicUsize::new(0),
             sleep_coalesce_park: Mutex::new(std::collections::BTreeMap::new()),
             front_yield_streak: Mutex::new(std::collections::BTreeMap::new()),
@@ -3490,9 +3496,13 @@ impl Scheduler {
                         u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok()
                     })
                 };
+                // Series 1.0.2.1 defaults, from the reference build table
+                // (hub RVA 0x7f00518 under the 0x150000000 image base,
+                // callback RVA 0x2355ef0, UI event 0xe): the detector then
+                // works in every run instead of only when env vars are set.
                 Some((
-                    parse("XENORA_ENGAGEMENT_HUB")?,
-                    parse("XENORA_ENGAGEMENT_CALLBACK")?,
+                    parse("XENORA_ENGAGEMENT_HUB").unwrap_or(0x157f00518),
+                    parse("XENORA_ENGAGEMENT_CALLBACK").unwrap_or(0x152355ef0),
                     std::env::var("XENORA_ENGAGEMENT_EVENT")
                         .ok()
                         .and_then(|v| v.parse().ok())
@@ -3508,8 +3518,24 @@ impl Scheduler {
                 }
                 None => "none".to_owned(),
             };
+            // Boot-wait ring readiness: record 4 of the 0x50-byte ring at
+            // 0x1578ac9c8, dword at +0x18 (0x1578acb20). The title's
+            // boot-wait loop polls it; the picker's exit slot is its only
+            // writer, so a nonzero value means the picker was accepted.
+            // `XENORA_PICKER_RING_FLAG` overrides the address.
+            static PICKER_RING: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+            let picker_ring = PICKER_RING
+                .get_or_init(|| {
+                    std::env::var("XENORA_PICKER_RING_FLAG")
+                        .ok()
+                        .and_then(|v| {
+                            u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok()
+                        })
+                        .or(Some(0x1578acb20))
+                })
+                .and_then(|flag| memory.read_u32(flag).ok());
             eprintln!(
-                "[phoenix-cix] heartbeat={value} quit_byte={quit} jobs_outstanding={jobs} jobs_word={jobs_word} jobs_flag={jobs_flag} splash_open={splash_open} splash_ptr={splash_ptr} boot_mgr_ptr={boot_mgr_ptr} boot_flow={boot_flow} boot_mgr_words=[{boot_mgr_words}] streaming_starved={streaming_starved} stream_used={stream_used} stream_budget={stream_budget} stream_peak={stream_peak} latch_watch={latch_watch:x?} latch_global={latch_global_watch:x?} graph_outstanding={graph_outstanding:x?} graph_latch48={graph_latch48:x?} ring_count={ring_count:x?} ring_head_vtable={ring_head_vtable:x?} guest_words=[{guest_words}] graph_owner_dump={graph_owner_dump_str} pool_dump={pool_dump_str} engagement={engagement_str}",
+                "[phoenix-cix] heartbeat={value} quit_byte={quit} jobs_outstanding={jobs} jobs_word={jobs_word} jobs_flag={jobs_flag} splash_open={splash_open} splash_ptr={splash_ptr} boot_mgr_ptr={boot_mgr_ptr} boot_flow={boot_flow} boot_mgr_words=[{boot_mgr_words}] streaming_starved={streaming_starved} stream_used={stream_used} stream_budget={stream_budget} stream_peak={stream_peak} latch_watch={latch_watch:x?} latch_global={latch_global_watch:x?} graph_outstanding={graph_outstanding:x?} graph_latch48={graph_latch48:x?} ring_count={ring_count:x?} ring_head_vtable={ring_head_vtable:x?} guest_words=[{guest_words}] graph_owner_dump={graph_owner_dump_str} pool_dump={pool_dump_str} engagement={engagement_str} picker_ring={picker_ring:x?}",
                 graph_owner_dump_str = graph_owner_dump.as_deref().unwrap_or("none"),
                 pool_dump_str = pool_dump.as_deref().unwrap_or("none"),
             );
@@ -5376,14 +5402,31 @@ impl Scheduler {
         let generation = self.state.hooks.wake_generation();
         let now = self.state.clock.performance_count();
         let cache = self.wake_gate_cache.lock().expect("wake gate cache");
-        wake_gate_open(
+        let open = wake_gate_open(
             cache.generation,
             generation,
             cache.next_deadline,
             now,
             turns,
             cache.probe_mask,
-        )
+        );
+        drop(cache);
+        if !open {
+            return false;
+        }
+        // Coalesce: a burst of signals (each bumping the generation) would
+        // otherwise pay a full waiter scan per turn. Delaying a
+        // generation-driven pass by at most this many turns is bounded;
+        // forced passes and the stall-breaker cadence returned above.
+        let last = self
+            .last_wake_pass_turn
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if turns.saturating_sub(last) < WAKE_PASS_MIN_INTERVAL {
+            return false;
+        }
+        self.last_wake_pass_turn
+            .store(turns, std::sync::atomic::Ordering::Relaxed);
+        true
     }
 
     /// Refresh the wake-gate cache from a full `blocked` build: the
@@ -6699,6 +6742,10 @@ fn turn_pump_due(turns: usize, nothing_ready: bool, deadline_due: bool) -> bool 
 /// Well past the 32-turn wake-retry rate limit, so generation noise
 /// alone never qualifies a waiter as long-blocked.
 const BLOCKED_BOOST_TURNS: usize = 256;
+
+/// Minimum turns between generation-driven wake passes (see
+/// `wake_pass_due`): coalesces signal bursts into one waiter scan.
+const WAKE_PASS_MIN_INTERVAL: usize = 8;
 
 /// How many turns elapsed between `parked_turn` and `turns`
 /// (saturating: a reused/reset turn counter reads as zero, never a

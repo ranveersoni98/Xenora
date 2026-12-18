@@ -402,33 +402,40 @@ mod tests {
     #[test]
     fn park_trace_specs_parse_and_reject() {
         assert_eq!(
-            parse_park_trace(Some("0x614f00000"), None, None, None),
-            Some((Some(0x614f_00000), 4, Vec::new(), None))
+            parse_park_trace(Some("0x614f00000"), None, None, None, false),
+            Some((Some(0x614f_00000), 4, Vec::new(), None, false))
         );
         assert_eq!(
             parse_park_trace(
                 Some("614F00000"),
                 Some("3"),
                 Some("0x156e04e00, 0x1571c0f10"),
-                None
+                None,
+                false
             ),
             Some((
                 Some(0x614f_00000),
                 3,
                 vec![0x156e04e00, 0x1571c0f10],
-                None
+                None,
+                false
             ))
         );
-        assert_eq!(parse_park_trace(None, Some("3"), None, None), None);
-        assert_eq!(parse_park_trace(Some("not-hex"), None, None, None), None);
+        assert_eq!(parse_park_trace(None, Some("3"), None, None, false), None);
+        assert_eq!(parse_park_trace(Some("not-hex"), None, None, None, false), None);
         assert_eq!(
-            parse_park_trace(Some("0x10"), Some("nope"), Some("zz,0x20"), None),
-            Some((Some(0x10), 4, vec![0x20], None))
+            parse_park_trace(Some("0x10"), Some("nope"), Some("zz,0x20"), None, false),
+            Some((Some(0x10), 4, vec![0x20], None, false))
         );
         // An RCX filter alone traces one handle's calls from any thread.
         assert_eq!(
-            parse_park_trace(None, None, None, Some("0x4c0")),
-            Some((None, 4, Vec::new(), Some(0x4c0)))
+            parse_park_trace(None, None, None, Some("0x4c0"), false),
+            Some((None, 4, Vec::new(), Some(0x4c0), false))
+        );
+        // `XENORA_PARK_TRACE_ALL=1` traces every wait with no filters.
+        assert_eq!(
+            parse_park_trace(None, Some("2"), None, None, true),
+            Some((None, 2, Vec::new(), None, true))
         );
     }
 }

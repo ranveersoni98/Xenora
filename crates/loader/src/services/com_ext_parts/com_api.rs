@@ -20,7 +20,10 @@ pub(crate) fn co_get_apartment_type(
         .memory
         .write_u32(apt_type, apartment as u32)
         .map_err(fault)?;
-    context.memory.write_u32(qualifier, qualifier_value).map_err(fault)?;
+    context
+        .memory
+        .write_u32(qualifier, qualifier_value)
+        .map_err(fault)?;
     Ok(S_OK)
 }
 
@@ -32,7 +35,10 @@ pub(crate) fn co_increment_mta_usage(
     if cookie_out == 0 {
         return Ok(E_POINTER);
     }
-    context.state.com().increment_mta216(context.memory, cookie_out)
+    context
+        .state
+        .com()
+        .increment_mta216(context.memory, cookie_out)
 }
 
 /// CoDecrementMTAUsage consumes exactly one live cookie.
@@ -306,11 +312,10 @@ pub(crate) fn co_unmarshal_interface(
     let Some(position) = stream_position(context.state, stream) else {
         return Ok(E_INVALIDARG);
     };
-    let Some(bytes) =
-        stream_read_bytes(context.state, context.memory, stream, position, MARSHAL_LEN)
-    else {
+    let mut bytes = [0u8; MARSHAL_LEN];
+    if !stream_read_into(context.state, context.memory, stream, position, &mut bytes) {
         return Ok(E_INVALIDARG);
-    };
+    }
     stream_set_position(context.state, stream, position + MARSHAL_LEN as u64);
     let Some((object, marshaled_iid)) = unmarshal_record(&bytes) else {
         return Ok(E_INVALIDARG);
@@ -368,11 +373,10 @@ pub(crate) fn co_release_marshal_data(
     let Some(position) = stream_position(context.state, stream) else {
         return Ok(E_INVALIDARG);
     };
-    let Some(bytes) =
-        stream_read_bytes(context.state, context.memory, stream, position, MARSHAL_LEN)
-    else {
+    let mut bytes = [0u8; MARSHAL_LEN];
+    if !stream_read_into(context.state, context.memory, stream, position, &mut bytes) {
         return Ok(E_INVALIDARG);
-    };
+    }
     stream_set_position(context.state, stream, position + MARSHAL_LEN as u64);
     let Some((object, _)) = unmarshal_record(&bytes) else {
         return Ok(E_INVALIDARG);
@@ -455,4 +459,3 @@ pub(crate) fn ro_get_agile_reference(
     context.memory.write_u64(output, agile).map_err(fault)?;
     Ok(S_OK)
 }
-

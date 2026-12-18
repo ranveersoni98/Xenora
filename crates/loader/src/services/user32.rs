@@ -159,7 +159,9 @@ fn phoenix_peek_message(
     }
 
     let mut queues = queues.lock().expect("guest message queues");
-    prune_message_queues(&state, &mut queues);
+    // Pruning can never remove a live caller's queue (never-reused thread
+    // IDs), and the lookup below only reads that queue, so the peek skips the
+    // thread-table lock; the post paths keep pruning.
     let queue = queues.entry(id).or_default();
     // The synthetic queue contains only posts. An empty peek still
     // establishes the queue for a later PostThreadMessage call.
@@ -267,7 +269,6 @@ fn register_message_queues(
                 // Let a thread parked in MsgWaitForMultipleObjects retry:
                 // its resume path re-checks this queue against its wake mask.
                 state.hooks.signal();
-                state.hooks.bump_wake_generation();
                 Ok(1)
             },
         );
@@ -320,7 +321,6 @@ fn register_message_queues(
             // As in PostThreadMessage: a parked MsgWait must retry so it
             // can wake on the message its wake mask asked about.
             state.hooks.signal();
-            state.hooks.bump_wake_generation();
             Ok(1)
         },
     );
@@ -414,8 +414,9 @@ fn message_wake_pending(
         return false;
     }
     let id = state.thread_id_of(teb);
-    let mut queues = queues.lock().expect("guest message queues");
-    prune_message_queues(state, &mut queues);
+    // Only the caller's queue is consulted; a stale queue for a dead thread
+    // cannot change this answer, so no prune is needed on the wait path.
+    let queues = queues.lock().expect("guest message queues");
     queues.get(&id).is_some_and(|queue| !queue.is_empty())
 }
 
@@ -429,7 +430,10 @@ fn validate_msg_wait_handles(
 ) -> Result<(), u32> {
     use super::events::waitable_for_handle;
     let objects = state.objects.lock().expect("guest object state");
-    let mut seen: Vec<usize> = Vec::with_capacity(handles.len());
+    // The caller bounds the handle array to 64 entries, so the duplicate
+    // check needs no per-wait heap allocation.
+    let mut seen = [0usize; 64];
+    let mut seen_len = 0;
     for (index, handle) in handles.iter().enumerate() {
         // Duplicate handles are only an error for wait-all (mirrors
         // events::wait_for_objects); wait-any resolves to the lowest index.
@@ -439,10 +443,11 @@ fn validate_msg_wait_handles(
         let object = waitable_for_handle(objects.handles.get(handle), *handle)?;
         if wait_all {
             let pointer = Arc::as_ptr(object) as usize;
-            if seen.contains(&pointer) {
+            if seen[..seen_len].contains(&pointer) {
                 return Err(ERROR_INVALID_PARAMETER);
             }
-            seen.push(pointer);
+            seen[seen_len] = pointer;
+            seen_len += 1;
         }
     }
     Ok(())

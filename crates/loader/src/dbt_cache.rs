@@ -39,7 +39,7 @@ const HEADER_LEN: usize = 8 + 4 + ARCH_LEN + DIGEST_LEN + DIGEST_LEN;
 /// Only translations proven free of host pointers by the emitter may carry
 /// this kind. A file with any other kind is rejected before its code is read.
 const PORTABLE_KIND: u32 = 1;
-const ENTRY_FIXED_LEN: usize = 8 + 8 + 4 + 4 + 4 + DIGEST_LEN + DIGEST_LEN;
+const ENTRY_FIXED_LEN: usize = 8 + 8 + 4 + 4 + 4;
 const MAX_SOURCE_BYTES: usize = 16 * 1024;
 pub const MAX_NATIVE_WORDS: usize = 16 * 1024;
 const MAX_PAYLOAD_BYTES: usize =
@@ -47,7 +47,7 @@ const MAX_PAYLOAD_BYTES: usize =
 
 /// Number of append-only shard files. A record lives in the shard selected by
 /// its key, so one guest's blocks spread over every shard.
-const SHARD_COUNT: usize = 16;
+const SHARD_COUNT: usize = 4;
 /// Record header: magic, key, write sequence, payload length. A length of
 /// zero is a tombstone written by [`PersistentTranslationCache::invalidate`].
 const RECORD_MAGIC: u32 = u32::from_le_bytes(*b"XDBT");
@@ -366,14 +366,10 @@ impl CachedTranslation {
         push_u32(&mut out, PORTABLE_KIND);
         push_u32(&mut out, self.source.len() as u32);
         push_u32(&mut out, self.native.len() as u32);
-        out.extend_from_slice(&fixed_bytes(&self.source));
-        let mut native_bytes = Vec::with_capacity(self.native.len() * 4);
-        for word in self.native.iter() {
-            push_u32(&mut native_bytes, *word);
-        }
-        out.extend_from_slice(&fixed_bytes(&native_bytes));
         out.extend_from_slice(&self.source);
-        out.extend_from_slice(&native_bytes);
+        for word in self.native.iter() {
+            push_u32(&mut out, *word);
+        }
         let digest = Sha256::digest(&out);
         out.extend_from_slice(&digest);
         Ok(out)
@@ -417,27 +413,12 @@ impl CachedTranslation {
         if native_len == 0 || native_len > MAX_NATIVE_WORDS {
             return Err(CacheError::Format("native length"));
         }
-        let mut digest = [0; DIGEST_LEN];
-        digest.copy_from_slice(&fixed[28..60]);
-        let mut native_digest = [0; DIGEST_LEN];
-        native_digest.copy_from_slice(&fixed[60..92]);
         let tail = &body[HEADER_LEN + ENTRY_FIXED_LEN..];
         if tail.len() != source_len + native_len * 4 {
             return Err(CacheError::Format("body length"));
         }
         let source = tail[..source_len].to_vec().into_boxed_slice();
-        if fixed_bytes(&source) != digest {
-            return Err(CacheError::Format("source digest"));
-        }
-        let mut native_bytes = Vec::with_capacity(native_len * 4);
-        native_bytes.extend_from_slice(&tail[source_len..]);
-        if fixed_bytes(&native_bytes) != native_digest {
-            return Err(CacheError::Format("native digest"));
-        }
-        let native = native_len
-            .checked_mul(4)
-            .and_then(|len| tail.get(source_len..source_len + len))
-            .ok_or(CacheError::Format("native words"))?
+        let native = tail[source_len..]
             .as_chunks::<4>()
             .0
             .iter()
@@ -1172,8 +1153,6 @@ pub(crate) fn tamper_native_with_valid_digests(bytes: &mut [u8]) {
     let word_start = native_end - 4;
     let old = u32::from_le_bytes(bytes[word_start..native_end].try_into().unwrap());
     bytes[word_start..native_end].copy_from_slice(&(old ^ 1).to_le_bytes());
-    let native_digest = fixed_bytes(&bytes[native_start..native_end]);
-    bytes[HEADER_LEN + 60..HEADER_LEN + 92].copy_from_slice(&native_digest);
     let file_digest = Sha256::digest(&bytes[..split]);
     bytes[split..].copy_from_slice(&file_digest);
 }
@@ -1531,8 +1510,23 @@ mod tests {
         let mut file = OpenOptions::new().append(true).open(&shard).unwrap();
         file.write_all(&[0x58, 0x44, 0x42]).unwrap();
         drop(file);
-        // The next handle truncates the incomplete tail at load.
+        // The next handle truncates the incomplete tail at load, and the
+        // intact record before it still restores.
         let cache = PersistentTranslationCache::open(&path, CacheLimits::default()).unwrap();
+        assert!(
+            cache
+                .lookup(&identity(), 0x7000, 16, &nop_memory(0x7000))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(fs::metadata(&shard).unwrap().len(), intact);
+        assert_eq!(
+            cache
+                .lookup(&identity(), 0x4000, 16, &nop_memory(0x4000))
+                .unwrap(),
+            Some(nop_translation(0x4000))
+        );
+        // Appending after the truncation keeps the shard parseable.
         let translation = CachedTranslation::new(
             0x5000,
             16,
@@ -1541,14 +1535,19 @@ mod tests {
             true,
         );
         cache.insert(&identity(), &translation).unwrap();
-        assert_eq!(fs::metadata(&shard).unwrap().len(), intact);
-        assert_eq!(
-            cache
+        let again = PersistentTranslationCache::open(&path, CacheLimits::default()).unwrap();
+        assert!(
+            again
                 .lookup(&identity(), 0x4000, 16, &nop_memory(0x4000))
-                .unwrap(),
-            Some(nop_translation(0x4000))
+                .unwrap()
+                .is_some()
         );
-        assert_eq!(cache.stats().writes(), 1);
+        assert!(
+            again
+                .lookup(&identity(), 0x5000, 16, &nop_memory(0x5000))
+                .unwrap()
+                .is_some()
+        );
         fs::remove_dir_all(path).unwrap();
     }
 

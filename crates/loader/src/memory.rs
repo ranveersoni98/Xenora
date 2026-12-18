@@ -1564,8 +1564,9 @@ mod phoenix_clxxxiv_tests {
 
     #[test]
     fn phoenix_clxxxiv_extended_allocation() {
-        let enabled = std::env::var_os("XENORA_CLXXXIV_PHYSICAL_FLAGS").is_some_and(|v| v == "1");
-
+        // The 0x380 (TileHeap) shape is admitted unconditionally, like the
+        // reference model's always-on exports (see
+        // `clxxxiv_physical_flags_supported` and the flag-validation test).
         let mut m = GuestMemory::new();
 
         m.map_region(0x100000, 4096, MemoryPermissions::READ_WRITE)
@@ -1577,12 +1578,6 @@ mod phoenix_clxxxiv_tests {
         m.write_u64(count, 4).unwrap();
 
         let result = m.cxiv_allocate_pages(0x380, count, array);
-
-        if !enabled {
-            assert_eq!(result, Err(50));
-            assert!(m.cxiv_physical_pages.is_empty());
-            return;
-        }
 
         assert_eq!(result, Ok(4));
 

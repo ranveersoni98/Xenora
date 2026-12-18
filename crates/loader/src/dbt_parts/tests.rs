@@ -6358,3 +6358,42 @@ fn suspect_loop_d_cmpxchgq_retry_loop() {
         suspect_agree(&CODE, &cpu, budget, &setup, "d every-budget");
     }
 }
+
+#[test]
+fn engines_sharing_arenas_reuse_each_others_translations() {
+    // Two per-guest-thread engines over one code arena, link arena and
+    // block cache: a block translated by the first is executed by the
+    // second without retranslating (same published code pointer).
+    let code = [0xB8, 0x01, 0x00, 0x00, 0x00, 0xF4]; // mov eax, 1; hlt
+    let mut memory = GuestMemory::new();
+    memory
+        .map_region_with_data(ENTRY, code.len(), MemoryPermissions::READ_EXECUTE, &code)
+        .unwrap();
+    let arena = SharedCodeArena::new(64 * 1024).unwrap();
+    let links = SharedLinkArena::new();
+    let blocks = SharedBlockCache::new();
+    let limited = SharedBlockCache::new();
+    let mut first = DbtEngine::new_shared(
+        arena.clone(),
+        links.clone(),
+        blocks.clone(),
+        limited.clone(),
+    );
+    let mut second = DbtEngine::new_shared(arena, links, blocks, limited);
+    let published = first
+        .select_block(ENTRY, &memory, MAX_BLOCK_INSTRUCTIONS)
+        .unwrap()
+        .code;
+    let second_code = second
+        .select_block(ENTRY, &memory, MAX_BLOCK_INSTRUCTIONS)
+        .unwrap()
+        .code;
+    assert_eq!(
+        second_code, published,
+        "the second engine must reuse the first engine's published translation"
+    );
+    let mut cpu = CpuState::new(ENTRY, 0);
+    let result = second.run(&mut cpu, &mut memory, 8);
+    assert_eq!(result.exit_reason, ExitReason::Halt);
+    assert_eq!(cpu.get(Register::Rax), 1);
+}

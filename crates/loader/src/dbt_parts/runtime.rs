@@ -576,6 +576,32 @@ fn check_guest_address(ctx: *mut BlockContext, address: u64, size: u8) -> bool {
     false
 }
 
+/// Whether a shared access was refused because its backing is not dense:
+/// only dense regions carry the per-region lock the shared handle writes
+/// through. Such a write is not a guest fault - the dispatcher retries the
+/// instruction under an exclusive window instead.
+fn shared_backing_refused(error: &MemoryError) -> bool {
+    matches!(
+        error,
+        MemoryError::PermissionViolation {
+            required: "dense-shared",
+            ..
+        }
+    )
+}
+
+/// Report a failed helper write: a non-dense shared refusal stops the block
+/// for an exclusive retry (`BlockContext::pending_exclusive`); anything else
+/// is the guest fault it is.
+fn report_write_error(ctx: *mut BlockContext, error: MemoryError) {
+    if shared_backing_refused(&error) {
+        unsafe { (*ctx).pending_exclusive = 1 };
+        fault(ctx, ExitReason::GuestYield);
+    } else {
+        fault(ctx, ExitReason::MemoryFault(error));
+    }
+}
+
 /// Serve one guest access from translated code: the shared arm (concurrent
 /// executor) goes through [`SharedMemory`], whose per-region locks make the
 /// bytes safe from several host threads; the exclusive arm is the original
@@ -638,7 +664,7 @@ extern "C" fn write_u64_helper(ctx: *mut BlockContext, addr: u64, val: u64) {
             |mem| mem.write_u64(addr, val),
         );
         if let Err(e) = result {
-            fault(ctx, ExitReason::MemoryFault(e));
+            report_write_error(ctx, e);
         } else {
             watch_access("store", addr, &val.to_le_bytes());
         }
@@ -755,7 +781,7 @@ extern "C" fn write_u128_helper(ctx: *mut BlockContext, addr: u64, value: u128) 
         }
     };
     if let Err(error) = write {
-        fault(ctx, ExitReason::MemoryFault(error));
+        report_write_error(ctx, error);
     } else {
         watch_access("store", addr, &written);
     }
@@ -821,7 +847,7 @@ extern "C" fn write_u256_helper(ctx: *mut BlockContext, addr: u64) {
         }
     };
     if let Err(error) = write {
-        fault(ctx, ExitReason::MemoryFault(error));
+        report_write_error(ctx, error);
     } else {
         watch_access("store", addr, &bytes);
     }
@@ -1197,7 +1223,7 @@ extern "C" fn write_u16_helper(ctx: *mut BlockContext, addr: u64, val: u64) {
             |mem| mem.write_bytes(addr, &(val as u16).to_le_bytes()),
         );
         if let Err(e) = result {
-            fault(ctx, ExitReason::MemoryFault(e));
+            report_write_error(ctx, e);
         } else {
             watch_access("store", addr, &(val as u16).to_le_bytes());
         }
@@ -1220,7 +1246,7 @@ extern "C" fn write_u32_helper(ctx: *mut BlockContext, addr: u64, val: u64) {
             |mem| mem.write_u32(addr, val as u32),
         );
         if let Err(e) = result {
-            fault(ctx, ExitReason::MemoryFault(e));
+            report_write_error(ctx, e);
         } else {
             watch_access("store", addr, &(val as u32).to_le_bytes());
         }
@@ -1270,7 +1296,7 @@ extern "C" fn write_u8_helper(ctx: *mut BlockContext, addr: u64, val: u64) {
             |mem| mem.write_bytes(addr, &[val as u8]),
         );
         if let Err(e) = result {
-            fault(ctx, ExitReason::MemoryFault(e));
+            report_write_error(ctx, e);
         } else {
             watch_access("store", addr, &(val as u8).to_le_bytes());
         }
@@ -1644,7 +1670,7 @@ fn shared_probe_store(ctx: *mut BlockContext, address: u64, value: u64, size: u6
     let shared = SharedMemory::new(memory);
     match shared.write_bytes(address, &value.to_le_bytes()[..size as usize]) {
         Ok(()) => watch_inline_store(ctx, address, value, size),
-        Err(error) => fault(ctx, ExitReason::MemoryFault(error)),
+        Err(error) => report_write_error(ctx, error),
     }
 }
 

@@ -84,11 +84,14 @@ identity belongs to this host and translator revision.
 
 Only translations the emitter proved free of host code pointers and direct
 links may be written. Such a translation carries its guest source bytes, its
-ARM64 words, the starting guest RIP and the block limit. A file is published by
-writing a temporary file, syncing it, renaming it and syncing the directory;
-an advisory lock covers updates and lookups, and interrupted temporary files
-are removed before the next write. Storage is bounded by entry count and total
-bytes, with deterministic eviction.
+ARM64 words, the starting guest RIP and the block limit. Records append to a
+fixed set of shard files; an in-memory key-to-(shard, offset, length) index is
+rebuilt from the record headers when a handle first needs the cache, which also
+truncates an interrupted tail. A warm hit is one index probe plus one
+positional read, with no per-entry open, stat or advisory lock; an advisory
+lock covers mutations and index loads, and durability is batched. Storage is
+bounded by entry count and total bytes, with deterministic oldest-first
+eviction: reaching a bound rewrites the live records without the oldest ones.
 
 A lookup is a candidate hit only when the whole file digest, the identity, a
 portable-entry marker, the source and native digests, the current host and the
@@ -99,8 +102,8 @@ the stored words. Digests are integrity checks, not authority: an entry whose
 words differ from a fresh translation of its source is rejected even when every
 digest was recomputed, and no stored word reaches executable memory. Entries
 that would need link stubs or helper pointers cannot be reproduced and are
-rejected. A missing file is a miss; a present file that fails any check is an
-explicit `CacheError`, which the engine reports as
+rejected. A missing record is a miss; a present record that fails any check is
+an explicit `CacheError`, which the engine reports as
 `ExitReason::PersistentCacheRejected` instead of falling back to a new
 translation. Cached blocks never carry direct links, so every entry into one
 passes the dispatcher's source check. `persistent_cache_error` exposes the most

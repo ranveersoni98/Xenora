@@ -2,32 +2,37 @@
 
 //! Bounded, versioned on-disk translations for the native ARM64 DBT.
 //!
-//! An entry is trusted only when its header version, architecture and
-//! translator identity match, its SHA-256 digest covers every byte, its source
-//! bytes still match the guest bytes at the same address, and the capture
-//! recorded no host pointer in the emitted machine code. Before publication the
-//! caller must also re-derive the ARM64 words from the current guest source and
-//! compare them with the stored words, so an attacker who rewrites the digest
-//! cannot execute an altered translation. The cache never translates a failure
-//! into a silent fallback: a rejected entry is an error the caller must handle.
+//! Translations live as records in a fixed set of append-only shard files,
+//! not one file per entry. An in-memory index of key to (shard, offset,
+//! length) is rebuilt from the shard record headers when a handle first needs
+//! the cache, so a warm hit is one index probe and one positional read - no
+//! per-entry open, stat or advisory lock. A record is trusted only when its
+//! header version, architecture and translator identity match, its SHA-256
+//! digest covers every payload byte, its source bytes still match the guest
+//! bytes at the same address, and the capture recorded no host pointer in the
+//! emitted machine code. Before publication the caller must also re-derive
+//! the ARM64 words from the current guest source and compare them with the
+//! stored words, so an attacker who rewrites the digest cannot execute an
+//! altered translation. The cache never translates a failure into a silent
+//! fallback: a rejected entry is an error the caller must handle.
 
 use crate::cpu::ExitReason;
 use crate::jit::JitError;
 use crate::memory::GuestMemory;
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::SystemTime;
+use std::sync::{Arc, Mutex};
 
 /// On-disk format revision. Any incompatible layout change must increment it.
-pub const CACHE_VERSION: u32 = 1;
-const MAGIC: &[u8; 8] = b"XDBTCCH1";
+pub const CACHE_VERSION: u32 = 2;
+const MAGIC: &[u8; 8] = b"XDBTCCH2";
 const ARCH_LEN: usize = 16;
 const DIGEST_LEN: usize = 32;
 const HEADER_LEN: usize = 8 + 4 + ARCH_LEN + DIGEST_LEN + DIGEST_LEN;
@@ -37,6 +42,16 @@ const PORTABLE_KIND: u32 = 1;
 const ENTRY_FIXED_LEN: usize = 8 + 8 + 4 + 4 + 4 + DIGEST_LEN + DIGEST_LEN;
 const MAX_SOURCE_BYTES: usize = 16 * 1024;
 pub const MAX_NATIVE_WORDS: usize = 16 * 1024;
+const MAX_PAYLOAD_BYTES: usize =
+    HEADER_LEN + ENTRY_FIXED_LEN + MAX_SOURCE_BYTES + MAX_NATIVE_WORDS * 4 + DIGEST_LEN;
+
+/// Number of append-only shard files. A record lives in the shard selected by
+/// its key, so one guest's blocks spread over every shard.
+const SHARD_COUNT: usize = 16;
+/// Record header: magic, key, write sequence, payload length. A length of
+/// zero is a tombstone written by [`PersistentTranslationCache::invalidate`].
+const RECORD_MAGIC: u32 = u32::from_le_bytes(*b"XDBT");
+const RECORD_HEADER_LEN: usize = 4 + 8 + 8 + 4;
 
 /// Translator identity for the portable, link-free ARM64 blocks this cache
 /// may store. The version is part of the identity: any emitter change that
@@ -111,9 +126,8 @@ pub struct CacheLimits {
 impl Default for CacheLimits {
     fn default() -> Self {
         // Sized for a real guest boot working set (tens of thousands of
-        // translated blocks at roughly 1 KiB per entry), not the toy
-        // 64-entry/8 MiB bound this replaced: at 64 entries the cache
-        // evicted on nearly every insert and could never serve a warm
+        // translated blocks at roughly 1 KiB per entry), not a toy bound
+        // that would evict on nearly every insert and never serve a warm
         // hit for boot code. The bound still caps total disk use.
         Self {
             max_entries: 262_144,
@@ -137,6 +151,28 @@ fn fixed_bytes(bytes: &[u8]) -> [u8; DIGEST_LEN] {
     let mut out = [0; DIGEST_LEN];
     out.copy_from_slice(&digest);
     out
+}
+
+/// One step of the multiply-shift key hash. The key only locates a record:
+/// identity, start address and block limit are re-checked from the payload,
+/// so a collision costs a rejection, never trust.
+#[inline]
+fn key_mix(hash: u64, value: u64) -> u64 {
+    (hash.rotate_left(5) ^ value).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95)
+}
+
+fn key_words(bytes: &[u8], mut hash: u64) -> u64 {
+    let mut chunks = bytes.chunks_exact(8);
+    for chunk in &mut chunks {
+        hash = key_mix(hash, u64::from_le_bytes(chunk.try_into().unwrap()));
+    }
+    let tail = chunks.remainder();
+    if !tail.is_empty() {
+        let mut word = [0u8; 8];
+        word[..tail.len()].copy_from_slice(tail);
+        hash = key_mix(hash, u64::from_le_bytes(word));
+    }
+    hash
 }
 
 impl CacheIdentity {
@@ -198,20 +234,16 @@ impl CacheIdentity {
         })
     }
 
+    /// Location key for one block. Allocation-free and only a dozen
+    /// multiply-xors, because this runs on every lookup, including
+    /// remembered misses during boot spin loops.
     fn file_key(&self, start_rip: u64, block_limit: usize) -> u64 {
-        // Allocation-free equivalent of hashing `write_to` plus the two
-        // trailing words, in the same field order: this runs on every
-        // lookup, including remembered misses during boot spin loops.
-        let mut hasher = Sha256::new();
-        hasher.update(MAGIC);
-        hasher.update(self.version.to_le_bytes());
-        hasher.update(self.architecture);
-        hasher.update(self.translator);
-        hasher.update(self.guest);
-        hasher.update(start_rip.to_le_bytes());
-        hasher.update((block_limit as u64).to_le_bytes());
-        let digest = hasher.finalize();
-        u64::from_le_bytes(digest[..8].try_into().unwrap())
+        let mut hash = key_mix(0, self.version as u64);
+        hash = key_words(&self.architecture, hash);
+        hash = key_words(&self.translator, hash);
+        hash = key_words(&self.guest, hash);
+        hash = key_mix(hash, start_rip);
+        key_mix(hash, block_limit as u64)
     }
 
     /// Reject an identity that is not for this host and translator revision.
@@ -347,7 +379,12 @@ impl CachedTranslation {
         Ok(out)
     }
 
-    fn decode(bytes: &[u8], wanted: &CacheIdentity) -> Result<Self, CacheError> {
+    fn decode(
+        bytes: &[u8],
+        wanted: &CacheIdentity,
+        wanted_start: u64,
+        wanted_limit: usize,
+    ) -> Result<Self, CacheError> {
         if bytes.len() < HEADER_LEN + ENTRY_FIXED_LEN + DIGEST_LEN {
             return Err(CacheError::Format("short entry"));
         }
@@ -364,6 +401,11 @@ impl CachedTranslation {
         let fixed = &body[HEADER_LEN..HEADER_LEN + ENTRY_FIXED_LEN];
         let start_rip = read_u64(&fixed[..8])?;
         let block_limit = read_u64(&fixed[8..16])? as usize;
+        // The shard key is a hash, so the address is re-checked here: a
+        // colliding record must never be published for another block.
+        if start_rip != wanted_start || block_limit != wanted_limit {
+            return Err(CacheError::Format("block address"));
+        }
         if read_u32(&fixed[16..20])? != PORTABLE_KIND {
             return Err(CacheError::Format("translation kind"));
         }
@@ -464,15 +506,43 @@ impl CacheStats {
 /// all, so a guest that probes many addresses cannot grow host memory.
 const MAX_REMEMBERED_MISSES: usize = 4096;
 
-/// Entries published between durability barriers. Every entry is
-/// self-verifying (its digest covers the whole file and a restored
+/// Records published between durability barriers. Every record is
+/// self-verifying (its digest covers the whole payload and a restored
 /// translation is re-derived from guest source before publication), so a
-/// crash can only leave a torn entry that is rejected on read, never a
-/// mistranslated block. Syncing the file and directory once per batch
-/// instead of once per insert removes the per-entry journal flush from the
-/// cold-translation path; a normal shutdown still syncs the tail (see
-/// `Drop`).
-const SYNC_BATCH_ENTRIES: u64 = 128;
+/// crash can only leave a torn tail that the next load truncates, never a
+/// mistranslated block. Syncing once per batch instead of once per insert
+/// removes the journal flush from the cold-translation path; a normal
+/// shutdown still syncs the tail (see `Drop`).
+const SYNC_BATCH_ENTRIES: u64 = 1024;
+
+/// Where one live record is stored.
+#[derive(Clone, Copy, Debug)]
+struct Location {
+    shard: u16,
+    offset: u64,
+    len: u32,
+    /// Write order, used to choose eviction victims oldest first.
+    seq: u64,
+}
+
+/// One append-only shard file, kept open so a hit is a positional read with
+/// no open or lock. Readers clone the `Arc`; compaction swaps in a fresh one
+/// while an in-flight read keeps the old inode alive.
+struct Shard {
+    file: File,
+}
+
+/// Index and accounting of one handle. Rebuilt by scanning the shards, then
+/// kept current by this handle's own inserts and invalidations.
+struct State {
+    index: HashMap<u64, Location>,
+    shards: Vec<Arc<Shard>>,
+    /// Disk bytes this handle accounted at its last load or rewrite.
+    bytes: u64,
+    next_seq: u64,
+    /// Shards appended to since the last durability barrier.
+    dirty: u32,
+}
 
 /// A bounded directory of verified ARM64 translations.
 ///
@@ -486,18 +556,12 @@ pub struct PersistentTranslationCache {
     limits: CacheLimits,
     stats: CacheStats,
     misses: Mutex<HashSet<u64>>,
-    /// `(entries, bytes)` from this handle's last full directory scan,
-    /// updated by every insert/invalidate through this handle. `None`
-    /// until the first insert scans once. Inserts by *other* handles
-    /// are seen at that scan or when this handle next needs eviction
-    /// room, so concurrent writers can overshoot the bound between
-    /// scans; a single guest process is the intended writer.
-    stored: Mutex<Option<(usize, u64)>>,
-    /// Entries renamed into place since the last durability barrier.
+    /// `None` until the first operation that needs the index. Loading scans
+    /// every shard once and truncates an interrupted tail; inserts by other
+    /// handles after that are not indexed here (see the type docs).
+    state: Mutex<Option<State>>,
+    /// Records appended since the last durability barrier.
     unsynced: AtomicU64,
-    /// Final path of the most recent insert, synced when the next
-    /// barrier runs (including at shutdown).
-    last_written: Mutex<Option<PathBuf>>,
 }
 
 impl PersistentTranslationCache {
@@ -508,10 +572,9 @@ impl PersistentTranslationCache {
             root,
             limits,
             stats: CacheStats::default(),
-            misses: Mutex::default(),
-            stored: Mutex::default(),
+            misses: Mutex::new(HashSet::new()),
+            state: Mutex::new(None),
             unsynced: AtomicU64::new(0),
-            last_written: Mutex::default(),
         })
     }
 
@@ -523,200 +586,219 @@ impl PersistentTranslationCache {
         self.root.join(".lock")
     }
 
-    fn entry_path(&self, key: u64) -> PathBuf {
-        self.root.join(format!("{key:016x}.bin"))
+    fn shard_path(&self, shard: usize) -> PathBuf {
+        self.root.join(format!("shard-{shard:02}.log"))
     }
 
     fn remembered_miss(&self, key: u64) -> bool {
-        self.misses.lock().is_ok_and(|misses| misses.contains(&key))
+        self.misses
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .contains(&key)
     }
 
     fn remember_miss(&self, key: u64) {
-        if let Ok(mut misses) = self.misses.lock() {
-            if misses.len() >= MAX_REMEMBERED_MISSES {
-                misses.clear();
-            }
-            misses.insert(key);
+        let mut misses = self
+            .misses
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if misses.len() >= MAX_REMEMBERED_MISSES {
+            misses.clear();
         }
+        misses.insert(key);
     }
 
     fn forget_miss(&self, key: u64) {
-        if let Ok(mut misses) = self.misses.lock() {
-            misses.remove(&key);
+        self.misses
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&key);
+    }
+
+    /// Load the index on first use. The scan runs under the exclusive lock so
+    /// a torn tail from an interrupted append can be truncated safely.
+    fn ensure_loaded(&self) -> Result<(), CacheError> {
+        if self
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .is_some()
+        {
+            return Ok(());
         }
+        let _lock = FileLock::new(&self.lock_path(), true)?;
+        self.ensure_loaded_locked()
     }
 
-    fn stored_totals(&self) -> Option<(usize, u64)> {
-        self.stored.lock().ok().and_then(|stored| *stored)
-    }
-
-    fn set_stored(&self, totals: (usize, u64)) {
-        if let Ok(mut stored) = self.stored.lock() {
-            *stored = Some(totals);
+    /// [`Self::ensure_loaded`] for a caller that already holds the lock.
+    fn ensure_loaded_locked(&self) -> Result<(), CacheError> {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        if state.is_some() {
+            return Ok(());
         }
+        *state = Some(self.load()?);
+        Ok(())
     }
 
-    /// One full directory count. Called on a handle's first insert and
-    /// again only when eviction room is actually needed, instead of on
-    /// every insert (which made publishing N blocks cost N directory
-    /// scans, i.e. quadratic in the cache size).
-    fn scan_stored(&self, exclude: Option<&Path>) -> Result<(usize, u64), CacheError> {
-        let mut entries = 0usize;
-        let mut total = 0u64;
-        for entry in fs::read_dir(&self.root)? {
-            let entry = entry?;
-            let path = entry.path();
-            if exclude.is_some_and(|excluded| path == excluded) {
-                continue;
+    /// Scan every shard, building the index and truncating an invalid tail.
+    fn load(&self) -> Result<State, CacheError> {
+        let mut index: HashMap<u64, Location> = HashMap::new();
+        let mut shards = Vec::with_capacity(SHARD_COUNT);
+        let mut bytes = 0u64;
+        let mut next_seq = 1u64;
+        for shard in 0..SHARD_COUNT {
+            let path = self.shard_path(shard);
+            let file = OpenOptions::new()
+                .create(true)
+                .read(true)
+                .append(true)
+                .open(&path)?;
+            let file_len = file.metadata()?.len();
+            let mut valid = 0u64;
+            {
+                let mut reader = BufReader::with_capacity(256 * 1024, &file);
+                reader.seek(SeekFrom::Start(0))?;
+                loop {
+                    let mut header = [0u8; RECORD_HEADER_LEN];
+                    match reader.read_exact(&mut header) {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => break,
+                        Err(error) => return Err(error.into()),
+                    }
+                    let key = u64::from_le_bytes(header[4..12].try_into().unwrap());
+                    let seq = u64::from_le_bytes(header[12..20].try_into().unwrap());
+                    let len = u32::from_le_bytes(header[20..24].try_into().unwrap());
+                    let magic = u32::from_le_bytes(header[..4].try_into().unwrap());
+                    if magic != RECORD_MAGIC
+                        || len as usize > MAX_PAYLOAD_BYTES
+                        || valid + RECORD_HEADER_LEN as u64 + len as u64 > file_len
+                    {
+                        // An interrupted append: everything from here on is
+                        // incomplete and no index entry points into it.
+                        break;
+                    }
+                    valid += RECORD_HEADER_LEN as u64 + len as u64;
+                    next_seq = next_seq.max(seq.saturating_add(1));
+                    if len == 0 {
+                        if index.get(&key).is_none_or(|existing| existing.seq <= seq) {
+                            index.remove(&key);
+                        }
+                    } else {
+                        let offset = valid - len as u64;
+                        if index.get(&key).is_none_or(|existing| existing.seq <= seq) {
+                            index.insert(
+                                key,
+                                Location {
+                                    shard: shard as u16,
+                                    offset,
+                                    len,
+                                    seq,
+                                },
+                            );
+                        }
+                    }
+                    reader.seek_relative(len as i64)?;
+                }
             }
-            if !path.extension().is_some_and(|extension| extension == "bin") {
-                continue;
+            if valid < file_len {
+                file.set_len(valid)?;
             }
-            entries += 1;
-            total = total.saturating_add(entry.metadata()?.len());
+            bytes = bytes.saturating_add(valid);
+            shards.push(Arc::new(Shard { file }));
         }
-        Ok((entries, total))
+        Ok(State {
+            index,
+            shards,
+            bytes,
+            next_seq,
+            dirty: 0,
+        })
     }
 
-    /// Store or replace one entry atomically. A partially written temporary
-    /// file from an interrupted earlier run is removed while holding the
-    /// lock on this handle's first insert; later inserts reuse the same
-    /// temp name after a failed write (the writes counter only advances
-    /// on success), so a failed temp is truncated by the next attempt.
+    /// Store or replace one entry. Records append to a shard; when the bounds
+    /// are reached the live records are rewritten without the oldest ones.
     pub fn insert(
         &self,
         identity: &CacheIdentity,
         translation: &CachedTranslation,
     ) -> Result<(), CacheError> {
         identity.current()?;
-        let bytes = translation.encode(identity)?;
-        let incoming = bytes.len() as u64;
-        if incoming > self.limits.max_bytes || self.limits.max_entries == 0 {
+        let payload = translation.encode(identity)?;
+        let record_len = (RECORD_HEADER_LEN + payload.len()) as u64;
+        if payload.len() > MAX_PAYLOAD_BYTES || self.limits.max_entries == 0 {
+            return Err(CacheError::StorageBound);
+        }
+        if record_len > self.limits.max_bytes {
             return Err(CacheError::StorageBound);
         }
         let key = identity.file_key(translation.start_rip, translation.block_limit);
-        let final_path = self.entry_path(key);
         let _lock = FileLock::new(&self.lock_path(), true)?;
-        if self.stored_totals().is_none() {
-            self.recover_temporaries()?;
-            let scanned = self.scan_stored(None)?;
-            self.set_stored(scanned);
-        }
+        self.ensure_loaded_locked()?;
         self.forget_miss(key);
-        // Totals excluding the entry being replaced, so replacing an
-        // entry at the limit does not evict an unrelated one.
-        let existing = fs::metadata(&final_path).ok();
-        let (mut base_entries, mut base_bytes) = match (self.stored_totals(), &existing) {
-            (Some((entries, total)), Some(meta)) => {
-                (entries.saturating_sub(1), total.saturating_sub(meta.len()))
-            }
-            (Some(totals), None) => totals,
-            // Unreachable: totals were just initialized above. Treat an
-            // unreadable counter lock as an empty base and let the
-            // eviction scan below re-derive accurate totals.
-            (None, _) => (0, 0),
-        };
-        if base_entries.saturating_add(1) > self.limits.max_entries
-            || base_bytes.saturating_add(incoming) > self.limits.max_bytes
+        let mut guard = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let state = guard.as_mut().expect("loaded under the lock");
+        let replacing = state.index.contains_key(&key);
+        if state.index.len() + usize::from(!replacing) > self.limits.max_entries
+            || state.bytes.saturating_add(record_len) > self.limits.max_bytes
         {
-            // Eviction is the only remaining full scan: re-derive totals
-            // excluding the replaced entry, then remove oldest-written
-            // entries first (file mtime, name as tiebreak). This replaces
-            // the previous name-ordered eviction, which was effectively
-            // random by content hash. Reads do not refresh mtimes, so
-            // this is FIFO by write time, not true LRU.
-            let scanned = self.scan_stored(Some(&final_path))?;
-            base_entries = scanned.0;
-            base_bytes = scanned.1;
-            let mut candidates: Vec<(SystemTime, String, u64, PathBuf)> = Vec::new();
-            for entry in fs::read_dir(&self.root)? {
-                let entry = entry?;
-                let path = entry.path();
-                if path == final_path {
-                    continue;
-                }
-                if !path.extension().is_some_and(|extension| extension == "bin") {
-                    continue;
-                }
-                let metadata = entry.metadata()?;
-                candidates.push((
-                    metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH),
-                    entry.file_name().to_string_lossy().into_owned(),
-                    metadata.len(),
-                    path,
-                ));
-            }
-            candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-            let mut candidates = candidates.into_iter();
-            while base_entries.saturating_add(1) > self.limits.max_entries
-                || base_bytes.saturating_add(incoming) > self.limits.max_bytes
-            {
-                let Some((_, _, length, path)) = candidates.next() else {
-                    break;
-                };
-                fs::remove_file(&path)?;
-                base_entries = base_entries.saturating_sub(1);
-                base_bytes = base_bytes.saturating_sub(length);
-                self.stats.evictions.fetch_add(1, Ordering::Relaxed);
-            }
-            if base_entries.saturating_add(1) > self.limits.max_entries
-                || base_bytes.saturating_add(incoming) > self.limits.max_bytes
-            {
-                return Err(CacheError::StorageBound);
-            }
+            let evicted = self.compact(state, record_len, usize::from(!replacing))?;
+            self.stats
+                .evictions
+                .fetch_add(evicted as u64, Ordering::Relaxed);
+            self.unsynced.store(0, Ordering::Relaxed);
         }
-        let temporary = self.root.join(format!(
-            ".tmp-{key:016x}-{}-{}",
-            std::process::id(),
-            self.stats.writes() + 1
-        ));
-        {
-            let mut file = File::create(&temporary)?;
-            file.write_all(&bytes)?;
-        }
-        fs::rename(&temporary, &final_path)?;
-        if let Ok(mut last) = self.last_written.lock() {
-            *last = Some(final_path);
-        }
-        // Durability is batched (see `SYNC_BATCH_ENTRIES`): a crash can
-        // lose or tear recent entries, which reads reject by digest, but
-        // never a live entry's integrity.
+        let shard = (key as usize) % SHARD_COUNT;
+        let seq = state.next_seq;
+        state.next_seq += 1;
+        // The real end of the file, not an accounted length: another handle
+        // may have appended since this one loaded.
+        let offset = state.shards[shard].file.metadata()?.len();
+        let mut record = Vec::with_capacity(RECORD_HEADER_LEN + payload.len());
+        record.extend_from_slice(&record_header(key, seq, payload.len() as u32));
+        record.extend_from_slice(&payload);
+        let mut shard_file = &state.shards[shard].file;
+        shard_file.write_all(&record)?;
+        state.bytes = state.bytes.saturating_add(record.len() as u64);
+        state.dirty |= 1 << shard;
+        state.index.insert(
+            key,
+            Location {
+                shard: shard as u16,
+                offset: offset + RECORD_HEADER_LEN as u64,
+                len: payload.len() as u32,
+                seq,
+            },
+        );
+        drop(guard);
         if self.unsynced.fetch_add(1, Ordering::Relaxed) + 1 >= SYNC_BATCH_ENTRIES {
             self.sync_pending()?;
         }
-        self.set_stored((
-            base_entries.saturating_add(1),
-            base_bytes.saturating_add(incoming),
-        ));
         self.stats.writes.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
-    /// Flush the most recently written entry and the directory rename that
-    /// published it, then start a new batch. The entry digest makes a
-    /// partially durable file detectable, so a failed or skipped sync can
-    /// cost a retranslation but never trust.
+    /// Flush appended records and the directory entries that publish them.
+    /// The record digest makes a partially durable file detectable, so a
+    /// failed or skipped sync can cost a retranslation but never trust.
     fn sync_pending(&self) -> Result<(), CacheError> {
-        let pending = self.unsynced.swap(0, Ordering::Relaxed);
-        if pending == 0 {
+        if self.unsynced.swap(0, Ordering::Relaxed) == 0 {
             return Ok(());
         }
-        let last = self
-            .last_written
-            .lock()
-            .ok()
-            .and_then(|mut last| last.take());
-        if let Some(path) = last
-            && let Ok(file) = File::open(&path)
-        {
-            file.sync_all()?;
+        let mut guard = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(state) = guard.as_mut() {
+            for (shard, file) in state.shards.iter().enumerate() {
+                if state.dirty & (1 << shard) != 0 {
+                    file.file.sync_all()?;
+                }
+            }
+            state.dirty = 0;
         }
         File::open(&self.root)?.sync_all()?;
         Ok(())
     }
 
     /// Read and fully verify one entry. Missing entries return `None`; a
-    /// present but stale or damaged file is a rejection, not a silent miss.
+    /// present but stale or damaged record is a rejection, not a silent miss.
     pub fn lookup(
         &self,
         identity: &CacheIdentity,
@@ -733,23 +815,26 @@ impl PersistentTranslationCache {
         if self.remembered_miss(key) {
             return Ok(None);
         }
-        let path = self.entry_path(key);
-        // Entries appear only by atomic rename, so an entry found absent at
-        // any instant is a valid miss and needs no lock. A present one is
-        // read under the shared lock, which keeps eviction from removing it
-        // between the check below and the read.
-        if !path.exists() {
-            self.remember_miss(key);
-            return Ok(None);
-        }
-        let _lock = FileLock::new(&self.lock_path(), false)?;
-        if !path.exists() {
-            self.remember_miss(key);
-            return Ok(None);
-        }
-        let mut bytes = Vec::new();
-        File::open(&path)?.read_to_end(&mut bytes)?;
-        let translation = match CachedTranslation::decode(&bytes, identity) {
+        self.ensure_loaded()?;
+        let (shard, location) = {
+            let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            let state = state.as_ref().expect("loaded above");
+            match state.index.get(&key) {
+                Some(location) => (
+                    Arc::clone(&state.shards[location.shard as usize]),
+                    *location,
+                ),
+                None => {
+                    drop(state);
+                    self.remember_miss(key);
+                    return Ok(None);
+                }
+            }
+        };
+        let mut bytes = vec![0u8; location.len as usize];
+        shard.file.read_at(&mut bytes, location.offset)?;
+        let translation = match CachedTranslation::decode(&bytes, identity, start_rip, block_limit)
+        {
             Ok(translation) => translation,
             Err(error) => {
                 self.stats.rejections.fetch_add(1, Ordering::Relaxed);
@@ -780,35 +865,233 @@ impl PersistentTranslationCache {
         block_limit: usize,
     ) -> Result<(), CacheError> {
         identity.current()?;
-        let _lock = FileLock::new(&self.lock_path(), true)?;
         let key = identity.file_key(start_rip, block_limit);
+        let _lock = FileLock::new(&self.lock_path(), true)?;
+        self.ensure_loaded_locked()?;
         self.forget_miss(key);
-        let path = self.entry_path(key);
-        let removed_len = fs::metadata(&path).map(|meta| meta.len()).ok();
-        match fs::remove_file(&path) {
-            Ok(()) => {
-                if let (Some(length), Some((entries, total))) = (removed_len, self.stored_totals())
-                {
-                    self.set_stored((entries.saturating_sub(1), total.saturating_sub(length)));
-                }
-                Ok(())
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error.into()),
+        let mut guard = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let state = guard.as_mut().expect("loaded under the lock");
+        if state.index.remove(&key).is_none() {
+            return Ok(());
         }
-    }
-
-    fn recover_temporaries(&self) -> Result<(), CacheError> {
-        for entry in fs::read_dir(&self.root)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if name.starts_with(".tmp-") {
-                fs::remove_file(entry.path())?;
-            }
-        }
+        // Tombstone: a later load must not resurrect the record. The bytes
+        // stay until the next compaction rewrite.
+        let shard = (key as usize) % SHARD_COUNT;
+        let seq = state.next_seq;
+        state.next_seq += 1;
+        let mut shard_file = &state.shards[shard].file;
+        shard_file.write_all(&record_header(key, seq, 0))?;
+        state.bytes = state.bytes.saturating_add(RECORD_HEADER_LEN as u64);
+        state.dirty |= 1 << shard;
+        drop(guard);
+        self.unsynced.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
+
+    /// Test-only: the stored payload of one key, for tamper tests.
+    #[cfg(test)]
+    pub(crate) fn test_entry_payload(
+        &self,
+        identity: &CacheIdentity,
+        start_rip: u64,
+        block_limit: usize,
+    ) -> Option<Vec<u8>> {
+        self.ensure_loaded().unwrap();
+        let key = identity.file_key(start_rip, block_limit);
+        let (file, location) = {
+            let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            let state = state.as_ref().unwrap();
+            let location = *state.index.get(&key)?;
+            (Arc::clone(&state.shards[location.shard as usize]), location)
+        };
+        let mut bytes = vec![0u8; location.len as usize];
+        file.file.read_at(&mut bytes, location.offset).unwrap();
+        Some(bytes)
+    }
+
+    /// Test-only: overwrite a stored payload in place, keeping its length.
+    #[cfg(test)]
+    pub(crate) fn test_overwrite_entry_payload(
+        &self,
+        identity: &CacheIdentity,
+        start_rip: u64,
+        block_limit: usize,
+        payload: &[u8],
+    ) -> bool {
+        let _lock = FileLock::new(&self.lock_path(), true).unwrap();
+        self.ensure_loaded_locked().unwrap();
+        let key = identity.file_key(start_rip, block_limit);
+        let location = {
+            let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            match state.as_ref().unwrap().index.get(&key) {
+                Some(location) => *location,
+                None => return false,
+            }
+        };
+        if location.len as usize != payload.len() {
+            return false;
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(self.shard_path(location.shard as usize))
+            .unwrap();
+        file.write_at(payload, location.offset).unwrap();
+        true
+    }
+
+    /// Test-only: the stored payload with the highest write sequence.
+    #[cfg(test)]
+    pub(crate) fn test_last_entry_payload(&self) -> Option<Vec<u8>> {
+        self.ensure_loaded().unwrap();
+        let (file, location) = {
+            let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            let state = state.as_ref().unwrap();
+            let (_, location) = state
+                .index
+                .iter()
+                .max_by_key(|(_, location)| location.seq)?;
+            (
+                Arc::clone(&state.shards[location.shard as usize]),
+                *location,
+            )
+        };
+        let mut bytes = vec![0u8; location.len as usize];
+        file.file.read_at(&mut bytes, location.offset).unwrap();
+        Some(bytes)
+    }
+
+    /// Test-only: overwrite the newest stored payload in place.
+    #[cfg(test)]
+    pub(crate) fn test_overwrite_last_entry_payload(&self, payload: &[u8]) -> bool {
+        let _lock = FileLock::new(&self.lock_path(), true).unwrap();
+        self.ensure_loaded_locked().unwrap();
+        let location = {
+            let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            match state
+                .as_ref()
+                .unwrap()
+                .index
+                .values()
+                .max_by_key(|location| location.seq)
+            {
+                Some(location) => *location,
+                None => return false,
+            }
+        };
+        if location.len as usize != payload.len() {
+            return false;
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(self.shard_path(location.shard as usize))
+            .unwrap();
+        file.write_at(payload, location.offset).unwrap();
+        true
+    }
+
+    /// Test-only: number of live records the index holds.
+    #[cfg(test)]
+    fn live_entries(&self) -> usize {
+        self.ensure_loaded().unwrap();
+        self.state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+            .unwrap()
+            .index
+            .len()
+    }
+}
+
+impl PersistentTranslationCache {
+    /// Rewrite the live records of `state`, dropping the oldest until
+    /// `extra_entries` more records of `extra_bytes` fit. Dead records and
+    /// tombstones disappear. Returns how many live records were evicted.
+    fn compact(
+        &self,
+        state: &mut State,
+        extra_bytes: u64,
+        extra_entries: usize,
+    ) -> Result<usize, CacheError> {
+        let mut live: Vec<(u64, Location)> = state.index.iter().map(|(k, l)| (*k, *l)).collect();
+        live.sort_by(|a, b| a.1.seq.cmp(&b.1.seq).then_with(|| a.0.cmp(&b.0)));
+        let mut keep_from = 0usize;
+        while live.len() - keep_from + extra_entries > self.limits.max_entries {
+            keep_from += 1;
+        }
+        let mut bytes: u64 = live[keep_from..]
+            .iter()
+            .map(|(_, location)| (RECORD_HEADER_LEN + location.len as usize) as u64)
+            .sum();
+        while keep_from < live.len() && bytes + extra_bytes > self.limits.max_bytes {
+            bytes -= (RECORD_HEADER_LEN + live[keep_from].1.len as usize) as u64;
+            keep_from += 1;
+        }
+        if live.len() - keep_from + extra_entries > self.limits.max_entries
+            || bytes + extra_bytes > self.limits.max_bytes
+        {
+            return Err(CacheError::StorageBound);
+        }
+        let next_seq = state.next_seq;
+        let evicted = keep_from;
+        let mut per_shard: Vec<Vec<(u64, Location)>> =
+            (0..SHARD_COUNT).map(|_| Vec::new()).collect();
+        for (key, location) in &live[keep_from..] {
+            per_shard[*key as usize % SHARD_COUNT].push((*key, *location));
+        }
+        let mut index = HashMap::with_capacity(live.len() - keep_from);
+        let mut shards = Vec::with_capacity(SHARD_COUNT);
+        let mut total = 0u64;
+        for (shard, records) in per_shard.iter().enumerate() {
+            let target = self.shard_path(shard);
+            let temporary = self.root.join(format!(".tmp-shard-{shard:02}"));
+            let mut file = File::create(&temporary)?;
+            let mut length = 0u64;
+            for (key, location) in records {
+                let mut payload = vec![0u8; location.len as usize];
+                state.shards[location.shard as usize]
+                    .file
+                    .read_at(&mut payload, location.offset)?;
+                file.write_all(&record_header(*key, location.seq, location.len))?;
+                file.write_all(&payload)?;
+                index.insert(
+                    *key,
+                    Location {
+                        shard: shard as u16,
+                        offset: length + RECORD_HEADER_LEN as u64,
+                        len: location.len,
+                        seq: location.seq,
+                    },
+                );
+                length += RECORD_HEADER_LEN as u64 + location.len as u64;
+            }
+            file.sync_all()?;
+            fs::rename(&temporary, &target)?;
+            let file = OpenOptions::new().read(true).append(true).open(&target)?;
+            shards.push(Arc::new(Shard { file }));
+            total = total.saturating_add(length);
+        }
+        File::open(&self.root)?.sync_all()?;
+        *state = State {
+            index,
+            shards,
+            bytes: total,
+            next_seq,
+            dirty: 0,
+        };
+        Ok(evicted)
+    }
+}
+
+fn record_header(key: u64, seq: u64, len: u32) -> [u8; RECORD_HEADER_LEN] {
+    let mut header = [0u8; RECORD_HEADER_LEN];
+    header[..4].copy_from_slice(&RECORD_MAGIC.to_le_bytes());
+    header[4..12].copy_from_slice(&key.to_le_bytes());
+    header[12..20].copy_from_slice(&seq.to_le_bytes());
+    header[20..24].copy_from_slice(&len.to_le_bytes());
+    header
 }
 
 impl Drop for PersistentTranslationCache {
@@ -820,8 +1103,9 @@ impl Drop for PersistentTranslationCache {
     }
 }
 
-/// Advisory cross-process lock. Every cache mutation and lookup takes it;
-/// stale or corrupt entries are rejected by content, never by lock state.
+/// Advisory cross-process lock. Every cache mutation and every index load
+/// takes it; stale or corrupt records are rejected by content, never by lock
+/// state. A warm hit reads an already indexed record without it.
 struct FileLock(File);
 
 impl FileLock {
@@ -877,8 +1161,6 @@ fn read_u64(bytes: &[u8]) -> Result<u64, CacheError> {
     Ok(u64::from_le_bytes(bytes))
 }
 
-/// Test-only attacker model: alter one native word and recompute every digest
-/// that the file format checks. Validation must still reject the entry.
 #[cfg(test)]
 pub(crate) fn tamper_native_with_valid_digests(bytes: &mut [u8]) {
     let split = bytes.len() - DIGEST_LEN;
@@ -1037,11 +1319,12 @@ mod tests {
         let identity = identity();
         let memory = nop_memory(0x4000);
         cache.insert(&identity, &nop_translation(0x4000)).unwrap();
-        let file = cache.entry_path(identity.file_key(0x4000, 16));
-        let mut bytes = fs::read(&file).unwrap();
+        let mut bytes = cache
+            .test_entry_payload(&identity, 0x4000, 16)
+            .expect("stored");
         let last = bytes.len() - 1;
         bytes[last] ^= 1;
-        fs::write(&file, &bytes).unwrap();
+        assert!(cache.test_overwrite_entry_payload(&identity, 0x4000, 16, &bytes));
         for _ in 0..2 {
             assert!(matches!(
                 cache.lookup(&identity, 0x4000, 16, &memory),
@@ -1066,7 +1349,11 @@ mod tests {
                     .is_none()
             );
         }
-        let remembered = cache.misses.lock().unwrap().len();
+        let remembered = cache
+            .misses
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .len();
         assert!(
             (1..=MAX_REMEMBERED_MISSES).contains(&remembered),
             "{remembered}"
@@ -1098,14 +1385,23 @@ mod tests {
             true,
         );
         cache.insert(&identity, &translation).unwrap();
-        let key = identity.file_key(0x2000, 16);
-        let file = cache.entry_path(key);
+        // A different identity looks under a different key and misses; the
+        // payload check still refuses a record presented under the wrong one.
         let other = default_identity(b"other guest code");
-        let other_file = cache.entry_path(other.file_key(0x2000, 16));
-        fs::copy(&file, &other_file).unwrap();
+        assert!(
+            cache
+                .lookup(&other, 0x2000, 16, &GuestMemory::new())
+                .unwrap()
+                .is_none()
+        );
+        let stored = cache.test_entry_payload(&identity, 0x2000, 16).unwrap();
         assert!(matches!(
-            cache.lookup(&other, 0x2000, 16, &GuestMemory::new()),
+            CachedTranslation::decode(&stored, &other, 0x2000, 16),
             Err(CacheError::IdentityMismatch)
+        ));
+        assert!(matches!(
+            CachedTranslation::decode(&stored, &identity, 0x2001, 16),
+            Err(CacheError::Format("block address"))
         ));
         let stale_translator = CacheIdentity::new(b"translator-v0", b"guest code");
         assert!(matches!(
@@ -1117,15 +1413,15 @@ mod tests {
             identity
         );
 
-        let mut bytes = fs::read(&file).unwrap();
+        let mut bytes = stored;
         let last = bytes.len() - 1;
         bytes[last] ^= 1;
-        fs::write(&file, bytes).unwrap();
+        assert!(cache.test_overwrite_entry_payload(&identity, 0x2000, 16, &bytes));
         assert!(matches!(
             cache.lookup(&identity, 0x2000, 16, &GuestMemory::new()),
             Err(CacheError::Format(_))
         ));
-        assert_eq!(cache.stats().rejections(), 3);
+        assert_eq!(cache.stats().rejections(), 2);
         fs::remove_dir_all(path).unwrap();
     }
 
@@ -1183,17 +1479,19 @@ mod tests {
             let _ = cache.lookup(&identity, start, 16, &memory);
         }
         assert_eq!(cache.stats().evictions(), 1);
-        assert_eq!(
-            fs::read_dir(&path)
+        assert_eq!(cache.live_entries(), 2);
+        // The oldest block is gone from disk; the newest remains readable.
+        assert!(
+            cache
+                .lookup(&identity, 0x1000, 16, &nop_memory(0x1000))
                 .unwrap()
-                .filter(|entry| entry
-                    .as_ref()
-                    .unwrap()
-                    .path()
-                    .extension()
-                    .is_some_and(|e| e == "bin"))
-                .count(),
-            2
+                .is_none()
+        );
+        assert!(
+            cache
+                .lookup(&identity, 0x3000, 16, &nop_memory(0x3000))
+                .unwrap()
+                .is_some()
         );
         fs::remove_dir_all(path).unwrap();
     }
@@ -1220,20 +1518,65 @@ mod tests {
     }
 
     #[test]
-    fn interrupted_temporary_files_are_recovered_before_a_new_write() {
+    fn interrupted_tail_is_truncated_before_a_new_write() {
         let path = root("recovery");
+        {
+            let cache = PersistentTranslationCache::open(&path, CacheLimits::default()).unwrap();
+            cache.insert(&identity(), &nop_translation(0x4000)).unwrap();
+        }
+        // Simulate a crash in the middle of an append: a partial header
+        // after the last complete record.
+        let shard = path.join("shard-00.log");
+        let intact = fs::metadata(&shard).unwrap().len();
+        let mut file = OpenOptions::new().append(true).open(&shard).unwrap();
+        file.write_all(&[0x58, 0x44, 0x42]).unwrap();
+        drop(file);
+        // The next handle truncates the incomplete tail at load.
         let cache = PersistentTranslationCache::open(&path, CacheLimits::default()).unwrap();
-        fs::write(path.join(".tmp-stale"), b"partial").unwrap();
         let translation = CachedTranslation::new(
-            0x4000,
+            0x5000,
             16,
             vec![0x90].into(),
             vec![0xD503_201F].into(),
             true,
         );
         cache.insert(&identity(), &translation).unwrap();
-        assert!(!path.join(".tmp-stale").exists());
+        assert_eq!(fs::metadata(&shard).unwrap().len(), intact);
+        assert_eq!(
+            cache
+                .lookup(&identity(), 0x4000, 16, &nop_memory(0x4000))
+                .unwrap(),
+            Some(nop_translation(0x4000))
+        );
         assert_eq!(cache.stats().writes(), 1);
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn invalidated_entries_do_not_return_after_a_reload() {
+        let path = root("invalidate-reload");
+        let cache = PersistentTranslationCache::open(&path, CacheLimits::default()).unwrap();
+        let identity = identity();
+        cache.insert(&identity, &nop_translation(0x6000)).unwrap();
+        cache.invalidate(&identity, 0x6000, 16).unwrap();
+        let reloaded = PersistentTranslationCache::open(&path, CacheLimits::default()).unwrap();
+        assert!(
+            reloaded
+                .lookup(&identity, 0x6000, 16, &nop_memory(0x6000))
+                .unwrap()
+                .is_none()
+        );
+        // A later insert for the same key is newer than the tombstone.
+        reloaded
+            .insert(&identity, &nop_translation(0x6000))
+            .unwrap();
+        let again = PersistentTranslationCache::open(&path, CacheLimits::default()).unwrap();
+        assert_eq!(
+            again
+                .lookup(&identity, 0x6000, 16, &nop_memory(0x6000))
+                .unwrap(),
+            Some(nop_translation(0x6000))
+        );
         fs::remove_dir_all(path).unwrap();
     }
 
@@ -1288,18 +1631,7 @@ mod tests {
             worker.join().unwrap();
         }
         assert_eq!(cache.stats().hits(), 4);
-        assert_eq!(
-            fs::read_dir(&path)
-                .unwrap()
-                .filter(|entry| entry
-                    .as_ref()
-                    .unwrap()
-                    .path()
-                    .extension()
-                    .is_some_and(|e| e == "bin"))
-                .count(),
-            4
-        );
+        assert_eq!(cache.live_entries(), 4);
         fs::remove_dir_all(path).unwrap();
     }
 }

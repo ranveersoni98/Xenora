@@ -17,6 +17,8 @@ retired prototype's fixture and coverage record is in
 
 - [Phoenix V76 handoff](phoenix-v76-handoff.md) — Pinned wave101 baseline, current native fixture evidence, unresolved rendering blockers, and next P0 work.
 
+- [Concurrent guest executor design](executor-design.md) — Proposed thread/memory model for running guest threads concurrently over the shared code, link and block-cache arenas, with its verification plan and risks.
+
 - [Overdrive performance report](performance/overdrive.md), [Apple Silicon guidance](performance/apple-guidance-matrix.md), [ownership and memory accounting](performance/memory-ownership.md), and [external comparison](performance/external-comparison.md) — Authored CPU, Metal and storage baselines, compiler experiments, sustained thermal observations, dependencies, and reproduction commands.
 
 - [Interface contracts](interfaces.md) — Translated shader stages, guest services, native command submission, and synthetic textures.

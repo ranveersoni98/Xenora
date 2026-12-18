@@ -19,6 +19,8 @@ pub mod keycode {
     pub const ANSI_D: u16 = 0x02;
     /// `kVK_ANSI_F`.
     pub const ANSI_F: u16 = 0x03;
+    /// `kVK_ANSI_G`.
+    pub const ANSI_G: u16 = 0x05;
     /// `kVK_ANSI_H`.
     pub const ANSI_H: u16 = 0x04;
     /// `kVK_ANSI_Z`.
@@ -29,22 +31,38 @@ pub mod keycode {
     pub const ANSI_C: u16 = 0x08;
     /// `kVK_ANSI_V`.
     pub const ANSI_V: u16 = 0x09;
+    /// `kVK_ANSI_B`.
+    pub const ANSI_B: u16 = 0x0B;
     /// `kVK_ANSI_Q`.
     pub const ANSI_Q: u16 = 0x0C;
     /// `kVK_ANSI_W`.
     pub const ANSI_W: u16 = 0x0D;
     /// `kVK_ANSI_E`.
     pub const ANSI_E: u16 = 0x0E;
+    /// `kVK_ANSI_R`.
+    pub const ANSI_R: u16 = 0x0F;
     /// `kVK_ANSI_Y`.
     pub const ANSI_Y: u16 = 0x10;
+    /// `kVK_ANSI_T`.
+    pub const ANSI_T: u16 = 0x11;
+    /// `kVK_ANSI_O`.
+    pub const ANSI_O: u16 = 0x1F;
+    /// `kVK_ANSI_U`.
+    pub const ANSI_U: u16 = 0x20;
     /// `kVK_ANSI_I`.
     pub const ANSI_I: u16 = 0x22;
+    /// `kVK_ANSI_P`.
+    pub const ANSI_P: u16 = 0x23;
     /// `kVK_ANSI_L`.
     pub const ANSI_L: u16 = 0x25;
     /// `kVK_ANSI_J`.
     pub const ANSI_J: u16 = 0x26;
     /// `kVK_ANSI_K`.
     pub const ANSI_K: u16 = 0x28;
+    /// `kVK_ANSI_N`.
+    pub const ANSI_N: u16 = 0x2D;
+    /// `kVK_ANSI_M`.
+    pub const ANSI_M: u16 = 0x2E;
     /// `kVK_Return`.
     pub const RETURN: u16 = 0x24;
     /// `kVK_Tab`.
@@ -57,10 +75,38 @@ pub mod keycode {
     pub const ESCAPE: u16 = 0x35;
     /// `kVK_Shift`, the left shift key.
     pub const SHIFT: u16 = 0x38;
+    /// `kVK_CapsLock`.
+    pub const CAPS_LOCK: u16 = 0x39;
+    /// `kVK_Option`, the left Option key.
+    pub const OPTION: u16 = 0x3A;
+    /// `kVK_Control`, the left Control key.
+    pub const CONTROL: u16 = 0x3B;
     /// `kVK_RightShift`.
     pub const RIGHT_SHIFT: u16 = 0x3C;
+    /// `kVK_RightOption`.
+    pub const RIGHT_OPTION: u16 = 0x3D;
+    /// `kVK_RightControl`.
+    pub const RIGHT_CONTROL: u16 = 0x3E;
+    /// `kVK_ANSI_KeypadAdd`, the numeric keypad's `+`.
+    pub const KEYPAD_ADD: u16 = 0x45;
     /// `kVK_ANSI_KeypadEnter`, the numeric keypad's Enter key.
     pub const KP_ENTER: u16 = 0x4C;
+    /// `kVK_ANSI_KeypadSubtract`, the numeric keypad's `-`.
+    pub const KEYPAD_SUBTRACT: u16 = 0x4E;
+    /// `kVK_ANSI_Keypad0`.
+    pub const KEYPAD_0: u16 = 0x52;
+    /// `kVK_ANSI_Keypad4`.
+    pub const KEYPAD_4: u16 = 0x56;
+    /// `kVK_ANSI_Keypad5`.
+    pub const KEYPAD_5: u16 = 0x57;
+    /// `kVK_ANSI_Keypad6`.
+    pub const KEYPAD_6: u16 = 0x58;
+    /// `kVK_ANSI_Keypad7`.
+    pub const KEYPAD_7: u16 = 0x59;
+    /// `kVK_ANSI_Keypad8`.
+    pub const KEYPAD_8: u16 = 0x5B;
+    /// `kVK_ANSI_Keypad9`.
+    pub const KEYPAD_9: u16 = 0x5C;
     /// `kVK_LeftArrow`.
     pub const LEFT_ARROW: u16 = 0x7B;
     /// `kVK_RightArrow`.
@@ -70,6 +116,207 @@ pub mod keycode {
     /// `kVK_UpArrow`.
     pub const UP_ARROW: u16 = 0x7E;
 }
+
+/// Which of WinMac's keyboard tables a configuration reproduces.
+///
+/// WinMac (the reference port studied for the Xenora input layer) keeps three
+/// layouts: its legacy stand-in pad table, the pre-PR #21 launcher's fixed
+/// "Xbox" table, and the editable "Classic PC" profile read from
+/// `controls.ini`. [`KeyboardLayout::Pc`] is Xenora's default.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum KeyboardLayout {
+    /// The editable PC profile: `controls.ini`'s defaults, which are LARP's
+    /// "Classic PC" profile, mapped to the pad controls the title's prompts
+    /// name. This is the comprehensive table.
+    #[default]
+    Pc,
+    /// The pre-PR #21 launcher's fixed keyboard-to-Xbox mapping.
+    Xbox,
+    /// The original stand-in pad table (`FALLBACK_BUTTONS`).
+    Legacy,
+}
+
+/// Environment variable selecting a keyboard layout by name
+/// (`pc`, `xbox` or `legacy`).
+pub const KEYMAP_ENV_VAR: &str = "XENORA_KEYMAP";
+
+impl KeyboardLayout {
+    /// Stable lowercase name, as [`Self::parse`] accepts it.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Pc => "pc",
+            Self::Xbox => "xbox",
+            Self::Legacy => "legacy",
+        }
+    }
+
+    /// Parses a layout name, ignoring surrounding whitespace and ASCII case.
+    /// An empty or unknown name is the default, [`Self::Pc`], matching
+    /// WinMac's `WINMAC_KEYMAP` spelling (its own default is its legacy
+    /// table, but Xenora standardizes on the comprehensive PC profile).
+    #[must_use]
+    pub fn parse(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "xbox" => Self::Xbox,
+            "legacy" => Self::Legacy,
+            _ => Self::Pc,
+        }
+    }
+
+    /// The layout named by [`KEYMAP_ENV_VAR`], or the default when it is
+    /// unset or names nothing known.
+    #[must_use]
+    pub fn from_env() -> Self {
+        Self::parse(&std::env::var(KEYMAP_ENV_VAR).unwrap_or_default())
+    }
+}
+
+/// The pad controls one key drives in a layout.
+type Binding = (u16, Target);
+
+/// The original stand-in pad table: WinMac's `FALLBACK_BUTTONS` with its
+/// WASD/IJKL sticks, `Z`/`C` triggers and mouse look.
+const LEGACY_BINDINGS: &[Binding] = &[
+    (keycode::ESCAPE, Target::Button(buttons::START)),
+    (keycode::TAB, Target::Button(buttons::BACK)),
+    (keycode::RETURN, Target::Button(buttons::A)),
+    (keycode::DELETE, Target::Button(buttons::B)),
+    (keycode::ANSI_X, Target::Button(buttons::X)),
+    (keycode::ANSI_Y, Target::Button(buttons::Y)),
+    (keycode::UP_ARROW, Target::Button(buttons::DPAD_UP)),
+    (keycode::DOWN_ARROW, Target::Button(buttons::DPAD_DOWN)),
+    (keycode::LEFT_ARROW, Target::Button(buttons::DPAD_LEFT)),
+    (keycode::RIGHT_ARROW, Target::Button(buttons::DPAD_RIGHT)),
+    (keycode::ANSI_Q, Target::Button(buttons::LEFT_SHOULDER)),
+    (keycode::ANSI_E, Target::Button(buttons::RIGHT_SHOULDER)),
+    (keycode::ANSI_F, Target::Button(buttons::LEFT_THUMB)),
+    (keycode::ANSI_H, Target::Button(buttons::RIGHT_THUMB)),
+    (keycode::ANSI_Z, Target::LeftTrigger),
+    (keycode::ANSI_C, Target::RightTrigger),
+    (keycode::ANSI_W, Target::LeftStick(Direction::Up)),
+    (keycode::ANSI_A, Target::LeftStick(Direction::Left)),
+    (keycode::ANSI_S, Target::LeftStick(Direction::Down)),
+    (keycode::ANSI_D, Target::LeftStick(Direction::Right)),
+    (keycode::ANSI_I, Target::RightStick(Direction::Up)),
+    (keycode::ANSI_J, Target::RightStick(Direction::Left)),
+    (keycode::ANSI_K, Target::RightStick(Direction::Down)),
+    (keycode::ANSI_L, Target::RightStick(Direction::Right)),
+];
+
+/// The pre-PR #21 launcher table: WinMac's `XBOX_BUTTONS` with its
+/// WASD/IJKL sticks.
+const XBOX_BINDINGS: &[Binding] = &[
+    (keycode::ESCAPE, Target::Button(buttons::START)),
+    (keycode::ANSI_P, Target::Button(buttons::START)),
+    (keycode::ANSI_V, Target::Button(buttons::BACK)),
+    (keycode::SHIFT, Target::Button(buttons::A)),
+    (keycode::RIGHT_SHIFT, Target::Button(buttons::A)),
+    (keycode::RETURN, Target::Button(buttons::A)),
+    (keycode::ANSI_R, Target::Button(buttons::B)),
+    (keycode::DELETE, Target::Button(buttons::B)),
+    (keycode::SPACE, Target::Button(buttons::X)),
+    (keycode::ANSI_F, Target::Button(buttons::Y)),
+    (keycode::TAB, Target::Button(buttons::LEFT_SHOULDER)),
+    (keycode::ANSI_Q, Target::Button(buttons::RIGHT_SHOULDER)),
+    (keycode::ANSI_E, Target::Button(buttons::RIGHT_SHOULDER)),
+    (keycode::CONTROL, Target::Button(buttons::LEFT_THUMB)),
+    (keycode::ANSI_C, Target::Button(buttons::LEFT_THUMB)),
+    (keycode::ANSI_Z, Target::Button(buttons::RIGHT_THUMB)),
+    (keycode::UP_ARROW, Target::Button(buttons::DPAD_UP)),
+    (keycode::DOWN_ARROW, Target::Button(buttons::DPAD_DOWN)),
+    (keycode::LEFT_ARROW, Target::Button(buttons::DPAD_LEFT)),
+    (keycode::RIGHT_ARROW, Target::Button(buttons::DPAD_RIGHT)),
+    (keycode::ANSI_W, Target::LeftStick(Direction::Up)),
+    (keycode::ANSI_A, Target::LeftStick(Direction::Left)),
+    (keycode::ANSI_S, Target::LeftStick(Direction::Down)),
+    (keycode::ANSI_D, Target::LeftStick(Direction::Right)),
+    (keycode::ANSI_I, Target::RightStick(Direction::Up)),
+    (keycode::ANSI_J, Target::RightStick(Direction::Left)),
+    (keycode::ANSI_K, Target::RightStick(Direction::Down)),
+    (keycode::ANSI_L, Target::RightStick(Direction::Right)),
+];
+
+/// The PC profile as a context-free keyboard table.
+///
+/// Each entry is a `controls.ini` default mapped to the pad control the
+/// title's prompt for that action shows (WinMac's `prompt_keys` table in
+/// `gameinput.rs`), plus the mode-specific keys that do not collide with a
+/// walking binding. WinMac applies these through title state (driving,
+/// flying, map, weapon wheel); Xenora's translator has no title state, so
+/// the on-foot prompt meaning wins when one key means different things in
+/// different modes. The ambiguous keys are listed in
+/// `docs/coordination/input-campaign.md`.
+const PC_BINDINGS: &[Binding] = &[
+    // menu, pause
+    (keycode::ESCAPE, Target::Button(buttons::START)),
+    (keycode::ANSI_P, Target::Button(buttons::START)),
+    // view, map
+    (keycode::ANSI_M, Target::Button(buttons::BACK)),
+    // confirm, sprint, handbrake (the keypad Enter is VK_RETURN on Windows,
+    // so WinMac's `confirm = ENTER` covers it too)
+    (keycode::RETURN, Target::Button(buttons::A)),
+    (keycode::KP_ENTER, Target::Button(buttons::A)),
+    (keycode::SPACE, Target::Button(buttons::A)),
+    // cancel, reload
+    (keycode::DELETE, Target::Button(buttons::B)),
+    (keycode::CONTROL, Target::Button(buttons::B)),
+    // jump
+    (keycode::ANSI_B, Target::Button(buttons::X)),
+    // enter_vehicle
+    (keycode::ANSI_F, Target::Button(buttons::Y)),
+    (keycode::ANSI_E, Target::Button(buttons::Y)),
+    // dpad_up/down/left/right
+    (keycode::UP_ARROW, Target::Button(buttons::DPAD_UP)),
+    (keycode::ANSI_T, Target::Button(buttons::DPAD_UP)),
+    (keycode::DOWN_ARROW, Target::Button(buttons::DPAD_DOWN)),
+    (keycode::ANSI_U, Target::Button(buttons::DPAD_DOWN)),
+    (keycode::LEFT_ARROW, Target::Button(buttons::DPAD_LEFT)),
+    (keycode::ANSI_O, Target::Button(buttons::DPAD_LEFT)),
+    (keycode::RIGHT_ARROW, Target::Button(buttons::DPAD_RIGHT)),
+    (keycode::ANSI_Y, Target::Button(buttons::DPAD_RIGHT)),
+    // weapon_wheel
+    (keycode::TAB, Target::Button(buttons::LEFT_SHOULDER)),
+    // cover
+    (keycode::ANSI_Q, Target::Button(buttons::RIGHT_SHOULDER)),
+    // crouch (both Shift keys stand for either side)
+    (keycode::SHIFT, Target::Button(buttons::LEFT_THUMB)),
+    (keycode::RIGHT_SHIFT, Target::Button(buttons::LEFT_THUMB)),
+    // look_behind
+    (keycode::ANSI_N, Target::Button(buttons::RIGHT_THUMB)),
+    // aim
+    (keycode::ANSI_Z, Target::LeftTrigger),
+    // focus: both sticks pressed, on X and Caps Lock
+    (keycode::ANSI_X, Target::Button(buttons::LEFT_THUMB)),
+    (keycode::ANSI_X, Target::Button(buttons::RIGHT_THUMB)),
+    (keycode::CAPS_LOCK, Target::Button(buttons::LEFT_THUMB)),
+    (keycode::CAPS_LOCK, Target::Button(buttons::RIGHT_THUMB)),
+    // move/sticks
+    (keycode::ANSI_W, Target::LeftStick(Direction::Up)),
+    (keycode::ANSI_A, Target::LeftStick(Direction::Left)),
+    (keycode::ANSI_S, Target::LeftStick(Direction::Down)),
+    (keycode::ANSI_D, Target::LeftStick(Direction::Right)),
+    (keycode::ANSI_I, Target::RightStick(Direction::Up)),
+    (keycode::ANSI_J, Target::RightStick(Direction::Left)),
+    (keycode::ANSI_K, Target::RightStick(Direction::Down)),
+    (keycode::ANSI_L, Target::RightStick(Direction::Right)),
+    // horn / flight_gear, headlights
+    (keycode::ANSI_G, Target::Button(buttons::LEFT_THUMB)),
+    (keycode::ANSI_H, Target::Button(buttons::X)),
+    // spin: the sticks pushed towards each other
+    (keycode::ANSI_V, Target::LeftStick(Direction::Right)),
+    (keycode::ANSI_V, Target::RightStick(Direction::Left)),
+    // flight throttle and keypad controls
+    (keycode::KEYPAD_ADD, Target::RightTrigger),
+    (keycode::KEYPAD_SUBTRACT, Target::LeftTrigger),
+    (keycode::KEYPAD_0, Target::Button(buttons::RIGHT_SHOULDER)),
+    (keycode::KEYPAD_4, Target::LeftStick(Direction::Left)),
+    (keycode::KEYPAD_6, Target::LeftStick(Direction::Right)),
+    (keycode::KEYPAD_7, Target::Button(buttons::X)),
+    (keycode::KEYPAD_9, Target::Button(buttons::B)),
+    (keycode::KEYPAD_8, Target::LeftStick(Direction::Down)),
+    (keycode::KEYPAD_5, Target::LeftStick(Direction::Up)),
+];
 
 /// The largest number of bindings a keyboard configuration may hold.
 const MAX_BINDINGS: usize = 64;
@@ -105,130 +352,30 @@ pub struct KeyboardConfig {
 }
 
 impl Default for KeyboardConfig {
+    /// The PC layout ([`KeyboardLayout::Pc`]), Xenora's default.
     fn default() -> Self {
-        let bindings = vec![
-            KeyBinding {
-                key: keycode::ANSI_W,
-                target: Target::LeftStick(Direction::Up),
-            },
-            KeyBinding {
-                key: keycode::ANSI_A,
-                target: Target::LeftStick(Direction::Left),
-            },
-            KeyBinding {
-                key: keycode::ANSI_S,
-                target: Target::LeftStick(Direction::Down),
-            },
-            KeyBinding {
-                key: keycode::ANSI_D,
-                target: Target::LeftStick(Direction::Right),
-            },
-            KeyBinding {
-                key: keycode::RETURN,
-                target: Target::Button(buttons::A),
-            },
-            KeyBinding {
-                key: keycode::SPACE,
-                target: Target::Button(buttons::A),
-            },
-            KeyBinding {
-                // Keypad Enter is the same accept key as Return.
-                key: keycode::KP_ENTER,
-                target: Target::Button(buttons::A),
-            },
-            KeyBinding {
-                // Esc is the start/menu key on the fallback pad layout
-                // (Delete stays B).
-                key: keycode::ESCAPE,
-                target: Target::Button(buttons::START),
-            },
-            KeyBinding {
-                key: keycode::DELETE,
-                target: Target::Button(buttons::B),
-            },
-            KeyBinding {
-                key: keycode::ANSI_X,
-                target: Target::Button(buttons::X),
-            },
-            KeyBinding {
-                key: keycode::ANSI_Y,
-                target: Target::Button(buttons::Y),
-            },
-            KeyBinding {
-                key: keycode::UP_ARROW,
-                target: Target::Button(buttons::DPAD_UP),
-            },
-            KeyBinding {
-                key: keycode::DOWN_ARROW,
-                target: Target::Button(buttons::DPAD_DOWN),
-            },
-            KeyBinding {
-                key: keycode::LEFT_ARROW,
-                target: Target::Button(buttons::DPAD_LEFT),
-            },
-            KeyBinding {
-                key: keycode::RIGHT_ARROW,
-                target: Target::Button(buttons::DPAD_RIGHT),
-            },
-            KeyBinding {
-                key: keycode::ANSI_Q,
-                target: Target::Button(buttons::LEFT_SHOULDER),
-            },
-            KeyBinding {
-                key: keycode::ANSI_E,
-                target: Target::Button(buttons::RIGHT_SHOULDER),
-            },
-            KeyBinding {
-                key: keycode::ANSI_Z,
-                target: Target::LeftTrigger,
-            },
-            KeyBinding {
-                key: keycode::ANSI_C,
-                target: Target::RightTrigger,
-            },
-            KeyBinding {
-                // Tab is the view/back key on the fallback pad layout
-                // (Esc stays Start); V also drives Back.
-                key: keycode::TAB,
-                target: Target::Button(buttons::BACK),
-            },
-            KeyBinding {
-                key: keycode::ANSI_V,
-                target: Target::Button(buttons::BACK),
-            },
-            KeyBinding {
-                key: keycode::SHIFT,
-                target: Target::Button(buttons::LEFT_THUMB),
-            },
-            KeyBinding {
-                key: keycode::RIGHT_SHIFT,
-                target: Target::Button(buttons::RIGHT_THUMB),
-            },
-            KeyBinding {
-                key: keycode::ANSI_F,
-                target: Target::Button(buttons::LEFT_THUMB),
-            },
-            KeyBinding {
-                key: keycode::ANSI_H,
-                target: Target::Button(buttons::RIGHT_THUMB),
-            },
-            KeyBinding {
-                key: keycode::ANSI_I,
-                target: Target::RightStick(Direction::Up),
-            },
-            KeyBinding {
-                key: keycode::ANSI_J,
-                target: Target::RightStick(Direction::Left),
-            },
-            KeyBinding {
-                key: keycode::ANSI_K,
-                target: Target::RightStick(Direction::Down),
-            },
-            KeyBinding {
-                key: keycode::ANSI_L,
-                target: Target::RightStick(Direction::Right),
-            },
-        ];
+        Self::for_layout(KeyboardLayout::default())
+    }
+}
+
+impl KeyboardConfig {
+    /// The bindings of one of WinMac's keyboard layouts, with no ramp and
+    /// full stick magnitude.
+    ///
+    /// [`KeyboardLayout::Pc`] is the comprehensive profile; the other two
+    /// reproduce WinMac's fixed stand-in tables. Each table's docs name its
+    /// source.
+    #[must_use]
+    pub fn for_layout(layout: KeyboardLayout) -> Self {
+        let table: &[Binding] = match layout {
+            KeyboardLayout::Pc => PC_BINDINGS,
+            KeyboardLayout::Xbox => XBOX_BINDINGS,
+            KeyboardLayout::Legacy => LEGACY_BINDINGS,
+        };
+        let bindings = table
+            .iter()
+            .map(|&(key, target)| KeyBinding { key, target })
+            .collect();
         Self {
             bindings,
             ramp_ms: 0,
@@ -562,24 +709,62 @@ mod tests {
     }
 
     #[test]
-    fn tab_is_back_and_f_is_left_thumb_click_by_default() {
-        // Pinned against the guest bit widths in `crate::pad::buttons`
-        // (START 0x0010, BACK 0x0020, LEFT_THUMB 0x0040): Tab drives
-        // Back/View, Esc drives Start, and F/H are the thumb-stick
-        // clicks alongside the Shift keys. The CLI virtual-pad tests
-        // mirror these defaults.
+    fn pc_layout_follows_the_winmac_prompt_table() {
+        // Pinned against the guest bit widths in `crate::pad::buttons`:
+        // the PC profile maps controls.ini's defaults to the controls the
+        // title prompts show. Tab is the weapon wheel (LB), Esc is the menu
+        // (Start), F enters a vehicle (Y), H is headlights (X), Q is cover
+        // (RB) and M is the view (Back).
         let mut translator = KeyboardTranslator::new(KeyboardConfig::default());
         assert!(translator.key_down(keycode::TAB, 0));
-        assert_eq!(translator.state(0).buttons, buttons::BACK);
-        assert_eq!(translator.state(0).buttons & buttons::START, 0);
+        assert_eq!(translator.state(0).buttons, buttons::LEFT_SHOULDER);
         assert!(translator.key_up(keycode::TAB, 1));
         assert!(translator.key_down(keycode::ESCAPE, 1));
         assert_eq!(translator.state(1).buttons, buttons::START);
         assert!(translator.key_up(keycode::ESCAPE, 2));
         assert!(translator.key_down(keycode::ANSI_F, 2));
-        assert_eq!(translator.state(2).buttons, buttons::LEFT_THUMB);
+        assert_eq!(translator.state(2).buttons, buttons::Y);
         assert!(translator.key_up(keycode::ANSI_F, 3));
         assert!(translator.key_down(keycode::ANSI_H, 3));
-        assert_eq!(translator.state(3).buttons, buttons::RIGHT_THUMB);
+        assert_eq!(translator.state(3).buttons, buttons::X);
+        assert!(translator.key_up(keycode::ANSI_H, 4));
+        assert!(translator.key_down(keycode::ANSI_Q, 4));
+        assert_eq!(translator.state(4).buttons, buttons::RIGHT_SHOULDER);
+        assert!(translator.key_up(keycode::ANSI_Q, 5));
+        assert!(translator.key_down(keycode::ANSI_M, 5));
+        assert_eq!(translator.state(5).buttons, buttons::BACK);
+    }
+
+    #[test]
+    fn layout_names_select_their_tables() {
+        use super::KeyboardLayout;
+        assert_eq!(KeyboardLayout::parse(""), KeyboardLayout::Pc);
+        assert_eq!(KeyboardLayout::parse(" PC "), KeyboardLayout::Pc);
+        assert_eq!(KeyboardLayout::parse("xbox"), KeyboardLayout::Xbox);
+        assert_eq!(KeyboardLayout::parse("Legacy"), KeyboardLayout::Legacy);
+        assert_eq!(KeyboardLayout::parse("bogus"), KeyboardLayout::Pc);
+        for layout in [
+            KeyboardLayout::Pc,
+            KeyboardLayout::Xbox,
+            KeyboardLayout::Legacy,
+        ] {
+            KeyboardConfig::for_layout(layout).validate().unwrap();
+        }
+        // The legacy table is WinMac's stand-in pad: Tab is View, F and H
+        // are the stick clicks, Z and C the triggers.
+        let legacy = KeyboardConfig::for_layout(KeyboardLayout::Legacy);
+        let mut translator = KeyboardTranslator::new(legacy);
+        translator.key_down(keycode::TAB, 0);
+        translator.key_down(keycode::ANSI_F, 0);
+        translator.key_down(keycode::ANSI_Z, 0);
+        let state = translator.state(0);
+        assert_eq!(state.buttons, buttons::BACK | buttons::LEFT_THUMB);
+        assert_eq!(state.left_trigger, u8::MAX);
+        // The Xbox table presses A with both Shift keys and X with Space.
+        let mut translator =
+            KeyboardTranslator::new(KeyboardConfig::for_layout(KeyboardLayout::Xbox));
+        translator.key_down(keycode::SHIFT, 0);
+        translator.key_down(keycode::SPACE, 0);
+        assert_eq!(translator.state(0).buttons, buttons::A | buttons::X);
     }
 }

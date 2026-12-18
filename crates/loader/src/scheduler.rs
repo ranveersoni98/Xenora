@@ -6578,12 +6578,37 @@ impl Scheduler {
             put_back(second_pick.credit);
             return None;
         }
-        // Both threads must be plain runnable slices: no pending notification
-        // and no attach cutoff (their pre-slice work wants exclusive memory
-        // and is skipped here). Checked and taken under one table lock.
-        // The same pre-slice work as the serial path (TLS attach, switch note,
-        // deferred writeback drain) runs here for both threads, one after the
-        // other, before the slices overlap.
+        // A thread's first slice starts its DLL attach notification, which
+        // holds the dynamic module catalog's `notifying` state until every
+        // callback returns; only one thread may be notifying at a time.
+        // Taking two such threads here would run their pre-slice attach work
+        // back to back, so the second would fault on the first's
+        // `notifying` (the catalog refuses a concurrent notification).
+        // Pending attach work therefore never pairs while a notification is
+        // already in flight; the serial path front-queues the notifier and
+        // drains it before any other attach begins.
+        let [first_attach, second_attach] = {
+            let table = self.state.threads.lock().expect("guest thread table");
+            [first, second].map(|id| {
+                table.threads.get(&id).is_some_and(|thread| {
+                    thread.attach_cutoff.is_some() || thread.notification.is_some()
+                })
+            })
+        };
+        let notifying = || {
+            imports
+                .as_deref()
+                .and_then(|registry| registry.module_catalog.get())
+                .is_some_and(|modules| modules.notifying())
+        };
+        if (first_attach || second_attach) && notifying() {
+            put_back(second_pick.credit);
+            return None;
+        }
+        // The check above kept both picks free of pending attach work, so
+        // `take_thread` starts no DLL notification here. Its remaining
+        // pre-slice work (switch note, deferred writeback drain) runs for
+        // both threads, one after the other, before the slices overlap.
         let mut first_cpu = match self.take_thread(memory, imports.as_deref(), first) {
             Ok(cpu) => cpu,
             Err(stop) => {
@@ -6600,6 +6625,22 @@ impl Scheduler {
                 ));
             }
         };
+        if second_attach && notifying() {
+            // Taking the first thread started its attach notification; the
+            // second must wait for that sequence to drain instead of
+            // starting a concurrent one. The serial path runs the first,
+            // now notifying, thread.
+            self.state
+                .threads
+                .lock()
+                .expect("guest thread table")
+                .threads
+                .get_mut(&first)
+                .expect("running guest thread")
+                .cpu = Some(first_cpu);
+            put_back(second_pick.credit);
+            return None;
+        }
         let mut second_cpu = match self.take_thread(memory, imports.as_deref(), second) {
             Ok(cpu) => cpu,
             Err(stop) => {

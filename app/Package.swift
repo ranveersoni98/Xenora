@@ -8,7 +8,16 @@ let package = Package(
     platforms: [.macOS(.v14)],
     targets: [
         .systemLibrary(name: "CXenora", path: "Sources/CXenora"),
-        .executableTarget(name: "Xenora", dependencies: ["CXenora"]),
+        .executableTarget(
+            name: "Xenora",
+            dependencies: ["CXenora"],
+            linkerSettings: [
+                // Native libraries the Rust static library references: zlib for
+                // DirectStorage inflate and Accelerate for the vDSP/vImage kernels.
+                .linkedLibrary("z"),
+                .linkedFramework("Accelerate"),
+            ]
+        ),
         .testTarget(name: "XenoraTests", dependencies: ["Xenora"]),
     ]
 )

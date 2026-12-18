@@ -794,9 +794,15 @@ mod phoenix_clxxxv_tests {
 
         assert!(m.cxxviii_is_physical_span(base, CLXXXV_RESERVATION_SIZE,));
 
-        // Reject duplicate mapping and freeing mapped pages.
+        // Reject duplicate mapping.
         assert!(m.cxxvii_map_physical_pages(base, pages, array,).is_err());
 
-        assert!(m.cxiv_free_pages(pages, array,).is_err());
+        // Freeing still-mapped tokens is tolerated: the reference model
+        // frees what it can and always succeeds, and a mapped view keeps
+        // its backing alive (see `cxiv_free_pages` in memory.rs). The
+        // mapped bytes must therefore survive the free.
+        assert_eq!(m.cxiv_free_pages(pages, array,), Ok(()));
+        assert_eq!(m.read_u8(base), Ok(0x5a));
+        assert_eq!(m.read_u8(last), Ok(0xa5));
     }
 }

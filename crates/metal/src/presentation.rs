@@ -439,6 +439,14 @@ pub struct PresentationStats {
     pub gpu_ns_max: u64,
     /// GPU execution time of the most recently sampled frame, in nanoseconds.
     pub gpu_ns_last: u64,
+    /// On-glass frame gaps strictly over 100 ms (the long-hitch cut): a
+    /// frame that could not hold even a 10 Hz cadence. Folding happens in
+    /// the drawable presented handler (`PresentedTiming`), so this is
+    /// measured cadence, not submission timing.
+    pub frames_over_100ms: u64,
+    /// On-glass frame gaps strictly over 150 ms (the severe-hitch cut).
+    /// A subset of `frames_over_100ms`.
+    pub frames_over_150ms: u64,
     /// Sampled frames whose GPU execution time was strictly over 33 ms
     /// (`> 33_000_000` ns; exactly 33 ms does not count) — the frames that
     /// could not have held a 30 Hz cadence on GPU time alone.
@@ -494,6 +502,12 @@ struct PresentedTiming {
     delta_sum_ns: AtomicU64,
     delta_count: AtomicU64,
     delta_buckets: [AtomicU64; 5],
+    /// On-glass gaps strictly over the two hitch cuts (see the matching
+    /// `PresentationStats` fields). The bucket histogram stops at 50 ms,
+    /// so these two counters are what makes a multi-hundred-millisecond
+    /// stall visible in a snapshot.
+    over_100ms: AtomicU64,
+    over_150ms: AtomicU64,
     recent_deltas: [AtomicU64; 512],
 }
 
@@ -519,6 +533,13 @@ const fn present_delta_bucket(delta_ns: u64) -> usize {
 /// GPU execution time strictly above this counts toward
 /// [`PresentationStats::gpu_ns_over_33ms`].
 const GPU_OVER_33MS_NS: u64 = 33_000_000;
+
+/// Hitch cuts for on-glass present gaps, in nanoseconds: a gap strictly
+/// over the cut counts. 100 ms is the long-hitch line (below 10 Hz);
+/// 150 ms is severe. Exactly the cut does not count, matching the
+/// `gpu_ns_over_33ms` convention.
+const HITCH_100MS_NS: u64 = 100_000_000;
+const HITCH_150MS_NS: u64 = 150_000_000;
 
 /// CPU encode time at or above this counts toward
 /// [`PresentationStats::encode_ns_at_least_1ms_frames`]: the 1 ms cut
@@ -590,6 +611,8 @@ impl PresentedTiming {
             max_delta_ns: AtomicU64::new(0),
             delta_sum_ns: AtomicU64::new(0),
             delta_count: AtomicU64::new(0),
+            over_100ms: AtomicU64::new(0),
+            over_150ms: AtomicU64::new(0),
             recent_deltas: [const { AtomicU64::new(0) }; 512],
             delta_buckets: [
                 AtomicU64::new(0),
@@ -629,9 +652,22 @@ impl PresentedTiming {
         if delta_ns == 0 {
             return;
         }
+        self.record_delta_ns(delta_ns);
+    }
+
+    /// Folds one already-converted on-glass gap (ns) into the atomics.
+    /// Split from `record` so the hitch thresholds are pinned with
+    /// exact integer boundaries instead of float-seconds rounding.
+    fn record_delta_ns(&self, delta_ns: u64) {
         self.last_delta_ns.store(delta_ns, Ordering::Relaxed);
         self.min_delta_ns.fetch_min(delta_ns, Ordering::Relaxed);
         self.max_delta_ns.fetch_max(delta_ns, Ordering::Relaxed);
+        if delta_ns > HITCH_100MS_NS {
+            self.over_100ms.fetch_add(1, Ordering::Relaxed);
+            if delta_ns > HITCH_150MS_NS {
+                self.over_150ms.fetch_add(1, Ordering::Relaxed);
+            }
+        }
         self.delta_sum_ns.fetch_add(delta_ns, Ordering::Relaxed);
         let index = self.delta_count.fetch_add(1, Ordering::Relaxed) as usize;
         self.recent_deltas[index % self.recent_deltas.len()].store(delta_ns, Ordering::Relaxed);
@@ -658,6 +694,8 @@ impl PresentedTiming {
             f64::from_bits(self.last_presented_time_bits.load(Ordering::Relaxed));
         stats.frames_presented_on_glass = self.frames_presented_on_glass.load(Ordering::Relaxed);
         stats.frames_never_presented = self.frames_never_presented.load(Ordering::Relaxed);
+        stats.frames_over_100ms = self.over_100ms.load(Ordering::Relaxed);
+        stats.frames_over_150ms = self.over_150ms.load(Ordering::Relaxed);
         stats.last_present_delta_ns = self.last_delta_ns.load(Ordering::Relaxed);
         let max_delta_ns = self.max_delta_ns.load(Ordering::Relaxed);
         stats.max_present_delta_ns = max_delta_ns;
@@ -4181,6 +4219,30 @@ mod tests {
         assert_eq!(fresh.frames_never_presented, 0);
         assert_eq!(fresh.mean_present_delta_ns, 0);
         assert_eq!(fresh.present_delta_buckets, [0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn hitch_counters_use_strict_thresholds_and_accumulate() {
+        const MS: u64 = 1_000_000;
+        let timing = PresentedTiming::new();
+        let mut stats = PresentationStats::default();
+        timing.snapshot_into(&mut stats);
+        assert_eq!((stats.frames_over_100ms, stats.frames_over_150ms), (0, 0));
+        // Exactly at a cut does not count (strictly-over convention);
+        // the 150 ms gap still counts toward the 100 ms cut.
+        timing.record_delta_ns(100 * MS);
+        timing.record_delta_ns(150 * MS);
+        timing.snapshot_into(&mut stats);
+        assert_eq!((stats.frames_over_100ms, stats.frames_over_150ms), (1, 0));
+        // One nanosecond past each cut counts, and the 150 ms counter is
+        // a subset of the 100 ms one.
+        timing.record_delta_ns(100 * MS + 1);
+        timing.record_delta_ns(150 * MS + 1);
+        timing.record_delta_ns(1_000 * MS);
+        timing.snapshot_into(&mut stats);
+        assert_eq!((stats.frames_over_100ms, stats.frames_over_150ms), (4, 2));
+        // The worst frame is the existing max, not a separate counter.
+        assert_eq!(stats.max_present_delta_ns, 1_000 * MS);
     }
 
     #[test]

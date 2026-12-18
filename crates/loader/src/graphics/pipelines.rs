@@ -94,8 +94,7 @@ fn pso_compile_permits_for(
 fn pso_compile_permits() -> usize {
     static PERMITS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *PERMITS.get_or_init(|| {
-        let parallelism = std::thread::available_parallelism()
-            .map_or(2, |count| count.get());
+        let parallelism = std::thread::available_parallelism().map_or(2, |count| count.get());
         pso_compile_permits_for(
             std::env::var("XENORA_PSO_SERIAL_COMPILE").ok().as_deref(),
             std::env::var("XENORA_PSO_COMPILE_PARALLELISM")
@@ -113,7 +112,6 @@ struct PsoCompileSemaphore {
     released: std::sync::Condvar,
     unbounded: bool,
 }
-
 struct PsoCompilePermit<'a> {
     semaphore: Option<&'a PsoCompileSemaphore>,
 }
@@ -121,11 +119,7 @@ struct PsoCompilePermit<'a> {
 impl PsoCompileSemaphore {
     fn new(permits: usize) -> Self {
         Self {
-            available: std::sync::Mutex::new(if permits == usize::MAX {
-                0
-            } else {
-                permits
-            }),
+            available: std::sync::Mutex::new(if permits == usize::MAX { 0 } else { permits }),
             released: std::sync::Condvar::new(),
             unbounded: permits == usize::MAX,
         }
@@ -174,11 +168,37 @@ impl Drop for PsoCompilePermit<'_> {
     }
 }
 
-static PSO_COMPILE_SEMAPHORE: std::sync::OnceLock<PsoCompileSemaphore> =
-    std::sync::OnceLock::new();
+static PSO_COMPILE_SEMAPHORE: std::sync::OnceLock<PsoCompileSemaphore> = std::sync::OnceLock::new();
 
 fn pso_compile_semaphore() -> &'static PsoCompileSemaphore {
     PSO_COMPILE_SEMAPHORE.get_or_init(|| PsoCompileSemaphore::new(pso_compile_permits()))
+}
+
+// SLOT86 gate stopwatch: invocations of the bounded compile gate, time
+// spent waiting for a permit, and time spent holding one (the compile
+// itself), with the worst hold. Read by the `[SLOT86-LIVE]` milestone
+// (`pso.rs`) so a run log attributes compiler-callback cost to queueing
+// behind the gate versus actual compilation. Relaxed atomics only; no
+// decision reads them.
+static PSO_GATE_WAITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PSO_GATE_WAIT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PSO_GATE_HOLD_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PSO_GATE_HOLD_MAX_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn pso_gate_ns_of(elapsed: std::time::Duration) -> u64 {
+    elapsed.as_nanos().min(u128::from(u64::MAX)) as u64
+}
+
+/// `(waits, wait_ns, hold_ns, hold_max_ns)` for the bounded PSO compile
+/// gate (see the statics above).
+pub(crate) fn pso_compile_gate_stats() -> (u64, u64, u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (
+        PSO_GATE_WAITS.load(Relaxed),
+        PSO_GATE_WAIT_NS.load(Relaxed),
+        PSO_GATE_HOLD_NS.load(Relaxed),
+        PSO_GATE_HOLD_MAX_NS.load(Relaxed),
+    )
 }
 
 /// Runs one compiler-callback invocation under the bounded PSO compile
@@ -186,8 +206,18 @@ fn pso_compile_semaphore() -> &'static PsoCompileSemaphore {
 /// semaphore instead of falling back to unbounded compilation: a
 /// panicked compile must not reopen the race.
 fn with_bounded_pso_compile<T>(compile: impl FnOnce() -> T) -> T {
+    use std::sync::atomic::Ordering::Relaxed;
+    let queued = std::time::Instant::now();
     let _permit = pso_compile_semaphore().acquire();
-    compile()
+    let waited_ns = pso_gate_ns_of(queued.elapsed());
+    PSO_GATE_WAITS.fetch_add(1, Relaxed);
+    PSO_GATE_WAIT_NS.fetch_add(waited_ns, Relaxed);
+    let started = std::time::Instant::now();
+    let result = compile();
+    let held_ns = pso_gate_ns_of(started.elapsed());
+    PSO_GATE_HOLD_NS.fetch_add(held_ns, Relaxed);
+    PSO_GATE_HOLD_MAX_NS.fetch_max(held_ns, Relaxed);
+    result
 }
 
 /// Return a dead seed buffer to the pool for the next draw, length preserved.
@@ -197,12 +227,20 @@ fn mrt_seed_return(buf: Vec<u8>) {
     }
     MRT_SEED_POOL.with(|pool| {
         let mut pool = pool.borrow_mut();
-        if matches!(crate::dbt_pressure::observed_pressure(), "warning" | "critical") {
+        if matches!(
+            crate::dbt_pressure::observed_pressure(),
+            "warning" | "critical"
+        ) {
             pool.clear();
             return;
         }
         if pool.len() < MRT_SEED_POOL_MAX
-            && pool.iter().map(Vec::capacity).sum::<usize>().saturating_add(buf.capacity()) <= 64 << 20
+            && pool
+                .iter()
+                .map(Vec::capacity)
+                .sum::<usize>()
+                .saturating_add(buf.capacity())
+                <= 64 << 20
         {
             pool.push(buf);
         }
@@ -212,20 +250,26 @@ fn mrt_seed_return(buf: Vec<u8>) {
 // One process-wide allowance for replaceable pipeline data and frame history.
 // The latest frame and live guest handles are required state, not cache entries.
 pub(crate) const GRAPHICS_CACHE_LIMIT: usize = 256 << 20;
-static GRAPHICS_CACHE_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static GRAPHICS_CACHE_BYTES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 #[derive(Default)]
 pub(crate) struct GraphicsCacheCharge(usize);
 
 impl GraphicsCacheCharge {
-    pub(crate) const fn new() -> Self { Self(0) }
+    pub(crate) const fn new() -> Self {
+        Self(0)
+    }
 
     pub(crate) fn resize(&mut self, bytes: usize) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
-        if GRAPHICS_CACHE_BYTES.try_update(Relaxed, Relaxed, |used| {
-            let next = (used - self.0).checked_add(bytes)?;
-            (next <= GRAPHICS_CACHE_LIMIT || bytes <= self.0).then_some(next)
-        }).is_err() {
+        if GRAPHICS_CACHE_BYTES
+            .try_update(Relaxed, Relaxed, |used| {
+                let next = (used - self.0).checked_add(bytes)?;
+                (next <= GRAPHICS_CACHE_LIMIT || bytes <= self.0).then_some(next)
+            })
+            .is_err()
+        {
             return false;
         }
         self.0 = bytes;
@@ -329,8 +373,14 @@ impl PipelineRegistry {
             return old;
         }
         let value = Arc::new(value);
-        let charge = value.msl.len().saturating_add(std::mem::size_of::<CompiledRdna2Pipeline>())
-            .saturating_add(std::mem::size_of::<(u64, (std::sync::Weak<CompiledRdna2Pipeline>, usize))>());
+        let charge = value
+            .msl
+            .len()
+            .saturating_add(std::mem::size_of::<CompiledRdna2Pipeline>())
+            .saturating_add(std::mem::size_of::<(
+                u64,
+                (std::sync::Weak<CompiledRdna2Pipeline>, usize),
+            )>());
         if charge <= Self::BUDGET {
             // Evict only enough `Weak` dedup entries to fit the new one.
             // Clearing the whole index discarded every hot pipeline's
@@ -359,18 +409,24 @@ impl PipelineRegistry {
     fn insert(&mut self, handle: GraphicsHandle, entry: Rdna2PipelineEntry<CompiledRdna2Pipeline>) {
         let compiled = entry.compiled.map(|value| self.intern(value));
         if let Some(c) = &compiled
-            && c.prepared.is_some() && (entry.abi.is_some() || c.can_reprepare())
+            && c.prepared.is_some()
+            && (entry.abi.is_some() || c.can_reprepare())
         {
             // Metal does not expose PSO allocation size. Charge retained
             // source bytes and cap the count via a minimum per-state charge.
             self.prepared_bytes = self.prepared_bytes.saturating_add(c.msl.len().max(16384));
         }
-        self.entries.insert(handle, Arc::new(Rdna2PipelineEntry {
-            compiled, device: entry.device, abi: entry.abi,
-            phoenix_v44: entry.phoenix_v44,
-            phoenix_v36_graphics: entry.phoenix_v36_graphics,
-            phoenix_v27_roots: entry.phoenix_v27_roots,
-        }));
+        self.entries.insert(
+            handle,
+            Arc::new(Rdna2PipelineEntry {
+                compiled,
+                device: entry.device,
+                abi: entry.abi,
+                phoenix_v44: entry.phoenix_v44,
+                phoenix_v36_graphics: entry.phoenix_v36_graphics,
+                phoenix_v27_roots: entry.phoenix_v27_roots,
+            }),
+        );
     }
 
     fn get_mut(&mut self, handle: &GraphicsHandle) -> Option<&mut Rdna2PipelineEntry> {
@@ -2517,13 +2573,24 @@ impl GraphicsContext {
             return Err(GraphicsError::InvalidDescriptor);
         }
         // Descriptor-less backends need the original shaders after a burst eviction.
-        let compiled = entry.compiled.as_deref().ok_or(GraphicsError::InvalidDescriptor)?;
+        let compiled = entry
+            .compiled
+            .as_deref()
+            .ok_or(GraphicsError::InvalidDescriptor)?;
         let rebuilt;
         let active = if compiled.prepared.is_none() && compiled.prepared_desc.is_none() {
-            let compiler = self.phoenix_v36_graphics_compiler.as_ref()
+            let compiler = self
+                .phoenix_v36_graphics_compiler
+                .as_ref()
                 .ok_or(GraphicsError::NativeMetalRequired)?;
             rebuilt = with_bounded_pso_compile(|| {
-                compiler(&plan.code, &plan.pixel_code, &plan.attachments, plan.depth_format, plan.topology)
+                compiler(
+                    &plan.code,
+                    &plan.pixel_code,
+                    &plan.attachments,
+                    plan.depth_format,
+                    plan.topology,
+                )
             })?;
             if rebuilt.msl != compiled.msl || rebuilt.prepared.is_none() {
                 return Err(GraphicsError::InvalidDescriptor);
@@ -2532,10 +2599,10 @@ impl GraphicsContext {
             // re-ran the full compiler callback on every subsequent
             // draw until the next present-boundary release. A miss
             // (entry destroyed meanwhile) only loses the caching.
-            if self.rdna2_pipelines.store_rebuilt_compiled(
-                entry as *const Rdna2PipelineEntry,
-                rebuilt.clone(),
-            ) {
+            if self
+                .rdna2_pipelines
+                .store_rebuilt_compiled(entry as *const Rdna2PipelineEntry, rebuilt.clone())
+            {
                 self.bump_rdna2_pipelines_version();
             }
             &rebuilt
@@ -3172,9 +3239,7 @@ impl GraphicsContext {
             for y in 0..height {
                 // A bind-dropped shadow reads as zeros here rather than
                 // panicking on an empty `data` (capacity is shadow_len).
-                if let Some(row) =
-                    target.data.get(y * tw * 4..y * tw * 4 + width * 4)
-                {
+                if let Some(row) = target.data.get(y * tw * 4..y * tw * 4 + width * 4) {
                     initial[y * width * 4..(y + 1) * width * 4].copy_from_slice(row);
                 }
             }
@@ -3756,7 +3821,10 @@ mod pipeline_snapshot_tests {
         }
     }
 
-    fn insert(ctx: &mut GraphicsContext, entry: Rdna2PipelineEntry<CompiledRdna2Pipeline>) -> GraphicsHandle {
+    fn insert(
+        ctx: &mut GraphicsContext,
+        entry: Rdna2PipelineEntry<CompiledRdna2Pipeline>,
+    ) -> GraphicsHandle {
         let handle = ctx.allocate_handle();
         ctx.rdna2_pipelines.insert(handle, entry);
         ctx.bump_rdna2_pipelines_version();
@@ -3902,10 +3970,7 @@ mod pipeline_snapshot_tests {
 
     #[test]
     fn intern_dedups_prepared_desc_sharing_the_msl_arc() {
-        fn with_desc(
-            msl: Arc<str>,
-            sample_count: u32,
-        ) -> CompiledRdna2Pipeline {
+        fn with_desc(msl: Arc<str>, sample_count: u32) -> CompiledRdna2Pipeline {
             let mut desc =
                 xenora_metal::PreparedPipelineDesc::single_rgba8(msl.clone(), "vs_main", "ps_main");
             desc.sample_count = sample_count;
@@ -3968,14 +4033,16 @@ mod pipeline_snapshot_tests {
             prepared_desc: None,
         };
         // Unknown entry: nothing stored, no panic.
-        let stray = CompiledRdna2Pipeline {
-            ..rebuilt.clone()
-        };
-        assert!(!registry.store_rebuilt_compiled(
-            std::ptr::null::<Rdna2PipelineEntry>(),
-            stray,
-        ));
-        assert!(registry.entries[&handle].compiled.as_ref().unwrap().prepared.is_none());
+        let stray = CompiledRdna2Pipeline { ..rebuilt.clone() };
+        assert!(!registry.store_rebuilt_compiled(std::ptr::null::<Rdna2PipelineEntry>(), stray,));
+        assert!(
+            registry.entries[&handle]
+                .compiled
+                .as_ref()
+                .unwrap()
+                .prepared
+                .is_none()
+        );
 
         assert!(registry.store_rebuilt_compiled(entry_ptr, rebuilt.clone()));
         let stored = Arc::clone(
@@ -3984,7 +4051,10 @@ mod pipeline_snapshot_tests {
                 .as_ref()
                 .expect("stored compiled"),
         );
-        assert!(stored.prepared.is_some(), "rebuild must be cached for later draws");
+        assert!(
+            stored.prepared.is_some(),
+            "rebuild must be cached for later draws"
+        );
         // The stored value is the interned Arc a repeat compile returns.
         let reinterned = registry.intern(rebuilt);
         assert!(Arc::ptr_eq(&stored, &reinterned));
@@ -4057,6 +4127,24 @@ mod pipeline_snapshot_tests {
         let err: Result<(), GraphicsError> =
             with_bounded_pso_compile(|| Err(GraphicsError::InvalidDescriptor));
         assert!(matches!(err, Err(GraphicsError::InvalidDescriptor)));
+    }
+
+    #[test]
+    fn pso_compile_gate_stats_count_wait_and_hold() {
+        let (waits0, wait0, hold0, _) = pso_compile_gate_stats();
+        let value = with_bounded_pso_compile(|| {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            7
+        });
+        assert_eq!(value, 7);
+        let (waits1, wait1, hold1, max1) = pso_compile_gate_stats();
+        // Other tests run this gate concurrently in the same binary, so
+        // only monotonic deltas are asserted; the 2 ms sleep guarantees
+        // at least that much hold time was counted by this call.
+        assert!(waits1 >= waits0 + 1, "one gate invocation counted");
+        assert!(wait1 >= wait0, "wait time is monotonic");
+        assert!(hold1 >= hold0 + 2_000_000, "hold includes the 2 ms compile");
+        assert!(max1 >= 2_000_000, "worst hold covers this test's compile");
     }
 }
 

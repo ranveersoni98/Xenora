@@ -68,6 +68,10 @@ impl ExecutorGate {
 
 static EXECUTOR_GATE: ExecutorGate = ExecutorGate::new();
 
+/// How long a shared slice waits for quiescence before it retries the
+/// instruction on a later slice ([`ExclusiveWindow::enter`]).
+const EXCLUSIVE_WINDOW_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
+
 thread_local! {
     /// Depth of exclusive windows held by this thread (a service may re-enter
     /// guest code, whose nested shared slice must not wait on its own gate).
@@ -135,25 +139,41 @@ pub(crate) struct ExclusiveWindow {
 }
 
 impl ExclusiveWindow {
-    fn enter() -> Self {
+    /// Bounded wait for quiescence: a slice that cannot get the window
+    /// within [`EXCLUSIVE_WINDOW_TIMEOUT`] gives up (returns `None`) and the
+    /// guest instruction is retried on a later, usually serial, slice. That
+    /// turns a possible deadlock (a service needing another guest thread's
+    /// progress while the gate holds that thread at a block boundary) into
+    /// a retry instead of a hang.
+    fn enter() -> Option<Self> {
         let depth = EXCLUSIVE_DEPTH.with(std::cell::Cell::get);
         if depth > 0 {
             EXCLUSIVE_DEPTH.with(|d| d.set(depth + 1));
-            return Self { reentrant: true };
+            return Some(Self { reentrant: true });
         }
         let mut state = EXECUTOR_GATE.lock();
         state.exclusive_waiters += 1;
+        let deadline = std::time::Instant::now() + EXCLUSIVE_WINDOW_TIMEOUT;
         while state.exclusive || state.in_block > 0 {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                state.exclusive_waiters -= 1;
+                if state.exclusive_waiters == 0 {
+                    EXECUTOR_GATE.resumed.notify_all();
+                }
+                return None;
+            }
             state = EXECUTOR_GATE
                 .quiesced
-                .wait(state)
-                .unwrap_or_else(|e| e.into_inner());
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
         }
         state.exclusive_waiters -= 1;
         state.exclusive = true;
         drop(state);
         EXCLUSIVE_DEPTH.with(|d| d.set(1));
-        Self { reentrant: false }
+        Some(Self { reentrant: false })
     }
 }
 
@@ -222,16 +242,6 @@ impl<'a> GuestAccess<'a> {
         self.write_bytes(address, &value.to_le_bytes())
     }
 
-    /// The checked error a slice reports when it needs an exclusive window it
-    /// cannot take: the operation is refused, nothing runs, and the slice
-    /// stops with a fault naming the address and the missing capability.
-    pub(crate) fn exclusive_refused(address: u64) -> ExitReason {
-        ExitReason::MemoryFault(MemoryError::PermissionViolation {
-            address,
-            required: "exclusive-concurrent",
-        })
-    }
-
     /// Run `run` for an exclusive window over the memory.
     ///
     /// The default single-executor path always succeeds and runs with no
@@ -255,7 +265,7 @@ impl<'a> GuestAccess<'a> {
         match self {
             Self::Exclusive(memory) => Some(run(memory)),
             Self::Shared { memory, .. } => {
-                let window = ExclusiveWindow::enter();
+                let window = ExclusiveWindow::enter()?;
                 // SAFETY: the gate holds every other shared slice at a block
                 // boundary for the window's duration, and windows are
                 // serialized, so no translated code and no other exclusive

@@ -2257,6 +2257,7 @@ impl DbtEngine {
             let mut ctx = BlockContext {
                 memory_ptr: access.read() as *const GuestMemory as *mut GuestMemory,
                 shared: u64::from(matches!(*access, GuestAccess::Shared { .. })),
+                pending_exclusive: 0,
                 faulted: 0,
                 epoch: self.epoch,
                 headroom,
@@ -2303,7 +2304,9 @@ impl DbtEngine {
             } else {
                 None
             };
+            let block_permit = access.enter_block();
             let insns_in_block = unsafe { block_fn(cpu_raw_ptr, &mut ctx) };
+            drop(block_permit);
             if let Some(host) = saved_fpcr {
                 set_host_fpcr(host);
             }
@@ -2340,6 +2343,43 @@ impl DbtEngine {
                 self.advance_epoch();
             }
 
+            if ctx.pending_exclusive != 0 {
+                // A translated-code helper needed an exclusive view of guest
+                // memory (shared semantics fallback, locked RMW) and stopped
+                // the block instead of taking one mid-block. Run exactly this
+                // instruction at the block boundary, where the quiescence gate
+                // can hold every other slice out of its blocks, then resume.
+                let rip = cpu.rip;
+                let retried = access.with_exclusive(|memory| {
+                    let mut insns = Vec::new();
+                    decode_block(memory, rip, 1, &mut insns)?;
+                    let insn = insns[0];
+                    let outcome = x86_exec::execute(cpu, memory, &insn);
+                    if matches!(outcome, Ok(None) | Ok(Some(_))) {
+                        cpu.rip = insn.next_rip();
+                    }
+                    outcome
+                });
+                match retried {
+                    Some(Ok(None)) => {
+                        instructions_count += 1;
+                        self.metrics.interpreter_fallbacks += 1;
+                        continue;
+                    }
+                    Some(Ok(Some(reason))) | Some(Err(reason)) => {
+                        // The instruction itself ended the guest or faulted:
+                        // hand the reason to the normal exit path below.
+                        ctx.exit_reason = Some(reason);
+                    }
+                    None => {
+                        return ExecutionResult {
+                            instructions_executed: instructions_count,
+                            final_state: cpu.clone(),
+                            exit_reason: ExitReason::GuestYield,
+                        };
+                    }
+                }
+            }
             if let Some(exit) = ctx.exit_reason {
                 phoenix_xciii_dump(cpu);
                 // A guest instruction's fault may be caught by the guest's

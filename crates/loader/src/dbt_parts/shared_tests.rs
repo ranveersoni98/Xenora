@@ -183,6 +183,103 @@ fn word(memory: &GuestMemory, offset: u64) -> u32 {
     memory.read_u32(SHARED_DATA + offset).unwrap()
 }
 
+/// `lock inc dword [rbx]` is one atomic step: a shared slice cannot make the
+/// read and write atomic with per-access region locks, so the helper stops
+/// the block and the dispatcher re-runs the instruction under an exclusive
+/// window. Two guest threads incrementing the same word must therefore lose
+/// no update (the quiescence gate serializes the windows).
+#[test]
+fn shared_slices_run_locked_rmw_atomically() {
+    const INCREMENTS: u32 = 200;
+    let mut p = Program::new();
+    mov_rbx_imm64(&mut p, SHARED_DATA);
+    p.emit(&[0xB9]); // mov ecx, INCREMENTS
+    p.emit(&INCREMENTS.to_le_bytes());
+    p.label("again");
+    p.emit(&[0xF0, 0xFF, 0x03]); // lock inc dword [rbx]
+    p.emit(&[0xFF, 0xC9]); // dec ecx
+    p.jcc(0x75, "again"); // jnz again
+    p.emit(&[0xF4]); // hlt
+    let code = p.finish();
+
+    let mut memory = GuestMemory::new();
+    memory
+        .map_region_with_data(
+            SHARED_CODE,
+            code.len(),
+            MemoryPermissions::READ_EXECUTE,
+            &code,
+        )
+        .unwrap();
+    memory
+        .map_region(SHARED_DATA, DATA_LEN, MemoryPermissions::READ_WRITE)
+        .unwrap();
+    std::thread::scope(|scope| {
+        let memory = &memory;
+        for _ in 0..2 {
+            scope.spawn(move || {
+                let mut engine = DbtEngine::new(1 << 20).unwrap();
+                let mut cpu = CpuState::new(SHARED_CODE, SHARED_DATA + DATA_LEN as u64 - 0x100);
+                for _ in 0..64 {
+                    let result =
+                        engine.run_slice(&mut cpu, GuestAccess::shared(memory), SLICE_LIMIT);
+                    if result.exit_reason == ExitReason::Halt {
+                        return;
+                    }
+                    assert_eq!(result.exit_reason, ExitReason::StepLimitExceeded);
+                }
+                panic!("guest thread did not halt");
+            });
+        }
+    });
+    assert_eq!(
+        word(&memory, 0),
+        2 * INCREMENTS,
+        "a shared locked RMW lost an update"
+    );
+}
+
+/// A host service called from a shared slice runs inside an exclusive
+/// window: it gets `&mut GuestMemory` and its writes are visible.
+#[test]
+fn shared_slice_dispatches_a_host_service() {
+    const SERVICE: u64 = 0x30_0000;
+    let mut p = Program::new();
+    mov_rbx_imm64(&mut p, SHARED_DATA);
+    p.emit(&[0x48, 0xB8]); // mov rax, SERVICE
+    p.emit(&SERVICE.to_le_bytes());
+    p.emit(&[0xFF, 0xD0]); // call rax
+    p.emit(&[0xF4]); // hlt
+    let code = p.finish();
+
+    let mut memory = GuestMemory::new();
+    memory
+        .map_region_with_data(
+            SHARED_CODE,
+            code.len(),
+            MemoryPermissions::READ_EXECUTE,
+            &code,
+        )
+        .unwrap();
+    memory
+        .map_region(SHARED_DATA, DATA_LEN, MemoryPermissions::READ_WRITE)
+        .unwrap();
+
+    let mut engine = DbtEngine::new(1 << 20).unwrap();
+    engine.register_service(SERVICE, |cpu, memory| {
+        let rsp = cpu.get(Register::Rsp);
+        cpu.rip = memory.read_u64(rsp).map_err(ExitReason::MemoryFault)?;
+        cpu.set(Register::Rsp, rsp + 8);
+        memory
+            .write_u64(SHARED_DATA + 8, 0x1234)
+            .map_err(ExitReason::MemoryFault)
+    });
+    let mut cpu = CpuState::new(SHARED_CODE, SHARED_DATA + DATA_LEN as u64 - 0x100);
+    let result = engine.run_slice(&mut cpu, GuestAccess::shared(&memory), SLICE_LIMIT);
+    assert_eq!(result.exit_reason, ExitReason::Halt);
+    assert_eq!(memory.read_u64(SHARED_DATA + 8).unwrap(), 0x1234);
+}
+
 /// The overlap proof: each thread only records an observation after the
 /// peer's counter changed *during its own slice*. Two threads on two host
 /// threads both record it, so both were executing at the same time.

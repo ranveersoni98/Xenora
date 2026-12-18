@@ -541,6 +541,10 @@ struct BlockContext {
     /// `&mut GuestMemory`. 0 is the unchanged exclusive path. Last so the
     /// ABI-visible offsets of the words before it do not move.
     shared: u64,
+    /// 1 when a helper needed an exclusive view it could not take mid-block:
+    /// the block stops and the dispatcher re-executes the instruction at
+    /// `cpu.rip` under an exclusive window before resuming.
+    pending_exclusive: u64,
 }
 
 const BLOCK_CTX_VECTOR_SCRATCH_OFFSET: u32 =
@@ -606,77 +610,6 @@ fn note_store(ctx: *mut BlockContext, address: u64, size: u64) {
         {
             (*ctx).epoch = STOPPED_EPOCH;
         }
-    }
-}
-
-/// Checked scalar read from translated code, through the shared handle in a
-/// shared slice and the original exclusive path otherwise.
-fn helper_read(ctx: *mut BlockContext, address: u64, size: u8) -> Result<u64, MemoryError> {
-    match size {
-        1 => {
-            let mut byte = [0u8; 1];
-            with_helper_memory(
-                ctx,
-                |mem| mem.guest_read_u8(address).map(u64::from),
-                |mem| {
-                    mem.read_bytes(address, &mut byte)
-                        .map(|()| u64::from(byte[0]))
-                },
-            )
-        }
-        2 => {
-            let mut half = [0u8; 2];
-            with_helper_memory(
-                ctx,
-                |mem| mem.guest_read_u16(address).map(u64::from),
-                |mem| {
-                    mem.read_bytes(address, &mut half)
-                        .map(|()| u64::from(u16::from_le_bytes(half)))
-                },
-            )
-        }
-        4 => with_helper_memory(
-            ctx,
-            |mem| mem.guest_read_u32(address).map(u64::from),
-            |mem| mem.read_u32(address).map(u64::from),
-        ),
-        _ => with_helper_memory(
-            ctx,
-            |mem| mem.guest_read_u64(address),
-            |mem| mem.read_u64(address),
-        ),
-    }
-}
-
-/// Checked scalar write from translated code, through the shared handle in a
-/// shared slice and the original exclusive path otherwise.
-fn helper_write(
-    ctx: *mut BlockContext,
-    address: u64,
-    value: u64,
-    size: u8,
-) -> Result<(), MemoryError> {
-    match size {
-        1 => with_helper_memory(
-            ctx,
-            |mem| mem.guest_write_u8(address, value as u8),
-            |mem| mem.write_bytes(address, &[value as u8]),
-        ),
-        2 => with_helper_memory(
-            ctx,
-            |mem| mem.guest_write_u16(address, value as u16),
-            |mem| mem.write_bytes(address, &(value as u16).to_le_bytes()),
-        ),
-        4 => with_helper_memory(
-            ctx,
-            |mem| mem.guest_write_u32(address, value as u32),
-            |mem| mem.write_u32(address, value as u32),
-        ),
-        _ => with_helper_memory(
-            ctx,
-            |mem| mem.guest_write_u64(address, value),
-            |mem| mem.write_u64(address, value),
-        ),
     }
 }
 
@@ -1209,11 +1142,13 @@ extern "C" fn execute_helper<const PRESERVE_EPOCH: bool>(
         // fallback scope keeps the PC watch at DBT block-entry granularity
         // for instructions run here (see `IN_DBT_FALLBACK`).
         if (*ctx).shared != 0 {
-            // A shared slice has only a read-only view of guest memory; the
-            // shared semantics need an exclusive window, which the concurrent
-            // executor does not admit while blocks run (see
-            // `docs/executor-design.md`). Record a checked fault instead.
-            fault(ctx, GuestAccess::exclusive_refused((*cpu).rip));
+            // A shared slice cannot take an exclusive window mid-block. Stop
+            // the block with a pending retry: the dispatcher re-executes this
+            // instruction under an exclusive window at the next block
+            // boundary (see `BlockContext::pending_exclusive`), where the
+            // quiescence gate can hold every other slice out of its blocks.
+            (*ctx).pending_exclusive = 1;
+            fault(ctx, ExitReason::GuestYield);
             return;
         }
         let outcome = {
@@ -1837,6 +1772,7 @@ mod fast_load_probe_tests {
         BlockContext {
             memory_ptr: memory as *mut GuestMemory,
             shared: 0,
+            pending_exclusive: 0,
             faulted: 0,
             epoch: 7,
             headroom: 0,

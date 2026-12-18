@@ -11,9 +11,10 @@
 //!
 //! What this verifies: with per-guest-thread DBT engines over one shared
 //! code arena, link arena and block cache, the guest results and thread
-//! count match the cooperative run, and the pool really dispatched worker
-//! threads onto their own engines (minted count). It does not verify
-//! simultaneous execution: the scheduler is still cooperative.
+//! count match the cooperative run, the pool dispatched worker threads onto
+//! their own engines (minted count), and the scheduler overlapped at least
+//! one pair of guest slices (parallel-slice count). Guest-observed overlap
+//! is proven by the DBT shared-slice tests.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -190,6 +191,8 @@ struct Run {
     /// Per-guest-thread engines the scheduler minted (see
     /// `Scheduler::concurrent_engines_minted`).
     minted: usize,
+    /// Slices dispatched in parallel pairs (see `Scheduler::parallel_slices`).
+    parallel: usize,
 }
 
 impl Run {
@@ -269,6 +272,7 @@ fn run_with(main: &str, quantum: usize, budget: usize) -> Run {
         report,
         memory: guest.memory,
         minted: scheduler.concurrent_engines_minted(),
+        parallel: scheduler.parallel_slices(),
     }
 }
 
@@ -311,5 +315,10 @@ fn concurrent_mode_runs_worker_threads_on_their_own_engines() {
     assert_eq!(
         run.minted, 2,
         "each worker guest thread must be dispatched onto its own DBT engine"
+    );
+    // The scheduler dispatched at least one pair of slices at once.
+    assert!(
+        run.parallel > 0,
+        "the concurrent scheduler never overlapped two guest slices"
     );
 }

@@ -21,6 +21,7 @@ use xenora_save::{BlobInfo, ContainerInfo, SaveContainer, SaveError, SaveProvide
 
 const MODULE: &str = "xgameruntime.dll";
 const E_INVALIDARG: u64 = 0x8007_0057;
+const E_PENDING: u64 = 0x8000_000A;
 const E_HANDLE: u64 = 0x8007_0006;
 const E_OUTOFMEMORY: u64 = 0x8007_000E;
 const E_UNEXPECTED: u64 = 0x8000_FFFF;
@@ -220,14 +221,32 @@ fn base64url_encode(bytes: &[u8]) -> String {
     out
 }
 
-fn configuration_session(user: u64, configuration: &str) -> Option<String> {
+fn configuration_session(user: u64, configuration: &str) -> String {
+    // The empty configuration is the default namespace.
+    if configuration.is_empty() {
+        return format!("u{user}_default");
+    }
     // Base64url is collision-free and uses only xenora-save's session
-    // alphabet. A normal textual SCID GUID therefore fits with room to spare;
-    // longer printable strings are refused rather than compressed into a
-    // lossy hash that could merge two titles' namespaces.
+    // alphabet. A normal textual SCID GUID therefore fits with room to spare.
     let prefix = format!("u{user}-");
     let encoded = base64url_encode(configuration.as_bytes());
-    (prefix.len() + encoded.len() <= xenora_save::MAX_SESSION_NAME_BYTES).then(|| prefix + &encoded)
+    if prefix.len() + encoded.len() <= xenora_save::MAX_SESSION_NAME_BYTES {
+        return prefix + &encoded;
+    }
+    // Longer printable configurations hash into a fixed-length key instead
+    // of being refused. The `_` separator keeps this namespace disjoint from
+    // the base64url one above (which always has `-` after the user digits),
+    // and the user id stays in the prefix.
+    let mut hash = Sha256::new();
+    hash.update(b"xenora/xgamesave-long-configuration/v1\0");
+    hash.update(configuration.as_bytes());
+    let digest = hash.finalize();
+    let mut name = format!("u{user}_h1-");
+    for &byte in &digest[..16] {
+        name.push(char::from_digit(u32::from(byte >> 4), 16).expect("hex digit"));
+        name.push(char::from_digit(u32::from(byte & 0x0f), 16).expect("hex digit"));
+    }
+    name
 }
 
 fn named_profile_session(key: &str, configuration: &str) -> String {
@@ -248,36 +267,58 @@ fn named_profile_session(key: &str, configuration: &str) -> String {
     name
 }
 
+/// Resolve the provider identity for a guest user handle. A null or unknown
+/// handle falls back to the user a device press would pair with: the
+/// signed-in user when there is one, otherwise the default local fixture.
+fn resolve_user(state: &ServicesState, user_handle: u64) -> Result<(u64, String), u64> {
+    let mut users = state.xusers.lock().expect("XUser state");
+    let identity = |users: &super::xuser::XUsers, handle: u64| -> Result<(u64, String), u64> {
+        let user = users.user(handle)?;
+        Ok((
+            user.local_id().map_err(|_| E_HANDLE)?,
+            user.fixture_key().map_err(|_| E_HANDLE)?,
+        ))
+    };
+    match identity(&users, user_handle) {
+        Ok(identity) => Ok(identity),
+        Err(_) => {
+            let fallback = users.find_for_device_handle()?;
+            let identity = identity(&users, fallback);
+            drop(users.release_handle(fallback));
+            identity
+        }
+    }
+}
+
+/// The title configuration string. A null pointer and an empty string both
+/// select the default namespace; other values must be printable ASCII.
+fn read_configuration(memory: &GuestMemory, address: u64) -> Result<String, u64> {
+    if address == 0 {
+        return Ok(String::new());
+    }
+    let value = cstring(memory, address, MAX_NAME_BYTES)?;
+    if !value.bytes().all(|byte| (0x20..=0x7e).contains(&byte)) {
+        return Err(E_INVALIDARG);
+    }
+    Ok(value)
+}
+
 fn open_provider(
     state: &ServicesState,
     memory: &GuestMemory,
     user_handle: u64,
     configuration_address: u64,
 ) -> Result<std::result::Result<u64, u64>, ExitReason> {
-    let (local_id, fixture_key) = {
-        let users = state.xusers.lock().expect("XUser state");
-        match users.user(user_handle).and_then(|user| {
-            let id = user.local_id().map_err(|_| E_HANDLE)?;
-            let key = user.fixture_key().map_err(|_| E_HANDLE)?;
-            Ok((id, key))
-        }) {
-            Ok(identity) => identity,
-            Err(error) => return Ok(Err(error)),
-        }
+    let (local_id, fixture_key) = match resolve_user(state, user_handle) {
+        Ok(identity) => identity,
+        Err(error) => return Ok(Err(error)),
     };
-    let configuration = match cstring(memory, configuration_address, MAX_NAME_BYTES) {
-        Ok(value)
-            if !value.is_empty() && value.bytes().all(|byte| (0x20..=0x7e).contains(&byte)) =>
-        {
-            value
-        }
-        _ => return Ok(Err(E_INVALIDARG)),
+    let configuration = match read_configuration(memory, configuration_address) {
+        Ok(configuration) => configuration,
+        Err(error) => return Ok(Err(error)),
     };
     let session = if fixture_key == LEGACY_FIXTURE_KEY {
-        let Some(session) = configuration_session(local_id, &configuration) else {
-            return Ok(Err(E_INVALIDARG));
-        };
-        session
+        configuration_session(local_id, &configuration)
     } else {
         named_profile_session(&fixture_key, &configuration)
     };
@@ -683,13 +724,30 @@ fn write_blob_pack(
     Ok(0)
 }
 
-fn async_status_result(state: &ServicesState, block: u64) -> u64 {
+/// The answer for a result call that found no recorded value: the block's
+/// guest-visible XAsync status word (internal+8) decides between a still
+/// pending operation and an invalid one. The begin/completion path publishes
+/// E_PENDING there before doing any work and the terminal status afterwards.
+fn missing_async_result(memory: &GuestMemory, block: u64) -> u64 {
+    const STATUS_OFFSET: u64 = 24 + 8;
+    let mut bytes = [0u8; 4];
+    let read = block
+        .checked_add(STATUS_OFFSET)
+        .ok_or(())
+        .and_then(|address| memory.read_bytes(address, &mut bytes).map_err(|_| ()));
+    match read {
+        Ok(()) if u32::from_le_bytes(bytes) == E_PENDING as u32 => E_PENDING,
+        _ => E_INVALIDARG,
+    }
+}
+
+fn async_status_result(state: &ServicesState, memory: &GuestMemory, block: u64) -> u64 {
     match take_async(state, block, |value| match value {
         AsyncValue::Status(result) => Ok(result),
         other => Err(other),
     }) {
         Some(result) => result,
-        None => E_INVALIDARG,
+        None => missing_async_result(memory, block),
     }
 }
 
@@ -754,7 +812,8 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &std::sync::Arc<Ser
                     0
                 }
                 Some(AsyncValue::Provider(Err(error))) => *error,
-                _ => return Ok(E_INVALIDARG),
+                Some(_) => return Ok(E_INVALIDARG),
+                None => return Ok(missing_async_result(memory, args.rcx)),
             };
             saves.async_values.remove(&args.rcx);
             Ok(result)
@@ -880,7 +939,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &std::sync::Arc<Ser
         MODULE,
         "XGameSaveDeleteContainerResult",
         ServiceStatus::Partial,
-        move |args, _cpu, _memory| Ok(async_status_result(&delete_result, args.rcx)),
+        move |args, _cpu, memory| Ok(async_status_result(&delete_result, memory, args.rcx)),
     );
 
     let quota = std::sync::Arc::clone(state);
@@ -941,7 +1000,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &std::sync::Arc<Ser
                     Ok(0)
                 }
                 Some(Err(error)) => Ok(error),
-                None => Ok(E_INVALIDARG),
+                None => Ok(missing_async_result(memory, args.rcx)),
             }
         },
     );
@@ -1108,7 +1167,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &std::sync::Arc<Ser
         MODULE,
         "XGameSaveSubmitUpdateResult",
         ServiceStatus::Partial,
-        move |args, _cpu, _memory| Ok(async_status_result(&submit_result, args.rcx)),
+        move |args, _cpu, memory| Ok(async_status_result(&submit_result, memory, args.rcx)),
     );
 
     let read = std::sync::Arc::clone(state);
@@ -1188,7 +1247,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &std::sync::Arc<Ser
                     Ok(result)
                 }
                 Some(Err(error)) => Ok(error),
-                None => Ok(E_INVALIDARG),
+                None => Ok(missing_async_result(memory, args.rcx)),
             }
         },
     );
@@ -1343,7 +1402,7 @@ mod tests {
             Err(ExitReason::MemoryFault(_))
         ));
         // A different result function must also leave the provider available.
-        assert_eq!(async_status_result(&state, block), E_INVALIDARG);
+        assert_eq!(async_status_result(&state, &memory, block), E_INVALIDARG);
         args.rdx = output;
         assert_eq!(result(&args, &mut cpu, &mut memory), Ok(0));
         assert_eq!(memory.read_u64(output).unwrap(), FIRST_SAVE_HANDLE);
@@ -1359,5 +1418,56 @@ mod tests {
         args.rdx = 1;
         assert_eq!(result(&args, &mut cpu, &mut memory), Ok(E_HANDLE));
         assert_eq!(result(&args, &mut cpu, &mut memory), Ok(E_INVALIDARG));
+    }
+
+    #[test]
+    fn null_and_empty_configuration_select_the_default_namespace() {
+        let mut memory = GuestMemory::new();
+        assert_eq!(read_configuration(&memory, 0).unwrap(), "");
+        let address = allocate_guest(&mut memory, 8).unwrap();
+        memory.write_bytes(address, &[0]).unwrap();
+        assert_eq!(read_configuration(&memory, address).unwrap(), "");
+        memory.write_bytes(address, b"scid\0").unwrap();
+        assert_eq!(read_configuration(&memory, address).unwrap(), "scid");
+    }
+
+    #[test]
+    fn long_configurations_are_hashed_into_distinct_bounded_sessions() {
+        assert_eq!(configuration_session(7, ""), "u7_default");
+        assert_eq!(configuration_session(7, "scid"), "u7-c2NpZA");
+        let first = configuration_session(7, &"x".repeat(200));
+        assert_eq!(first, configuration_session(7, &"x".repeat(200)));
+        assert_ne!(first, configuration_session(7, &"y".repeat(200)));
+        assert!(first.starts_with("u7_h1-"));
+        assert!(first.len() <= xenora_save::MAX_SESSION_NAME_BYTES);
+    }
+
+    #[test]
+    fn a_pending_status_word_answers_e_pending() {
+        let mut memory = GuestMemory::new();
+        let block = allocate_guest(&mut memory, ASYNC_BLOCK_SIZE).unwrap();
+        assert_eq!(missing_async_result(&memory, block), E_INVALIDARG);
+        memory
+            .write_bytes(block + 32, &(E_PENDING as u32).to_le_bytes())
+            .unwrap();
+        assert_eq!(missing_async_result(&memory, block), E_PENDING);
+        memory.write_bytes(block + 32, &0u32.to_le_bytes()).unwrap();
+        assert_eq!(missing_async_result(&memory, block), E_INVALIDARG);
+        assert_eq!(missing_async_result(&memory, 1), E_INVALIDARG);
+    }
+
+    #[test]
+    fn null_and_unknown_user_handles_fall_back_to_the_paired_user() {
+        let state = ServicesState::new(Arc::new(MockClock::new(0)));
+        let paired = {
+            let mut users = state.xusers.lock().unwrap();
+            let handle = users.find_for_device_handle().unwrap();
+            let user = users.user(handle).unwrap();
+            let identity = (user.local_id().unwrap(), user.fixture_key().unwrap());
+            drop(users.release_handle(handle));
+            identity
+        };
+        assert_eq!(resolve_user(&state, 0).unwrap(), paired);
+        assert_eq!(resolve_user(&state, 0xdead_beef).unwrap(), paired);
     }
 }

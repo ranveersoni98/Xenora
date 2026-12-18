@@ -206,9 +206,9 @@ fn dep_trace_max() -> u64 {
     })
 }
 
-fn dep_trace_before_block(cpu: &crate::cpu::CpuState, memory: &GuestMemory) {
+fn dep_trace_before_block(cpu: &crate::cpu::CpuState, memory: &GuestMemory, rip: Option<u64>) {
     static HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let Some(rip) = dep_trace_rip() else {
+    let Some(rip) = rip else {
         return;
     };
     if cpu.rip != rip {
@@ -277,9 +277,9 @@ fn notify_trace_max() -> u64 {
     })
 }
 
-fn notify_trace_before_block(cpu: &crate::cpu::CpuState, memory: &GuestMemory) {
+fn notify_trace_before_block(cpu: &crate::cpu::CpuState, memory: &GuestMemory, rip: Option<u64>) {
     static HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let Some(rip) = notify_trace_rip() else {
+    let Some(rip) = rip else {
         return;
     };
     if cpu.rip != rip {
@@ -356,9 +356,9 @@ fn sing_trace_max() -> u64 {
     })
 }
 
-fn sing_trace_before_block(cpu: &crate::cpu::CpuState, memory: &GuestMemory) {
+fn sing_trace_before_block(cpu: &crate::cpu::CpuState, memory: &GuestMemory, rip: Option<u64>) {
     static HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let Some(rip) = sing_trace_rip() else {
+    let Some(rip) = rip else {
         return;
     };
     if cpu.rip != rip {
@@ -487,9 +487,9 @@ fn node_trace_max() -> u64 {
 
 /// Print one `[node-trace]` line when the current block entry is the
 /// traced address. Returns immediately for every other block.
-fn node_trace_before_block(cpu: &crate::cpu::CpuState, memory: &GuestMemory) {
+fn node_trace_before_block(cpu: &crate::cpu::CpuState, memory: &GuestMemory, rip: Option<u64>) {
     static HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let Some(rip) = node_trace_rip() else {
+    let Some(rip) = rip else {
         return;
     };
     if cpu.rip != rip {
@@ -591,6 +591,13 @@ struct BlockEntryHooks {
     predicate_trace: bool,
     bink_writeback_watch: bool,
     intro_splash_force: bool,
+    /// Traced block entries for the four diagnostic hooks below: their
+    /// RIPs are OnceLock-latched here once per slice instead of loaded
+    /// per block entry on the hottest dispatch loop.
+    node_trace: Option<u64>,
+    dep_trace: Option<u64>,
+    notify_trace: Option<u64>,
+    sing_trace: Option<u64>,
 }
 
 impl BlockEntryHooks {
@@ -599,6 +606,10 @@ impl BlockEntryHooks {
             predicate_trace: phoenix_predicate_trace_enabled(),
             bink_writeback_watch: crate::cpu::bink_writeback_watch_enabled(),
             intro_splash_force: crate::cpu::intro_splash_force_armed(),
+            node_trace: node_trace_rip(),
+            dep_trace: dep_trace_rip(),
+            notify_trace: notify_trace_rip(),
+            sing_trace: sing_trace_rip(),
         }
     }
 }
@@ -1912,19 +1923,19 @@ impl DbtEngine {
 
             // Graph node field trace at the traced block entry
             // (diagnostic, see `node_trace_before_block`).
-            node_trace_before_block(cpu, memory);
+            node_trace_before_block(cpu, memory, hooks.node_trace);
 
             // Dependency-container trace at its own traced block entry
             // (diagnostic, see `dep_trace_before_block`).
-            dep_trace_before_block(cpu, memory);
+            dep_trace_before_block(cpu, memory, hooks.dep_trace);
 
             // Dependency-notification trace at its own traced block entry
             // (diagnostic, see `notify_trace_before_block`).
-            notify_trace_before_block(cpu, memory);
+            notify_trace_before_block(cpu, memory, hooks.notify_trace);
 
             // Singleton-walk trace at its own traced block entry
             // (diagnostic, see `sing_trace_before_block`).
-            sing_trace_before_block(cpu, memory);
+            sing_trace_before_block(cpu, memory, hooks.sing_trace);
 
             // Intro-splash forcing at the driver block entry, gated only
             // by its own env switch (see `intro_splash_force_armed`):

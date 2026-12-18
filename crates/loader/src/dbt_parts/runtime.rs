@@ -160,6 +160,20 @@ extern "C" fn watch_pc_block_entry(_ctx: *mut BlockContext, pc: u64) {
     }
 }
 
+/// In-block counterpart of the `[wait-trace]` block-entry hook, emitted at
+/// the traced RIP itself so a chained entry cannot hide it. Reads only.
+/// Under a shared slice the raw memory pointer is not safe to inspect
+/// concurrently, so the trace stays at the block-entry hook there.
+extern "C" fn wait_trace_instruction(ctx: *mut BlockContext, cpu: *const CpuState, rip: u64) {
+    unsafe {
+        if (*ctx).shared != 0 {
+            return;
+        }
+        let memory = &*(*ctx).memory_ptr;
+        wait_trace_sample(&*cpu, memory, rip);
+    }
+}
+
 #[inline]
 fn watch_access(kind: &str, ea: u64, bytes: &[u8]) {
     if let Some(watch) = watch_state() {

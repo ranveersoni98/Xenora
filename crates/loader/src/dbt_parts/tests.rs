@@ -5863,6 +5863,58 @@ fn watch_pc_shared_cap_with_va() {
     );
 }
 
+/// The waiter trace is emitted into the instruction stream, so it counts a
+/// mid-block instruction exactly once per execution. The block-entry watch
+/// on the same RIP stays at zero: once blocks are linked (or simply because
+/// the RIP is mid-block) it is a lower bound, not a count.
+#[test]
+fn wait_trace_counts_mid_block_instructions_behind_links() {
+    if std::env::var_os("XENORA_WAIT_TRACE_CHILD").is_some() {
+        // mov ecx,3; L: sub ecx,1; jnz L; hlt  (the loop body runs 3 times)
+        let (mut engine, mut cpu, mut memory) = fixture(&[
+            0xB9, 0x03, 0x00, 0x00, 0x00, // 1000: mov ecx, 3
+            0x83, 0xE9, 0x01, // 1005: sub ecx, 1
+            0x75, 0xFB, // 1008: jnz 1005
+            0xF4, // 100a: hlt
+        ]);
+        assert_eq!(
+            engine.run(&mut cpu, &mut memory, 64).exit_reason,
+            ExitReason::Halt
+        );
+        assert_eq!(cpu.get(Register::Rcx), 0);
+        return;
+    }
+
+    for spec in ["0x1008", "0x1007:0x1009"] {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "dbt::tests::wait_trace_counts_mid_block_instructions_behind_links",
+                "--nocapture",
+            ])
+            .env("XENORA_WAIT_TRACE_CHILD", "1")
+            .env("XENORA_WAIT_TRACE_RIP", spec)
+            .env("XENORA_WAIT_TRACE_MAX", "16")
+            .env("XENORA_WATCH_RIPS", "0x1008")
+            .env_remove("XENORA_WATCH_PC")
+            .env_remove("XENORA_WATCH_VA")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        eprint!("{stderr}");
+        assert!(output.status.success(), "{stderr}");
+        assert_eq!(
+            stderr
+                .lines()
+                .filter(|line| line.starts_with("[wait-trace] rip="))
+                .count(),
+            3,
+            "spec {spec}: {stderr}"
+        );
+        assert!(!stderr.contains("[watch-rip] rip=0x1008"), "{stderr}");
+    }
+}
+
 #[test]
 fn watch_pc_unset_env_silent() {
     if std::env::var_os("XENORA_WATCH_PC_UNSET_CHILD").is_some() {

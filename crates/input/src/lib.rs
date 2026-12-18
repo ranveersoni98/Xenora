@@ -64,6 +64,7 @@ pub mod keyboard;
 pub mod mouse;
 mod pad;
 pub mod profile;
+pub mod prompts;
 pub mod router;
 
 pub use error::ConfigError;

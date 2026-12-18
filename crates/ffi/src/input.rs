@@ -16,8 +16,10 @@
 
 use crate::frame_loop::{XINPUT_FEATURE_VIBRATION, XInputBattery, XInputSnapshot};
 use crate::{SESSIONS, guarded, is_live, split};
+use xenora_input::PadState;
 use xenora_input::controller::{Family, RawController};
 use xenora_input::profile::Profile;
+use xenora_input::prompts::{Look, PromptFeed, current_look, publish_look};
 use xenora_input::router::{InputConfig, Router, RoutingMode};
 
 /// Devices keep their own slots and the keyboard and mouse merge into slot 0.
@@ -101,6 +103,9 @@ pub(crate) struct DeviceInfo {
 pub(crate) struct InputHost {
     router: Router,
     devices: Vec<DeviceInfo>,
+    /// Tracks which pad, keyboard or mouse last produced deliberate input and
+    /// publishes the resulting prompt look for the rest of the process.
+    prompts: PromptFeed,
 }
 
 impl Default for InputHost {
@@ -109,6 +114,7 @@ impl Default for InputHost {
             // The default configuration is valid by construction.
             router: Router::new(InputConfig::default()),
             devices: Vec::new(),
+            prompts: PromptFeed::default(),
         }
     }
 }
@@ -224,6 +230,14 @@ pub unsafe extern "C" fn xenora_session_input_key(
             } else {
                 host.router.key_up(key_code, time_ms)
             };
+            // The prompt tracker follows the physical key, not the routed pad:
+            // an unbound key is still the player touching the keyboard.
+            if down != 0 {
+                host.prompts.key_down(key_code);
+            } else {
+                host.prompts.key_up(key_code);
+            }
+            host.prompts.refresh();
             write_consumed(out_consumed, consumed);
             crate::XENORA_OK
         })
@@ -247,6 +261,8 @@ pub unsafe extern "C" fn xenora_session_input_mouse_motion(
                 return crate::XENORA_INVALID_ARGUMENT;
             }
             host.router.mouse_motion(dx, dy, time_ms);
+            host.prompts.mouse_motion();
+            host.prompts.refresh();
             crate::XENORA_OK
         })
     })
@@ -270,6 +286,8 @@ pub unsafe extern "C" fn xenora_session_input_mouse_button(
                 return crate::XENORA_INVALID_ARGUMENT;
             }
             let consumed = host.router.mouse_button(button, down != 0, time_ms);
+            host.prompts.mouse_button(button, down != 0);
+            host.prompts.refresh();
             write_consumed(out_consumed, consumed);
             crate::XENORA_OK
         })
@@ -323,6 +341,8 @@ pub unsafe extern "C" fn xenora_session_input_connect_device(
                     battery: None,
                 });
             }
+            host.prompts.pad(slot as usize, family, PadState::default());
+            host.prompts.refresh();
             // SAFETY: checked non-null above; the caller guarantees the write.
             unsafe { out_slot.write(u32::from(slot)) };
             crate::XENORA_OK
@@ -341,11 +361,13 @@ pub unsafe extern "C" fn xenora_session_input_disconnect_device(
 ) -> i32 {
     guarded(|| {
         with_host(session, |host| {
-            if host.router.device_slot(device_id).is_none() {
+            let Some(slot) = host.router.device_slot(device_id) else {
                 return crate::XENORA_INVALID_ARGUMENT;
-            }
+            };
             host.router.disconnect_device(device_id);
             host.devices.retain(|device| device.id != device_id);
+            host.prompts.unplug(slot as usize);
+            host.prompts.refresh();
             crate::XENORA_OK
         })
     })
@@ -423,6 +445,9 @@ pub unsafe extern "C" fn xenora_session_input_device_raw(
                 }
                 Some(battery)
             };
+            let Some(slot) = host.router.device_slot(device_id) else {
+                return crate::XENORA_INVALID_ARGUMENT;
+            };
             let Some(device) = host
                 .devices
                 .iter_mut()
@@ -437,10 +462,13 @@ pub unsafe extern "C" fn xenora_session_input_device_raw(
                 left_trigger: f64::from(raw.left_trigger),
                 right_trigger: f64::from(raw.right_trigger),
             };
+            let family = device.profile.family;
             let state = device.profile.translate(&reading);
             device.vibration = raw.features & XINPUT_FEATURE_VIBRATION != 0;
             device.battery = battery;
             host.router.device_state(device_id, state, time_ms);
+            host.prompts.pad(slot as usize, family, state);
+            host.prompts.refresh();
             crate::XENORA_OK
         })
     })
@@ -506,4 +534,75 @@ pub unsafe extern "C" fn xenora_session_input_publish(session: u64, time_ms: u64
         }
         crate::XENORA_OK
     })
+}
+
+/// Reads the process's current prompt look.
+///
+/// The value is one of the `xenora_input::prompts::Look` wire values:
+/// 0 Xbox letters, 1 key caps, 2 menu keys, 3 PlayStation symbols,
+/// 4 Nintendo labels. The host publishes it while it feeds input (see
+/// [`xenora_session_input_key`] and the other input calls); this reader lets
+/// another thread consume it without reaching into the input crate.
+///
+/// # Safety
+/// The call takes no pointers, so it is safe for any caller.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn xenora_prompts_look() -> u32 {
+    u32::from(current_look().wire())
+}
+
+/// Overrides the process's prompt look.
+///
+/// `look` must be one of the wire values [`xenora_prompts_look`] documents.
+/// The next tracked input event may publish over the override, so this is a
+/// deliberate host override, not a latch.
+///
+/// # Safety
+/// The call takes no pointers, so it is safe for any caller.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn xenora_prompts_set_look(look: u32) -> i32 {
+    guarded(|| {
+        let Ok(wire) = u8::try_from(look) else {
+            return crate::XENORA_INVALID_ARGUMENT;
+        };
+        let Some(look) = Look::from_wire(wire) else {
+            return crate::XENORA_INVALID_ARGUMENT;
+        };
+        publish_look(look);
+        crate::XENORA_OK
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Look, current_look, publish_look, xenora_prompts_look, xenora_prompts_set_look};
+    use crate::{XENORA_INVALID_ARGUMENT, XENORA_OK};
+
+    #[test]
+    fn prompt_look_round_trips_through_the_c_interface() {
+        let before = current_look();
+        for look in Look::ALL {
+            // SAFETY: both calls take no pointers.
+            assert_eq!(
+                unsafe { xenora_prompts_set_look(u32::from(look.wire())) },
+                XENORA_OK
+            );
+            assert_eq!(unsafe { xenora_prompts_look() }, u32::from(look.wire()));
+        }
+        // SAFETY: both calls take no pointers.
+        assert_eq!(
+            unsafe { xenora_prompts_set_look(5) },
+            XENORA_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            unsafe { xenora_prompts_set_look(u32::MAX) },
+            XENORA_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            current_look(),
+            Look::Nintendo,
+            "a refused set changes nothing"
+        );
+        publish_look(before);
+    }
 }

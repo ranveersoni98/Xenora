@@ -5492,6 +5492,11 @@ pub struct GraphicsContext {
     rdna2_abi_compiler: Option<Rdna2AbiPipelineCompiler>,
     rdna2_geometry_renderer: Option<Rdna2GeometryRenderer>,
     next_id: u32,
+    /// Process-unique identity of this context. Process-wide caches keyed by
+    /// context (present clear-epoch tracker, log-once sets) use it instead of
+    /// the context's address, which a later context can reuse once an earlier
+    /// one is dropped.
+    pub(super) identity: u64,
     devices: HashMap<GraphicsHandle, bool>,
     queues: HashMap<GraphicsHandle, GraphicsCommandQueue>,
     fences: HashMap<GraphicsHandle, GraphicsFence>,

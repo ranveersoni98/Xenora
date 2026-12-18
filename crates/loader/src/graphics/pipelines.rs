@@ -516,7 +516,14 @@ impl GraphicsContext {
         Ok(colors)
     }
     pub fn new() -> Self {
+        // Contexts are identified by a process-unique word rather than their
+        // address: process-wide caches keyed by context must not confuse a
+        // dropped context with a later one that reuses its address.
+        static NEXT_CONTEXT_IDENTITY: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1);
         Self {
+            identity: NEXT_CONTEXT_IDENTITY
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             phoenix_v16_msaa: HashMap::new(),
             phoenix_v16_msaa_factory: None,
             phoenix_v18_clear: None,

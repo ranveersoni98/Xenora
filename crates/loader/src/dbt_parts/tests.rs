@@ -432,14 +432,10 @@ fn corrupt_cached_code_is_rejected_instead_of_executed() {
         identity.clone(),
     );
     portable_result(&mut cold, &mut memory);
-    let entry = std::fs::read_dir(&root)
-        .unwrap()
-        .map(|item| item.unwrap().path())
-        .find(|path| path.extension().is_some_and(|extension| extension == "bin"))
-        .unwrap();
-    let mut bytes = std::fs::read(&entry).unwrap();
+    let cache = PersistentTranslationCache::open(&root, CacheLimits::default()).unwrap();
+    let mut bytes = cache.test_last_entry_payload().expect("stored entry");
     *bytes.last_mut().unwrap() ^= 1;
-    std::fs::write(&entry, bytes).unwrap();
+    assert!(cache.test_overwrite_last_entry_payload(&bytes));
 
     let mut warm = DbtEngine::new(64 * 1024).unwrap();
     warm.attach_persistent_cache(
@@ -470,14 +466,10 @@ fn tampered_native_words_with_recomputed_digests_are_not_executed() {
         identity.clone(),
     );
     portable_result(&mut cold, &mut memory);
-    let entry = std::fs::read_dir(&root)
-        .unwrap()
-        .map(|item| item.unwrap().path())
-        .find(|path| path.extension().is_some_and(|extension| extension == "bin"))
-        .unwrap();
-    let mut bytes = std::fs::read(&entry).unwrap();
+    let cache = PersistentTranslationCache::open(&root, CacheLimits::default()).unwrap();
+    let mut bytes = cache.test_last_entry_payload().expect("stored entry");
     tamper_native_with_valid_digests(&mut bytes);
-    std::fs::write(&entry, bytes).unwrap();
+    assert!(cache.test_overwrite_last_entry_payload(&bytes));
 
     let mut warm = DbtEngine::new(64 * 1024).unwrap();
     warm.attach_persistent_cache(
@@ -1263,7 +1255,7 @@ fn dbt_pressure_preserves_current_epoch_when_inactive_pages_can_be_advised() {
     engine
         .select_block(ENTRY, &memory, MAX_BLOCK_INSTRUCTIONS)
         .unwrap();
-    let cached = &engine.block_cache[&ENTRY];
+    let cached = engine.block_cache.get(&ENTRY).unwrap();
     let links = cached.links;
     let code = cached.code;
     assert!(!links.is_null());
@@ -1287,7 +1279,7 @@ fn dbt_pressure_preserves_current_epoch_when_inactive_pages_can_be_advised() {
     assert_eq!(engine.jit_recycles(), 1);
     assert_eq!(engine.jit.used(), used);
     assert_eq!(engine.jit.entry_ptr(handle), Ok(code));
-    assert_eq!(engine.block_cache[&ENTRY].links, links);
+    assert_eq!(engine.block_cache.get(&ENTRY).unwrap().links, links);
     assert_eq!(engine.decoded_blocks[0].as_ptr(), operands);
 
     // Poll the same pressure through run, so no host notification can

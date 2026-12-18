@@ -3812,6 +3812,27 @@ impl Scheduler {
                         } else {
                             memory.read_u64(node.saturating_add(0xf0)).ok()
                         };
+                        // Done-bit words the dependent walk tests before it
+                        // notifies each dependent (`+0xa0`, one word per 64
+                        // dependents; the per-dependent kind array starts at
+                        // `+0xc0`): a dependent whose bit already reads set is
+                        // skipped silently on every later walk of the same
+                        // node, so a completed node whose dependents never
+                        // moved shows its done words here.
+                        let done_str = [0xa0u64, 0xa8, 0xb0]
+                            .iter()
+                            .map(|&off| {
+                                if node == 0 {
+                                    "?".to_owned()
+                                } else {
+                                    match memory.read_u64(node.saturating_add(off)) {
+                                        Ok(word) => format!("{word:x}"),
+                                        Err(_) => "?".to_owned(),
+                                    }
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                            .join("/");
                         // The node pointer and its frozen body slot matter
                         // as much as the counters: a node whose `+0x50`
                         // still holds the shared default body cannot run
@@ -3856,7 +3877,7 @@ impl Scheduler {
                             use std::fmt::Write as _;
                             let _ = write!(
                                 dump,
-                                "{}{key:#010x}@{node:#x}#{}:k{}:pd{}:f4{}:dep{}:dc{}/{}/{}:da{}/{}:rv{}:cb{}:ce{}:dn{}:e0{}:st{} ",
+                                "{}{key:#010x}@{node:#x}#{}:k{}:pd{}:f4{}:dep{}:dc{}/{}/{}:da{}/{}:rv{}:cb{}:ce{}:dn{}:e0{}:st{}:db{done_str} ",
                                 if dump.is_empty() { "" } else { "," },
                                 body.map_or_else(|| "?".to_owned(), |b| format!("{b:#x}")),
                                 key_dc.map_or_else(|| "?".to_owned(), |k| format!("{k:#x}")),

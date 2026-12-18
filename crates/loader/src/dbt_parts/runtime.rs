@@ -1246,6 +1246,14 @@ extern "C" fn fast_load_probe(ctx: *mut BlockContext, address: u64, size: u64) -
         if !check_guest_address(ctx, address, size as u8) {
             return 0;
         }
+        // Concurrent executor: the inline proof is a bare host pointer kept
+        // for the epoch with no region lock held, so it must never be cached
+        // while two guest threads can execute. Serve this access through the
+        // shared handle (the region's own lock) and leave the mirror cold, so
+        // every emitted inline check misses and comes back here.
+        if crate::scheduler::concurrent_execution() {
+            return shared_probe_load(ctx, address, size);
+        }
         fast_span_cache_reset_if_fresh(ctx);
         let mem = &mut *(*ctx).memory_ptr;
         // A probe-cache hit mirrors the entry (keeping its writable proof,
@@ -1325,6 +1333,37 @@ fn dense_write_span(
         .then_some((host_base, guest_base, guest_end))
 }
 
+/// Checked scalar load through [`SharedMemory`] for the concurrent executor:
+/// the region's own lock protects the bytes, the span proof stays uncached,
+/// and a fault is recorded exactly as the ordinary load helper records it.
+fn shared_probe_load(ctx: *mut BlockContext, address: u64, size: u64) -> u64 {
+    let memory = unsafe { &*(*ctx).memory_ptr };
+    let shared = SharedMemory::new(memory);
+    let mut buf = [0u8; 8];
+    match shared.read_bytes(address, &mut buf[..size as usize]) {
+        Ok(()) => {
+            let value = u64::from_le_bytes(buf);
+            watch_inline_load(ctx, address, value, size)
+        }
+        Err(error) => {
+            fault(ctx, ExitReason::MemoryFault(error));
+            0
+        }
+    }
+}
+
+/// Checked scalar store through [`SharedMemory`] for the concurrent executor;
+/// the write reports itself to the counted guest-write scope inside the
+/// shared handle, exactly as the checked store helper's write does.
+fn shared_probe_store(ctx: *mut BlockContext, address: u64, value: u64, size: u64) {
+    let memory = unsafe { &*(*ctx).memory_ptr };
+    let shared = SharedMemory::new(memory);
+    match shared.write_bytes(address, &value.to_le_bytes()[..size as usize]) {
+        Ok(()) => watch_inline_store(ctx, address, value, size),
+        Err(error) => fault(ctx, ExitReason::MemoryFault(error)),
+    }
+}
+
 /// Probe and store for an eligible inline scalar store (see
 /// `Emitter::emit_inline_store`): the emitted code has already computed the
 /// effective address in X1 and the value in X2 and missed the
@@ -1360,6 +1399,12 @@ extern "C" fn fast_store_probe(ctx: *mut BlockContext, address: u64, value: u64,
             return;
         }
         note_store(ctx, address, size);
+        // Concurrent executor: no inline proof may be cached (see
+        // `fast_load_probe`); write through the shared handle instead.
+        if crate::scheduler::concurrent_execution() {
+            shared_probe_store(ctx, address, value, size);
+            return;
+        }
         fast_span_cache_reset_if_fresh(ctx);
         let mem = &mut *(*ctx).memory_ptr;
         // A writable probe-cache hit reuses this slot's store proof (the
@@ -2260,6 +2305,36 @@ mod fast_load_probe_tests {
         assert_eq!(ctx.epoch, STOPPED_EPOCH);
         assert_eq!(cpu.gpr[Register::Rsp as usize], 0x3008);
         assert_eq!(memory.read_u64(0x3008).unwrap(), 0xdead);
+    }
+
+    /// In concurrent mode the probes cache no inline span proof: the mirror
+    /// stays cold (so every emitted inline check misses) while the access is
+    /// still served correctly through the region-locked shared handle.
+    #[test]
+    fn concurrent_probe_serves_the_access_without_caching_a_span() {
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(
+                0x2000,
+                16,
+                MemoryPermissions::READ_WRITE,
+                &[0x11, 0x22, 0x33, 0x44, 0, 0, 0, 0],
+            )
+            .unwrap();
+        let mut ctx = ctx_for(&mut memory);
+        {
+            let _concurrent = crate::scheduler::ConcurrentOverride::set(true);
+            assert_eq!(fast_load_probe(&mut ctx, 0x2000, 4), 0x4433_2211);
+            fast_store_probe(&mut ctx, 0x2004, 0xaabb_ccdd, 4);
+            assert_eq!(
+                ctx.fast_epoch, 0,
+                "the concurrent probe must not cache an inline proof"
+            );
+        }
+        assert_eq!(memory.read_u32(0x2004).unwrap(), 0xaabb_ccdd);
+        // The exclusive probe still caches, so the gate is what changed.
+        assert_eq!(fast_load_probe(&mut ctx, 0x2000, 4), 0x4433_2211);
+        assert_ne!(ctx.fast_epoch, 0);
     }
 }
 

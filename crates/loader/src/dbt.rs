@@ -18,7 +18,7 @@ use crate::dbt_pressure::{
     CachePressure, MemoryProfile, PressureSample, current_pressure, watch_host_pressure,
 };
 use crate::jit::{JitBlock, JitBranchSite, JitError, SharedCodeArena};
-use crate::memory::{GuestMemory, MemoryError, MemoryPermissions};
+use crate::memory::{GuestMemory, MemoryError, MemoryPermissions, SharedMemory};
 use crate::memory_ledger;
 use crate::x86_decode::{
     Encoding, Insn, MAX_INSTRUCTION_LEN, MemOperand, RegOperand, RmOperand, Segment, decode,

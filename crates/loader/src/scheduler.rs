@@ -1316,6 +1316,46 @@ fn threads_are_concurrent() -> bool {
         .get_or_init(|| std::env::var_os("XENORA_THREADS").is_some_and(|v| v == "concurrent"))
 }
 
+/// Public-in-crate spelling of [`threads_are_concurrent`] for the DBT runtime
+/// and emitter: while two guest threads may execute at once, lowering that
+/// bypasses `GuestMemory`'s synchronization (inline span proofs, inline
+/// CASAL) must not run.
+pub(crate) fn concurrent_execution() -> bool {
+    #[cfg(test)]
+    if let Some(value) = CONCURRENT_OVERRIDE.with(std::cell::Cell::get) {
+        return value;
+    }
+    threads_are_concurrent()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Per-test-thread override of the concurrent latch: the environment is
+    /// process-global and the library test harness runs tests in parallel, so
+    /// a test that needs the concurrent lowering sets this instead of the
+    /// environment (see [`ConcurrentOverride`]).
+    static CONCURRENT_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Scoped per-thread override of [`concurrent_execution`] for tests; the
+/// previous value is restored on drop.
+#[cfg(test)]
+pub(crate) struct ConcurrentOverride(Option<bool>);
+
+#[cfg(test)]
+impl ConcurrentOverride {
+    pub(crate) fn set(value: bool) -> Self {
+        Self(CONCURRENT_OVERRIDE.with(|cell| cell.replace(Some(value))))
+    }
+}
+
+#[cfg(test)]
+impl Drop for ConcurrentOverride {
+    fn drop(&mut self) {
+        CONCURRENT_OVERRIDE.with(|cell| cell.set(self.0));
+    }
+}
+
 /// Exclusive-access wrapper for values that cross host threads while only
 /// one thread may touch them. The scheduler hands the wrapped payload to a
 /// single host thread and joins it before reuse, so no data race is

@@ -402,22 +402,33 @@ mod tests {
     #[test]
     fn park_trace_specs_parse_and_reject() {
         assert_eq!(
-            parse_park_trace(Some("0x614f00000"), None, None),
-            Some((0x614f_00000, 4, Vec::new()))
+            parse_park_trace(Some("0x614f00000"), None, None, None),
+            Some((Some(0x614f_00000), 4, Vec::new(), None))
         );
         assert_eq!(
             parse_park_trace(
                 Some("614F00000"),
                 Some("3"),
-                Some("0x156e04e00, 0x1571c0f10")
+                Some("0x156e04e00, 0x1571c0f10"),
+                None
             ),
-            Some((0x614f_00000, 3, vec![0x156e04e00, 0x1571c0f10]))
+            Some((
+                Some(0x614f_00000),
+                3,
+                vec![0x156e04e00, 0x1571c0f10],
+                None
+            ))
         );
-        assert_eq!(parse_park_trace(None, Some("3"), None), None);
-        assert_eq!(parse_park_trace(Some("not-hex"), None, None), None);
+        assert_eq!(parse_park_trace(None, Some("3"), None, None), None);
+        assert_eq!(parse_park_trace(Some("not-hex"), None, None, None), None);
         assert_eq!(
-            parse_park_trace(Some("0x10"), Some("nope"), Some("zz,0x20")),
-            Some((0x10, 4, vec![0x20]))
+            parse_park_trace(Some("0x10"), Some("nope"), Some("zz,0x20"), None),
+            Some((Some(0x10), 4, vec![0x20], None))
+        );
+        // An RCX filter alone traces one handle's calls from any thread.
+        assert_eq!(
+            parse_park_trace(None, None, None, Some("0x4c0")),
+            Some((None, 4, Vec::new(), Some(0x4c0)))
         );
     }
 }

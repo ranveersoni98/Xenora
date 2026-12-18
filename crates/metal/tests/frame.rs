@@ -556,6 +556,56 @@ fn partial_uploads_and_level_views_reach_metal() {
     assert_eq!(results[0].as_chunks::<4>().0[0][2], 50);
 }
 
+#[test]
+fn repeated_subresource_bindings_reuse_one_texture_view() {
+    let mut backend = metal();
+    backend
+        .create_texture(SOURCE, source_desc())
+        .expect("source");
+    backend
+        .create_texture(TARGET, target(8, 8))
+        .expect("target");
+    let level_view = || {
+        let mut draw = textured(8, [0.0, 1.0], 0.0, SamplerDesc::nearest_clamp());
+        draw.texture = Some(TextureBinding {
+            id: SOURCE,
+            first_level: 1,
+            levels: 2,
+        });
+        draw
+    };
+    let mut ops = source_uploads();
+    for _ in 0..3 {
+        ops.push(Op::RenderPass {
+            color: Some(TARGET),
+            depth: None,
+            draws: vec![level_view()],
+        });
+    }
+    ops.push(read_target());
+    let _ = run(&mut backend, &ops);
+    // One Metal view object served all three identical bindings.
+    assert_eq!(backend.texture_view_cache_stats(), (1, 2));
+
+    // Destroying the texture drops its cached views: a texture recreated
+    // under the same id must never bind a view of the destroyed one.
+    backend.destroy_texture(SOURCE);
+    backend
+        .create_texture(SOURCE, source_desc())
+        .expect("source again");
+    let mut ops = source_uploads();
+    ops.push(Op::RenderPass {
+        color: Some(TARGET),
+        depth: None,
+        draws: vec![level_view()],
+    });
+    ops.push(read_target());
+    let _ = run(&mut backend, &ops);
+    assert_eq!(backend.texture_view_cache_stats(), (2, 2));
+    backend.destroy_texture(TARGET);
+    backend.destroy_texture(SOURCE);
+}
+
 const DEPTH: u64 = 3;
 const SHADOW: u64 = 4;
 const ALBEDO: u64 = 5;

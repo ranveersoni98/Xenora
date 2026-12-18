@@ -46,6 +46,10 @@ const MAX_CACHED_BUFFERS: usize = 256;
 /// the count bound alone permits 256 copies of arbitrarily large slices.
 const MAX_CACHED_BUFFER_BYTES: usize = 64 * 1024 * 1024;
 const MAX_CACHED_PIPELINES: usize = 256;
+/// Texture views kept between draws. A view is a distinct Metal object per
+/// (texture, level range); without this cache every draw that binds a
+/// subresource range allocated a new one.
+const MAX_CACHED_VIEWS: usize = 256;
 /// Depth-stencil states kept between submissions (finite key space, but
 /// bounded like the pipeline cache so retention cannot drift).
 const MAX_CACHED_DEPTH_STATES: usize = 256;
@@ -197,6 +201,11 @@ pub struct MetalFrameBackend {
     depth_states: HashMap<DepthState, Retained<ProtocolObject<dyn MTLDepthStencilState>>>,
     /// Native copies of default-heap buffers by identity: version and bytes.
     buffers: HashMap<u64, (u64, Buffer)>,
+    /// Texture views by (texture id, first level, level count), so repeated
+    /// draws binding the same subresource range reuse one Metal object.
+    views: HashMap<(u64, u32, u32), Retained<ProtocolObject<dyn MTLTexture>>>,
+    view_creations: u64,
+    view_hits: u64,
     samplers: Vec<MetalSampler>,
     cache: PipelineCacheStats,
     last_render_encoders: usize,
@@ -309,6 +318,9 @@ impl MetalFrameBackend {
                 pipelines: HashMap::new(),
                 depth_states: HashMap::new(),
                 buffers: HashMap::new(),
+                views: HashMap::new(),
+                view_creations: 0,
+                view_hits: 0,
                 samplers: Vec::new(),
                 cache: PipelineCacheStats::default(),
                 last_render_encoders: 0,
@@ -498,27 +510,50 @@ impl MetalFrameBackend {
 
     /// The Metal texture a binding names: the texture itself, or a view of
     /// some of its levels.
+    ///
+    /// Views are cached by (texture, first level, level count). The whole-texture
+    /// binding is not cached: it is only a retained clone, not an allocation.
+    /// A cached view retains its parent, so [`Self::destroy_texture`] drops the
+    /// views with the texture.
     fn view(
-        &self,
+        &mut self,
         binding: TextureBinding,
     ) -> Result<Retained<ProtocolObject<dyn MTLTexture>>, FrameError> {
         let source = self.texture(binding.id)?;
         if binding.first_level == 0 && binding.levels == source.desc.mip_levels {
             return Ok(source.texture.clone());
         }
+        let key = (binding.id, binding.first_level, binding.levels);
+        if let Some(held) = self.views.get(&key).cloned() {
+            self.view_hits = self.view_hits.saturating_add(1);
+            return Ok(held);
+        }
+        let desc = source.desc;
+        let texture = source.texture.clone();
         // SAFETY: Validation bounded the level range inside the texture, and
         // a 2D view of one slice keeps the pixel format.
-        unsafe {
-            source
-                .texture
-                .newTextureViewWithPixelFormat_textureType_levels_slices(
-                    pixel_format(source.desc.format),
-                    MTLTextureType::Type2D,
-                    NSRange::new(binding.first_level as usize, binding.levels as usize),
-                    NSRange::new(0, 1),
-                )
+        let view = unsafe {
+            texture.newTextureViewWithPixelFormat_textureType_levels_slices(
+                pixel_format(desc.format),
+                MTLTextureType::Type2D,
+                NSRange::new(binding.first_level as usize, binding.levels as usize),
+                NSRange::new(0, 1),
+            )
         }
-        .ok_or_else(|| failed("newTextureView"))
+        .ok_or_else(|| failed("newTextureView"))?;
+        if self.views.len() >= MAX_CACHED_VIEWS {
+            // Command buffers already encoded retain the textures they bind.
+            self.views.clear();
+        }
+        self.views.insert(key, view.clone());
+        self.view_creations = self.view_creations.saturating_add(1);
+        Ok(view)
+    }
+
+    /// (texture views created, cached-view hits) since construction. Counters
+    /// only: a hit avoids one Metal view allocation, not GPU work.
+    pub fn texture_view_cache_stats(&self) -> (u64, u64) {
+        (self.view_creations, self.view_hits)
     }
 
     fn pipeline(
@@ -528,7 +563,11 @@ impl MetalFrameBackend {
     ) -> Result<Retained<ProtocolObject<dyn MTLRenderPipelineState>>, FrameError> {
         let key = PipelineKey::from(desc);
         // Unused prewarms are evicted before any state used by a draw.
-        let last_draw = if preparing { 0 } else { self.cache.hits + self.cache.misses + 1 };
+        let last_draw = if preparing {
+            0
+        } else {
+            self.cache.hits + self.cache.misses + 1
+        };
         if let Some(entry) = self.pipelines.get_mut(&key) {
             self.cache.hits += 1;
             entry.last_draw = last_draw;
@@ -564,11 +603,20 @@ impl MetalFrameBackend {
             .map_err(|error| FrameError::Backend(error.localizedDescription().to_string()))?;
         self.cache.misses += 1;
         if self.pipelines.len() >= MAX_CACHED_PIPELINES
-            && let Some((&oldest, _)) = self.pipelines.iter().min_by_key(|(_, entry)| entry.last_draw)
+            && let Some((&oldest, _)) = self
+                .pipelines
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_draw)
         {
             self.pipelines.remove(&oldest);
         }
-        self.pipelines.insert(key, PipelineEntry { state: pipeline.clone(), last_draw });
+        self.pipelines.insert(
+            key,
+            PipelineEntry {
+                state: pipeline.clone(),
+                last_draw,
+            },
+        );
         Ok(pipeline)
     }
 
@@ -1192,6 +1240,10 @@ impl FrameBackend for MetalFrameBackend {
 
     fn destroy_texture(&mut self, id: u64) {
         self.textures.remove(&id);
+        // A cached view retains its parent texture: drop the views with it,
+        // both so the texture can actually free and so a reused id can never
+        // bind a view of the destroyed one.
+        self.views.retain(|&(view_id, _, _), _| view_id != id);
     }
 
     fn prepare_pipeline(&mut self, desc: PipelineDesc) -> Result<(), FrameError> {

@@ -11,3 +11,7 @@ workspace = true
 
 [dependencies]
 xenora-texture = { path = "../texture" }
+
+[[bench]]
+name = "reference"
+harness = false

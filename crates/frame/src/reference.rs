@@ -277,6 +277,18 @@ fn upload(texture: &mut Texture, region: Region, bytes: &[u8]) {
     }
 }
 
+/// The exact value of every 8-bit unorm, so sampling does no division. Each
+/// entry is the correctly rounded quotient the per-texel division produced.
+static UNORM8: [f32; 256] = {
+    let mut table = [0.0; 256];
+    let mut i = 0;
+    while i < 256 {
+        table[i] = i as f32 / 255.0;
+        i += 1;
+    }
+    table
+};
+
 /// A sampled texel of a colour format as linear values.
 fn decode(format: Format, level: &Level<'_>, x: usize, y: usize) -> [f32; 4] {
     let index = y * level.width as usize + x;
@@ -290,7 +302,7 @@ fn decode(format: Format, level: &Level<'_>, x: usize, y: usize) -> [f32; 4] {
         });
     }
     let at = index * 4;
-    let raw: [f32; 4] = std::array::from_fn(|i| f32::from(level.texels[at + i]) / 255.0);
+    let raw: [f32; 4] = std::array::from_fn(|i| UNORM8[level.texels[at + i] as usize]);
     if format == Format::Bgra8Unorm {
         [raw[2], raw[1], raw[0], raw[3]]
     } else {
@@ -680,6 +692,25 @@ fn rasterize(targets: &mut Targets, draw: &Draw, sources: &Sources<'_>, mut corn
     let fraction = |weights: [i128; 3]| weights.map(|weight| (weight as f64 / area as f64) as f32);
     // The varyings at the centre of a pixel, covered or not.
     let varying_at = |x: i64, y: i64| interpolate(&corners, fraction(barycentric(x, y)));
+    // All four pixels of a 2 by 2 quad ask for the same three pixels, so the
+    // last answer is kept instead of interpolating them again.
+    let quad_cache = std::cell::RefCell::new(None);
+    let quad_at = |x: i64, y: i64| -> [[f32; VARYINGS]; 3] {
+        let key = (x & !1, y & !1);
+        if let Some((cached, values)) = &*quad_cache.borrow()
+            && *cached == key
+        {
+            return *values;
+        }
+        let (left, top) = key;
+        let values = [
+            varying_at(left, top),
+            varying_at(left + 1, top),
+            varying_at(left, top + 1),
+        ];
+        *quad_cache.borrow_mut() = Some((key, values));
+        values
+    };
     for y in y0..y1 {
         for x in x0..x1 {
             let weights = barycentric(x, y);
@@ -697,14 +728,7 @@ fn rasterize(targets: &mut Targets, draw: &Draw, sources: &Sources<'_>, mut corn
             let Some(target) = &mut targets.color else {
                 continue;
             };
-            let quad = || {
-                let (left, top) = (x & !1, y & !1);
-                [
-                    varying_at(left, top),
-                    varying_at(left + 1, top),
-                    varying_at(left, top + 1),
-                ]
-            };
+            let quad = || quad_at(x, y);
             let color = shade_pixel(draw, sources, interpolate(&corners, shares), quad);
             let size = target.desc.format.bytes_per_texel();
             let texel = formats::encode(target.desc.format, color);

@@ -427,6 +427,78 @@ impl SharedCodeArena {
             .unwrap_or_else(|e| e.into_inner())
             .capacity()
     }
+
+    pub fn emit_linkable_block<const N: usize>(
+        &self,
+        instructions: &[u32],
+        branch_word_indices: [usize; N],
+    ) -> Result<(JitBlock, [JitBranchSite; N]), JitError> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .emit_linkable_block(instructions, branch_word_indices)
+    }
+
+    pub(crate) fn publication_limit(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .publication_limit()
+    }
+
+    pub(crate) fn set_publication_limit(&self, limit: usize) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_publication_limit(limit);
+    }
+
+    pub fn entry_ptr(&self, block: JitBlock) -> Result<*const u8, JitError> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry_ptr(block)
+    }
+
+    /// # Safety
+    /// As [`JitMemory::link_branch`]: the site and target spans must be
+    /// live in this arena, which the lock now also guarantees.
+    pub unsafe fn link_branch(
+        &self,
+        site: &mut JitBranchSite,
+        target: JitBlock,
+        target_word_index: usize,
+    ) -> Result<(), JitError> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: forwarded from the caller under the arena lock.
+        unsafe { inner.link_branch(site, target, target_word_index) }
+    }
+
+    /// # Safety
+    /// As [`JitMemory::unlink_branch`].
+    pub unsafe fn unlink_branch(&self, site: &mut JitBranchSite) -> Result<(), JitError> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: forwarded from the caller under the arena lock.
+        unsafe { inner.unlink_branch(site) }
+    }
+
+    pub fn clear(&self) {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
+    pub(crate) fn discard_inactive_suffix(&self) -> std::io::Result<usize> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .discard_inactive_suffix()
+    }
+
+    pub(crate) fn discard_code(&self) -> std::io::Result<usize> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .discard_code()
+    }
 }
 
 #[cfg(test)]

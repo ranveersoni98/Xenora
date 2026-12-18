@@ -1,0 +1,10 @@
+[package]
+name = "xenora-gfx"
+description = "Scaleform GFx (SWF) movie reader and shape writer for Xenora UI movies"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true

@@ -644,6 +644,10 @@ name = "xenora-gameinput"
 version = "0.1.0"
 
 [[package]]
+name = "xenora-gfx"
+version = "0.1.0"
+
+[[package]]
 name = "xenora-import-gen"
 version = "0.1.0"
 

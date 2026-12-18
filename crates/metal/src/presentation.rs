@@ -745,7 +745,7 @@ fn register_presented_handler(
 /// headless ring set (macOS 15+, `MTLResidencySet.h`) was removed
 /// because it pinned the whole headless ring resident (`requestResidency`
 /// on a queue-attached set, held for the presenter's lifetime) for no
-/// correctness benefit — see `attach_present_queue_residency_set`.
+/// correctness benefit — see `adopt_present_residency_set`.
 const LAYER_RESIDENCY_SET_MIN_MACOS_MAJOR: isize = 26;
 
 /// Whether the OS version carries `CAMetalLayer.residencySet` (macOS
@@ -764,24 +764,25 @@ fn queue_residency_refresh_due(layer_managed: bool, last_refresh: Instant, now: 
     layer_managed && residency_refresh_due(last_refresh, now)
 }
 
-/// The residency set attached to a presenter's queue for its lifetime
-/// (see the `queue_residency_set` field on [`MetalPresenter`]).
+/// The residency set a presenter renews for its lifetime (see the
+/// `queue_residency_set` field on [`MetalPresenter`]). Never attached
+/// to a command queue: the claim is renewed periodically instead.
 enum QueueResidencySet {
-    /// No queue residency set: either headless mode (deliberately, at
-    /// every OS version — see `attach_present_queue_residency_set`) or
+    /// No residency set: either headless mode (deliberately, at
+    /// every OS version — see `adopt_present_residency_set`) or
     /// a failed version/selector gate in layer mode (logged once at
     /// construction). The presenter then runs exactly as it did before
-    /// queue residency existed: Metal makes resources resident on demand.
+    /// residency hints existed: Metal makes resources resident on demand.
     Unavailable,
     /// The `CAMetalLayer`-owned auto-tracking set (macOS 26+), which
     /// always tracks the layer's latest drawable resources. Its
     /// contents are never modified here (no add/remove/commit — the
-    /// header forbids applications changing it); it is only attached
-    /// to the queue and asked to request residency. On drop it is
-    /// detached from the queue and `endResidency` ends the claim this
-    /// presenter requested, so it cannot keep pinning drawables after
-    /// the presenter is gone; the layer's own contents stay untouched
-    /// and a later presenter (or on-demand residency) re-requests.
+    /// header forbids applications changing it); it is only asked to
+    /// request residency at a bounded cadence. On drop `endResidency`
+    /// ends the claim this presenter requested, so it cannot keep
+    /// pinning drawables after the presenter is gone; the layer's own
+    /// contents stay untouched and a later presenter (or on-demand
+    /// residency) re-requests.
     LayerManaged(Retained<ProtocolObject<dyn MTLResidencySet>>),
 }
 
@@ -799,18 +800,23 @@ impl QueueResidencySet {
 }
 
 /// Adopt the layer's residency set for this presenter (layer mode
-/// only), attach it to the present queue once, and request residency
-/// ahead of first use. Headless mode deliberately attaches nothing.
+/// only) and request residency ahead of first use. Headless mode
+/// deliberately adopts nothing.
 ///
-/// Apple's model is queue-level attachment: `addResidencySet:` on an
-/// `MTLCommandQueue` keeps the set resident during execution of every
-/// command buffer in that queue, so per-frame `useResidencySet:` on
-/// presentation command buffers would be redundant. The per-command-buffer
-/// uses elsewhere (heap sets in `resources.rs` / `render.rs`)
-/// stay as they are: those sets are scoped to guest draws, not to
-/// this queue.
+/// The set is deliberately kept **detached** from the command queue.
+/// Attaching a whole residency set to a queue makes every submission on
+/// that queue account for the complete set; with the layer's
+/// auto-tracking set (which grows with the drawable pool) peer
+/// measurements report 100-240 ms stalls at attach/submission
+/// (the Wine reference launcher docs/macos.md:1007-1009). Metal's documented model makes
+/// residency a hint rather than a precondition: resources are made
+/// resident on demand when a command buffer uses them, and
+/// `requestResidency` renews the set's claim without queue-wide
+/// accounting. The presenter therefore renews the claim on the present
+/// path at the shared 250 ms cadence (`queue_residency_refresh_due`)
+/// and never calls `addResidencySet:`/`removeResidencySet:`.
 ///
-/// Headless mode attaches no set at any OS version. The former owned
+/// Headless mode adopts no set at any OS version. The former owned
 /// ring set kept every ring texture resident for the presenter's whole
 /// lifetime (`requestResidency` on a queue-attached set), pinning the
 /// ring's wired memory even while its frames were idle, and a resize
@@ -827,16 +833,13 @@ impl QueueResidencySet {
 /// is a plain `NSObject` protocol while `addAllocation:` takes an
 /// `id<MTLAllocation>` (`MTLHeap` and `MTLResource` conform; a
 /// residency set does not). The heap arena's set therefore cannot be
-/// folded into a queue set in any case; in layer mode the layer's own
+/// folded into this one in any case; in layer mode the layer's own
 /// set (adopted read-only) covers the ephemeral drawables instead.
 ///
 /// Failure is not fatal: residency is a driver hint (resources were
 /// made resident on demand before this existed), so an unavailable
 /// gate logs once and yields [`QueueResidencySet::Unavailable`].
-fn attach_present_queue_residency_set(
-    queue: &ProtocolObject<dyn MTLCommandQueue>,
-    target: &PresentTarget,
-) -> QueueResidencySet {
+fn adopt_present_residency_set(target: &PresentTarget) -> QueueResidencySet {
     // Headless: no queue-attached set, ever (see above). Returning
     // before any selector/OS check also keeps the headless path free
     // of the log lines the old creation-failure fallbacks emitted.
@@ -847,33 +850,28 @@ fn attach_present_queue_residency_set(
     if !queue_residency_os_supported(major_version) {
         return QueueResidencySet::Unavailable;
     }
-    if !queue.respondsToSelector(sel!(addResidencySet:)) {
-        eprintln!(
-            "[presentation] MTLCommandQueue lacks addResidencySet:; \
-             presenting without a queue residency set"
-        );
-        return QueueResidencySet::Unavailable;
-    }
     match target {
         PresentTarget::Headless { .. } => QueueResidencySet::Unavailable,
         PresentTarget::Layer { layer } => {
             // The typed getter returns a non-optional retained set, so
-            // it is only called behind the macOS 26 gate above, the
-            // selector check, and a live layer device (the header
-            // states the set is unavailable when `device` is nil). The
-            // stored set stays valid because the layer's device is set
-            // once at construction and never changed by Xenora; the
-            // per-frame device check in `acquire_frame` refuses any
-            // later external change.
+            // it is only called behind the macOS 26 gate above and a
+            // live layer device (the header states the set is
+            // unavailable when `device` is nil). The stored set stays
+            // valid because the layer's device is set once at
+            // construction and never changed by Xenora; the per-frame
+            // device check in `acquire_frame` refuses any later
+            // external change.
             if layer.device().is_none() || !layer.respondsToSelector(sel!(residencySet)) {
                 eprintln!(
                     "[presentation] CAMetalLayer residencySet unavailable; \
-                     presenting without a queue residency set"
+                     presenting without a residency hint"
                 );
                 return QueueResidencySet::Unavailable;
             }
             let set = layer.residencySet();
-            queue.addResidencySet(&set);
+            // Detached claim only: never `addResidencySet:` (see the
+            // queue-wide stall note above). Renewal happens on the
+            // present path at the shared 250 ms cadence.
             set.requestResidency();
             QueueResidencySet::LayerManaged(set)
         }
@@ -891,27 +889,20 @@ pub struct MetalPresenter {
     flight_limit: usize,
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
-    /// The residency set attached to `queue` at construction (see
-    /// `attach_present_queue_residency_set`): layer mode adopts the
-    /// layer's auto-tracking set on macOS 26+; headless mode attaches
-    /// nothing at any OS version, so its ring is resident only while
-    /// command buffers actually use it (on-demand residency). Detached
-    /// (and ended) on drop because `queue` is the shared
-    /// `NativeCompute` queue, not a present-only queue: it must not
-    /// keep this presenter's resources resident after the presenter
-    /// is gone. While attached, the layer set is therefore also
-    /// resident during other submissions on that queue — the accepted
-    /// cost of queue-level attachment, bounded by the layer's drawable
-    /// pool. A dedicated present queue would avoid that sharing but
-    /// break the serial ordering presentation relies on (guest work
-    /// and present work currently share one queue), so it is not used.
+    /// The residency set this presenter renews (see
+    /// `adopt_present_residency_set`): layer mode adopts the layer's
+    /// auto-tracking set on macOS 26+; headless mode adopts nothing at
+    /// any OS version, so its ring is resident only while command
+    /// buffers actually use it (on-demand residency). The set is never
+    /// attached to `queue` (queue-wide attachment stalls submissions,
+    /// see the adoption note); the claim is renewed on the present path
+    /// and ended on drop, so it cannot keep resources resident after
+    /// the presenter is gone.
     queue_residency_set: QueueResidencySet,
     /// Instant of the last keepalive `requestResidency` on
     /// `queue_residency_set` (stamped at construction, when
-    /// `attach_present_queue_residency_set` made the first request).
-    /// The present path re-requests on the shared 250 ms cadence —
-    /// an idempotent hint that changes no pinning (the set stays
-    /// attached for the presenter's life) and touches no contents.
+    /// `adopt_present_residency_set` made the first request). The
+    /// present path re-requests on the shared 250 ms cadence.
     queue_residency_last_refresh: Instant,
     event: Retained<ProtocolObject<dyn MTLSharedEvent>>,
     target: PresentTarget,
@@ -1001,26 +992,22 @@ pub struct MetalPresenter {
     layer_colorspace_divergence_logged: bool,
 }
 
-/// Detach this presenter's residency set from the shared queue on
-/// drop, so the queue does not keep the set resident after the
-/// presenter is gone, then end the residency this presenter
-/// requested. Headless mode has no set to detach (`Unavailable`).
-/// The layer-managed set's *contents* are still never modified here
-/// (no add/remove/commit): `removeResidencySet:` only un-attaches it
-/// from this queue and `endResidency` only makes its allocations
-/// non-resident, relinquishing the pin this presenter asked for at
-/// attach. The layer may outlive the presenter (its retained clones
-/// are handed out by [`MetalPresenter::layer`]); if a later presenter
-/// adopts the same set it re-requests residency at attach, and any
-/// use in between falls back to on-demand residency.
+/// End the residency claim this presenter requested on drop, so the set
+/// cannot keep pinning drawables after the presenter is gone. The set is
+/// never queue-attached (see `adopt_present_residency_set`), so there is
+/// nothing to detach. Headless mode has no set (`Unavailable`). The
+/// layer-managed set's *contents* are never modified here (no
+/// add/remove/commit): `endResidency` only makes its allocations
+/// non-resident, relinquishing the pin this presenter asked for. The
+/// layer may outlive the presenter (its retained clones are handed out
+/// by [`MetalPresenter::layer`]); if a later presenter adopts the same
+/// set it re-requests residency, and any use in between falls back to
+/// on-demand residency.
 impl Drop for MetalPresenter {
     fn drop(&mut self) {
         match &self.queue_residency_set {
             QueueResidencySet::Unavailable => {}
-            QueueResidencySet::LayerManaged(set) => {
-                self.queue.removeResidencySet(set);
-                set.endResidency();
-            }
+            QueueResidencySet::LayerManaged(set) => set.endResidency(),
         }
     }
 }
@@ -1690,7 +1677,7 @@ impl NativeCompute {
             })
         };
         let queue = Message::retain(self.queue());
-        let queue_residency_set = attach_present_queue_residency_set(&queue, &target);
+        let queue_residency_set = adopt_present_residency_set(&target);
         let mut presenter = MetalPresenter {
             flight_limit,
             device: Message::retain(self.device()),
@@ -2265,7 +2252,7 @@ impl MetalPresenter {
         // Layer mode needs nothing here either: its set is
         // layer-managed, tracks the drawables itself across a drawable
         // size change, and its contents must not be modified. Headless
-        // mode has no set (see `attach_present_queue_residency_set`),
+        // mode has no set (see `adopt_present_residency_set`),
         // and its replaced ring already dropped in the assignment
         // above — nothing is deferred to later acquires.
         Ok(())
@@ -5075,10 +5062,10 @@ mod tests {
                 "layer presenter must adopt (never own) the layer set"
             );
         }
-        // Drop detaches the set from the shared queue and ends the
-        // residency this presenter requested (contents untouched);
-        // exercised here — queue contents cannot be inspected back,
-        // so this asserts the detach+end path itself does not crash.
+        // Drop ends this presenter's residency claim (see its Drop);
+        // the layer owns the set's contents and a later presenter
+        // re-requests. Exercised here so the end path itself is run
+        // against a real device when the ignored GPU test is enabled.
         drop(presenter);
     }
 

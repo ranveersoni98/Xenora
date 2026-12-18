@@ -1578,6 +1578,18 @@ impl MetalTimeline {
                 state
                     .suspect_signals_scratch
                     .push((entry.queue, entry.value));
+            } else if result.is_err() {
+                // The mark landed but the buffer still failed: it may
+                // have died after the mark copy and before the encoded
+                // fence signal, which no sentinel can rule out (the
+                // signal is encoded after the mark). Owe the value on
+                // the CPU as well; `cpu_signal` is monotonic, so a value
+                // the GPU did signal makes this a no-op, while a lost
+                // one would otherwise park every later wait on this
+                // queue forever.
+                state
+                    .suspect_signals_scratch
+                    .push((entry.queue, entry.value));
             }
             entry.pending = false;
             entry.command = None;
@@ -1603,6 +1615,7 @@ impl MetalTimeline {
                 state.sentinel_suspect[slot] = true;
             }
         }
+        order_owed_signals(&mut state.suspect_signals_scratch);
         for index in 0..state.suspect_signals_scratch.len() {
             let (queue, value) = state.suspect_signals_scratch[index];
             let _ = state
@@ -1871,6 +1884,16 @@ impl MetalTimeline {
     }
 }
 
+/// Orders owed CPU chain signals by ascending value (queue slot breaks
+/// ties) and drops exact duplicates. Each queue's epoch chain is
+/// monotonic, so paying in this order only ever advances it; paying a
+/// later value first would make the earlier signal a no-op for the
+/// event while leaving its carry waiters to a separate pass.
+fn order_owed_signals(signals: &mut Vec<(MetalTimelineQueue, u64)>) {
+    signals.sort_unstable_by_key(|&(queue, value)| (value, queue_slot(queue)));
+    signals.dedup();
+}
+
 /// First dependency in list order that `satisfied_of` does not yet report
 /// satisfied. `None` is the satisfied fast path. The predicate is the
 /// epoch chain's guarded check, not a raw signaled-value comparison, so
@@ -2028,8 +2051,8 @@ mod tests {
         QOS_CLASS_UNSPECIFIED, QOS_CLASS_USER_INITIATED, QOS_CLASS_USER_INTERACTIVE,
         QOS_CLASS_UTILITY, SENTINEL_PROBE_SLOT, SENTINEL_SLOTS, SentinelProbeOutcome,
         TimelineEntry, TimelineSharedEvent, fail_pending_generation, first_not_satisfied,
-        hold_dependencies_on_cpu, predecessor_wait_needed, sentinel_probe_outcome,
-        sentinel_slot_for, sentinel_suspect, timeline_submit_qos_promotion,
+        hold_dependencies_on_cpu, order_owed_signals, predecessor_wait_needed,
+        sentinel_probe_outcome, sentinel_slot_for, sentinel_suspect, timeline_submit_qos_promotion,
         validate_timeline_dependencies,
     };
 
@@ -2657,6 +2680,27 @@ mod tests {
                 .expect_err("original error kept")
                 .operation,
             "waitUntilCompleted"
+        );
+    }
+
+    #[test]
+    fn owed_signals_are_paid_in_ascending_value_order_and_deduped() {
+        let mut signals = vec![
+            (MetalTimelineQueue::Render, 5),
+            (MetalTimelineQueue::Compute, 3),
+            (MetalTimelineQueue::Render, 5),
+            (MetalTimelineQueue::Copy, 9),
+            (MetalTimelineQueue::Compute, 1),
+        ];
+        order_owed_signals(&mut signals);
+        assert_eq!(
+            signals,
+            vec![
+                (MetalTimelineQueue::Compute, 1),
+                (MetalTimelineQueue::Compute, 3),
+                (MetalTimelineQueue::Render, 5),
+                (MetalTimelineQueue::Copy, 9),
+            ]
         );
     }
 }

@@ -53,6 +53,42 @@ final class AudioSettingsStore {
 }
 
 @MainActor
+@Observable
+final class ManifestEnvironmentStore {
+    static let key = "CLIFlagEnvironmentV1"
+    private let defaults: UserDefaults
+    var onChange: (@MainActor () -> Void)?
+    /// One state per environment option, keyed by manifest id.
+    var values: [String: ManifestOptionValue] {
+        didSet { persist(); onChange?() }
+    }
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        if let data = defaults.data(forKey: Self.key),
+           let decoded = try? JSONDecoder().decode([String: ManifestOptionValue].self, from: data) {
+            values = decoded
+        } else {
+            values = [:]
+        }
+    }
+
+    private func persist() {
+        guard let data = try? JSONEncoder().encode(values) else { return }
+        defaults.set(data, forKey: Self.key)
+    }
+
+    /// The child-process environment overrides for the current values.
+    func environment() -> [String: String] {
+        CLIFlagCatalog.shared.environment(for: values)
+    }
+
+    func reset() {
+        values = [:]
+    }
+}
+
+@MainActor
 final class AppModel {
     /// The runtime library's interface check, made once per launch.
     let runtime: RuntimeProbe
@@ -72,6 +108,8 @@ final class AppModel {
     let library: LibraryModel
     let launchProfiles: LaunchProfileStore
     let audioSettings: AudioSettingsStore
+    /// Manifest-driven environment switches shared by runs and bundled tools.
+    let manifestEnvironment: ManifestEnvironmentStore
     let tools: BundledToolModel
 
     init(
@@ -102,13 +140,20 @@ final class AppModel {
         launchProfiles = LaunchProfileStore(defaults: defaults)
         let audioStore = AudioSettingsStore(defaults: defaults)
         audioSettings = audioStore
+        let manifestStore = ManifestEnvironmentStore(defaults: defaults)
+        manifestEnvironment = manifestStore
         tools = BundledToolModel()
-        programRun.environmentOverrides = audioStore.overrides()
-        tools.environmentOverrides = audioStore.overrides()
-        audioStore.onChange = { [weak programRun, weak tools = self.tools] in
-            programRun?.environmentOverrides = audioStore.overrides()
-            tools?.environmentOverrides = audioStore.overrides()
+        let refreshEnvironment: @MainActor @Sendable () -> Void = {
+            [weak programRun, weak tools = self.tools, weak audioStore, weak manifestStore] in
+            guard let audioStore, let manifestStore else { return }
+            let overrides = audioStore.overrides()
+                .merging(manifestStore.environment()) { _, new in new }
+            programRun?.environmentOverrides = overrides
+            tools?.environmentOverrides = overrides
         }
+        refreshEnvironment()
+        audioStore.onChange = refreshEnvironment
+        manifestStore.onChange = refreshEnvironment
     }
 }
 

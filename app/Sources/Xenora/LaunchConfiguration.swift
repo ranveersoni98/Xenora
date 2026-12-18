@@ -143,6 +143,10 @@ struct LaunchConfiguration: Codable, Equatable, Sendable {
     var width: Int? = nil
     var height: Int? = nil
     var fullscreen = false
+    /// Generic options from the CLI flag manifest, keyed by manifest id. A
+    /// flag added to the CLI and the manifest appears here without a new
+    /// stored property; unknown ids are ignored by the argument builder.
+    var manifestOptions: [String: ManifestOptionValue]? = nil
 
     static func sha256Hex(ofFileAt url: URL) throws -> String {
         var hasher = SHA256()
@@ -195,6 +199,21 @@ struct LaunchConfiguration: Codable, Equatable, Sendable {
             return "--resolution, --width, --height and --fullscreen require --graphics-backend metal."
         }
         if fullscreen && !presentWindow { return "--fullscreen requires --present-window." }
+        if let manifestOptions {
+            if let error = CLIFlagCatalog.shared.validationError(for: manifestOptions) { return error }
+            let enabled = Set(manifestOptions.filter { $0.value.enabled }.keys)
+            if enabled.contains("run.no-wall-limit") && wallSeconds != nil {
+                return "--no-wall-limit cannot be combined with --wall-seconds."
+            }
+            if (enabled.contains("run.metalfx") || enabled.contains("run.metalfx-temporal")
+                || enabled.contains("run.controller")) && !presentWindow {
+                return "--metalfx and --controller require --present-window."
+            }
+            if enabled.contains("run.pixels") {
+                if backend != "metal" { return "--pixels requires --graphics-backend metal." }
+                if presentWindow { return "--pixels cannot be combined with --present-window." }
+            }
+        }
         let needsSynthetic = (runtimeFixture != nil && runtimeFixture != RuntimeFixtureMode.none)
             || (privateExports != nil && privateExports != PrivateRuntimeExportsMode.none)
         if needsSynthetic && gdkRuntime != .synthetic {
@@ -244,6 +263,9 @@ struct LaunchConfiguration: Codable, Equatable, Sendable {
         if let width { args += ["--width", String(width)] }
         if let height { args += ["--height", String(height)] }
         if fullscreen { args.append("--fullscreen") }
+        if let manifestOptions {
+            args += CLIFlagCatalog.shared.arguments(for: manifestOptions)
+        }
         return args
     }
 

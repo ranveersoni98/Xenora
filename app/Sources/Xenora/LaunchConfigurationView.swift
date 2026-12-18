@@ -22,10 +22,14 @@ struct LaunchAdvancedView: View {
             Divider()
             presentationRow
             Divider()
-            microsoftConfigRow
-            provisionedRow
-            comInprocRow
-            fixtureDataRow
+            DisclosureGroup("Modules, COM servers & fixture data") {
+                microsoftConfigRow
+                provisionedRow
+                comInprocRow
+                fixtureDataRow
+            }
+            Divider()
+            ManifestAdvancedEditor(values: manifestBinding)
             if let error = model.advancedError {
                 Text(error).font(.callout).foregroundStyle(.red)
                     .accessibilityLabel("Launch validation error: \(error)")
@@ -148,6 +152,11 @@ struct LaunchAdvancedView: View {
     private var resolutionBinding: Binding<String> {
         Binding(get: { model.advanced.resolution ?? "" },
                 set: { model.advanced.resolution = $0.isEmpty ? nil : $0 })
+    }
+
+    private var manifestBinding: Binding<[String: ManifestOptionValue]> {
+        Binding(get: { model.advanced.manifestOptions ?? [:] },
+                set: { model.advanced.manifestOptions = $0.isEmpty ? nil : $0 })
     }
 
     private var microsoftConfigRow: some View {

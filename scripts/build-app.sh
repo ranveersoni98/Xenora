@@ -38,6 +38,11 @@ esac
 printf '%s\n' "$swift_info" | grep -q '^Target: arm64-apple-macos' ||
     fail "the selected Swift toolchain must target arm64-apple-macos"
 
+# The app renders its CLI options from a checked-in manifest generated from the
+# Rust sources. Fail before building when the manifest has drifted.
+command -v python3 >/dev/null || fail "python3 unavailable; it verifies the CLI flag manifest"
+python3 scripts/generate-flags-manifest.py --check
+
 target=aarch64-apple-darwin
 rust_minimum=$(sed -n 's/^rust-version = "\([0-9][0-9.]*\)"$/\1/p' Cargo.toml)
 [ -n "$rust_minimum" ] || fail "Cargo.toml is missing the workspace Rust version"
@@ -79,12 +84,18 @@ MACOSX_DEPLOYMENT_TARGET=14.0 cargo build --locked --release -p xenora --target 
     --bin xenora --bin xenora-pe-session --bin xenora-session
 swift build --package-path app -c release --arch arm64 \
     -Xlinker -L -Xlinker "$rust_release"
+swift_bin=$(swift build --package-path app -c release --arch arm64 --show-bin-path)
 
 bundle="$root/build/Xenora.app"
 rm -rf "$bundle"
 mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources"
 cp "$root/app/Resources/AppIcon.icns" "$bundle/Contents/Resources/AppIcon.icns"
-cp "$(swift build --package-path app -c release --arch arm64 --show-bin-path)/Xenora" "$bundle/Contents/MacOS/Xenora"
+cp "$swift_bin/Xenora" "$bundle/Contents/MacOS/Xenora"
+# SwiftPM resources (the CLI flag manifest) live in a sibling bundle that
+# Bundle.module resolves from Contents/Resources at runtime.
+resource_bundle=$(find "$swift_bin" -maxdepth 1 -name '*.bundle' -type d | head -n 1)
+[ -n "$resource_bundle" ] || fail "the app's SwiftPM resource bundle is missing"
+cp -R "$resource_bundle" "$bundle/Contents/Resources/"
 cp "$rust_release/xenora" "$bundle/Contents/MacOS/xenora-cli"
 cp "$rust_release/xenora-pe-session" "$bundle/Contents/MacOS/xenora-pe-session"
 cp "$rust_release/xenora-session" "$bundle/Contents/MacOS/xenora-session"
@@ -143,6 +154,7 @@ for executable in "$binary" "$worker" "$session" "$embedded"; do
 done
 codesign --verify --strict "$bundle"
 "$binary" --smoke
+"$binary" --smoke-manifest
 "$binary" --smoke-inspection-order
 "$binary" --smoke-compat-report "$root/fixtures/pe/delay-imports.exe"
 "$binary" --smoke-import-result

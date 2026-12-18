@@ -2214,8 +2214,9 @@ fn poll_native_into(pads: &mut Vec<RawPad>) {
     // autoreleasepool drains, so nothing borrows framework objects.
     // `msg_send!` needs literal selectors, hence the guarded macros:
     // `sub!` sends a no-argument object getter or yields None,
-    // `btn!` reads an element's isPressed, `val!` reads an element's or
-    // axis's float value, and `stick!` chains stick -> axis -> value.
+    // `has!` tells whether such a getter exists, `btn!` reads an
+    // element's isPressed, `val!` reads an element's or axis's float
+    // value, and `stick!` chains stick -> axis -> value.
     macro_rules! sub {
         ($owner:expr, $sel:ident) => {{
             if !unsafe { msg_send![$owner, respondsToSelector: objc2::sel!($sel)] } {
@@ -2223,6 +2224,12 @@ fn poll_native_into(pads: &mut Vec<RawPad>) {
             } else {
                 unsafe { msg_send![$owner, $sel] }
             }
+        }};
+    }
+    macro_rules! has {
+        ($owner:expr, $sel:ident) => {{
+            let element: Option<Retained<AnyObject>> = sub!($owner, $sel);
+            element.is_some()
         }};
     }
     macro_rules! btn {
@@ -2368,9 +2375,8 @@ fn poll_native_into(pads: &mut Vec<RawPad>) {
                         raw.elements |= element::DPAD_RIGHT;
                     }
                 }
-                let has_paddles =
-                    sub!(&*pad, paddleButton1).is_some() || sub!(&*pad, paddleButton2).is_some();
-                let has_share = sub!(&*pad, buttonShare).is_some();
+                let has_paddles = has!(&*pad, paddleButton1) || has!(&*pad, paddleButton2);
+                let has_share = has!(&*pad, buttonShare);
                 raw.family = Some(recognize(&HostDescription {
                     product_category: &product_category,
                     extended: true,

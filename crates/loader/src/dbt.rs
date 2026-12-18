@@ -320,7 +320,8 @@ fn notify_trace_before_block(cpu: &crate::cpu::CpuState, memory: &GuestMemory, r
     }
     let hits = n + 1;
     eprintln!(
-        "[notify-trace] rip={rip:#x} hits={hits} node={node:#x} key={key:#x} flag={flag:#x} c9={} ca={} cb={} cc={} dcnt98={} e0={:#x} e4={:#x} ce={:#x} f0={:#x} f4={:#x} f8={:#x} deps=[{dep_keys}]",
+        "[notify-trace] rip={rip:#x} hits={hits} teb={:#x} node={node:#x} key={key:#x} flag={flag:#x} c9={} ca={} cb={} cc={} dcnt98={} e0={:#x} e4={:#x} ce={:#x} f0={:#x} f4={:#x} f8={:#x} deps=[{dep_keys}]",
+        cpu.gs_base,
         u8_at(0xc9),
         u8_at(0xca),
         u8_at(0xcb),
@@ -332,6 +333,106 @@ fn notify_trace_before_block(cpu: &crate::cpu::CpuState, memory: &GuestMemory, r
         memory.read_u32(node.wrapping_add(0xf0)).unwrap_or(u32::MAX),
         u8_at(0xf4),
         u8_at(0xf8),
+    );
+}
+
+/// Dependent-walk trace (diagnostic). `XENORA_WALK_TRACE_RIP` names the
+/// completed-node walk entry (`0x144e53760` in the title image) and
+/// `XENORA_WALK_TRACE_MAX` caps the printed lines (default 512).
+///
+/// The walk is what turns one completed node into notifications of its
+/// dependents: at entry RDX is the completed node and R8 the flag the
+/// submitter passes (nonzero for the ordinary pending-list kinds). For
+/// each dependent index it first sets the done bit in the node's `+0xa0`
+/// bit array and then calls the notification entry, so a dependent whose
+/// bit already reads set is skipped silently on every later walk of the
+/// same node. The trace samples the TEB of the walking thread, the
+/// completed node's publish key `+0xdc`, dependent count `+0x98`,
+/// admission byte `+0xf4`, the first two done-bit words, and for the
+/// first dependents the array pointer `+0x90`, the dependent's key and
+/// counters, its done bit and its per-dependent kind byte `+0xc0`.
+fn walk_trace_rip() -> Option<u64> {
+    static RIP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *RIP.get_or_init(|| parse_watch_hex_env("XENORA_WALK_TRACE_RIP"))
+}
+
+fn walk_trace_max() -> u64 {
+    static MAX: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        std::env::var_os("XENORA_WALK_TRACE_MAX")
+            .and_then(|value| value.to_str().map(str::to_owned))
+            .and_then(|text| text.trim().parse::<u64>().ok())
+            .unwrap_or(512)
+    })
+}
+
+fn walk_trace_before_block(cpu: &crate::cpu::CpuState, memory: &GuestMemory, rip: Option<u64>) {
+    static HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let Some(rip) = rip else {
+        return;
+    };
+    if cpu.rip != rip {
+        return;
+    }
+    let n = HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if n >= walk_trace_max() {
+        if n == walk_trace_max() {
+            eprintln!("[walk-trace] cap reached rip={rip:#x} hits={}", n + 1);
+        }
+        return;
+    }
+    let node = cpu.get(crate::cpu::Register::Rdx);
+    let flag = cpu.get(crate::cpu::Register::R8);
+    let u8_at = |addr: u64, off: u64| memory.read_u8(addr.wrapping_add(off)).unwrap_or(0xff);
+    let u16_at = |addr: u64, off: u64| memory.read_u16(addr.wrapping_add(off)).unwrap_or(0xffff);
+    let u64_at = |addr: u64, off: u64| memory.read_u64(addr.wrapping_add(off)).unwrap_or(0);
+    let key = memory.read_u32(node.wrapping_add(0xdc)).unwrap_or(u32::MAX);
+    let count = u16_at(node, 0x98);
+    let admit = u8_at(node, 0xf4);
+    let done0 = u64_at(node, 0xa0);
+    let done1 = u64_at(node, 0xa8);
+    let deps_ptr = u64_at(node, 0x90);
+    let mut deps = String::new();
+    if deps_ptr != 0 {
+        for i in 0..8u64 {
+            if u64::from(count) <= i {
+                break;
+            }
+            let dep = u64_at(deps_ptr, i * 8);
+            let dep_key = if dep == 0 {
+                0
+            } else {
+                memory.read_u32(dep.wrapping_add(0xdc)).unwrap_or(u32::MAX)
+            };
+            let done = if i < 64 {
+                (done0 >> i) & 1
+            } else {
+                (done1 >> (i - 64)) & 1
+            };
+            if !deps.is_empty() {
+                deps.push(',');
+            }
+            let _ = std::fmt::Write::write_fmt(
+                &mut deps,
+                format_args!(
+                    "{dep_key:#x}:d{done}:k{}:cb{}:cc{}@{dep:#x}",
+                    u8_at(node, 0xc0 + i),
+                    u8_at(dep, 0xcb),
+                    u8_at(dep, 0xcc),
+                ),
+            );
+        }
+    }
+    // The node builder skips its explicit zeroing of the done-bit words at
+    // `+0xa0..+0xb7` when the thread allocator's `+0x1448` word is nonzero,
+    // so that word (read through `gs:0x58`) decides whether a fresh node's
+    // done bits start at zero or at recycled heap bytes.
+    let tls_root = memory.read_u64(cpu.gs_base.wrapping_add(0x58)).unwrap_or(0);
+    let alloc_zeroed = memory.read_u64(tls_root.wrapping_add(0x1448)).unwrap_or(0);
+    let hits = n + 1;
+    eprintln!(
+        "[walk-trace] rip={rip:#x} hits={hits} teb={:#x} tls={tls_root:#x} z1448={alloc_zeroed:#x} node={node:#x} key={key:#x} flag={flag:#x} dcnt98={count} f4={admit} done=[{done0:#x},{done1:#x}] deps=[{deps}]",
+        cpu.gs_base,
     );
 }
 
@@ -509,8 +610,9 @@ fn node_trace_before_block(cpu: &crate::cpu::CpuState, memory: &GuestMemory, rip
     let u32_at = |off: u64| memory.read_u32(node.wrapping_add(off)).unwrap_or(u32::MAX);
     let u64_at = |off: u64| memory.read_u64(node.wrapping_add(off)).unwrap_or(0);
     eprintln!(
-        "[node-trace] rip={rip:#x} hits={} node={node:#x} rdx={:#x} r8={:#x} r9={:#x} pend={} typ={:#x} fn50={:#x} d8={:#x} dep72={} c9={} ca={} cb={} cc={} ce={:#x} f0={:#x} e0={}",
+        "[node-trace] rip={rip:#x} hits={} teb={:#x} node={node:#x} rdx={:#x} r8={:#x} r9={:#x} pend={} typ={:#x} fn50={:#x} d8={:#x} dep72={} c9={} ca={} cb={} cc={} ce={:#x} f0={:#x} e0={}",
         n + 1,
+        cpu.gs_base,
         cpu.get(crate::cpu::Register::Rdx),
         cpu.get(crate::cpu::Register::R8),
         cpu.get(crate::cpu::Register::R9),
@@ -598,6 +700,7 @@ struct BlockEntryHooks {
     node_trace: Option<u64>,
     dep_trace: Option<u64>,
     notify_trace: Option<u64>,
+    walk_trace: Option<u64>,
     sing_trace: Option<u64>,
 }
 
@@ -610,6 +713,7 @@ impl BlockEntryHooks {
             node_trace: node_trace_rip(),
             dep_trace: dep_trace_rip(),
             notify_trace: notify_trace_rip(),
+            walk_trace: walk_trace_rip(),
             sing_trace: sing_trace_rip(),
         }
     }
@@ -2052,6 +2156,10 @@ impl DbtEngine {
             // (diagnostic, see `notify_trace_before_block`).
             notify_trace_before_block(cpu, access.read(), hooks.notify_trace);
 
+            // Dependent-walk trace at its own traced block entry
+            // (diagnostic, see `walk_trace_before_block`).
+            walk_trace_before_block(cpu, access.read(), hooks.walk_trace);
+
             // Singleton-walk trace at its own traced block entry
             // (diagnostic, see `sing_trace_before_block`).
             sing_trace_before_block(cpu, access.read(), hooks.sing_trace);
@@ -2096,8 +2204,9 @@ impl DbtEngine {
                             || watch_rip_rsi_filter() == Some(cpu.get(crate::cpu::Register::Rsi))
                         {
                             eprintln!(
-                                "[watch-rip-regs] rip={rip:#x} hits={} rcx={:#x} rdx={:#x} rsi={:#x} rdi={:#x} r8={:#x} r9={:#x} rsp={:#x}",
+                                "[watch-rip-regs] rip={rip:#x} hits={} teb={:#x} rcx={:#x} rdx={:#x} rsi={:#x} rdi={:#x} r8={:#x} r9={:#x} rsp={:#x}",
                                 n + 1,
+                                cpu.gs_base,
                                 cpu.get(crate::cpu::Register::Rcx),
                                 cpu.get(crate::cpu::Register::Rdx),
                                 cpu.get(crate::cpu::Register::Rsi),

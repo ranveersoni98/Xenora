@@ -451,6 +451,10 @@ pub struct Scheduler {
     /// shared. Only guest threads other than the main thread are entered
     /// here; the main thread keeps the engine the caller passed.
     thread_engines: Mutex<std::collections::BTreeMap<u32, DbtEngine>>,
+    /// Slices dispatched in parallel pairs so far (diagnostic: proves the
+    /// concurrent executor actually overlapped guest threads; zero in every
+    /// other mode and until a pair is dispatched).
+    parallel_slices: std::sync::atomic::AtomicUsize,
     /// Latched `XENORA_THREADS=concurrent` for this scheduler.
     concurrent: bool,
     /// Per-thread engines minted so far (diagnostic: proves the concurrent
@@ -2045,6 +2049,7 @@ impl Scheduler {
             host_worker: Mutex::new(None),
             thread_engines: Mutex::new(std::collections::BTreeMap::new()),
             concurrent,
+            parallel_slices: std::sync::atomic::AtomicUsize::new(0),
             thread_engines_minted: std::sync::atomic::AtomicUsize::new(0),
             stall_breaker_enabled: stall_breaker_enabled_from(
                 std::env::var("XENORA_STALL_BREAKER").ok().as_deref(),
@@ -2064,6 +2069,13 @@ impl Scheduler {
     /// so a run with N peak guest threads mints at most N - 1.
     pub fn concurrent_engines_minted(&self) -> usize {
         self.thread_engines_minted
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Slices dispatched in parallel pairs (`XENORA_THREADS=concurrent`;
+    /// zero in every other mode). Two slices in a pair run at once.
+    pub fn parallel_slices(&self) -> usize {
+        self.parallel_slices
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
@@ -2493,7 +2505,50 @@ impl Scheduler {
         // means this thread signaled/released something (see the
         // Preempted arm's releaser boost).
         let generation_before = self.state.hooks.wake_generation();
+        if self.concurrent
+            && let Some(stopped) = self.run_parallel_pair(
+                engine,
+                memory,
+                id,
+                main_id,
+                turn,
+                limit,
+                budget,
+                before,
+                start_rip,
+                generation_before,
+                report,
+            )
+        {
+            return stopped;
+        }
         let stop = self.run_thread(engine, memory, id, main_id, limit, report);
+        self.apply_stop(
+            id,
+            main_id,
+            stop,
+            turn,
+            before,
+            start_rip,
+            generation_before,
+            report,
+        )
+    }
+
+    /// Fold one finished slice back into scheduler state: clear its
+    /// per-turn records, requeue or park it, and report a stopping outcome.
+    #[allow(clippy::too_many_arguments)]
+    fn apply_stop(
+        &self,
+        id: u32,
+        main_id: u32,
+        stop: Stop,
+        turn: usize,
+        before: usize,
+        start_rip: Option<u64>,
+        generation_before: u64,
+        report: &mut ScheduleReport,
+    ) -> Turn {
         match stop {
             Stop::Outcome(outcome) => {
                 self.clear_spin(id);
@@ -6049,76 +6104,9 @@ impl Scheduler {
         limit: usize,
         report: &mut ScheduleReport,
     ) -> Stop {
-        let (mut cpu, attach_cutoff) = {
-            let mut table = self.state.threads.lock().expect("guest thread table");
-            let Some(thread) = table.threads.get_mut(&id) else {
-                return Stop::Ended;
-            };
-            let Some(cpu) = thread.cpu.take() else {
-                return Stop::Ended;
-            };
-            (cpu, thread.attach_cutoff.take())
+        let Ok(mut cpu) = self.take_thread(memory, engine.imports(), id) else {
+            return Stop::Ended;
         };
-        let catalog = engine
-            .imports()
-            .map(|registry| registry.module_catalog.clone());
-        let modules = catalog.as_ref().and_then(|catalog| catalog.get());
-        // Cheap state checks first: the environment read (and its
-        // `OsString` allocation) now only runs on the rare attach path
-        // it diagnoses, not on every slice.
-        if attach_cutoff.is_some()
-            && modules.is_none()
-            && std::env::var_os("XENORA_TLS_ATTACH_TRACE").is_some()
-        {
-            eprintln!("[tls-attach] thread {id} notification skipped: catalog unavailable");
-        }
-        let started = if let (Some(cutoff), Some(modules)) = (attach_cutoff, modules) {
-            match begin_notification(modules, &mut cpu, memory, Some(cutoff), None) {
-                Ok(notification) => notification,
-                Err(reason) => {
-                    return Stop::Outcome(Outcome::Fault {
-                        thread: id,
-                        reason,
-                        rip: cpu.rip,
-                    });
-                }
-            }
-        } else {
-            None
-        };
-        if let Some(notification) = started {
-            let mut table = self.state.threads.lock().expect("guest thread table");
-            table
-                .threads
-                .get_mut(&id)
-                .expect("running guest thread")
-                .notification = Some(notification);
-        }
-        self.state.hooks.take_switch();
-        // Retry any writeback spans the previous slice's post-slice drain
-        // deferred on graphics-lock contention (`try_lock` in
-        // `drain_bink_writeback_spans` leaves them queued) BEFORE this
-        // slice executes guest code — a PresentX later in this slice
-        // then snapshots against the fed/bumped plane instead of the
-        // pre-writeback backing. Cheap peek when the queue is empty.
-        // Limit (documented, not fixed here): spans queued by a
-        // writeback return *during* this slice still drain only at
-        // slice end below, because PresentX is a host service executed
-        // inside `run_slice`; closing that intra-slice case needs a
-        // drain at the PresentX service entry (outside this file).
-        let pre_bumped = crate::cpu::drain_bink_writeback_spans(&self.state.graphics, memory);
-        if !pre_bumped.is_empty() {
-            static BINK_PRE_DRAIN_LOGGED: std::sync::atomic::AtomicU64 =
-                std::sync::atomic::AtomicU64::new(0);
-            let n = BINK_PRE_DRAIN_LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if n < 8 {
-                eprintln!(
-                    "[bink-writeback-drain] bumped_handles={} thread={id} (pre-slice drain #{})",
-                    pre_bumped.len(),
-                    n + 1
-                );
-            }
-        }
         // Hybrid (`XENORA_THREADS=host`): the slice runs on a persistent
         // host worker while this thread waits for it. Guest semantics are
         // unchanged - exactly one thread touches the engine, memory and
@@ -6176,6 +6164,106 @@ impl Scheduler {
                 .expect("thread engines")
                 .insert(id, thread_engine);
         }
+        self.finish_thread(engine.imports(), memory, id, main_id, cpu, result, report)
+    }
+
+    /// Take one guest thread's CPU out of the table for a slice and run the
+    /// host-side pre-slice work: TLS attach notification, switch bookkeeping
+    /// and the deferred Bink writeback drain. Fails closed with `Ended` when
+    /// the thread no longer has a CPU.
+    fn take_thread(
+        &self,
+        memory: &mut GuestMemory,
+        imports: Option<&ImportRegistry>,
+        id: u32,
+    ) -> Result<CpuState, Stop> {
+        let (mut cpu, attach_cutoff) = {
+            let mut table = self.state.threads.lock().expect("guest thread table");
+            let Some(thread) = table.threads.get_mut(&id) else {
+                return Err(Stop::Ended);
+            };
+            let Some(cpu) = thread.cpu.take() else {
+                return Err(Stop::Ended);
+            };
+            (cpu, thread.attach_cutoff.take())
+        };
+        let catalog = imports.map(|registry| registry.module_catalog.clone());
+        let modules = catalog.as_ref().and_then(|catalog| catalog.get());
+        // Cheap state checks first: the environment read (and its
+        // `OsString` allocation) now only runs on the rare attach path
+        // it diagnoses, not on every slice.
+        if attach_cutoff.is_some()
+            && modules.is_none()
+            && std::env::var_os("XENORA_TLS_ATTACH_TRACE").is_some()
+        {
+            eprintln!("[tls-attach] thread {id} notification skipped: catalog unavailable");
+        }
+        let started = if let (Some(cutoff), Some(modules)) = (attach_cutoff, modules) {
+            match begin_notification(modules, &mut cpu, memory, Some(cutoff), None) {
+                Ok(notification) => notification,
+                Err(reason) => {
+                    return Err(Stop::Outcome(Outcome::Fault {
+                        thread: id,
+                        reason,
+                        rip: cpu.rip,
+                    }));
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(notification) = started {
+            let mut table = self.state.threads.lock().expect("guest thread table");
+            table
+                .threads
+                .get_mut(&id)
+                .expect("running guest thread")
+                .notification = Some(notification);
+        }
+        self.state.hooks.take_switch();
+        // Retry any writeback spans the previous slice's post-slice drain
+        // deferred on graphics-lock contention (`try_lock` in
+        // `drain_bink_writeback_spans` leaves them queued) BEFORE this
+        // slice executes guest code — a PresentX later in this slice
+        // then snapshots against the fed/bumped plane instead of the
+        // pre-writeback backing. Cheap peek when the queue is empty.
+        // Limit (documented, not fixed here): spans queued by a
+        // writeback return *during* this slice still drain only at
+        // slice end below, because PresentX is a host service executed
+        // inside `run_slice`; closing that intra-slice case needs a
+        // drain at the PresentX service entry (outside this file).
+        let pre_bumped = crate::cpu::drain_bink_writeback_spans(&self.state.graphics, memory);
+        if !pre_bumped.is_empty() {
+            static BINK_PRE_DRAIN_LOGGED: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(0);
+            let n = BINK_PRE_DRAIN_LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if n < 8 {
+                eprintln!(
+                    "[bink-writeback-drain] bumped_handles={} thread={id} (pre-slice drain #{})",
+                    pre_bumped.len(),
+                    n + 1
+                );
+            }
+        }
+        Ok(cpu)
+    }
+
+    /// Fold one finished guest slice back into the thread table and map it to
+    /// a [`Stop`]: TLS notification sequencing, thread exit and FLS cleanup,
+    /// the slice's instruction accounting, and the final exit-reason class.
+    #[allow(clippy::too_many_arguments)]
+    fn finish_thread(
+        &self,
+        imports: Option<&ImportRegistry>,
+        memory: &mut GuestMemory,
+        id: u32,
+        main_id: u32,
+        mut cpu: CpuState,
+        result: ExecutionResult,
+        report: &mut ScheduleReport,
+    ) -> Stop {
+        let catalog = imports.map(|registry| registry.module_catalog.clone());
+        let modules = catalog.as_ref().and_then(|catalog| catalog.get());
         // Apply any Bink writeback plane spans the return watch queued
         // during this slice (interpreter step or DBT block entries):
         // the counted-store scope above publishes stores against the
@@ -6396,7 +6484,7 @@ impl Scheduler {
                 return Stop::Ended;
             }
             if let Some(code) = returned {
-                if let Err(reason) = prepare_worker_exit(engine.imports(), &mut cpu, memory, code) {
+                if let Err(reason) = prepare_worker_exit(imports, &mut cpu, memory, code) {
                     return Stop::Outcome(Outcome::Fault {
                         thread: id,
                         reason,
@@ -6420,6 +6508,211 @@ impl Scheduler {
                 reason,
                 rip,
             }),
+        }
+    }
+
+    /// Run two ready guest threads' slices at once (concurrent executor).
+    ///
+    /// The first thread is the one `turn` picked; the second is the next
+    /// ready pick. Both must be non-main threads with a CPU, no pending TLS
+    /// notification and no attach cutoff, because the pre/post slice work
+    /// runs on this thread between joins while the slices themselves run on
+    /// two scoped host threads over the shared per-region memory handle.
+    /// Returns `None` (after putting the second pick back) when any of that
+    /// does not hold, so the caller runs the ordinary single slice.
+    ///
+    /// The counted-store scope (`with_guest_write_epochs`) is skipped for
+    /// these slices: it hands the slice `&mut GuestMemory`, which two
+    /// overlapping slices cannot both hold. CPU stores still go through the
+    /// shared handle; only the guest-backed texture epoch publication is
+    /// deferred to the next exclusive slice.
+    #[allow(clippy::too_many_arguments)]
+    fn run_parallel_pair(
+        &self,
+        engine: &mut SliceEngine<'_>,
+        memory: &mut GuestMemory,
+        first: u32,
+        main_id: u32,
+        turn: usize,
+        first_limit: usize,
+        budget: usize,
+        before: usize,
+        start_rip: Option<u64>,
+        generation_before: u64,
+        report: &mut ScheduleReport,
+    ) -> Option<Turn> {
+        if !self.concurrent || first == main_id {
+            return None;
+        }
+        let SliceEngine::Dbt(main_engine) = engine else {
+            return None;
+        };
+        let imports = main_engine.import_registry.clone();
+        let second_pick = self.next_ready(report.turns, memory)?;
+        let second = second_pick.id;
+        let put_back = |credit: Option<usize>| {
+            let mut table = self.state.threads.lock().expect("guest thread table");
+            if let Some(thread) = table.threads.get_mut(&second) {
+                if credit.is_some() {
+                    thread.credit = credit;
+                }
+            }
+            table.queue.push_front(second);
+        };
+        if second == main_id {
+            put_back(second_pick.credit);
+            return None;
+        }
+        let second_limit =
+            turn.min(budget.saturating_sub(report.instructions.saturating_add(first_limit)));
+        if second_limit == 0 {
+            put_back(second_pick.credit);
+            return None;
+        }
+        // Both threads must be plain runnable slices: no pending notification
+        // and no attach cutoff (their pre-slice work wants exclusive memory
+        // and is skipped here). Checked and taken under one table lock.
+        // The same pre-slice work as the serial path (TLS attach, switch note,
+        // deferred writeback drain) runs here for both threads, one after the
+        // other, before the slices overlap.
+        let mut first_cpu = match self.take_thread(memory, imports.as_deref(), first) {
+            Ok(cpu) => cpu,
+            Err(stop) => {
+                put_back(second_pick.credit);
+                return Some(self.apply_stop(
+                    first,
+                    main_id,
+                    stop,
+                    turn,
+                    before,
+                    start_rip,
+                    generation_before,
+                    report,
+                ));
+            }
+        };
+        let mut second_cpu = match self.take_thread(memory, imports.as_deref(), second) {
+            Ok(cpu) => cpu,
+            Err(stop) => {
+                self.state
+                    .threads
+                    .lock()
+                    .expect("guest thread table")
+                    .threads
+                    .get_mut(&first)
+                    .expect("running guest thread")
+                    .cpu = Some(first_cpu);
+                return Some(self.apply_stop(
+                    second,
+                    main_id,
+                    stop,
+                    turn,
+                    before,
+                    start_rip,
+                    generation_before,
+                    report,
+                ));
+            }
+        };
+        let (first_engine, second_engine) = {
+            let mut engines = self.thread_engines.lock().expect("thread engines");
+            let first_engine = engines.remove(&first).unwrap_or_else(|| {
+                self.thread_engines_minted
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                main_engine.sibling()
+            });
+            let second_engine = engines.remove(&second).unwrap_or_else(|| {
+                self.thread_engines_minted
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                main_engine.sibling()
+            });
+            (first_engine, second_engine)
+        };
+        self.parallel_slices
+            .fetch_add(2, std::sync::atomic::Ordering::Relaxed);
+        let memory_view: &GuestMemory = memory;
+        let (first_cpu, first_engine, first_result, second_cpu, second_engine, second_result) =
+            std::thread::scope(|scope| {
+                let first_job = TokenBound(first_engine);
+                let second_job = TokenBound(second_engine);
+                let first_slice = scope.spawn(move || {
+                    let mut engine = first_job.into_inner();
+                    let result = engine.run_slice(
+                        &mut first_cpu,
+                        crate::dbt::GuestAccess::shared(memory_view),
+                        first_limit,
+                    );
+                    (first_cpu, engine, result)
+                });
+                let second_slice = scope.spawn(move || {
+                    let mut engine = second_job.into_inner();
+                    let result = engine.run_slice(
+                        &mut second_cpu,
+                        crate::dbt::GuestAccess::shared(memory_view),
+                        second_limit,
+                    );
+                    (second_cpu, engine, result)
+                });
+                let (first_cpu, first_engine, first_result) =
+                    first_slice.join().expect("first parallel slice");
+                let (second_cpu, second_engine, second_result) =
+                    second_slice.join().expect("second parallel slice");
+                (
+                    first_cpu,
+                    first_engine,
+                    first_result,
+                    second_cpu,
+                    second_engine,
+                    second_result,
+                )
+            });
+        {
+            let mut engines = self.thread_engines.lock().expect("thread engines");
+            engines.insert(first, first_engine);
+            engines.insert(second, second_engine);
+        }
+        let imports = imports.as_deref();
+        let first_stop = self.finish_thread(
+            imports,
+            memory,
+            first,
+            main_id,
+            first_cpu,
+            first_result,
+            report,
+        );
+        let second_stop = self.finish_thread(
+            imports,
+            memory,
+            second,
+            main_id,
+            second_cpu,
+            second_result,
+            report,
+        );
+        let first_turn = self.apply_stop(
+            first,
+            main_id,
+            first_stop,
+            turn,
+            before,
+            start_rip,
+            generation_before,
+            report,
+        );
+        let second_turn = self.apply_stop(
+            second,
+            main_id,
+            second_stop,
+            turn,
+            before,
+            start_rip,
+            generation_before,
+            report,
+        );
+        match first_turn {
+            Turn::Stop(outcome) => Some(Turn::Stop(outcome)),
+            Turn::Continue => Some(second_turn),
         }
     }
 }

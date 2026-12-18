@@ -9,13 +9,166 @@
 /// access, no lock. The shared arm holds a read-only view of the same
 /// [`GuestMemory`] and serves reads and dense writes through the regions'
 /// own locks ([`SharedMemory`]); nothing in this handle mutates the region
-/// table.
+/// table while another slice can observe it.
 pub(crate) enum GuestAccess<'a> {
     Exclusive(&'a mut GuestMemory),
     Shared {
         memory: &'a GuestMemory,
         shared: SharedMemory<'a>,
+        /// Quiescence permit for this shared slice; dropped with the handle.
+        _permit: SharedPermit,
     },
+}
+
+/// The concurrent executor's quiescence gate for exclusive windows.
+///
+/// A shared slice enters blocks through [`SharedPermit::enter_block`] and
+/// leaves them at every block boundary. An exclusive window waits until no
+/// other slice is inside a block, and new blocks wait while one is queued or
+/// held, so an exclusive `&mut GuestMemory` never runs beside a block that
+/// could touch the region table or the bytes under it. Blocks are bounded
+/// (a slice's headroom), so the wait is bounded, and the cooperative default
+/// never takes any of these locks.
+struct ExecutorGate {
+    state: std::sync::Mutex<GateState>,
+    quiesced: std::sync::Condvar,
+    resumed: std::sync::Condvar,
+}
+
+#[derive(Default)]
+struct GateState {
+    /// Shared slices alive (each holds one permit).
+    shared: usize,
+    /// Shared slices currently executing translated code.
+    in_block: usize,
+    /// An exclusive window is held.
+    exclusive: bool,
+    /// Exclusive windows queued (blocks are held back for them).
+    exclusive_waiters: usize,
+}
+
+impl ExecutorGate {
+    const fn new() -> Self {
+        Self {
+            state: std::sync::Mutex::new(GateState {
+                shared: 0,
+                in_block: 0,
+                exclusive: false,
+                exclusive_waiters: 0,
+            }),
+            quiesced: std::sync::Condvar::new(),
+            resumed: std::sync::Condvar::new(),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, GateState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+static EXECUTOR_GATE: ExecutorGate = ExecutorGate::new();
+
+thread_local! {
+    /// Depth of exclusive windows held by this thread (a service may re-enter
+    /// guest code, whose nested shared slice must not wait on its own gate).
+    static EXCLUSIVE_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A shared slice's presence in the gate, held for the whole slice.
+pub(crate) struct SharedPermit {
+    _private: (),
+}
+
+impl SharedPermit {
+    fn enter() -> Self {
+        let mut state = EXECUTOR_GATE.lock();
+        state.shared += 1;
+        Self { _private: () }
+    }
+
+    /// Mark the start of one native block call. Waits while an exclusive
+    /// window is queued or held by another thread (writer priority keeps the
+    /// exclusive requester from starving), then joins the in-block count.
+    pub(crate) fn enter_block(&self) -> BlockPermit {
+        let mut state = EXECUTOR_GATE.lock();
+        if EXCLUSIVE_DEPTH.with(std::cell::Cell::get) == 0 {
+            while state.exclusive || state.exclusive_waiters > 0 {
+                state = EXECUTOR_GATE
+                    .resumed
+                    .wait(state)
+                    .unwrap_or_else(|e| e.into_inner());
+            }
+        }
+        state.in_block += 1;
+        BlockPermit { _private: () }
+    }
+}
+
+impl Drop for SharedPermit {
+    fn drop(&mut self) {
+        let mut state = EXECUTOR_GATE.lock();
+        state.shared -= 1;
+        if state.shared == 0 || state.exclusive_waiters > 0 {
+            EXECUTOR_GATE.quiesced.notify_all();
+        }
+    }
+}
+
+/// One block's presence in the gate; dropping it is the block boundary.
+pub(crate) struct BlockPermit {
+    _private: (),
+}
+
+impl Drop for BlockPermit {
+    fn drop(&mut self) {
+        let mut state = EXECUTOR_GATE.lock();
+        state.in_block -= 1;
+        if state.in_block == 0 {
+            EXECUTOR_GATE.quiesced.notify_all();
+        }
+    }
+}
+
+/// One exclusive window; dropping it lets blocks resume.
+pub(crate) struct ExclusiveWindow {
+    reentrant: bool,
+}
+
+impl ExclusiveWindow {
+    fn enter() -> Self {
+        let depth = EXCLUSIVE_DEPTH.with(std::cell::Cell::get);
+        if depth > 0 {
+            EXCLUSIVE_DEPTH.with(|d| d.set(depth + 1));
+            return Self { reentrant: true };
+        }
+        let mut state = EXECUTOR_GATE.lock();
+        state.exclusive_waiters += 1;
+        while state.exclusive || state.in_block > 0 {
+            state = EXECUTOR_GATE
+                .quiesced
+                .wait(state)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+        state.exclusive_waiters -= 1;
+        state.exclusive = true;
+        drop(state);
+        EXCLUSIVE_DEPTH.with(|d| d.set(1));
+        Self { reentrant: false }
+    }
+}
+
+impl Drop for ExclusiveWindow {
+    fn drop(&mut self) {
+        let depth = EXCLUSIVE_DEPTH.with(std::cell::Cell::get);
+        EXCLUSIVE_DEPTH.with(|d| d.set(depth.saturating_sub(1)));
+        if self.reentrant {
+            return;
+        }
+        let mut state = EXECUTOR_GATE.lock();
+        state.exclusive = false;
+        EXECUTOR_GATE.quiesced.notify_all();
+        EXECUTOR_GATE.resumed.notify_all();
+    }
 }
 
 impl<'a> GuestAccess<'a> {
@@ -24,6 +177,7 @@ impl<'a> GuestAccess<'a> {
         Self::Shared {
             memory,
             shared: SharedMemory::new(memory),
+            _permit: SharedPermit::enter(),
         }
     }
 
@@ -68,9 +222,9 @@ impl<'a> GuestAccess<'a> {
         self.write_bytes(address, &value.to_le_bytes())
     }
 
-    /// The checked error a shared slice reports when it needs an exclusive
-    /// window: the operation is refused, nothing runs, and the slice stops
-    /// with a fault naming the address and the missing capability.
+    /// The checked error a slice reports when it needs an exclusive window it
+    /// cannot take: the operation is refused, nothing runs, and the slice
+    /// stops with a fault naming the address and the missing capability.
     pub(crate) fn exclusive_refused(address: u64) -> ExitReason {
         ExitReason::MemoryFault(MemoryError::PermissionViolation {
             address,
@@ -78,24 +232,57 @@ impl<'a> GuestAccess<'a> {
         })
     }
 
-    /// Run `run` for an exclusive window, when this handle owns the memory.
+    /// Run `run` for an exclusive window over the memory.
     ///
     /// The default single-executor path always succeeds and runs with no
-    /// lock. A shared slice has only a read-only view, so it returns `None`:
-    /// an operation that needs `&mut GuestMemory` (a service callout ABI,
-    /// exception dispatch, structural mapping changes) is refused with a
-    /// checked error instead of manufacturing a second live `&mut` beside
-    /// the other slices' shared views. The concurrent executor's mapping
-    /// quiescence - how such an operation can be admitted while other
-    /// slices run - is the remaining design work in
-    /// `docs/executor-design.md`.
+    /// lock. A shared slice joins the quiescence gate first: every other
+    /// shared slice is held at a block boundary for the window, so the
+    /// `&mut GuestMemory` it lends never runs beside translated code. The
+    /// gate is reentrant for the thread that holds it (a service that
+    /// re-enters guest code), and windows are serialized among themselves.
+    ///
+    /// The callers are the operations that genuinely need the exclusive view:
+    /// service callouts (import trampolines and registered host services),
+    /// exception dispatch, and loader-style diagnostics. Translated code never
+    /// takes a window mid-block: a helper that needs one records a pending
+    /// exclusive retry and the dispatcher runs the instruction at the next
+    /// block boundary (see `BlockContext::pending_exclusive`).
+    #[allow(invalid_reference_casting)] // the quiescence gate above makes the window exclusive
     pub(crate) fn with_exclusive<R>(
         &mut self,
         run: impl FnOnce(&mut GuestMemory) -> R,
     ) -> Option<R> {
         match self {
             Self::Exclusive(memory) => Some(run(memory)),
-            Self::Shared { .. } => None,
+            Self::Shared { memory, .. } => {
+                let window = ExclusiveWindow::enter();
+                // SAFETY: the gate holds every other shared slice at a block
+                // boundary for the window's duration, and windows are
+                // serialized, so no translated code and no other exclusive
+                // user touches the memory while `run` does. The `&GuestMemory`
+                // references other slices still hold are idle for that
+                // duration. `UnsafeCell::raw_get` is the interior-mutability
+                // escape the aliasing lint names: the memory is not declared
+                // in an `UnsafeCell` today, so turning a live `&` into `&mut`
+                // stays the concurrent executor's documented remaining
+                // aliasing caveat (`docs/executor-design.md`) - the gate
+                // makes it exclusive in fact, not yet in the type system.
+                let cell = std::ptr::from_ref(*memory).cast::<std::cell::UnsafeCell<GuestMemory>>();
+                let memory: &mut GuestMemory =
+                    unsafe { &mut *std::cell::UnsafeCell::raw_get(cell) };
+                let result = run(memory);
+                drop(window);
+                Some(result)
+            }
+        }
+    }
+
+    /// Enter one native block call, or nothing for the exclusive handle
+    /// (the default path has no gate).
+    pub(crate) fn enter_block(&self) -> Option<BlockPermit> {
+        match self {
+            Self::Exclusive(_) => None,
+            Self::Shared { _permit, .. } => Some(_permit.enter_block()),
         }
     }
 }

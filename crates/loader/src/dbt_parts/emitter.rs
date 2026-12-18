@@ -3581,8 +3581,23 @@ extern "C" fn locked_rmw_helper(
         if !check_guest_address(ctx, address, size) {
             return 0;
         }
-        let shared = (*ctx).shared != 0;
-        let old = match helper_read(ctx, address, size) {
+        if (*ctx).shared != 0 {
+            // A read-modify-write must be one atomic step, and a shared
+            // slice's per-access region locks cannot make the pair atomic.
+            // Stop the block before touching memory; the dispatcher runs the
+            // whole instruction under an exclusive window instead.
+            (*ctx).pending_exclusive = 1;
+            fault(ctx, ExitReason::GuestYield);
+            return 0;
+        }
+        let mem = &mut *(*ctx).memory_ptr;
+        let old = match size {
+            1 => mem.guest_read_u8(address).map(u64::from),
+            2 => mem.guest_read_u16(address).map(u64::from),
+            4 => mem.guest_read_u32(address).map(u64::from),
+            _ => mem.guest_read_u64(address),
+        };
+        let old = match old {
             Ok(value) => value,
             Err(error) => {
                 fault(ctx, ExitReason::MemoryFault(error));
@@ -3593,13 +3608,9 @@ extern "C" fn locked_rmw_helper(
         // the load helpers report it; the store half reports below.
         watch_access("load", address, &old.to_le_bytes()[..usize::from(size)]);
         note_store(ctx, address, u64::from(size));
-        // A shared slice caches no inline proof (the span would be a bare host
-        // pointer kept without its region lock); the RMW still reads and
-        // writes through the region's own lock.
-        if !shared
-            && (*ctx).epoch != STOPPED_EPOCH
+        if (*ctx).epoch != STOPPED_EPOCH
             && let Some((host_base, guest_base, guest_end)) =
-                dense_write_span(&*(*ctx).memory_ptr, address, u64::from(size))
+                dense_write_span(mem, address, u64::from(size))
         {
             (*ctx).fast_guest_base = guest_base;
             (*ctx).fast_guest_end = guest_end;
@@ -3607,7 +3618,12 @@ extern "C" fn locked_rmw_helper(
             (*ctx).fast_epoch = (*ctx).epoch;
         }
         let value = locked_rmw_result(opcode, old, src, extra, size);
-        let result = helper_write(ctx, address, value, size);
+        let result = match size {
+            1 => mem.guest_write_u8(address, value as u8),
+            2 => mem.guest_write_u16(address, value as u16),
+            4 => mem.guest_write_u32(address, value as u32),
+            _ => mem.guest_write_u64(address, value),
+        };
         match result {
             Ok(()) => {
                 watch_access("store", address, &value.to_le_bytes()[..usize::from(size)]);

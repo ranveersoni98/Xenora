@@ -2369,11 +2369,14 @@ impl DbtEngine {
                     let mut insns = Vec::new();
                     decode_block(memory, rip, 1, &mut insns)?;
                     let insn = insns[0];
-                    let outcome = x86_exec::execute(cpu, memory, &insn);
-                    if matches!(outcome, Ok(None) | Ok(Some(_))) {
-                        cpu.rip = insn.next_rip();
-                    }
-                    outcome
+                    // `execute` commits RIP itself: an ordinary instruction
+                    // advances it (a repeated string instruction may leave it
+                    // on the same RIP), while a branch, call or return
+                    // installs its own target. Forcing the fall-through here
+                    // would skip a memory-indirect dispatch - the shared
+                    // retry path is exactly where `jmp`/`call [iat]` run -
+                    // and leave a call's pushed return address unmatched.
+                    x86_exec::execute(cpu, memory, &insn)
                 });
                 match retried {
                     Some(Ok(None)) => {

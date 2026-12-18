@@ -1583,3 +1583,85 @@ mod guest_word_concurrency_tests {
         }
     }
 }
+
+/// A shared view of guest memory for concurrent guest threads.
+///
+/// Only dense regions are served: their storage carries a per-region lock
+/// (see `DenseRegion`), so reads through this handle are safe from several
+/// host threads at once. Any other backing is refused by name instead of
+/// being read without synchronization. Writes stay on the exclusive path
+/// until per-block access windows land.
+#[derive(Clone, Copy)]
+pub(crate) struct SharedMemory<'a> {
+    memory: &'a GuestMemory,
+}
+
+impl<'a> SharedMemory<'a> {
+    pub(crate) fn new(memory: &'a GuestMemory) -> Self {
+        Self { memory }
+    }
+
+    /// Read `dst.len()` bytes at `address` from a dense region, taking that
+    /// region's read lock. Safe to call from several host threads.
+    pub(crate) fn read_bytes(&self, address: u64, dst: &mut [u8]) -> Result<(), MemoryError> {
+        let end = address
+            .checked_add(dst.len() as u64)
+            .ok_or(MemoryError::Overflow)?;
+        let (_, region) = self
+            .memory
+            .first_ending_after(address)
+            .ok_or(MemoryError::UnmappedAddress(address))?;
+        if region.base > address
+            || end > region.base + region.data.len() as u64
+            || region.guard
+            || !region.permissions.read
+        {
+            return Err(MemoryError::PermissionViolation {
+                address,
+                required: "shared-read",
+            });
+        }
+        let RegionData::Dense(bytes) = &region.data else {
+            return Err(MemoryError::PermissionViolation {
+                address,
+                required: "dense-shared",
+            });
+        };
+        bytes.read(
+            (address - region.base) as usize..(end - region.base) as usize,
+            dst,
+        );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod shared_memory_tests {
+    use super::{GuestMemory, MemoryPermissions, SharedMemory};
+
+    #[test]
+    fn shared_reads_run_from_two_host_threads() {
+        let payload: Vec<u8> = (0..0x100).map(|i| (i * 7 + 1) as u8).collect();
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(
+                0x8000,
+                payload.len(),
+                MemoryPermissions::READ_WRITE,
+                &payload,
+            )
+            .unwrap();
+        let shared = SharedMemory::new(&memory);
+        std::thread::scope(|scope| {
+            for offset in [0u64, 0x80] {
+                let shared = shared;
+                let expected = &payload[offset as usize..offset as usize + 0x40];
+                scope.spawn(move || {
+                    let mut buf = [0u8; 0x40];
+                    shared.read_bytes(0x8000 + offset, &mut buf).unwrap();
+                    assert_eq!(&buf, expected);
+                });
+            }
+        });
+    }
+}

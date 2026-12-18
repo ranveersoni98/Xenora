@@ -101,20 +101,23 @@ impl GuestMemory {
     /// line so that the front scan inlines into every access.
     #[inline(never)]
     fn search_ending_after(&self, address: u64) -> Option<usize> {
-        let regions = &self.regions;
-        let ends_after = |region: &MappedRegion| region.base + region.data.len() as u64 > address;
-        // A cached candidate may only skip the search when
-        // `region_hit` proves it is exactly the region the
-        // search below resolves to. The reverted 16-slot hint accepted any
-        // spanning region at or below the address, so when an enclosing
-        // region and a higher-base overlay collided in the hash it
-        // returned the enclosing region and reads inside the overlay
-        // silently came from the wrong backing. That is a wrong-byte
-        // failure with no fault, which is far worse than the binary
-        // search it was optimising; the validation below rejects it.
+        if radix_enabled() {
+            return self.radix_search(address);
+        }
         if let Some(index) = self.region_hit(address) {
             return Some(index);
         }
+        let index = self.exact_ending_after(address)?;
+        if self.regions[index].base <= address {
+            self.store_region_hit(address, index);
+        }
+        Some(index)
+    }
+
+    // No cached candidates here. Front scan has already failed on this address.
+    fn exact_ending_after(&self, address: u64) -> Option<usize> {
+        let regions = &self.regions;
+        let ends_after = |region: &MappedRegion| region.base + region.data.len() as u64 > address;
         let above = regions.partition_point(|region| region.base <= address);
         if let Some(last) = above.checked_sub(1) {
             // The regions based at `b` end at `above`; they are usually one.
@@ -125,7 +128,6 @@ impl GuestMemory {
             }
             if let Some(offset) = regions[group..above].iter().position(ends_after) {
                 let index = group + offset;
-                self.store_region_hit(address, index);
                 return Some(index);
             }
         }
@@ -180,6 +182,12 @@ impl GuestMemory {
         {
             return None;
         }
+        self.validate_candidate(address, index)
+    }
+
+    fn validate_candidate(&self, address: u64, index: usize) -> Option<usize> {
+        let regions = &self.regions;
+        let base = regions[index].base;
         // First spanning region of the same-base group: an earlier peer
         // that also spans would be the search's answer instead.
         let mut peer = index;
@@ -915,6 +923,9 @@ impl GuestMemory {
         }) else {
             return false;
         };
+        if radix_enabled() {
+            RADIX.with(|table| table.borrow_mut().clear());
+        }
         let region_end = self.regions[index].base + self.regions[index].data.len() as u64;
         if self.regions[index].base >= page_start && region_end <= page_end {
             self.regions[index].guard = false;
@@ -1376,4 +1387,152 @@ mod guest_word_tests {
         );
         assert_eq!(memory.read_u32(0x4010), Ok(7), "guest read sees the store");
     }
+}
+
+// Access-only adaptation of xenora-fastmem's 40-bit two-level page layout.
+// A thread may switch address spaces without notification. Store indices
+// only, never backing pointers or permission decisions. Every hint must
+// prove its priority against the current table, including after index reuse.
+type RadixLeaf = Box<[u32; 4096]>;
+
+#[derive(Default)]
+struct RadixHints {
+    root: Vec<Option<RadixLeaf>>,
+    allocated: usize,
+}
+
+impl RadixHints {
+    fn clear(&mut self) {
+        self.root.clear();
+        self.allocated = 0;
+    }
+}
+
+thread_local! {
+    static RADIX: std::cell::RefCell<RadixHints> = std::cell::RefCell::default();
+    #[cfg(test)]
+    static RADIX_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn radix_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("XENORA_FASTMEM").as_deref() == Some(std::ffi::OsStr::new("1"))
+    })
+}
+
+impl GuestMemory {
+    fn radix_search(&self, address: u64) -> Option<usize> {
+        if address >= 1 << 40 {
+            return self.exact_ending_after(address);
+        }
+        RADIX.with(|cell| {
+            let mut table = cell.borrow_mut();
+            let root = (address >> 24) as usize;
+            let slot = ((address >> 12) & 4095) as usize;
+            if let Some(Some(leaf)) = table.root.get_mut(root)
+                && leaf[slot] != 0
+            {
+                let index = (leaf[slot] - 1) as usize;
+                if let Some(region) = self.regions.get(index)
+                    && region.base <= address
+                    && address - region.base < region.data.len() as u64
+                    && self.validate_candidate(address, index).is_some()
+                {
+                    debug_assert_eq!(Some(index), self.exact_ending_after(address));
+                    #[cfg(test)]
+                    RADIX_HITS.with(|hits| hits.set(hits.get() + 1));
+                    return Some(index);
+                }
+                // Lazy invalidation covers structural edits outside this file.
+                leaf[slot] = 0;
+            }
+            let index = self.exact_ending_after(address)?;
+            if self.regions[index].base <= address && index < u32::MAX as usize {
+                if table.root.is_empty() {
+                    table.root.resize_with(1 << 16, || None);
+                }
+                if table.root[root].is_none() && table.allocated < 512 {
+                    table.root[root] = Some(Box::new([0; 4096]));
+                    table.allocated += 1;
+                }
+                if let Some(leaf) = &mut table.root[root] {
+                    leaf[slot] = index as u32 + 1;
+                }
+            }
+            Some(index)
+        })
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn radix_mutating_loader_oracle() {
+    let mut memory = GuestMemory::new();
+    let image = 0x100000;
+    memory
+        .map_region(image, 12288, MemoryPermissions::READ_WRITE)
+        .unwrap();
+    memory
+        .protect_committed_range_with_guard(
+            image,
+            image + 12288,
+            MemoryPermissions::READ_WRITE,
+            true,
+        )
+        .unwrap();
+    assert_eq!(memory.radix_search(image + 8192), Some(0));
+    assert!(memory.consume_guard_page(image + 4096));
+    assert_eq!(memory.radix_search(image + 8192), Some(2));
+    let mut seed = 719321_u64;
+    let mut random = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let mut live = Vec::new();
+    let before = RADIX_HITS.with(|h| h.get());
+    for _ in 0..1024 {
+        if live.len() < 12 || (live.len() < 48 && random() % 3 == 0) {
+            live.push(memory.map_heap_allocation(PROCESS_HEAP, 8192).unwrap());
+        } else {
+            let i = random() as usize % live.len();
+            match random() % 3 {
+                0 => assert!(memory.release_heap_allocation(PROCESS_HEAP, live.swap_remove(i))),
+                1 => {
+                    live[i] = memory
+                        .resize_heap_allocation(
+                            PROCESS_HEAP,
+                            live[i],
+                            if random() & 1 == 0 { 4096 } else { 8192 },
+                            false,
+                        )
+                        .unwrap()
+                }
+                _ => {
+                    let p = if random() & 1 == 0 {
+                        MemoryPermissions::READ_ONLY
+                    } else {
+                        MemoryPermissions::READ_WRITE
+                    };
+                    memory
+                        .protect_committed_range(image + 4096, image + 8192, p)
+                        .unwrap();
+                    assert_eq!(memory.write_u64(image + 4096, 1).is_ok(), p.write);
+                }
+            }
+        }
+        for &base in &live {
+            let address = base + random() % 8192;
+            let expected = memory
+                .regions
+                .iter()
+                .position(|r| r.base + r.data.len() as u64 > address);
+            for _ in 0..2 {
+                assert_eq!(memory.radix_search(address), expected);
+            }
+        }
+    }
+    assert!(RADIX_HITS.with(|h| h.get()) > before);
 }

@@ -17,7 +17,7 @@ use crate::dbt_cache::{
 use crate::dbt_pressure::{
     CachePressure, MemoryProfile, PressureSample, current_pressure, watch_host_pressure,
 };
-use crate::jit::{JitBlock, JitBranchSite, JitError, JitMemory};
+use crate::jit::{JitBlock, JitBranchSite, JitError, SharedCodeArena};
 use crate::memory::{GuestMemory, MemoryError, MemoryPermissions};
 use crate::memory_ledger;
 use crate::x86_decode::{
@@ -942,7 +942,7 @@ mod select_block_hit_timing {
 /// block without re-comparing its source bytes, the same proof a followed
 /// link relies on. Only a stale-epoch hit pays the byte comparison.
 pub struct DbtEngine {
-    jit: JitMemory,
+    jit: SharedCodeArena,
     recycle_jit_on_exhaustion: bool,
     jit_recycles: u64,
     cache_pressure: Option<CachePressure>,
@@ -1016,7 +1016,7 @@ impl DbtEngine {
     /// Create a new DBT engine with specified JIT cache capacity (e.g. 1MB).
     pub fn new(capacity: usize) -> Result<Self, JitError> {
         Ok(Self {
-            jit: JitMemory::new(capacity)?,
+            jit: SharedCodeArena::new(capacity)?,
             recycle_jit_on_exhaustion: false,
             jit_recycles: 0,
             cache_pressure: None,
@@ -2632,7 +2632,10 @@ impl DbtEngine {
         }
 
         let source = if portable
-            && let Some((cache, identity)) = self.persistent_cache.as_ref().zip(self.cache_identity.as_ref())
+            && let Some((cache, identity)) = self
+                .persistent_cache
+                .as_ref()
+                .zip(self.cache_identity.as_ref())
         {
             let translation = CachedTranslation::new(
                 start_rip,

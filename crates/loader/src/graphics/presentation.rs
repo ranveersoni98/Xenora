@@ -2008,8 +2008,27 @@ impl GraphicsContext {
     }
 
     /// Snapshot of all explicitly presented swapchain frames in presentation order.
+    /// Retained presented-frame history, in presentation order.
+    ///
+    /// The `pixel_sha256` digest of each returned record is materialized
+    /// here, on the reading thread, instead of at present time: the
+    /// default-on SHA-256 walk over one 4K RGBA8 frame measures ~13.6 ms
+    /// on an Apple M5 (2.4 GB/s through `CC_SHA256`), and the present
+    /// thread that would pay it never has a consumer for the digest --
+    /// no production path reads it, only acceptance tests and evidence
+    /// dumps through this accessor. Records are stored with a zero
+    /// digest; an explicit `XENORA_PRESENT_SHA256=0` still leaves it
+    /// zero (see [`present_swapchain_sha256_enabled`]).
     pub fn presented_frames_snapshot(&self) -> Vec<SwapChainPresentedFrame> {
-        self.presented_frames.lock().unwrap().clone()
+        let mut frames = self.presented_frames.lock().unwrap().clone();
+        if present_swapchain_sha256_enabled() {
+            for frame in &mut frames {
+                if frame.pixel_sha256 == [0; 32] {
+                    frame.pixel_sha256 = present_frame_sha256(&frame.pixels);
+                }
+            }
+        }
+        frames
     }
 
     fn supported_swapchain_format(format: u32) -> bool {
@@ -4009,15 +4028,14 @@ impl GraphicsContext {
         if let Some(native_presenter) = &self.native_presenter {
             native_presenter(&pixels, width, height, next_seq, Some(buf_handle))?;
         }
-        // Default-on (see `parse_present_sha256_enabled`): the digest
-        // is stored evidence on the retained frame record, so only an
-        // explicit `XENORA_PRESENT_SHA256=0` skips the full-frame walk
-        // and leaves the stored digest zero.
-        let digest: [u8; 32] = if present_swapchain_sha256_enabled() {
-            present_frame_sha256(&pixels)
-        } else {
-            [0; 32]
-        };
+        // The digest is evidence, not a present-time input: it is
+        // materialized by `presented_frames_snapshot` when a consumer
+        // asks for the retained history (default-on there, opt out with
+        // `XENORA_PRESENT_SHA256=0`). Hashing here would spend ~13.6 ms
+        // of the present thread's time per 4K frame (measured through
+        // `CC_SHA256` on an M5) for a value no production path reads.
+        // Records are stored with a zero digest until then.
+        let digest: [u8; 32] = [0; 32];
         let presented_ns = monotonic_nanos().max(gpu_completed_ns);
         {
             let res = self.resources.get_mut(&buf_handle).unwrap();
@@ -6963,8 +6981,10 @@ mod multiplane_present_tests {
 
     /// History/latest/returned retention after a swapchain present:
     /// every retained copy must carry the exact hand-derived clear
-    /// bytes for its buffer, in presentation order, with the digest
-    /// of those bytes (the default-on SHA-256 path).
+    /// bytes for its buffer, in presentation order. The SHA-256 digest
+    /// is deferred: the present-time record carries zero and the
+    /// evidence accessor (`presented_frames_snapshot`) materializes it
+    /// (default-on) from the retained bytes.
     #[test]
     fn swapchain_present_history_retains_identical_bytes() {
         use sha2::Digest;
@@ -7023,21 +7043,26 @@ mod multiplane_present_tests {
             assert_eq!(frame.pixels, expected[index]);
             assert_eq!(frame.buffer_index, index as u32);
             assert_eq!(frame.present_sequence, index as u64 + 1);
-            let digest: [u8; 32] = sha2::Sha256::digest(&expected[index]).into();
-            assert_eq!(frame.pixel_sha256, digest);
-            assert_ne!(frame.pixel_sha256, [0; 32]);
+            // The present-time record defers the digest: computing it
+            // would cost a full-frame SHA-256 walk on the present
+            // thread for a value no production consumer reads.
+            assert_eq!(frame.pixel_sha256, [0; 32]);
         }
-        assert_ne!(returned[0].pixel_sha256, returned[1].pixel_sha256);
 
-        // The retained history returns the identical bytes in order,
-        // the latest record is the second frame, and the generic
-        // last-presentation slot holds the same second frame.
+        // The retained history returns the identical bytes in order
+        // with the materialized digest, the latest record is the
+        // second frame, and the generic last-presentation slot holds
+        // the same second frame.
         let history = g.presented_frames_snapshot();
         assert_eq!(history.len(), 2);
         assert_eq!(history[0].pixels, expected[0]);
         assert_eq!(history[1].pixels, expected[1]);
-        assert_eq!(history[0].pixel_sha256, returned[0].pixel_sha256);
-        assert_eq!(history[1].pixel_sha256, returned[1].pixel_sha256);
+        for (index, frame) in history.iter().enumerate() {
+            let digest: [u8; 32] = sha2::Sha256::digest(&expected[index]).into();
+            assert_eq!(frame.pixel_sha256, digest);
+            assert_ne!(frame.pixel_sha256, [0; 32]);
+        }
+        assert_ne!(history[0].pixel_sha256, history[1].pixel_sha256);
         let latest = g
             .last_swapchain_presentation
             .lock()

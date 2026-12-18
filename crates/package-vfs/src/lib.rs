@@ -10,6 +10,8 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+use std::collections::HashMap;
+use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
@@ -94,11 +96,22 @@ struct MountInner {
     root: PathBuf,
 }
 
+/// Most directory listings one VFS keeps. Past the bound lookups still work;
+/// they simply re-read the directory. Mount content is immutable package data,
+/// so one listing per directory is valid for the life of the table.
+const MAX_CACHED_DIRECTORIES: usize = 1024;
+
+/// One directory's case-folded name index, built once from a single read.
+struct DirectoryListing {
+    entries: Vec<(String, OsString)>,
+}
+
 struct VfsInner {
     mounts: Vec<MountInner>,
     active: AtomicBool,
     open_handles: AtomicUsize,
     pending_read_bytes: AtomicUsize,
+    directories: Mutex<HashMap<PathBuf, Arc<DirectoryListing>>>,
 }
 
 impl VfsInner {
@@ -169,13 +182,18 @@ impl Drop for ReadBudget<'_> {
     }
 }
 
-#[derive(Debug)]
-struct ParsedPath {
+/// A syntactically validated virtual path. Components are re-split from
+/// `relative` during resolution so parsing allocates nothing.
+struct VirtualPath<'a> {
     drive: char,
-    components: Vec<String>,
+    relative: &'a str,
 }
 
-fn parse_virtual_path(path: &str) -> Result<ParsedPath> {
+fn components(relative: &str) -> impl Iterator<Item = &str> {
+    relative.split(['\\', '/']).filter(|part| !part.is_empty())
+}
+
+fn parse_virtual_path(path: &str) -> Result<VirtualPath<'_>> {
     if path.is_empty() || path.len() > MAX_PATH_BYTES || path.chars().any(char::is_control) {
         return Err(VfsError::InvalidPath);
     }
@@ -187,22 +205,19 @@ fn parse_virtual_path(path: &str) -> Result<ParsedPath> {
         return Err(VfsError::InvalidPath);
     }
     let relative = &path[3..];
-    let mut components = Vec::new();
-    for component in relative.split(['\\', '/']) {
-        if component.is_empty() {
-            continue;
-        }
+    let mut count = 0usize;
+    for component in components(relative) {
         if component == "." || component == ".." {
             return Err(VfsError::InvalidPath);
         }
-        components.push(component.to_owned());
-        if components.len() > MAX_PATH_COMPONENTS {
+        count += 1;
+        if count > MAX_PATH_COMPONENTS {
             return Err(VfsError::InvalidPath);
         }
     }
-    Ok(ParsedPath {
+    Ok(VirtualPath {
         drive: bytes[0].to_ascii_uppercase() as char,
-        components,
+        relative,
     })
 }
 
@@ -210,24 +225,31 @@ fn folded(text: &str) -> String {
     text.to_lowercase()
 }
 
-fn lookup_component(directory: &Path, wanted: &str) -> Result<PathBuf> {
+fn list_directory(directory: &Path) -> Result<DirectoryListing> {
     let entries = fs::read_dir(directory).map_err(io_error)?;
-    let folded_wanted = folded(wanted);
-    let mut found = None;
+    let mut listed = Vec::new();
     for entry in entries {
         let entry = entry.map_err(io_error)?;
         let name = entry.file_name();
         let Some(text) = name.to_str() else {
             continue;
         };
-        if folded(text) == folded_wanted {
+        listed.push((folded(text), name));
+    }
+    Ok(DirectoryListing { entries: listed })
+}
+
+fn find_entry(listing: &DirectoryListing, folded_wanted: &str) -> Result<Option<OsString>> {
+    let mut found: Option<&OsString> = None;
+    for (folded_name, name) in &listing.entries {
+        if folded_name == folded_wanted {
             if found.is_some() {
                 return Err(VfsError::InvalidPath);
             }
-            found = Some(entry.path());
+            found = Some(name);
         }
     }
-    found.ok_or(VfsError::NotFound)
+    Ok(found.cloned())
 }
 
 fn reject_symlink(path: &Path) -> Result<()> {
@@ -237,24 +259,6 @@ fn reject_symlink(path: &Path) -> Result<()> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(io_error(error)),
     }
-}
-
-fn resolve(mount: &MountInner, parsed: &ParsedPath) -> Result<PathBuf> {
-    reject_symlink(&mount.root)?;
-    let mut current = mount.root.clone();
-    let last = parsed.components.len().saturating_sub(1);
-    for (index, component) in parsed.components.iter().enumerate() {
-        current = lookup_component(&current, component)?;
-        reject_symlink(&current)?;
-        let metadata = fs::symlink_metadata(&current).map_err(io_error)?;
-        if index != last && !metadata.is_dir() {
-            return Err(VfsError::NotFound);
-        }
-    }
-    if !current.starts_with(&mount.root) {
-        return Err(VfsError::InvalidPath);
-    }
-    Ok(current)
 }
 
 /// Immutable read-only multi-package mount table.
@@ -294,6 +298,7 @@ impl PackageVfs {
                 active: AtomicBool::new(true),
                 open_handles: AtomicUsize::new(0),
                 pending_read_bytes: AtomicUsize::new(0),
+                directories: Mutex::new(HashMap::new()),
             }),
         })
     }
@@ -311,13 +316,86 @@ impl PackageVfs {
             .ok_or(VfsError::DriveNotMounted)
     }
 
+    fn cache_poisoned() -> VfsError {
+        VfsError::Io(io::ErrorKind::Other)
+    }
+
+    /// One listing per directory, read lazily. The documented model treats
+    /// mounted package content as immutable while the table is alive.
+    fn cached_listing(&self, directory: &Path) -> Result<Option<Arc<DirectoryListing>>> {
+        let cache = self
+            .inner
+            .directories
+            .lock()
+            .map_err(|_| Self::cache_poisoned())?;
+        Ok(cache.get(directory).map(Arc::clone))
+    }
+
+    /// Reads a directory afresh and replaces any cached copy. An already
+    /// cached directory is always stored again; a new one respects the bound.
+    fn refresh_listing(&self, directory: &Path) -> Result<Arc<DirectoryListing>> {
+        let listing = Arc::new(list_directory(directory)?);
+        let mut cache = self
+            .inner
+            .directories
+            .lock()
+            .map_err(|_| Self::cache_poisoned())?;
+        if cache.contains_key(directory) || cache.len() < MAX_CACHED_DIRECTORIES {
+            cache.insert(directory.to_path_buf(), Arc::clone(&listing));
+        }
+        Ok(listing)
+    }
+
+    fn lookup_component(&self, directory: &Path, wanted: &str) -> Result<OsString> {
+        let folded_wanted = folded(wanted);
+        if let Some(listing) = self.cached_listing(directory)? {
+            if let Some(name) = find_entry(&listing, &folded_wanted)? {
+                return Ok(name);
+            }
+            // The cached listing may predate an entry created after the VFS
+            // was built, so a miss re-reads once before reporting absence.
+            let listing = self.refresh_listing(directory)?;
+            return find_entry(&listing, &folded_wanted)?.ok_or(VfsError::NotFound);
+        }
+        let listing = self.refresh_listing(directory)?;
+        find_entry(&listing, &folded_wanted)?.ok_or(VfsError::NotFound)
+    }
+
+    /// Walks each component once, rejecting symlinks and returning the final
+    /// metadata so opening does not stat the target a second time.
+    fn resolve(&self, mount: &MountInner, relative: &str) -> Result<(PathBuf, fs::Metadata)> {
+        reject_symlink(&mount.root)?;
+        let mut current = mount.root.clone();
+        let mut walked = components(relative).peekable();
+        let mut metadata = None;
+        while let Some(component) = walked.next() {
+            let name = self.lookup_component(&current, component)?;
+            current.push(name);
+            let found = fs::symlink_metadata(&current).map_err(io_error)?;
+            if found.file_type().is_symlink() {
+                return Err(VfsError::InvalidPath);
+            }
+            if walked.peek().is_some() && !found.is_dir() {
+                return Err(VfsError::NotFound);
+            }
+            metadata = Some(found);
+        }
+        if !current.starts_with(&mount.root) {
+            return Err(VfsError::InvalidPath);
+        }
+        let metadata = match metadata {
+            Some(metadata) => metadata,
+            None => fs::symlink_metadata(&current).map_err(io_error)?,
+        };
+        Ok((current, metadata))
+    }
+
     /// Resolves and opens a regular package file without reading it.
     pub fn open_file(&self, path: &str) -> Result<PackageFile> {
         self.inner.active()?;
         let parsed = parse_virtual_path(path)?;
         let mount = self.mount(parsed.drive)?;
-        let host_path = resolve(mount, &parsed)?;
-        let metadata = fs::metadata(&host_path).map_err(io_error)?;
+        let (host_path, metadata) = self.resolve(mount, parsed.relative)?;
         if !metadata.is_file() {
             return Err(VfsError::NotFile);
         }

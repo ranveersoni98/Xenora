@@ -907,7 +907,7 @@ fn compile_graphics_with_stage_abi_and_enabled_color_targets_uncached(
             super::decode_native_graphics(architecture, bytes)
                 .map_err(|reason| CompileError::GraphicsAbi { reason })
         } else {
-            decode_fixture(architecture, bytes).map(|decoded| (bytes, decoded))
+            decode_fixture(architecture, bytes).map(|decoded| (bytes, decoded.into()))
         };
         let result = stage_code.and_then(|(bytes, decoded)| {
             let lifted = lift(stage, &decoded, bytes.len(), abi, synthetic)?;
@@ -1017,7 +1017,7 @@ fn compile_graphics_with_stage_abi_and_enabled_color_targets_uncached(
     // the emitted shader is byte-identical to the historical form.
     let mut flat_attributes = 0u16;
     let mut perspective_attributes = 0u16;
-    for node in &pixel_decoded {
+    for node in pixel_decoded.iter() {
         match node.instruction {
             Instruction::Interpolate {
                 phase: InterpolationPhase::First,
@@ -1107,7 +1107,7 @@ fn compile_graphics_with_stage_abi_and_enabled_color_targets_uncached(
         String::with_capacity((vertex_decoded.len() + pixel_decoded.len()) * 40 + 16);
     for (name, instructions) in [("vertex", vertex_decoded), ("pixel", pixel_decoded)] {
         let _ = writeln!(disassembly, "{name}:");
-        for instruction in instructions {
+        for instruction in instructions.iter() {
             let _ = writeln!(disassembly, "{instruction}");
         }
     }

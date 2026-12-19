@@ -1060,6 +1060,31 @@ mod tests {
         let xor = left.xor(right);
         assert_eq!((xor.zero, xor.one), (!0b0110, 0b0110));
     }
+
+    #[test]
+    fn graphics_decode_is_memoized_by_content() {
+        let code: Vec<u8> = [0xbf81_0000u32]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let (first_extent, first) =
+            super::decode_native_graphics(super::Architecture::Gfx1030, &code).unwrap();
+        let (second_extent, second) =
+            super::decode_native_graphics(super::Architecture::Gfx1030, &code).unwrap();
+        assert_eq!(first_extent, second_extent);
+        assert!(
+            std::sync::Arc::ptr_eq(&first, &second),
+            "identical bytes must reuse the decoded instruction stream"
+        );
+        // Different bytes are a different entry, not a stale reuse.
+        let other: Vec<u8> = [0xbf80_0000u32, 0xbf81_0000]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let (_, third) =
+            super::decode_native_graphics(super::Architecture::Gfx1030, &other).unwrap();
+        assert!(!std::sync::Arc::ptr_eq(&first, &third));
+    }
 }
 
 // PHOENIX_COMPUTE_BATCH_V8: reuse the production bounded decoder. A successful
@@ -1776,7 +1801,7 @@ pub fn phoenix_v33b_graphics_code(code: &[u8], wave32: bool) -> Result<&[u8], &'
             VectorSource::Register(_) | VectorSource::Immediate(_) | VectorSource::Scalar(0..=105)
         )
     };
-    for d in decoded {
+    for d in decoded.iter() {
         let safe = match d.instruction {
             // PHOENIX_V63_INTERPOLATION: stage-specific validation remains in SSA lift.
             Instruction::ScalarUnary {
@@ -2314,13 +2339,99 @@ pub fn phoenix_v47_graphics_extent(code: &[u8]) -> Result<&[u8], &'static str> {
     decode_native_graphics(Architecture::Gfx1030, code).map(|(extent, _)| extent)
 }
 
+/// Bounded in-process memo for graphics decodes, keyed by a SHA-256 digest of
+/// the architecture tag and the code bytes.
+///
+/// One stage is decoded repeatedly: the extent guard alone runs inside the
+/// dynamic-descriptor proof, the stage-pointer proof, the descriptor contract
+/// and the census, and the V33B gate decodes the same extent again. A decode
+/// is a pure function of those bytes, so the first result serves the rest.
+/// Only successful decodes are kept; the map is bounded by charged bytes
+/// (digest, extent length and the decoded instructions) and an entry cap,
+/// evicting arbitrary entries down towards the budget like
+/// [`TranslationCache`].
+const DECODE_CACHE_MAX_ENTRIES: usize = 4096;
+const DECODE_CACHE_BYTE_BUDGET: usize = 64 * 1024 * 1024;
+
+struct DecodeCache {
+    /// `(executable extent length, charged bytes, decoded instructions)`.
+    map: HashMap<[u8; 32], (usize, usize, std::sync::Arc<[DecodedInstruction]>)>,
+    bytes: usize,
+}
+
+static DECODE_CACHE: std::sync::OnceLock<std::sync::Mutex<DecodeCache>> =
+    std::sync::OnceLock::new();
+
+fn decode_cache() -> &'static std::sync::Mutex<DecodeCache> {
+    DECODE_CACHE.get_or_init(|| {
+        std::sync::Mutex::new(DecodeCache {
+            map: HashMap::new(),
+            bytes: 0,
+        })
+    })
+}
+
+fn decode_cache_key(architecture: Architecture, code: &[u8]) -> [u8; 32] {
+    use sha2::Digest;
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(translation_architecture_tag(architecture));
+    hasher.update([0u8]);
+    hasher.update((code.len() as u64).to_le_bytes());
+    hasher.update(code);
+    hasher.finalize().into()
+}
+
 fn decode_native_graphics(
     architecture: Architecture,
     code: &[u8],
-) -> Result<(&[u8], Vec<DecodedInstruction>), &'static str> {
+) -> Result<(&[u8], std::sync::Arc<[DecodedInstruction]>), &'static str> {
     if code.is_empty() || code.len() > 1024 * 1024 || code.len() % 4 != 0 {
         return Err("V47 invalid graphics code extent");
     }
+    let key = decode_cache_key(architecture, code);
+    {
+        let cache = decode_cache();
+        let cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((extent_len, _, decoded)) = cache.map.get(&key) {
+            return Ok((&code[..*extent_len], std::sync::Arc::clone(decoded)));
+        }
+    }
+    let (extent_len, decoded) = decode_native_graphics_uncached(architecture, code)?;
+    let decoded: std::sync::Arc<[DecodedInstruction]> = decoded.into();
+    let charge = 32usize.saturating_add(8).saturating_add(
+        decoded
+            .len()
+            .saturating_mul(std::mem::size_of::<DecodedInstruction>()),
+    );
+    if charge <= DECODE_CACHE_BYTE_BUDGET {
+        let cache = decode_cache();
+        let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+        while cache.bytes.saturating_add(charge) > DECODE_CACHE_BYTE_BUDGET
+            || cache.map.len() >= DECODE_CACHE_MAX_ENTRIES
+        {
+            let Some(victim) = cache.map.keys().next().copied() else {
+                break;
+            };
+            let (_, evicted_bytes, _) = cache
+                .map
+                .remove(&victim)
+                .expect("victim key taken from the same map");
+            cache.bytes = cache.bytes.saturating_sub(evicted_bytes);
+        }
+        if cache.bytes.saturating_add(charge) <= DECODE_CACHE_BYTE_BUDGET {
+            cache.bytes = cache.bytes.saturating_add(charge);
+            cache
+                .map
+                .insert(key, (extent_len, charge, std::sync::Arc::clone(&decoded)));
+        }
+    }
+    Ok((&code[..extent_len], decoded))
+}
+
+fn decode_native_graphics_uncached(
+    architecture: Architecture,
+    code: &[u8],
+) -> Result<(usize, Vec<DecodedInstruction>), &'static str> {
     let mut offset = 0usize;
     let mut decoded: Vec<DecodedInstruction> = Vec::new();
     while offset < code.len() {
@@ -2378,7 +2489,7 @@ fn decode_native_graphics(
                     code.len() - offset
                 ));
             }
-            return Ok((&code[..offset], decoded));
+            return Ok((offset, decoded));
         }
     }
     Err("V47 graphics missing end program")

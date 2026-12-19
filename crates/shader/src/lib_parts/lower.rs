@@ -13,9 +13,9 @@ fn prove_flat_offset(affine: AffineIndex, width_bytes: u64, store: bool) -> bool
 }
 
 fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, Op)>, CompileError> {
-    let mut operations = Vec::new();
+    let mut operations = Vec::with_capacity(decoded.len());
     let mut registers = [None::<Value>; 256];
-    let mut facts = Vec::<KnownBits>::new();
+    let mut facts = Vec::<KnownBits>::with_capacity(decoded.len());
     let mut affine = HashMap::new();
     let mut pending_load: Option<Vec<(usize, Value)>> = None;
     let mut pending_ds_return: PendingDsReturn = None;

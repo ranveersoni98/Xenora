@@ -269,6 +269,34 @@ fn compile_with_uncached(
     options: CompileOptions,
 ) -> Result<CompiledShader, CompileError> {
     let decoded = decode_fixture(architecture, bytes)?;
+    // Cheap decode-level rejection before lifting: one texture object cannot
+    // expose both Metal sample and typed-read access, so a program mixing the
+    // two is refused as a whole. The post-lift check below is authoritative;
+    // this one runs first so the same refusal does not pay for the lifting
+    // loop or the optional folding/CSE passes.
+    let mut samples = false;
+    let mut typed_images = false;
+    for instruction in &decoded {
+        match instruction.instruction {
+            Instruction::ImageSampleLz { .. }
+            | Instruction::ImageSampleL { .. }
+            | Instruction::ImageSampleB { .. }
+            | Instruction::ImageSampleD { .. }
+            | Instruction::ImageGather4 { .. } => samples = true,
+            Instruction::ImageLoad { .. }
+            | Instruction::ImageLoadMip { .. }
+            | Instruction::ImageGetResInfo { .. }
+            | Instruction::ImageStore { .. }
+            | Instruction::ImageStoreMip { .. } => typed_images = true,
+            _ => {}
+        }
+        if samples && typed_images {
+            return Err(CompileError::Verify {
+                offset: 0,
+                reason: "typed image loads cannot be mixed with texture sampling",
+            });
+        }
+    }
     let mut operations = lift(&decoded, bytes.len())?;
     validate_bounded_sample_operations(&operations)?;
     if options.fold_constants {

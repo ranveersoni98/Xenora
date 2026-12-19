@@ -47,7 +47,7 @@
 //! through that quad yields the next index's first leaf, and the second
 //! transfer consumes it.
 
-use crate::{phoenix_v47_graphics_extent, phoenix_v65_scalar_op};
+use crate::phoenix_v65_scalar_op;
 use xenora_decoder::{
     Architecture, Instruction, ScalarAluOp, ScalarImmediateOp, ScalarSource, ScalarUnaryOp,
     VectorSource,
@@ -379,6 +379,78 @@ fn v66_writer_tag(ins: Instruction, at: usize) -> V66Writer {
     }
 }
 
+/// One arm result staged until after the written SGPR range is cleared.
+///
+/// The predecessor code snapshotted six 256-entry state arrays before every
+/// instruction so the arms could read pre-instruction values after the range
+/// clear. `value` and `vgpr` alone were ~135 KiB of copy per instruction
+/// (`Option<PhoenixV66Index>` is 260 bytes), which dominated the pass. The
+/// arms now run against the live pre-clear state and stage their writes here;
+/// the clear then runs exactly as before and the staged writes are applied
+/// afterwards, so the resulting state is identical.
+#[derive(Clone, Copy)]
+struct V66Staged {
+    reg: u8,
+    value: Option<Option<PhoenixV66Index>>,
+    origin: Option<Option<u8>>,
+    zero: Option<bool>,
+}
+
+impl V66Staged {
+    const NONE: Self = Self {
+        reg: 0,
+        value: None,
+        origin: None,
+        zero: None,
+    };
+
+    fn apply(
+        self,
+        value: &mut [Option<PhoenixV66Index>; 256],
+        origin: &mut [Option<u8>; 256],
+        zero: &mut [bool; 256],
+    ) {
+        let reg = usize::from(self.reg);
+        if let Some(staged) = self.value {
+            value[reg] = staged;
+        }
+        if let Some(staged) = self.origin {
+            origin[reg] = staged;
+        }
+        if let Some(staged) = self.zero {
+            zero[reg] = staged;
+        }
+    }
+}
+
+/// Set one VGPR provenance entry and keep the proven-register bitset in sync,
+/// so clearing provenance touches only the entries that are set instead of
+/// memsetting the whole 256-entry array (65 KiB) per instruction.
+fn v66_vgpr_set(
+    vgpr: &mut [Option<PhoenixV66Index>; 256],
+    proven: &mut [u64; 4],
+    reg: usize,
+    index: Option<PhoenixV66Index>,
+) {
+    vgpr[reg] = index;
+    let bit = 1u64 << (reg & 63);
+    if index.is_some() {
+        proven[reg >> 6] |= bit;
+    } else {
+        proven[reg >> 6] &= !bit;
+    }
+}
+
+fn v66_vgpr_clear(vgpr: &mut [Option<PhoenixV66Index>; 256], proven: &mut [u64; 4]) {
+    for (word, bits) in proven.iter_mut().enumerate() {
+        while *bits != 0 {
+            let bit = bits.trailing_zeros() as usize;
+            vgpr[word * 64 + bit] = None;
+            *bits &= *bits - 1;
+        }
+    }
+}
+
 /// Find dynamic descriptor loads through `table_roots`.
 ///
 /// `compact_roots` are one-dword table roots whose high word the shader sets
@@ -388,8 +460,11 @@ pub fn phoenix_v66_dynamic_table_loads(
     table_roots: &[u8],
     compact_roots: &[u8],
 ) -> Result<Vec<PhoenixV66DynamicTransfer>, &'static str> {
-    let code = phoenix_v47_graphics_extent(code)?;
-    let decoded = xenora_decoder::decode(Architecture::Gfx1030, code).map_err(|_| "V66 decode")?;
+    // The extent decode is the same decode this stage already performs in
+    // its callers; `decode_native_graphics` memoizes it by content digest,
+    // so the second pass over one shader (sampler roots after table roots)
+    // reuses the first result.
+    let (code, decoded) = crate::decode_native_graphics(Architecture::Gfx1030, code)?;
     let mut out = Vec::new();
     // Each forward edge carries the facts true at the branch. A load in
     // either arm can use definitions local to that arm. At a join only
@@ -452,6 +527,9 @@ pub fn phoenix_v66_dynamic_table_loads(
     // writer, join, or loop merge clears it conservatively: a VGPR proven
     // here holds the same value in every lane by construction.
     let mut vgpr: [Option<PhoenixV66Index>; 256] = [None; 256];
+    // Registers with a `Some` entry in `vgpr`, so a provenance clear visits
+    // only those instead of the whole array.
+    let mut vgpr_proven = [0u64; 4];
     // Producer evidence for trace-only diagnostics: for each SOP2 whose
     // result stayed unproven, the (register, writer) of each unproven
     // register operand at that point. Recorded only under the trace env.
@@ -460,7 +538,7 @@ pub fn phoenix_v66_dynamic_table_loads(
         usize,
         (Option<(u8, V66Writer)>, Option<(u8, V66Writer)>),
     > = std::collections::HashMap::new();
-    for item in &decoded {
+    for item in decoded.iter() {
         if let Some(saved) = incoming.remove(&item.offset) {
             for (r, fact) in saved.into_iter().enumerate() {
                 if !fallthrough {
@@ -477,7 +555,7 @@ pub fn phoenix_v66_dynamic_table_loads(
             fallthrough = true;
             // VGPR provenance is not part of branch snapshots; a join (or
             // an adopted arm entry) drops it rather than guessing.
-            vgpr = [None; 256];
+            v66_vgpr_clear(&mut vgpr, &mut vgpr_proven);
         } else if !fallthrough {
             continue;
         }
@@ -543,14 +621,14 @@ pub fn phoenix_v66_dynamic_table_loads(
                         }
                     }
                 }
-                vgpr = [None; 256];
+                v66_vgpr_clear(&mut vgpr, &mut vgpr_proven);
             } else {
                 value = [None; 256];
                 origin = [None; 256];
                 zero = [false; 256];
                 materialized = [false; 256];
                 writer = [V66Writer::Unknown; 256];
-                vgpr = [None; 256];
+                v66_vgpr_clear(&mut vgpr, &mut vgpr_proven);
                 for saved in incoming.values_mut() {
                     saved.fill((None, None, false, false));
                 }
@@ -713,41 +791,32 @@ pub fn phoenix_v66_dynamic_table_loads(
                 }
             }
         }
-        // Apply this instruction's SGPR effect. Capture sources first.
-        let (prior, prior_origin, prior_zero, prior_vgpr, prior_writer, prior_materialized) =
-            (value, origin, zero, vgpr, writer, materialized);
+        // Apply this instruction's SGPR effect. The arms below run against
+        // the pre-clear state (exactly what the former whole-array snapshot
+        // preserved) and stage their writes; the range clear runs afterwards
+        // and the staged writes are applied on top, so the final state is
+        // identical to the snapshot version without copying six 256-entry
+        // arrays per instruction.
         match crate::phoenix_v56_sgpr_effect(item.instruction) {
             Some(Some((dst, n))) => {
                 let tag = v66_writer_tag(item.instruction, item.offset);
-                for r in usize::from(dst)..(usize::from(dst) + usize::from(n)).min(256) {
-                    value[r] = None;
-                    origin[r] = None;
-                    zero[r] = false;
-                    // Any SGPR write clears materialization, except the
-                    // quad this very transfer just materialized above.
-                    let just_set = just_materialized
-                        .is_some_and(|d| (usize::from(d)..usize::from(d) + 4).contains(&r));
-                    if !just_set {
-                        materialized[r] = false;
-                    }
-                    writer[r] = tag;
-                }
+                let mut staged = [V66Staged::NONE; 2];
                 match item.instruction {
                     Instruction::ScalarUnary {
                         op: ScalarUnaryOp::MovB32,
                         dst,
                         src,
                     } if dst <= 105 => {
-                        let d = usize::from(dst);
-                        value[d] = read(src, &prior);
-                        if let ScalarSource::Register(s) = src {
-                            if s <= 105 {
-                                origin[d] = prior_origin[usize::from(s)];
-                                zero[d] = prior_zero[usize::from(s)];
-                            }
+                        staged[0].reg = dst;
+                        staged[0].value = Some(read(src, &value));
+                        if let ScalarSource::Register(s) = src
+                            && s <= 105
+                        {
+                            staged[0].origin = Some(origin[usize::from(s)]);
+                            staged[0].zero = Some(zero[usize::from(s)]);
                         }
                         if src == ScalarSource::Immediate(0) {
-                            zero[d] = true;
+                            staged[0].zero = Some(true);
                         }
                     }
                     // `s_mov_b64` (non-WQM) copies both dwords; a proven
@@ -757,12 +826,15 @@ pub fn phoenix_v66_dynamic_table_loads(
                         src,
                         wqm: false,
                     } if dst <= 104 && src <= 104 => {
+                        // Read the whole source pair first: src may alias dst.
+                        let old_value = [value[usize::from(src)], value[usize::from(src) + 1]];
+                        let old_origin = [origin[usize::from(src)], origin[usize::from(src) + 1]];
+                        let old_zero = [zero[usize::from(src)], zero[usize::from(src) + 1]];
                         for k in 0..2usize {
-                            let d = usize::from(dst) + k;
-                            let s = usize::from(src) + k;
-                            value[d] = prior[s];
-                            origin[d] = prior_origin[s];
-                            zero[d] = prior_zero[s];
+                            staged[k].reg = dst + k as u8;
+                            staged[k].value = Some(old_value[k]);
+                            staged[k].origin = Some(old_origin[k]);
+                            staged[k].zero = Some(old_zero[k]);
                         }
                     }
                     Instruction::ScalarUnary {
@@ -770,36 +842,41 @@ pub fn phoenix_v66_dynamic_table_loads(
                         dst,
                         src,
                     } if dst <= 105 => {
-                        value[usize::from(dst)] = read(src, &prior).and_then(|a| v66_not(&a));
+                        staged[0].reg = dst;
+                        staged[0].value = Some(read(src, &value).and_then(|a| v66_not(&a)));
                     }
                     Instruction::ScalarUnary {
                         op: ScalarUnaryOp::SextI32I8,
                         dst,
                         src,
                     } if dst <= 105 => {
-                        value[usize::from(dst)] = read(src, &prior).and_then(|a| v66_sext(&a, 8));
+                        staged[0].reg = dst;
+                        staged[0].value = Some(read(src, &value).and_then(|a| v66_sext(&a, 8)));
                     }
                     Instruction::ScalarUnary {
                         op: ScalarUnaryOp::SextI32I16,
                         dst,
                         src,
                     } if dst <= 105 => {
-                        value[usize::from(dst)] = read(src, &prior).and_then(|a| v66_sext(&a, 16));
+                        staged[0].reg = dst;
+                        staged[0].value = Some(read(src, &value).and_then(|a| v66_sext(&a, 16)));
                     }
                     // Lane-0 reads of a VGPR proven uniform by `v_mov_b32`
                     // (see `vgpr` above) copy that proven value.
                     Instruction::NativeReadFirstLane { dst, src } if dst <= 105 => {
-                        value[usize::from(dst)] = match src {
-                            VectorSource::Register(v) => prior_vgpr[usize::from(v)],
-                            VectorSource::Scalar(s) if s <= 105 => prior[usize::from(s)],
+                        staged[0].reg = dst;
+                        staged[0].value = Some(match src {
+                            VectorSource::Register(v) => vgpr[usize::from(v)],
+                            VectorSource::Scalar(s) if s <= 105 => value[usize::from(s)],
                             VectorSource::Immediate(bits) => {
                                 Some(PhoenixV66Index::leaf(PhoenixV66Step::Const(bits)))
                             }
                             _ => None,
-                        };
+                        });
                     }
                     Instruction::NativeReadLane { dst, src, lane: 0 } if dst <= 105 => {
-                        value[usize::from(dst)] = prior_vgpr[usize::from(src)];
+                        staged[0].reg = dst;
+                        staged[0].value = Some(vgpr[usize::from(src)]);
                     }
                     Instruction::ScalarAlu {
                         op,
@@ -807,17 +884,19 @@ pub fn phoenix_v66_dynamic_table_loads(
                         src0,
                         src1,
                     } if dst <= 105 && phoenix_v65_scalar_op(op) => {
-                        let a = read(src0, &prior);
-                        let b = read(src1, &prior);
-                        value[usize::from(dst)] = match (&a, &b) {
+                        let a = read(src0, &value);
+                        let b = read(src1, &value);
+                        let combined = match (&a, &b) {
                             (Some(a), Some(b)) => PhoenixV66Index::combine(op, a, b),
                             _ => None,
                         };
-                        if trace_enabled && value[usize::from(dst)].is_none() {
+                        staged[0].reg = dst;
+                        staged[0].value = Some(combined);
+                        if trace_enabled && combined.is_none() {
                             let unproven = |src: &ScalarSource, got: &Option<PhoenixV66Index>| {
                                 match (src, got) {
                                     (ScalarSource::Register(r), None) => {
-                                        Some((*r, prior_writer[usize::from(*r)]))
+                                        Some((*r, writer[usize::from(*r)]))
                                     }
                                     _ => None,
                                 }
@@ -846,32 +925,32 @@ pub fn phoenix_v66_dynamic_table_loads(
                         let soff_const = match soffset {
                             None => Some(0),
                             Some(s) if s <= 105 => {
-                                prior[usize::from(s)].and_then(|p| v66_const_value(&p))
+                                value[usize::from(s)].and_then(|p| v66_const_value(&p))
                             }
                             Some(_) => None,
                         };
                         let quad_ok = (0..4).all(|i| {
-                            prior_origin
+                            origin
                                 .get(usize::from(resource) + i)
                                 .copied()
                                 .flatten()
                                 .is_some()
-                        }) && prior_origin[usize::from(resource)]
-                            .zip(prior_origin[usize::from(resource) + 1])
+                        }) && origin[usize::from(resource)]
+                            .zip(origin[usize::from(resource) + 1])
                             .is_some_and(|(a, b)| b == a + 1)
-                            && prior_origin[usize::from(resource) + 2]
-                                .zip(prior_origin[usize::from(resource) + 3])
+                            && origin[usize::from(resource) + 2]
+                                .zip(origin[usize::from(resource) + 3])
                                 .is_some_and(|(a, b)| b == a + 1)
-                            && prior_origin[usize::from(resource) + 2]
-                                == prior_origin[usize::from(resource)].map(|r| r + 2);
-                        value[usize::from(dst)] = if quad_ok {
+                            && origin[usize::from(resource) + 2]
+                                == origin[usize::from(resource)].map(|r| r + 2);
+                        let loaded = if quad_ok {
                             soff_const
                                 .and_then(|s| offset.checked_add(s))
                                 .and_then(|byte_offset| {
                                     v66_loaded_leaf(
                                         resource,
                                         byte_offset,
-                                        &prior_origin,
+                                        &origin,
                                         table_roots,
                                         compact_roots,
                                     )
@@ -883,12 +962,14 @@ pub fn phoenix_v66_dynamic_table_loads(
                                     v66_materialized_leaf(
                                         resource,
                                         byte_offset,
-                                        &prior_materialized,
+                                        &materialized,
                                         table_roots,
                                         compact_roots,
                                     )
                                 })
                         };
+                        staged[0].reg = dst;
+                        staged[0].value = Some(loaded);
                     }
                     // Scalar load through an intact entry pair that is not a
                     // known table/sampler root: first dword is a `Loaded`
@@ -896,13 +977,14 @@ pub fn phoenix_v66_dynamic_table_loads(
                     Instruction::ScalarPointerLoad {
                         dst, base, offset, ..
                     } if dst <= 105 => {
-                        value[usize::from(dst)] = v66_loaded_leaf(
+                        staged[0].reg = dst;
+                        staged[0].value = Some(v66_loaded_leaf(
                             base,
                             offset,
-                            &prior_origin,
+                            &origin,
                             table_roots,
                             compact_roots,
-                        );
+                        ));
                     }
                     Instruction::NativeScalarPointerLoadReg {
                         dst,
@@ -914,42 +996,78 @@ pub fn phoenix_v66_dynamic_table_loads(
                         let soff_const = if soffset == 125 {
                             Some(0)
                         } else if soffset <= 105 {
-                            prior[usize::from(soffset)].and_then(|p| v66_const_value(&p))
+                            value[usize::from(soffset)].and_then(|p| v66_const_value(&p))
                         } else {
                             None
                         };
-                        value[usize::from(dst)] = soff_const
-                            .and_then(|s| offset.checked_add(s))
-                            .and_then(|byte_offset| {
-                                v66_loaded_leaf(
-                                    base,
-                                    byte_offset,
-                                    &prior_origin,
-                                    table_roots,
-                                    compact_roots,
-                                )
-                            });
+                        staged[0].reg = dst;
+                        staged[0].value =
+                            Some(soff_const.and_then(|s| offset.checked_add(s)).and_then(
+                                |byte_offset| {
+                                    v66_loaded_leaf(
+                                        base,
+                                        byte_offset,
+                                        &origin,
+                                        table_roots,
+                                        compact_roots,
+                                    )
+                                },
+                            ));
                     }
                     Instruction::ScalarImmediate { op, dst, simm16 } if dst <= 105 => {
                         let imm = PhoenixV66Index::leaf(PhoenixV66Step::Const(i32::from(
                             simm16 as i16,
                         )
                             as u32));
-                        value[usize::from(dst)] = match op {
+                        let updated = match op {
                             ScalarImmediateOp::MovkI32 => Some(imm),
-                            ScalarImmediateOp::AddkI32 => prior[usize::from(dst)].and_then(|p| {
+                            ScalarImmediateOp::AddkI32 => value[usize::from(dst)].and_then(|p| {
                                 PhoenixV66Index::combine(ScalarAluOp::AddI32, &p, &imm)
                             }),
-                            ScalarImmediateOp::MulkI32 => prior[usize::from(dst)].and_then(|p| {
+                            ScalarImmediateOp::MulkI32 => value[usize::from(dst)].and_then(|p| {
                                 PhoenixV66Index::combine(ScalarAluOp::MulI32, &p, &imm)
                             }),
                             ScalarImmediateOp::CmovkI32 => None,
                         };
+                        staged[0].reg = dst;
+                        staged[0].value = Some(updated);
                     }
                     _ => {}
                 }
+                for r in usize::from(dst)..(usize::from(dst) + usize::from(n)).min(256) {
+                    value[r] = None;
+                    origin[r] = None;
+                    zero[r] = false;
+                    // Any SGPR write clears materialization, except the
+                    // quad this very transfer just materialized above.
+                    let just_set = just_materialized
+                        .is_some_and(|d| (usize::from(d)..usize::from(d) + 4).contains(&r));
+                    if !just_set {
+                        materialized[r] = false;
+                    }
+                    writer[r] = tag;
+                }
+                for staged in staged {
+                    staged.apply(&mut value, &mut origin, &mut zero);
+                }
             }
             Some(None) => {
+                // `v_mov_b32` reads the pre-tag state (the former snapshot);
+                // capture its source before the transport tag below writes.
+                let move_source = match item.instruction {
+                    Instruction::MoveB32 { dst, src } => Some((
+                        usize::from(dst),
+                        match src {
+                            VectorSource::Scalar(s) if s <= 105 => value[usize::from(s)],
+                            VectorSource::Register(v) => vgpr[usize::from(v)],
+                            VectorSource::Immediate(bits) => {
+                                Some(PhoenixV66Index::leaf(PhoenixV66Step::Const(bits)))
+                            }
+                            _ => None,
+                        },
+                    )),
+                    _ => None,
+                };
                 // A V58 transport tag writes its descriptor span.
                 if let Instruction::ScalarNop { cycles } = item.instruction {
                     if cycles & 0xf000 == 0x8000 {
@@ -968,15 +1086,10 @@ pub fn phoenix_v66_dynamic_table_loads(
                 match item.instruction {
                     // `v_mov_b32` from a proven scalar/immediate (or a
                     // VGPR already proven uniform) proves that VGPR.
-                    Instruction::MoveB32 { dst, src } => {
-                        vgpr[usize::from(dst)] = match src {
-                            VectorSource::Scalar(s) if s <= 105 => prior[usize::from(s)],
-                            VectorSource::Register(v) => prior_vgpr[usize::from(v)],
-                            VectorSource::Immediate(bits) => {
-                                Some(PhoenixV66Index::leaf(PhoenixV66Step::Const(bits)))
-                            }
-                            _ => None,
-                        };
+                    Instruction::MoveB32 { .. } => {
+                        if let Some((dst, source)) = move_source {
+                            v66_vgpr_set(&mut vgpr, &mut vgpr_proven, dst, source);
+                        }
                     }
                     // Forms with no VGPR write keep VGPR provenance; every
                     // other vector-writing form drops it conservatively.
@@ -1005,7 +1118,7 @@ pub fn phoenix_v66_dynamic_table_loads(
                     | Instruction::Barrier
                     | Instruction::NativeNullMove => {}
                     _ => {
-                        vgpr = [None; 256];
+                        v66_vgpr_clear(&mut vgpr, &mut vgpr_proven);
                     }
                 }
             }
@@ -1015,7 +1128,7 @@ pub fn phoenix_v66_dynamic_table_loads(
                 zero = [false; 256];
                 materialized = [false; 256];
                 writer = [v66_writer_tag(item.instruction, item.offset); 256];
-                vgpr = [None; 256];
+                v66_vgpr_clear(&mut vgpr, &mut vgpr_proven);
             }
         }
     }

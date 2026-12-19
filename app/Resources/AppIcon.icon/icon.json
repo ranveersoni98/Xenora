@@ -1,0 +1,88 @@
+{
+  "fill": {
+    "automatic-gradient": "extended-srgb:0.016,0.065,0.081,1.000"
+  },
+  "groups": [
+    {
+      "name": "e",
+      "layers": [
+        {
+          "image-name": "e.svg",
+          "name": "e"
+        }
+      ],
+      "opacity": 1,
+      "specular": false,
+      "translucency": {
+        "enabled": false,
+        "value": 0
+      },
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.16
+      }
+    },
+    {
+      "name": "X",
+      "layers": [
+        {
+          "image-name": "X.svg",
+          "name": "X"
+        }
+      ],
+      "opacity": 1,
+      "specular": false,
+      "translucency": {
+        "enabled": false,
+        "value": 0
+      },
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.16
+      }
+    },
+    {
+      "name": "Edge",
+      "layers": [
+        {
+          "image-name": "Edge.svg",
+          "name": "Edge"
+        }
+      ],
+      "opacity": 0.89,
+      "specular": true,
+      "translucency": {
+        "enabled": true,
+        "value": 0.42
+      },
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.5
+      }
+    },
+    {
+      "name": "Emerald",
+      "layers": [
+        {
+          "image-name": "Emerald.svg",
+          "name": "Emerald"
+        }
+      ],
+      "opacity": 0.95,
+      "specular": true,
+      "translucency": {
+        "enabled": true,
+        "value": 0.42
+      },
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.5
+      }
+    }
+  ],
+  "supported-platforms": {
+    "squares": [
+      "macOS"
+    ]
+  }
+}

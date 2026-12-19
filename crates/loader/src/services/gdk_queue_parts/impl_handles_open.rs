@@ -71,6 +71,7 @@ impl QueueHandles {
                 ports: composite
                     .unwrap_or([0x5157_0000_0000_0000 | next, 0x5143_0000_0000_0000 | next]),
                 modes,
+                guest_modes: modes,
             }),
         );
         Ok(())
@@ -97,7 +98,7 @@ impl QueueHandles {
             live.ports
                 .iter()
                 .position(|&candidate| candidate == port)
-                .map(|index| live.modes[index])
+                .map(|index| live.guest_modes[index])
         })
     }
 

@@ -247,6 +247,7 @@ impl QueueHandles {
                 uncounted_pool_workers,
                 callback_queued: false,
                 complete: false,
+                sync_waiters: BTreeSet::new(),
             },
         );
         // Internal drain, mirroring the reference Terminate: pending tasks

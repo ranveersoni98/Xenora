@@ -258,6 +258,7 @@ impl ObjectState {
             signal: Arc::new(Mutex::new(events::Waitable::Event {
                 manual_reset: true,
                 signaled,
+                pending: 0,
                 pulse_epoch: 0,
             })),
             hooks: Mutex::new(None),
@@ -443,6 +444,7 @@ fn waitable_worker_handles_pass_priority_rights_per_thread() {
             state: Arc::new(Mutex::new(events::Waitable::Event {
                 manual_reset: true,
                 signaled: false,
+                pending: 0,
                 pulse_epoch: 0,
             })),
             access: threads::THREAD_ALL_ACCESS,

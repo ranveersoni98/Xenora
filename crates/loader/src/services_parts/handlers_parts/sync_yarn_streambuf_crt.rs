@@ -12,7 +12,7 @@
         context: &mut ServiceContext<'_>,
         lock: u64,
     ) -> Outcome<u32> {
-        Ok(u32::from(super::synch::try_acquire_srw(
+        Ok(u32::from(super::synch::try_acquire_srw_fair(
             context.state,
             context.memory,
             lock,
@@ -51,7 +51,7 @@
         context: &mut ServiceContext<'_>,
         lock: u64,
     ) -> Outcome<u32> {
-        Ok(u32::from(super::synch::try_acquire_srw(
+        Ok(u32::from(super::synch::try_acquire_srw_fair(
             context.state,
             context.memory,
             lock,

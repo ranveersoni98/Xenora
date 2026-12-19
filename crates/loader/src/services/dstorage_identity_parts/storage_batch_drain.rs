@@ -2112,6 +2112,7 @@ fn missing_marker_does_not_strand_following_status_or_event() {
     let event = Arc::new(Mutex::new(Waitable::Event {
         manual_reset: true,
         signaled: false,
+        pending: 0,
         pulse_epoch: 0,
     }));
     f.storage_batch.statuses.insert(
@@ -2993,6 +2994,7 @@ fn publish_contention_defers_event_then_release_signals() {
     let event = Arc::new(Mutex::new(Waitable::Event {
         manual_reset: true,
         signaled: false,
+        pending: 0,
         pulse_epoch: 0,
     }));
     let (mut f, mut memory, heap) = drain_test_factory(

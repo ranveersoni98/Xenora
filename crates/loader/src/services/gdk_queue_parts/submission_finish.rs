@@ -264,7 +264,11 @@ pub(crate) fn pump_serialized_callback(
                 matches!(
                     queue.modes[*port],
                     SERIALIZED_THREAD_POOL | THREAD_POOL | IMMEDIATE
-                )
+                ) && (!queues.terminated.contains(&queue.id)
+                    || queues
+                        .terminations
+                        .get(&queue.id)
+                        .is_some_and(|termination| !termination.sync_waiters.is_empty()))
             })
             .collect();
         let mut selected = None;

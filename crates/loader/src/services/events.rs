@@ -61,6 +61,14 @@ pub(super) enum Waitable {
     Event {
         manual_reset: bool,
         signaled: bool,
+        /// Auto-reset signals already assigned to parked waiters. Windows
+        /// hands a synchronization event's signal directly to one waiter
+        /// at `SetEvent` time, so back-to-back sets each release a waiter
+        /// even before the first one runs; a single boolean would collapse
+        /// them into one and strand the rest. `signaled` stays the stored
+        /// latch for the no-waiter case (and the whole state of a
+        /// manual-reset event).
+        pending: u32,
         /// Bumped by every `PulseEvent`. A waiter parked before the bump
         /// sees the advance as readiness for that member; the pulse does
         /// not change `signaled`, so it never latches for later waiters.
@@ -175,9 +183,10 @@ fn trace_polled_object(state: &ServicesState, handle: u64, teb: u64, timeout: u3
                 Waitable::Event {
                     manual_reset,
                     signaled,
+                    pending,
                     pulse_epoch,
                 } => format!(
-                    "event manual_reset={manual_reset} signaled={signaled} pulse_epoch={pulse_epoch}"
+                    "event manual_reset={manual_reset} signaled={signaled} pending={pending} pulse_epoch={pulse_epoch}"
                 ),
                 Waitable::Semaphore { count, maximum, .. } => {
                     format!("semaphore count={count}/{maximum}")
@@ -210,9 +219,10 @@ impl Waitable {
             Self::Event {
                 manual_reset,
                 signaled,
+                pending,
                 pulse_epoch,
             } => format!(
-                "event manual_reset={manual_reset} signaled={signaled} pulse_epoch={pulse_epoch}"
+                "event manual_reset={manual_reset} signaled={signaled} pending={pending} pulse_epoch={pulse_epoch}"
             ),
             Self::Semaphore { count, maximum, .. } => format!("semaphore count={count}/{maximum}"),
             Self::Mutex {
@@ -232,7 +242,9 @@ impl Waitable {
 
     pub(super) fn is_ready(&self, teb: u64) -> bool {
         match self {
-            Self::Event { signaled, .. } => *signaled,
+            Self::Event {
+                signaled, pending, ..
+            } => *signaled || *pending > 0,
             Self::Semaphore { count, .. } => *count > 0,
             Self::Mutex { owner, .. } => owner.is_none_or(|owner| owner == teb),
             Self::Thread { exit_code, .. } => exit_code.is_some(),
@@ -293,10 +305,17 @@ impl Waitable {
             Self::Event {
                 manual_reset,
                 signaled,
+                pending,
                 ..
             } => {
-                if *signaled && !*manual_reset {
-                    *signaled = false;
+                if !*manual_reset {
+                    // A signal already assigned to a parked waiter goes
+                    // first, leaving a stored latch for the next one.
+                    if *pending > 0 {
+                        *pending -= 1;
+                    } else {
+                        *signaled = false;
+                    }
                 }
             }
             Self::Semaphore { count, .. } => {
@@ -868,6 +887,27 @@ fn wake_object_waiters(state: &ServicesState) {
     state.hooks.bump_wake_generation();
 }
 
+/// Parked, runnable waiters on `object`: how many signals an auto-reset
+/// event must hand out one by one instead of collapsing into its boolean
+/// latch. Callers hold the object table, so no waiter can park between this
+/// scan and the signal (`wait_for_objects` holds that table across its
+/// check-and-park); the lock order is objects, then threads, then the
+/// waitable, the one `abandon_mutexes` already uses.
+fn parked_waiters(state: &ServicesState, object: &Arc<Mutex<Waitable>>) -> u32 {
+    let table = state.threads.lock().expect("guest thread table");
+    table
+        .waits
+        .iter()
+        .filter(|(teb, pending)| {
+            matches!(pending, Pending::Objects(wait) if wait.objects.iter().any(|parked| Arc::ptr_eq(parked, object)))
+                && table
+                    .threads
+                    .values()
+                    .any(|thread| thread.teb == **teb && thread.suspend == 0)
+        })
+        .count() as u32
+}
+
 fn signal_and_wait(
     state: &ServicesState,
     teb: u64,
@@ -896,10 +936,12 @@ fn signal_and_wait(
     // this signal either lands before its check (seen) or after its park
     // (latched for its resume), never in the window between. Dropping the
     // table lock first (the previous shape) reopened that window here.
+    let waiters = parked_waiters(state, &signal);
     let wake = match signal_waitable(
         &mut signal.lock().expect("guest waitable state"),
         access,
         teb,
+        waiters,
     ) {
         Ok(wake) => wake,
         Err(error) => return state.fail(teb, error, WAIT_FAILED),
@@ -913,13 +955,36 @@ fn signal_and_wait(
     wait_for_resolved_objects(state, teb, &[&wait], &[wait_handle], false, timeout)
 }
 
-fn signal_waitable(object: &mut Waitable, access: u32, teb: u64) -> Result<bool, u32> {
+fn signal_waitable(
+    object: &mut Waitable,
+    access: u32,
+    teb: u64,
+    waiters: u32,
+) -> Result<bool, u32> {
     match object {
-        Waitable::Event { signaled, .. } => {
+        Waitable::Event {
+            manual_reset,
+            signaled,
+            pending,
+            ..
+        } => {
             if access & EVENT_MODIFY_STATE == 0 {
                 return Err(ERROR_ACCESS_DENIED);
             }
-            *signaled = true;
+            if *manual_reset {
+                *signaled = true;
+            } else {
+                // One signal per parked waiter: a burst of SetEvent calls
+                // must not collapse into the single boolean (each set
+                // releases a waiter on Windows even before it runs). Beyond
+                // the waiters, at most one signal is stored.
+                let units = u32::from(*signaled) + *pending;
+                if waiters > units {
+                    *pending += 1;
+                } else {
+                    *signaled = true;
+                }
+            }
             Ok(true)
         }
         Waitable::Semaphore { count, maximum, .. } => {
@@ -1054,7 +1119,15 @@ fn parked_reservations(
     };
     for (index, object) in waitables.iter().enumerate() {
         reserved[index] = table.waits.iter().any(|(&waiter, pending)| {
-            waiter != teb
+            // A suspended waiter cannot take anything (docs/runtime/threads.md:
+            // "A wait is not satisfied while its thread is suspended"), so it
+            // must not reserve a latch either: the permit stays available to
+            // running threads until the waiter is resumed.
+            table
+                .threads
+                .values()
+                .any(|thread| thread.teb == waiter && thread.suspend == 0)
+                && waiter != teb
                 && matches!(pending, Pending::Objects(wait) if wait.objects.iter().any(|parked| Arc::ptr_eq(parked, object)))
         });
     }
@@ -1072,12 +1145,14 @@ fn consumable_latch_present(waitable: &Waitable) -> bool {
     match waitable {
         Waitable::Event {
             manual_reset: false,
-            signaled: true,
+            signaled,
+            pending,
             ..
-        } => true,
+        } => *signaled || *pending > 0,
+        Waitable::Event { .. } => false,
         Waitable::Semaphore { count, .. } => *count > 0,
         Waitable::Mutex { owner, .. } => owner.is_none(),
-        Waitable::Event { .. } | Waitable::Thread { .. } => false,
+        Waitable::Thread { .. } => false,
     }
 }
 
@@ -1235,7 +1310,10 @@ fn wait_for_resolved_objects(
         // Handles beside the object pointers: the log then ties a parked
         // wait's host objects to the guest handles that name them, which
         // is what lets a later set/wake trace be attributed to a creator.
-        let handles: Vec<String> = handles.iter().map(|handle| format!("{handle:#x}")).collect();
+        let handles: Vec<String> = handles
+            .iter()
+            .map(|handle| format!("{handle:#x}"))
+            .collect();
         eprintln!(
             "[event-trace] park teb={teb:#x} handles={handles:?} ptrs={ptrs:?} all={all} timeout={timeout} gen={}",
             state.hooks.wake_generation()
@@ -1309,9 +1387,15 @@ fn resume_parked_wait_reserved(
     let expired = pending
         .deadline
         .is_some_and(|deadline| state.clock.performance_count() >= deadline);
-    // A signal that arrived before the deadline counts even when this
-    // retry runs after it: consume a satisfied wait first, and only
-    // report the timeout when nothing is ready.
+    // A timed wait is over once its deadline has passed (docs/runtime/
+    // threads.md): an object signaled after that stays signaled for the next
+    // wait instead of being taken by this expired one. Reporting the timeout
+    // first, without consuming anything, is what makes a late signal
+    // observable exactly once afterwards rather than silently swallowed.
+    if expired {
+        table.waits.remove(&teb);
+        return Some(Ok(WAIT_TIMEOUT));
+    }
     let objects: Vec<&Arc<Mutex<Waitable>>> = pending.objects.iter().collect();
     let satisfied = try_satisfy_pulsed(
         &objects,
@@ -1328,9 +1412,7 @@ fn resume_parked_wait_reserved(
     // Only single-object waits are eligible; wait-all keeps its latch
     // semantics.
     let word_woken = !pending.all && pending.objects.len() == 1 && state.take_word_woken(teb);
-    let result = satisfied
-        .or_else(|| word_woken.then_some(Ok(WAIT_OBJECT_0)))
-        .or_else(|| expired.then_some(Ok(WAIT_TIMEOUT)));
+    let result = satisfied.or_else(|| word_woken.then_some(Ok(WAIT_OBJECT_0)));
     // Correlated resume trace (sampled like park, or filtered to one
     // waitable): log completed waits with waiter TEB, inner identities
     // and the wake generation at resume.
@@ -1888,6 +1970,7 @@ pub(super) fn create_event_typed(
         Waitable::Event {
             manual_reset: manual_reset as u32 != 0,
             signaled: signaled as u32 != 0,
+            pending: 0,
             pulse_epoch: 0,
         },
         EVENT_ALL_ACCESS,
@@ -2005,6 +2088,7 @@ fn create_event_ex_inner(
         Waitable::Event {
             manual_reset: flags & CREATE_EVENT_MANUAL_RESET != 0,
             signaled: flags & CREATE_EVENT_INITIAL_SET != 0,
+            pending: 0,
             pulse_epoch: 0,
         },
         access,
@@ -2037,9 +2121,20 @@ pub(super) fn set_or_reset_event_typed(
         return state.fail(teb, ERROR_INVALID_HANDLE, 0);
     };
     let event_ptr = Arc::as_ptr(event);
+    // One signal per parked waiter for an auto-reset event (see
+    // `parked_waiters`): sampled under the object table, before the waitable
+    // is locked, so the lock order stays objects, threads, waitable.
+    let waiters = if signaled {
+        parked_waiters(state, event)
+    } else {
+        0
+    };
     let mut event = event.lock().expect("guest waitable state");
     let Waitable::Event {
-        signaled: current, ..
+        manual_reset,
+        signaled: current,
+        pending,
+        ..
     } = &mut *event
     else {
         return state.fail(teb, ERROR_INVALID_HANDLE, 0);
@@ -2047,7 +2142,20 @@ pub(super) fn set_or_reset_event_typed(
     if access & EVENT_MODIFY_STATE == 0 {
         return state.fail(teb, ERROR_ACCESS_DENIED, 0);
     }
-    *current = signaled;
+    if signaled {
+        if *manual_reset {
+            *current = true;
+        } else {
+            let units = u32::from(*current) + *pending;
+            if waiters > units {
+                *pending += 1;
+            } else {
+                *current = true;
+            }
+        }
+    } else {
+        *current = false;
+    }
     trace_handle_transition("set_or_reset", handle, teb, &format!("signaled={signaled}"));
     // Sampled set/reset trace: first 200 per kind (set vs reset), then
     // every 10,000th.
@@ -2133,14 +2241,27 @@ pub(super) fn signal_event_handle(state: &ServicesState, handle: u64) -> bool {
         return false;
     }
     let event_ptr = Arc::as_ptr(event);
+    let waiters = parked_waiters(state, event);
     let mut event = event.lock().expect("guest waitable state");
     let Waitable::Event {
-        signaled: current, ..
+        manual_reset,
+        signaled: current,
+        pending,
+        ..
     } = &mut *event
     else {
         return false;
     };
-    *current = true;
+    if *manual_reset {
+        *current = true;
+    } else {
+        let units = u32::from(*current) + *pending;
+        if waiters > units {
+            *pending += 1;
+        } else {
+            *current = true;
+        }
+    }
     // Sampled signal trace: first 200 per kind, then every 10,000th.
     // Host-side landing (graphics fence poll): no guest signaler TEB.
     if event_trace_wanted(EVENT_TRACE_SIGNAL_HANDLE, 0, || vec![event_ptr as u64]) {
@@ -2948,6 +3069,7 @@ mod tests {
             let event = Arc::new(Mutex::new(Waitable::Event {
                 manual_reset: false,
                 signaled: true,
+                pending: 0,
                 pulse_epoch: 0,
             }));
             let barrier = Arc::new(std::sync::Barrier::new(2));
@@ -3123,11 +3245,13 @@ mod tests {
         let manual = Arc::new(Mutex::new(Waitable::Event {
             manual_reset: true,
             signaled: true,
+            pending: 0,
             pulse_epoch: 0,
         }));
         let blocker = Arc::new(Mutex::new(Waitable::Event {
             manual_reset: false,
             signaled: false,
+            pending: 0,
             pulse_epoch: 0,
         }));
         let mut guard = manual.lock().unwrap();
@@ -4130,7 +4254,7 @@ mod tests {
             abandoned: false,
             name: None,
         };
-        assert_eq!(signal_waitable(&mut zeroed, 0, TEST_TEB), Ok(true));
+        assert_eq!(signal_waitable(&mut zeroed, 0, TEST_TEB, 0), Ok(true));
         match zeroed {
             Waitable::Mutex {
                 owner, recursion, ..
@@ -4325,6 +4449,7 @@ fn create_named_event_inner(
     let object = Arc::new(Mutex::new(Waitable::Event {
         manual_reset: flags & 1 != 0,
         signaled: flags & 2 != 0,
+        pending: 0,
         pulse_epoch: 0,
     }));
     let h = insert_waitable_handle(&mut o, s, teb, Arc::clone(&object), access)?;

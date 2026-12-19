@@ -64,6 +64,7 @@ fn phoenix_storage_batch_set_event_retains_object_and_obeys_queue_lifetime() {
         Arc::new(Mutex::new(Waitable::Event {
             manual_reset: false,
             signaled: false,
+            pending: 0,
             pulse_epoch: 0,
         }))
     };
@@ -409,6 +410,7 @@ fn phoenix_storage_batch_signal_fence_after_copy_and_retains_until_drain() {
     let event = Arc::new(Mutex::new(Waitable::Event {
         manual_reset: true,
         signaled: false,
+        pending: 0,
         pulse_epoch: 0,
     }));
     service.objects.lock().unwrap().handles.insert(

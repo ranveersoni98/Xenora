@@ -22,6 +22,7 @@ fn register_wsa_events(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                         state: Arc::new(std::sync::Mutex::new(Waitable::Event {
                             manual_reset: true,
                             signaled: false,
+                            pending: 0,
                             pulse_epoch: 0,
                         })),
                         access: EVENT_ALL_ACCESS,

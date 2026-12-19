@@ -10,7 +10,7 @@
 //! locked before the thread table.
 
 pub(super) use super::threads::SrwMode;
-use super::threads::{AddressWait, ConditionSleep, Pending, SleepLock, SleepPhase};
+use super::threads::{AddressWait, ConditionSleep, Pending, RunState, SleepLock, SleepPhase};
 use super::{ERROR_INVALID_PARAMETER, ERROR_NOT_ENOUGH_MEMORY, ERROR_NOT_SUPPORTED, ServicesState};
 use crate::cpu::ExitReason;
 use crate::imports::{CallbackStart, CallbackStep, CallbackTask, ImportRegistry};
@@ -127,6 +127,42 @@ impl CallbackTask for FlsCleanup {
     }
 }
 
+/// Give a failed one-time initialization to the oldest parked waiter
+/// (docs/runtime/threads.md: "A thread that waits for another thread's
+/// one-time initialization becomes the initializer if that one fails").
+/// Ownership moves to the waiter while its park entry stays; on its retry
+/// the service sees itself as the owner and runs the initializer instead of
+/// waiting again. Ordered by the thread's park sequence, the order the
+/// scheduler dispatches waiters in.
+fn hand_init_once_to_waiter(synch: &mut Synch, state: &ServicesState, once: u64) {
+    let mut table = state.threads.lock().expect("guest thread table");
+    let mut waiters: Vec<u64> = table
+        .waits
+        .iter()
+        .filter_map(|(&teb, pending)| match pending {
+            Pending::InitOnce { once: parked } if *parked == once => Some(teb),
+            _ => None,
+        })
+        .collect();
+    waiters.sort_by_key(|teb| {
+        table
+            .threads
+            .values()
+            .find(|thread| thread.teb == *teb)
+            .and_then(|thread| match thread.run {
+                RunState::Blocked(sequence) => Some(sequence),
+                _ => None,
+            })
+            .unwrap_or(u64::MAX)
+    });
+    if let Some(&waiter) = waiters.first() {
+        synch.init_once_pending.insert(once, waiter);
+        synch.init_once_handoff.insert(once, waiter);
+    } else {
+        synch.init_once_handoff.remove(&once);
+    }
+}
+
 /// `InitOnceExecuteOnce` after its initializer returns. The initializer wrote
 /// its context to the service's scratch word.
 struct InitOnceExecution {
@@ -151,8 +187,16 @@ impl CallbackTask for InitOnceExecution {
             .lock()
             .expect("guest synchronization state");
         synch.init_once_pending.remove(&self.once);
+        let failed = !succeeded || produced & INIT_ONCE_CTX_RESERVED_MASK != 0;
+        if failed {
+            // A failed initialization goes to the waiter first
+            // (docs/runtime/threads.md): the oldest parked waiter takes
+            // ownership instead of the failing caller, which loops at once
+            // and would otherwise begin it again before the waiter runs.
+            hand_init_once_to_waiter(&mut synch, &self.state, self.once);
+        }
         self.state.wake_blocked();
-        if !succeeded || produced & INIT_ONCE_CTX_RESERVED_MASK != 0 {
+        if failed {
             memory.write_u64(self.once, 0).map_err(fault)?;
             drop(synch);
             if succeeded {
@@ -179,6 +223,11 @@ pub(super) struct Synch {
     section_spins: BTreeMap<(u64, u64), u32>,
     srw: BTreeMap<u64, SrwLock>,
     init_once_pending: BTreeMap<u64, u64>,
+    /// One-time initialization handed to a waiter after the previous
+    /// initializer failed: `once -> waiter TEB`. The waiter runs the
+    /// initializer on its retry; the entry is taken when it does and
+    /// cleared with the pending entry on completion.
+    init_once_handoff: BTreeMap<u64, u64>,
     tls_allocated: BTreeMap<u32, ()>,
     tls_values: BTreeMap<(u64, u32), u64>,
     fls_slots: BTreeMap<u32, FlsSlot>,
@@ -582,6 +631,39 @@ pub(super) fn release_srw(
     Ok(())
 }
 
+/// Acquire without blocking for the guest try services, refusing to barge
+/// ahead of a thread already parked on the lock.
+///
+/// Windows' SRW lock word carries a waiters bit, so `TryAcquireSRWLock*`
+/// fails while anyone waits even when the lock itself is momentarily free;
+/// without that, a releaser's `TryAcquire` between its release and the
+/// parked waiter's dispatch takes the lock back, and a guest that (per the
+/// documented try result) keeps its old ownership assumptions can then
+/// self-deadlock waiting for a lock it still owns exclusively. The
+/// reader/writer order among waiters is still not imposed: an exclusive try
+/// only checks that someone waits, and a shared try only checks for a
+/// waiting writer, exactly the two cases where ignoring the queue would
+/// starve a parked thread.
+pub(super) fn try_acquire_srw_fair(
+    state: &ServicesState,
+    memory: &mut GuestMemory,
+    address: u64,
+    teb: u64,
+    mode: SrwMode,
+) -> Result<bool, ExitReason> {
+    {
+        let table = state.threads.lock().expect("guest thread table");
+        let behind = match mode {
+            SrwMode::Exclusive => table.any_srw_waiter(address, teb),
+            SrwMode::Shared => table.writer_waits(address, teb, u64::MAX),
+        };
+        if behind {
+            return Ok(false);
+        }
+    }
+    try_acquire_srw(state, memory, address, teb, mode)
+}
+
 /// Acquire a slim lock, or block the calling guest thread until it is available.
 /// A reader waits behind a writer that was waiting first, so a stream of
 /// overlapping readers cannot keep a writer out; a writer likewise waits
@@ -702,7 +784,8 @@ fn take_srw(
         // writer, so the empty and self-only cases agree.)
         !table.waits.is_empty() && table.writer_waits(address, teb, ticket.unwrap_or(u64::MAX))
     };
-    Ok(!behind && try_acquire_srw(state, memory, address, teb, mode)?)
+    let acquired = !behind && try_acquire_srw(state, memory, address, teb, mode)?;
+    Ok(acquired)
 }
 
 /// This thread's place in the slim-lock queue when it is already parked for
@@ -1337,7 +1420,7 @@ fn futex_word(bytes: &[u8; 8], width: usize) -> u64 {
 /// entry of a resumed thread only completes the wait it parked in.
 pub(super) fn wait_on_address(
     state: &ServicesState,
-    memory: &mut GuestMemory,
+    memory: &GuestMemory,
     teb: u64,
     address: u64,
     compare: u64,
@@ -1641,7 +1724,17 @@ pub(super) fn init_once_begin_initialize(
             Ok(1)
         }
         INIT_ONCE_PENDING if value == INIT_ONCE_PENDING => {
-            wait_for_once(state, synch.init_once_pending.get(&once), teb, once)
+            if synch.init_once_handoff.get(&once) == Some(&teb) {
+                // Ownership was handed to this waiter after the previous
+                // initializer failed: run the initialization ourselves.
+                synch.init_once_handoff.remove(&once);
+                memory.check_write(pending, 4).map_err(fault)?;
+                memory.write_u32(pending, 1).map_err(fault)?;
+                clear_init_once_park(state, teb, once);
+                Ok(1)
+            } else {
+                wait_for_once(state, synch.init_once_pending.get(&once), teb, once)
+            }
         }
         _ => unsupported(),
     }
@@ -1682,6 +1775,7 @@ pub(super) fn init_once_complete(
     };
     memory.write_u64(once, next).map_err(fault)?;
     synch.init_once_pending.remove(&once);
+    synch.init_once_handoff.remove(&once);
     drop(synch);
     state.wake_blocked();
     Ok(1)
@@ -1720,22 +1814,31 @@ pub(super) fn init_once_execute_once(
     if value & INIT_ONCE_CTX_RESERVED_MASK == 0 && synch.init_once_pending.contains_key(&once) {
         value = INIT_ONCE_PENDING;
     }
-    if value == INIT_ONCE_PENDING {
+    // Ownership handed to this waiter after a failed initialization: it runs
+    // the initializer now instead of waiting on a cell it owns.
+    let handed_over =
+        value == INIT_ONCE_PENDING && synch.init_once_handoff.get(&once) == Some(&teb);
+    if value == INIT_ONCE_PENDING && !handed_over {
         return wait_for_once(state, synch.init_once_pending.get(&once), teb, once);
     }
-    if value != 0 {
+    if value != 0 && value != INIT_ONCE_PENDING {
         return unsupported();
     }
-    if synch.init_once_pending.len() >= MAX_PENDING_INIT_ONCE {
-        return unsupported();
+    if !handed_over {
+        if synch.init_once_pending.len() >= MAX_PENDING_INIT_ONCE {
+            return unsupported();
+        }
+        memory.write_u64(once, INIT_ONCE_PENDING).map_err(fault)?;
+        synch.init_once_pending.insert(once, teb);
+    } else {
+        synch.init_once_handoff.remove(&once);
+        clear_init_once_park(state, teb, once);
     }
     memory.fetch_instruction_byte(initializer).map_err(fault)?;
     if context != 0 {
         memory.check_write(context, 8).map_err(fault)?;
     }
     memory.write_u64(scratch, 0).map_err(fault)?;
-    memory.write_u64(once, INIT_ONCE_PENDING).map_err(fault)?;
-    synch.init_once_pending.insert(once, teb);
     Ok(CallbackStart::Call {
         task: Box::new(InitOnceExecution {
             state: Arc::clone(state),
@@ -3523,6 +3626,37 @@ mod concurrent_sync_tests {
                 Ok(true)
             );
         }
+        assert!(state.threads.lock().unwrap().waits.is_empty());
+        state.detach_scheduler(&mut memory, None);
+    }
+
+    /// A word that changes while the waiter is between its compare read and
+    /// its park must be seen by the re-check under the thread table lock, not
+    /// slept through (the lost-wake shape WinMac #125 records for a descriptor
+    /// slot written while its page arrives). The table lock is held across the
+    /// spawn so the waiter cannot finish its park first; the writer changes the
+    /// word through the shared handle before releasing the lock. The waiter
+    /// must report the change instead of parking, whichever side of the first
+    /// read the store lands on.
+    #[test]
+    fn address_wait_never_parks_on_a_word_changed_under_the_table_lock() {
+        let (state, mut memory, _main, worker, _) = attached_two_thread_state();
+        memory.write_u64(WORD, 0).unwrap();
+        memory.write_u64(COMPARE, 0).unwrap();
+        let guard = state.threads.lock().unwrap();
+        let outcome = std::thread::scope(|scope| {
+            let state = &state;
+            let memory = &memory;
+            let waiter = scope
+                .spawn(move || wait_on_address(state, memory, worker, WORD, COMPARE, 8, u32::MAX));
+            std::thread::sleep(Duration::from_millis(20));
+            crate::memory::SharedMemory::new(memory)
+                .write_u64(WORD, 1)
+                .unwrap();
+            drop(guard);
+            waiter.join().unwrap()
+        });
+        assert_eq!(outcome, Ok(true), "the waiter slept through a changed word");
         assert!(state.threads.lock().unwrap().waits.is_empty());
         state.detach_scheduler(&mut memory, None);
     }

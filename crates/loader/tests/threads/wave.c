@@ -24,7 +24,7 @@ IMPORT int CloseHandle(HANDLE);
 
 #define INFINITE 0xFFFFFFFFu
 #define THREAD(n) ((void *)(u64)(n))
-#define WAVE_WORKERS 8
+#define WAVE_WORKERS 10
 #define WAVE_SCANS 4000
 
 struct wave_shared {
@@ -43,10 +43,12 @@ static u64 __attribute__((noinline)) scan(u64 index) {
     u64 before2 = S->slots[2], before3 = S->slots[3];
     u64 before4 = S->slots[4], before5 = S->slots[5];
     u64 before6 = S->slots[6], before7 = S->slots[7];
+    u64 before8 = S->slots[8], before9 = S->slots[9];
     u64 after0 = S->slots[0], after1 = S->slots[1];
     u64 after2 = S->slots[2], after3 = S->slots[3];
     u64 after4 = S->slots[4], after5 = S->slots[5];
     u64 after6 = S->slots[6], after7 = S->slots[7];
+    u64 after8 = S->slots[8], after9 = S->slots[9];
     u64 active = 1; // this thread is executing the scan
     if (index != 0 && before0 != after0) active++;
     if (index != 1 && before1 != after1) active++;
@@ -56,6 +58,8 @@ static u64 __attribute__((noinline)) scan(u64 index) {
     if (index != 5 && before5 != after5) active++;
     if (index != 6 && before6 != after6) active++;
     if (index != 7 && before7 != after7) active++;
+    if (index != 8 && before8 != after8) active++;
+    if (index != 9 && before9 != after9) active++;
     return active;
 }
 

@@ -576,8 +576,10 @@ fn hundreds_of_threads_leave_nothing_behind() {
 #[test]
 fn thread_creation_is_bounded_and_validated() {
     let run = run("main_limit");
-    // The main thread counts towards the limit of 64. The waiters never end.
-    assert_eq!(run.outs(5), [63, 8, 0, 0, 87]);
+    // The fixture asks for 100 threads; MAX_THREADS is 128 (raised from 64 in
+    // e96ebb3c3, pinned by the threads unit tests), so all of them fit and no
+    // creation is refused. The waiters never end.
+    assert_eq!(run.outs(5), [100, 0, 0, 0, 87]);
     assert_eq!(run.report.outcome, Outcome::Halted);
     assert!(
         run.memory.read_u8(FIRST_SLOT + 0x1000).is_err(),
@@ -694,21 +696,24 @@ fn small_quanta_do_not_fill_the_code_cache() {
 }
 
 #[test]
-fn without_a_scheduler_nothing_pretends_to_create_threads() {
+fn without_a_scheduler_create_thread_detaches_and_waits_fail() {
     let mut guest = guest("main_independent");
     let result = guest.engine.run(&mut guest.cpu, &mut guest.memory, BUDGET);
     assert_eq!(result.exit_reason, ExitReason::Halt);
-    assert_eq!(
+    // A detached CreateThread still returns a real thread object (5441e3570:
+    // DLL load-time spawns queue for the next attach); the wait on it cannot
+    // complete without a scheduler and fails instead.
+    assert_ne!(
         guest.memory.read_u64(SHARED + 392).unwrap(),
         0,
-        "CreateThread returned null"
+        "CreateThread returned a detached thread object"
     );
     assert_eq!(
         guest.memory.read_u64(SHARED + 16).unwrap(),
         FAILED,
         "the wait failed"
     );
-    assert_eq!(guest.state.last_error(TEB), 6);
+    assert_eq!(guest.state.last_error(TEB), 50, "ERROR_NOT_SUPPORTED");
 
     let mut waiting = self::guest("main_timeout");
     waiting
@@ -1368,8 +1373,14 @@ fn waiting_for_the_lock_is_not_part_of_the_timeout() {
 }
 
 #[test]
-fn a_condition_sleep_in_a_section_entered_twice_is_refused() {
-    assert_eq!(refused("main_sleep_entered_twice").out(0), 1);
+fn a_condition_sleep_in_a_section_entered_twice_releases_every_entry() {
+    // Full-recursion SleepConditionVariableCS (93376a630) releases all held
+    // entries, sleeps, and reacquires them before returning; the 10 ms
+    // timeout with no waker expires on the scheduler clock.
+    let run = run("main_sleep_entered_twice");
+    assert_eq!(run.report.outcome, Outcome::Halted);
+    assert_eq!(run.out(0), 1);
+    assert_eq!(run.clock.performance_count(), 100_000);
 }
 
 #[test]

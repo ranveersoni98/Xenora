@@ -72,6 +72,11 @@ struct Queue {
     id: u64,
     ports: [u64; 2],
     modes: [u32; 2],
+    /// Modes as the guest created them, before termination flips a Manual
+    /// port to Serialized for the internal drain. `XTaskQueueCreateComposite`
+    /// reads these, so a composite made over a terminated queue's port keeps
+    /// the guest-visible Manual mode instead of inheriting the drain flip.
+    guest_modes: [u32; 2],
 }
 
 #[derive(Default)]
@@ -82,6 +87,12 @@ struct QueueTermination {
     completion_remaining: usize,
     callback_queued: bool,
     complete: bool,
+    /// TEBs blocked in a synchronous `XTaskQueueTerminate(wait=true)`. The
+    /// scheduler pump drains this queue's cancelled callbacks only for them:
+    /// with no such waiter the guest can still dispatch the ports itself,
+    /// and letting the pump race it would take the callbacks out from under
+    /// the guest's deterministic dispatch sequence.
+    sync_waiters: BTreeSet<u64>,
 }
 
 struct ScheduledCallback {

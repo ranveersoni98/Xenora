@@ -265,6 +265,7 @@ fn check_file_batch(config: phoenix_storage_batch::FileWorkerConfig) {
     let event = Arc::new(Mutex::new(super::super::events::Waitable::Event {
         manual_reset: true,
         signaled: false,
+        pending: 0,
         pulse_epoch: 0,
     }));
     state.objects.lock().unwrap().handles.insert(

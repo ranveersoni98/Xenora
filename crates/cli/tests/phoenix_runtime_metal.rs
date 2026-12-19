@@ -17,6 +17,12 @@ const GUEST: &[u8] = include_bytes!("../../../fixtures/pe/phoenix-runtime-d3d12-
 #[ignore = "requires native Metal on Apple Silicon"]
 fn authored_runtime_guest_renders_three_native_frames_and_releases_resources() {
     let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+    // Presented-frame history is opt-in; this test reads it back.
+    state
+        .graphics
+        .lock()
+        .unwrap()
+        .set_presented_frame_history(true);
     let mut registry = ImportRegistry::new();
     register_standard_services(&mut registry, Arc::clone(&state));
     register_synthetic_lifecycle(&mut registry, Arc::clone(&state));

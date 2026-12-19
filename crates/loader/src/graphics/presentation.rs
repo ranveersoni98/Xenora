@@ -209,6 +209,30 @@ fn parse_present_sha256_enabled(value: Option<&str>) -> bool {
     value.map(str::trim) != Some("0")
 }
 
+/// Parse a `XENORA_PRESENT_HISTORY` value: only an exact `1` enables
+/// retention of the swapchain presented-frame history (the 256-entry /
+/// 320 MiB list `presented_frames_snapshot` reads back). Off by default:
+/// the history is evidence, and retaining it copies every presented frame
+/// for the life of the context while no production path consumes it.
+/// Unlike the digest gate this is opt-in, and the two are independent:
+/// `XENORA_PRESENT_HISTORY=1` keeps the digest path's default-on
+/// behaviour for the frames it retains.
+fn parse_present_history_enabled(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
+/// The `XENORA_PRESENT_HISTORY=1` opt-in, read when a
+/// [`GraphicsContext`] is created (see `GraphicsContext::new`); a context
+/// can also switch it at runtime through
+/// `GraphicsContext::set_presented_frame_history`.
+fn present_frame_history_enabled() -> bool {
+    parse_present_history_enabled(
+        std::env::var_os("XENORA_PRESENT_HISTORY")
+            .as_deref()
+            .and_then(|value| value.to_str()),
+    )
+}
+
 /// The `XENORA_PRESENT_SHA256=0` opt-out, read once per process and
 /// cached like [`present_bottom_first_override`].
 fn present_swapchain_sha256_enabled() -> bool {
@@ -1142,6 +1166,71 @@ impl PresentPixelConversion {
             Self::R8 => 1,
         }
     }
+
+    /// Number of variants; the counter array is indexed by [`Self::index`].
+    const COUNT: usize = 5;
+
+    /// Dense index for the per-format counter array, in declaration order.
+    const fn index(self) -> usize {
+        match self {
+            Self::Rgba8 => 0,
+            Self::Bgra8 => 1,
+            Self::Rgb10A2 => 2,
+            Self::Rgba16Float => 3,
+            Self::R8 => 4,
+        }
+    }
+}
+
+/// Process-global count of successful present-plane CPU conversions per
+/// source format, indexed by [`PresentPixelConversion::index`]. Counted in
+/// [`convert_present_plane_pixels`] (every format, including the RGBA8
+/// identity copy) and in the owned BGRA8 in-place swap, which is the CPU
+/// channel swizzle path that bypasses the scalar loop. The owned RGBA8
+/// handoff is not counted: it reuses the buffer without converting. This
+/// exists so a later run can measure whether a GPU-side present conversion
+/// is worth implementing, without changing any present behaviour now.
+static PRESENT_CPU_CONVERSIONS: [std::sync::atomic::AtomicU64; PresentPixelConversion::COUNT] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; PresentPixelConversion::COUNT];
+
+fn record_present_cpu_conversion(conversion: PresentPixelConversion) {
+    PRESENT_CPU_CONVERSIONS[conversion.index()]
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Snapshot of the process-global CPU present-conversion counters (see
+/// [`PRESENT_CPU_CONVERSIONS`]). Counts are cumulative for the life of the
+/// process and never reset; a caller measures a window by subtracting two
+/// snapshots. Relaxed reads are deliberate: the counters are diagnostics,
+/// not synchronization.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PresentCpuConversionStats {
+    pub rgba8: u64,
+    pub bgra8: u64,
+    pub rgb10a2: u64,
+    pub rgba16f: u64,
+    pub r8: u64,
+}
+
+impl PresentCpuConversionStats {
+    /// Total converted present planes across all formats.
+    pub const fn total(self) -> u64 {
+        self.rgba8 + self.bgra8 + self.rgb10a2 + self.rgba16f + self.r8
+    }
+}
+
+/// Read the per-format CPU present-conversion counters, one field per
+/// `PresentPixelConversion` variant (see [`PresentCpuConversionStats`]).
+pub fn present_cpu_conversion_stats() -> PresentCpuConversionStats {
+    let read =
+        |index: usize| PRESENT_CPU_CONVERSIONS[index].load(std::sync::atomic::Ordering::Relaxed);
+    PresentCpuConversionStats {
+        rgba8: read(PresentPixelConversion::Rgba8.index()),
+        bgra8: read(PresentPixelConversion::Bgra8.index()),
+        rgb10a2: read(PresentPixelConversion::Rgb10A2.index()),
+        rgba16f: read(PresentPixelConversion::Rgba16Float.index()),
+        r8: read(PresentPixelConversion::R8.index()),
+    }
 }
 
 /// Decide the present conversion for a resource from its recorded format
@@ -1219,6 +1308,7 @@ fn convert_present_plane_pixels(
     if raw.len() != texels.checked_mul(conversion.bytes_per_texel())? {
         return None;
     }
+    record_present_cpu_conversion(conversion);
     let mut out = Vec::with_capacity(texels.checked_mul(4)?);
     match conversion {
         PresentPixelConversion::Rgba8 => out.extend_from_slice(raw),
@@ -1274,6 +1364,12 @@ fn convert_present_plane_pixels_owned(
         {
             eprintln!("BGRA8 presentation conversion failed: {error}");
             return None;
+        }
+        if conversion == PresentPixelConversion::Bgra8 {
+            // The in-place swap is a CPU conversion too, but it bypasses
+            // the scalar loop in `convert_present_plane_pixels`, so count
+            // it here; RGBA8 above is a pure handoff and is not counted.
+            record_present_cpu_conversion(conversion);
         }
         return Some(raw);
     }
@@ -2011,6 +2107,12 @@ impl GraphicsContext {
     /// Snapshot of all explicitly presented swapchain frames in presentation order.
     /// Retained presented-frame history, in presentation order.
     ///
+    /// Retention is opt-in (`XENORA_PRESENT_HISTORY=1` or
+    /// [`Self::set_presented_frame_history`]); with it off this returns an
+    /// empty list and presents keep only the latest frame in
+    /// `last_swapchain_presentation`. With it on, the history is bounded by
+    /// [`PRESENTED_FRAMES_MAX_ENTRIES`] and [`PRESENTED_FRAMES_MAX_BYTES`].
+    ///
     /// The `pixel_sha256` digest of each returned record is materialized
     /// here, on the reading thread, instead of at present time: the
     /// default-on SHA-256 walk over one 4K RGBA8 frame measures ~13.6 ms
@@ -2030,6 +2132,42 @@ impl GraphicsContext {
             }
         }
         frames
+    }
+
+    /// Opt in or out of retaining the presented-frame history read by
+    /// [`Self::presented_frames_snapshot`]. The initial value comes from
+    /// `XENORA_PRESENT_HISTORY=1` at context creation. Disabling drops the
+    /// retained frames immediately and releases their cache charge, so the
+    /// memory is returned rather than kept until the context dies. This
+    /// never touches `last_swapchain_presentation` or `last_presentation`,
+    /// which keep serving the latest frame either way.
+    pub fn set_presented_frame_history(&mut self, enabled: bool) {
+        self.presented_frame_history = enabled;
+        if !enabled {
+            if let Ok(mut list) = self.presented_frames.lock() {
+                list.clear();
+            }
+            let _ = self.history_charge.resize(0);
+        }
+    }
+
+    /// Append one presented frame to the opt-in history, trimming to the
+    /// retention ceilings and keeping the cache charge in step with the
+    /// retained bytes (the newest frame is never charged, as before: it is
+    /// always kept even when it alone exceeds the byte ceiling). A no-op
+    /// when the history is disabled.
+    fn retain_presented_frame(&mut self, frame: SwapChainPresentedFrame) {
+        if !self.presented_frame_history {
+            return;
+        }
+        if let Ok(mut list) = self.presented_frames.lock() {
+            list.push(frame);
+            trim_presented_frames(&mut list);
+            let mut history = list[..list.len() - 1].iter().map(|f| f.pixels.len()).sum();
+            while !self.history_charge.resize(history) {
+                history -= list.remove(0).pixels.len();
+            }
+        }
     }
 
     fn supported_swapchain_format(format: u32) -> bool {
@@ -4059,17 +4197,10 @@ impl GraphicsContext {
             presented_ns,
             backend: self.backend_id,
         };
-        if let Ok(mut list) = self.presented_frames.lock() {
-            list.push(frame_record.clone());
-            trim_presented_frames(&mut list);
-            let mut history = list[..list.len() - 1].iter().map(|f| f.pixels.len()).sum();
-            while !self.history_charge.resize(history) {
-                history -= list.remove(0).pixels.len();
-            }
-        }
         if let Ok(mut latest) = self.last_swapchain_presentation.lock() {
             *latest = Some(frame_record.clone());
         }
+        self.retain_presented_frame(frame_record.clone());
         if let Ok(mut pres) = self.last_presentation.lock() {
             pres.width = width;
             pres.height = height;
@@ -6891,6 +7022,74 @@ mod multiplane_present_tests {
     }
 
     #[test]
+    fn present_cpu_conversion_stats_count_the_scalar_path_per_format() {
+        let before = present_cpu_conversion_stats();
+        assert!(
+            convert_present_plane_pixels(PresentPixelConversion::Rgb10A2, &[0; 4], 1, 1).is_some()
+        );
+        assert!(convert_present_plane_pixels(PresentPixelConversion::R8, &[7], 1, 1).is_some());
+        // A length mismatch is rejected before the counter is touched; the
+        // assertion below only checks the successful calls because tests in
+        // this binary run in parallel and share the counters.
+        assert!(
+            convert_present_plane_pixels(PresentPixelConversion::Rgba16Float, &[0; 4], 1, 1)
+                .is_none()
+        );
+        let after = present_cpu_conversion_stats();
+        // Monotonic: other tests may convert concurrently, never backwards.
+        assert!(after.rgb10a2 >= before.rgb10a2 + 1);
+        assert!(after.r8 >= before.r8 + 1);
+        assert!(after.total() >= before.total() + 2);
+        assert_eq!(
+            after.total(),
+            after.rgba8 + after.bgra8 + after.rgb10a2 + after.rgba16f + after.r8
+        );
+    }
+
+    #[test]
+    fn presented_frame_history_is_opt_in() {
+        // Gate: off unless the value is exactly "1" (the default).
+        assert!(!parse_present_history_enabled(None));
+        assert!(!parse_present_history_enabled(Some("")));
+        assert!(!parse_present_history_enabled(Some("0")));
+        assert!(!parse_present_history_enabled(Some("true")));
+        assert!(parse_present_history_enabled(Some("1")));
+
+        let frame = |seq: u64| SwapChainPresentedFrame {
+            swapchain_id: 1,
+            buffer_index: 0,
+            width: 1,
+            height: 1,
+            pixels: vec![10, 20, 30, 255],
+            pixel_sha256: [0; 32],
+            present_sequence: seq,
+            draw_count: 1,
+            submitted_ns: 0,
+            gpu_completed_ns: 0,
+            presented_ns: 0,
+            backend: GraphicsBackendId::MetalNative,
+        };
+        let mut g = GraphicsContext::new();
+        // Explicitly off, so the assertions hold even if the test runner
+        // exported the opt-in: retention must follow the switch.
+        g.set_presented_frame_history(false);
+        g.retain_presented_frame(frame(1));
+        assert!(g.presented_frames_snapshot().is_empty());
+        assert!(g.presented_frames.lock().unwrap().is_empty());
+
+        g.set_presented_frame_history(true);
+        g.retain_presented_frame(frame(2));
+        let history = g.presented_frames_snapshot();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].present_sequence, 2);
+        assert_eq!(history[0].pixels, vec![10, 20, 30, 255]);
+
+        // Turning it off releases what was retained.
+        g.set_presented_frame_history(false);
+        assert!(g.presented_frames.lock().unwrap().is_empty());
+    }
+
+    #[test]
     fn presented_frame_history_trim_bounds_entries_and_bytes() {
         let frame = |seq: u64, bytes: usize| SwapChainPresentedFrame {
             swapchain_id: 1,
@@ -6990,6 +7189,8 @@ mod multiplane_present_tests {
     fn swapchain_present_history_retains_identical_bytes() {
         use sha2::Digest;
         let mut g = GraphicsContext::new();
+        // The history is opt-in; this test is the evidence reader.
+        g.set_presented_frame_history(true);
         let device = g.create_device().unwrap();
         let queue = g
             .create_command_queue(device, CommandListType::Direct)

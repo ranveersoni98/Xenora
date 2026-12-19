@@ -634,7 +634,10 @@ unsafe impl Send for CachedBlock {}
 struct CachedBlock {
     code: *const u8,
     start: u64,
-    source: Box<[u8]>,
+    /// Guest bytes this translation was decoded from. Shared, so a probe can
+    /// snapshot the entry under the cache lock and compare the bytes after
+    /// releasing it without copying them.
+    source: std::sync::Arc<[u8]>,
     /// Link records of a full block; null for a budget-limited one.
     links: *mut BlockLinks,
     /// Native bytes emitted for this translation, for hot-block reporting.
@@ -705,9 +708,104 @@ impl CachedBlock {
     }
 }
 
+/// What one dispatcher probe of a cached block found.
+enum BlockProbe {
+    /// The source still matches guest memory, or the entry's verification
+    /// epoch already proved it unchanged. The entry was restamped.
+    Hit {
+        code: *const u8,
+        links: *mut BlockLinks,
+        source_len: usize,
+        native_bytes: usize,
+        /// Whether this probe compared the source bytes.
+        compared: bool,
+    },
+    /// The entry exists but its source no longer matches guest memory.
+    Stale { links: *mut BlockLinks },
+}
+
+/// Probe `key` in `cache` for the dispatcher.
+///
+/// The entry is looked up under a short lock, its source is compared
+/// against guest memory with the lock released (the comparison is pure and
+/// idempotent, and can walk a lot of guest memory), and the lock is taken
+/// again only to restamp the exact entry that was checked. A concurrent
+/// replacement in between makes the probe retry on the now-published entry,
+/// so a verification is never credited to a different translation. Returns
+/// `None` on a miss.
+fn probe_block<K: BlockCacheKey>(
+    cache: &SharedBlockCache<K, CachedBlock>,
+    key: &K,
+    memory: &GuestMemory,
+    epoch: u64,
+    stamp: u64,
+) -> Option<BlockProbe> {
+    loop {
+        let cached = cache.get(key)?;
+        // Epoch 0 is RETIRED_EPOCH, never a live epoch: a block stamped 0
+        // must still pay the comparison.
+        let epoch_fresh = epoch != RETIRED_EPOCH && cached.verified_epoch == epoch;
+        let compared = !epoch_fresh;
+        let current = epoch_fresh || cached.is_current(memory);
+        let restamped = cache.with_entry_mut(key, |entry| {
+            // Only the entry that was just checked may inherit the result:
+            // a concurrent translation has its own source allocation.
+            if entry.code != cached.code || !std::sync::Arc::ptr_eq(&entry.source, &cached.source) {
+                return false;
+            }
+            entry.last_used = stamp;
+            if current {
+                if compared {
+                    // Never lower a stamp: a sibling may have verified in a
+                    // newer epoch between the snapshot and this lock.
+                    entry.verified_epoch = entry.verified_epoch.max(epoch);
+                }
+                if !entry.links.is_null() {
+                    // SAFETY: the link record belongs to the shared arena and
+                    // this entry is still published. The dispatcher is the
+                    // only writer of a target's epoch while no translated code
+                    // for it runs, as before this probe.
+                    unsafe { (*entry.links).target.verified_epoch = epoch };
+                }
+            }
+            true
+        });
+        if restamped == Some(true) {
+            return Some(if current {
+                BlockProbe::Hit {
+                    code: cached.code,
+                    links: cached.links,
+                    source_len: cached.source.len(),
+                    native_bytes: cached.native_bytes,
+                    compared,
+                }
+            } else {
+                BlockProbe::Stale {
+                    links: cached.links,
+                }
+            });
+        }
+        // The entry changed while it was being verified: probe the one
+        // published now instead.
+    }
+}
+
 #[cfg(test)]
 mod shared_block_cache_tests {
     use super::*;
+
+    fn cached_block(start: u64, source: &[u8]) -> CachedBlock {
+        CachedBlock {
+            // Never dereferenced by the cache tests.
+            code: start as *const u8,
+            start,
+            source: source.into(),
+            links: std::ptr::null_mut(),
+            native_bytes: source.len() * 4,
+            verified_epoch: RETIRED_EPOCH,
+            last_used: 0,
+        }
+    }
 
     #[test]
     fn one_translation_per_key_under_contention() {
@@ -741,6 +839,74 @@ mod shared_block_cache_tests {
         for (key, value) in published {
             assert_eq!(cache.get(&key), Some(value));
         }
+    }
+
+    #[test]
+    fn probe_compares_once_per_epoch_and_restamps_the_same_entry() {
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(
+                0x1000,
+                4,
+                MemoryPermissions::READ_WRITE_EXECUTE,
+                &[0x90, 0x90, 0x90, 0xF4],
+            )
+            .unwrap();
+        let cache: SharedBlockCache<u64, CachedBlock> = SharedBlockCache::new();
+        cache.insert(0x1000, cached_block(0x1000, &[0x90, 0x90, 0x90, 0xF4]));
+
+        // A retired epoch forces the byte comparison; the next probe of the
+        // same entry trusts the epoch it just restamped.
+        let first = match probe_block(&cache, &0x1000, &memory, 7, 11) {
+            Some(BlockProbe::Hit {
+                code,
+                links,
+                source_len,
+                native_bytes,
+                compared,
+            }) => (code, links, source_len, native_bytes, compared),
+            _ => panic!("first probe must hit"),
+        };
+        let second = match probe_block(&cache, &0x1000, &memory, 7, 12) {
+            Some(BlockProbe::Hit {
+                code,
+                links,
+                source_len,
+                native_bytes,
+                compared,
+            }) => (code, links, source_len, native_bytes, compared),
+            _ => panic!("second probe must hit"),
+        };
+        assert_eq!(first, (0x1000 as *const u8, std::ptr::null_mut(), 4, 16, true));
+        assert_eq!(second, (first.0, first.1, first.2, first.3, false));
+        let cached = cache.get(&0x1000).unwrap();
+        assert_eq!(cached.verified_epoch, 7);
+        assert_eq!(cached.last_used, 12);
+
+        // A new epoch re-compares; changed guest bytes make the entry stale
+        // without lowering the epoch it was last verified in.
+        memory.write_bytes(0x1000, &[0xCC, 0xCC, 0xCC, 0xCC]).unwrap();
+        assert!(matches!(
+            probe_block(&cache, &0x1000, &memory, 8, 13),
+            Some(BlockProbe::Stale { .. })
+        ));
+        let cached = cache.get(&0x1000).unwrap();
+        assert_eq!(cached.verified_epoch, 7);
+        assert_eq!(cached.last_used, 13);
+    }
+
+    #[test]
+    fn double_lookup_returns_one_publication() {
+        // Two engines translating the same guest block: the first
+        // publication wins and every later lookup returns it, never the
+        // loser's translation.
+        let cache: SharedBlockCache<u64, CachedBlock> = SharedBlockCache::new();
+        let first = cache.insert_if_absent(0x2000, cached_block(0x2000, &[0x90, 0xF4]));
+        let second = cache.insert_if_absent(0x2000, cached_block(0x2000, &[0xCC, 0xF4]));
+        assert!(std::sync::Arc::ptr_eq(&first.source, &second.source));
+        let lookup = cache.get(&0x2000).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&lookup.source, &first.source));
+        assert_eq!(lookup.source.as_ref(), &[0x90, 0xF4]);
     }
 }
 

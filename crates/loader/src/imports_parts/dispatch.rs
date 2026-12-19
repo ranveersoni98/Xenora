@@ -298,15 +298,12 @@ impl ImportRegistry {
             return false;
         }
         if rip < IMPORT_TRAMPOLINE_BASE_VA {
-            return rip == CALLBACK_RETURN
-                || rip == ENTRY_RETURN
-                || rip == crate::exceptions::EXCEPTION_RETURN
-                || rip == crate::exceptions::SCOPE_RETURN
-                || rip == crate::exceptions::FILTER_RETURN
-                || rip == crate::exceptions::EH3_RETURN
-                || rip == crate::exceptions::EH3_CATCH
-                || rip == crate::tls::TLS_CALLBACK_RETURN
-                || rip == crate::services::threads::THREAD_RETURN;
+            // Every return sentinel sits exactly one stride below the next,
+            // from `EH3_CATCH` up to `CALLBACK_RETURN` (the constants are
+            // defined as that chain), so the nine-way comparison is one
+            // arithmetic test. A non-sentinel in the page is either below
+            // `EH3_CATCH` (rejected above) or off the stride grid.
+            return (rip - crate::exceptions::EH3_CATCH).is_multiple_of(IMPORT_TRAMPOLINE_STRIDE);
         }
         let offset = rip - IMPORT_TRAMPOLINE_BASE_VA;
         if offset % IMPORT_TRAMPOLINE_STRIDE != 0 {

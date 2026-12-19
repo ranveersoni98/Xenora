@@ -2957,6 +2957,29 @@ fn slot86_used_pipelines_contains_digest(digest: &[u8; 32]) -> bool {
     used.set.contains(digest)
 }
 
+/// Position of `digest` in a most-recent-first used list: `0` is the most
+/// recently bound pipeline. Pure so the priority-lane ordering test can
+/// pin it against a synthetic list. `None` (absent) is the common case for
+/// pipelines this run has never bound and keeps the lane FIFO.
+fn slot86_used_rank_in(order: &VecDeque<[u8; 32]>, digest: &[u8; 32]) -> Option<usize> {
+    order.iter().position(|held| held == digest)
+}
+
+/// [`slot86_used_rank_in`] over the process-wide list, loading the
+/// persisted file on first use. A missing or unreadable file leaves the
+/// list empty, so every digest ranks `None` and the priority lane keeps
+/// its previous FIFO order.
+fn slot86_used_rank(digest: &[u8; 32]) -> Option<usize> {
+    if !slot86_prewarm_enabled() {
+        return None;
+    }
+    let mut used = SLOT86_USED_PIPELINES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    slot86_used_ensure_loaded(&mut used);
+    slot86_used_rank_in(&used.order, digest)
+}
+
 /// Whether the throttled writer should flush at `now`: at least 64
 /// changes pending and (no save yet this run, or at least a second
 /// since the last), or any change pending for at least 10 s measured
@@ -3241,6 +3264,11 @@ struct Slot86PrewarmJob {
     key: Slot86DeferredRetryKey,
     snapshot: Arc<Slot86DeferredRetrySnapshot>,
     graphics: Arc<Mutex<crate::graphics::GraphicsContext>>,
+    /// Index of the snapshot's used digest in the most-recent-first
+    /// persisted used list at enqueue time (`None` when absent, which
+    /// includes a missing/unreadable list file). Only the priority lane
+    /// orders by it; other lanes leave it `None` or ignore it.
+    used_rank: Option<usize>,
 }
 
 struct Slot86PrewarmInner {
@@ -3252,8 +3280,9 @@ struct Slot86PrewarmInner {
     /// pipeline the guest actually needs, while a priority entry may
     /// only be a speculative used-pipeline hint.
     bind_queue: VecDeque<Slot86PrewarmJob>,
-    /// Used-pipeline hint and other bind-requested jobs, FIFO, popped
-    /// after `bind_queue`.
+    /// Used-pipeline hint and other bind-requested jobs, ordered by the
+    /// persisted used list's recency (most recently bound first; ties and
+    /// unranked jobs keep FIFO), popped after `bind_queue`.
     priority_queue: VecDeque<Slot86PrewarmJob>,
     /// Prefix of the screen queue promoted by live binds, in bind order.
     screen_requested: usize,
@@ -3318,6 +3347,35 @@ fn slot86_prewarm_next_lane(
     } else {
         None
     }
+}
+
+/// Whether an already-queued priority job should be served after a newly
+/// enqueued job of `rank`. Lower rank is more recently used, so a ranked
+/// newcomer passes every queued job with a worse rank; an unranked queued
+/// job (no persisted hint) yields to any ranked job; equal ranks keep FIFO
+/// (the queued job stays ahead), and an unranked newcomer goes last. With
+/// no used list every rank is `None`, so nothing ever yields and the lane
+/// is exactly the previous FIFO.
+fn slot86_priority_yields(queued_rank: Option<usize>, rank: Option<usize>) -> bool {
+    match (queued_rank, rank) {
+        (Some(queued_rank), Some(rank)) => queued_rank > rank,
+        (None, Some(_)) => true,
+        _ => false,
+    }
+}
+
+/// Inserts `job` into the used-hint priority lane at its used-list recency
+/// position (see [`slot86_priority_yields`]) instead of the lane's tail.
+fn slot86_priority_push(
+    queue: &mut VecDeque<Slot86PrewarmJob>,
+    job: Slot86PrewarmJob,
+    rank: Option<usize>,
+) {
+    let at = queue
+        .iter()
+        .position(|queued| slot86_priority_yields(queued.used_rank, rank))
+        .unwrap_or(queue.len());
+    queue.insert(at, job);
 }
 
 /// Pops the next UTILITY-pool job: bind-waited lane first, then the
@@ -3494,6 +3552,15 @@ fn slot86_prewarm_try_enqueue(
     let screen_lane = snapshot.screen
         && SLOT86_SCREEN_WORKER_AVAILABLE.load(std::sync::atomic::Ordering::Relaxed);
     let priority = priority || snapshot.screen;
+    // Recency of this pipeline in the persisted used list, resolved
+    // before the pool lock so the used-list lock is never nested inside
+    // it. Only the priority lane orders by it; a missing list yields
+    // `None` and the lane stays FIFO.
+    let priority_rank = if priority && !screen_lane && !bind_waited {
+        slot86_used_rank(&snapshot.used_digest)
+    } else {
+        None
+    };
     // First use derives the deferred compile-dedup key (memoized in
     // the snapshot); resolving it before the pool lock keeps the
     // one-time encoding/digest out of the enqueue lock holder.
@@ -3600,13 +3667,14 @@ fn slot86_prewarm_try_enqueue(
         key,
         snapshot,
         graphics: Arc::clone(graphics),
+        used_rank: priority_rank,
     };
     if screen_lane {
         inner.screen_queue.push_back(job);
     } else if bind_waited {
         inner.bind_queue.push_back(job);
     } else if priority {
-        inner.priority_queue.push_back(job);
+        slot86_priority_push(&mut inner.priority_queue, job, priority_rank);
     } else {
         inner.queue.push_back(job);
     }
@@ -7778,6 +7846,7 @@ mod pso_tests {
             key: (0, ptr),
             snapshot: Arc::clone(&snapshot),
             graphics: Arc::clone(&state.graphics),
+            used_rank: None,
         };
 
         // Bind-waited lane pops first, then the used-hint priority lane,
@@ -7942,6 +8011,45 @@ mod pso_tests {
         assert_eq!(capped.order.front(), Some(&digest_of(8192)));
         assert_eq!(capped.order.back(), Some(&digest_of(1)));
         assert!(!capped.set.contains(&digest_of(0)));
+    }
+
+    #[test]
+    fn pso_priority_lane_orders_by_used_list_recency() {
+        let digest = |byte: u8| [byte; 32];
+        // Persisted used list: most-recent-first.
+        let used = VecDeque::from([digest(3), digest(1), digest(2)]);
+        assert_eq!(slot86_used_rank_in(&used, &digest(3)), Some(0));
+        assert_eq!(slot86_used_rank_in(&used, &digest(1)), Some(1));
+        assert_eq!(slot86_used_rank_in(&used, &digest(2)), Some(2));
+        assert_eq!(slot86_used_rank_in(&used, &digest(9)), None);
+
+        // Enqueue in deliberately scrambled order; the lane ends up in
+        // used-list recency order, with the unranked job last.
+        let mut lane: Vec<Option<usize>> = Vec::new();
+        for queued in [digest(2), digest(9), digest(3), digest(1)] {
+            let rank = slot86_used_rank_in(&used, &queued);
+            let at = lane
+                .iter()
+                .position(|held| slot86_priority_yields(*held, rank))
+                .unwrap_or(lane.len());
+            lane.insert(at, rank);
+        }
+        assert_eq!(lane, vec![Some(0), Some(1), Some(2), None]);
+
+        // Missing used list: nothing ranks, so the lane keeps its
+        // previous FIFO order.
+        let empty: VecDeque<[u8; 32]> = VecDeque::new();
+        let mut fifo: Vec<Option<usize>> = Vec::new();
+        for queued in [digest(2), digest(9), digest(3), digest(1)] {
+            let rank = slot86_used_rank_in(&empty, &queued);
+            assert_eq!(rank, None);
+            let at = fifo
+                .iter()
+                .position(|held| slot86_priority_yields(*held, rank))
+                .unwrap_or(fifo.len());
+            fifo.insert(at, rank);
+        }
+        assert_eq!(fifo, vec![None, None, None, None]);
     }
 
     #[test]

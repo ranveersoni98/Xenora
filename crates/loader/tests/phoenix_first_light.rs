@@ -61,6 +61,8 @@ fn vcall(g: &mut Guest, slot: usize, args: &[u64]) -> u64 {
 #[test]
 fn phoenix_first_light_120_frames_reference_and_teardown() {
     let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+    // Presented-frame history is opt-in; this acceptance test reads it.
+    state.graphics.lock().unwrap().set_presented_frame_history(true);
 
     let mut registry = ImportRegistry::new();
     register_standard_services(&mut registry, Arc::clone(&state));
@@ -134,6 +136,8 @@ where
     let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
     {
         let mut gfx = state.graphics.lock().unwrap();
+        // Presented-frame history is opt-in; this acceptance test reads it.
+        gfx.set_presented_frame_history(true);
         let fence_gpu = Arc::clone(&gpu);
         gfx.set_native_fence_factory(move |initial| {
             let fence = fence_gpu

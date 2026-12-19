@@ -1339,6 +1339,11 @@ mod tests {
     #[test]
     fn dxgi_swapchain_resize_present_and_lifetime_enforcement() {
         let (st, r, mut m, objects) = setup();
+        // The presented-frame history is opt-in; this test reads it back.
+        st.graphics
+            .lock()
+            .unwrap()
+            .set_presented_frame_history(true);
         m.write_bytes(0x10000, &IID_DXGI_FACTORY4).unwrap();
         m.write_bytes(0x10020, &DEVICE).unwrap();
         m.write_bytes(0x10040, &super::super::d3d12_device::RESOURCE)

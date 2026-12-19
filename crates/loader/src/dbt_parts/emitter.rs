@@ -271,19 +271,17 @@ impl Emitter<'_> {
     }
 
     /// Inline load of `size` bytes from the effective address in X1 into
-    /// `xd`, zero-extended. On a cache hit — the address lies wholly inside
-    /// the dense region cached in the block context for the current epoch —
-    /// a single ARM64 load reads the host bytes directly; unaligned accesses
-    /// are ordinary LDRs to normal memory. Every miss (different epoch,
-    /// stopped chain, address below the region, or a span straddling its
-    /// end, overflow included) falls through to [`fast_load_probe`], which
-    /// performs the access with the ordinary helpers' fault semantics and
-    /// refreshes the cache. The checks never write X1, so the probe receives
-    /// the same address the helper path would have.
+    /// `xd`, zero-extended. On a hit — the address lies wholly inside one of
+    /// the two dense regions mirrored in the block context for the current
+    /// epoch (most recently proven first) — a single ARM64 load reads the
+    /// host bytes directly; unaligned accesses are ordinary LDRs to normal
+    /// memory. Every miss (different epoch, stopped chain, address outside
+    /// both regions, or a span straddling a region's end, overflow
+    /// included) falls through to [`fast_load_probe`], which performs the
+    /// access with the ordinary helpers' fault semantics and refreshes the
+    /// cache. The checks never write X1, so the probe receives the same
+    /// address the helper path would have.
     fn emit_inline_load(&mut self, xd: u8, insn: &Insn, completed: usize, size: u8) {
-        // (branch word, condition) pairs to patch onto the probe block.
-        let mut misses: [(usize, Condition); 5] = [(0, Condition::Al); 5];
-        let mut miss_count = 0usize;
         let done_branch;
         let miss_label;
         {
@@ -291,44 +289,73 @@ impl Emitter<'_> {
             // Epoch unchanged. One compare suffices: `fast_epoch` is
             // stamped only by the probes under a live epoch (never the
             // stopped MAX, and zero-initialised with an empty span), so
-            // equality with the current epoch already implies neither is
-            // stopped.
+            // equality with the current epoch already implies neither span
+            // is stopped.
             asm.ldr_uoff_64(X13, X20, BLOCK_CTX_FAST_EPOCH_OFFSET);
             asm.ldr_uoff_64(X14, X20, BLOCK_CTX_EPOCH_OFFSET);
             asm.cmp_reg_64(X13, X14);
-            misses[miss_count] = (asm.current_offset(), Condition::Ne);
-            miss_count += 1;
+            let epoch_miss = asm.current_offset();
             asm.b_cond(Condition::Ne, 0);
-            // One bounds compare: offset = address - guest_base (wrapping
-            // huge below the base), span = guest_end - guest_base. The
-            // access fits iff offset + size <= span; the flag-setting add
-            // rejects the wrap case (an address below the base within
-            // `size` of it), and every other below-base address lands
-            // above the span in the unsigned compare.
-            asm.ldr_uoff_64(X9, X20, BLOCK_CTX_FAST_GUEST_BASE_OFFSET);
-            asm.ldr_uoff_64(X10, X20, BLOCK_CTX_FAST_GUEST_END_OFFSET);
-            asm.sub_reg_64(X10, X10, X9);
-            asm.sub_reg_64(X11, X1, X9);
+            // Bounds compare per mirrored span: offset = address -
+            // guest_base (wrapping huge below the base), span = guest_end -
+            // guest_base. The access fits iff offset + size <= span; the
+            // flag-setting add rejects the wrap case (an address below the
+            // base within `size` of it), and every other below-base address
+            // lands above the span in the unsigned compare. X12 holds the
+            // operand width for both checks. A failed first span falls
+            // through to the second; a failed second span to the probe.
             asm.movz_64(X12, u16::from(size), 0);
-            asm.adds_reg_64(X11, X11, X12);
-            misses[miss_count] = (asm.current_offset(), Condition::Cs);
-            miss_count += 1;
-            asm.b_cond(Condition::Cs, 0);
-            asm.cmp_reg_64(X11, X10);
-            misses[miss_count] = (asm.current_offset(), Condition::Hi);
-            miss_count += 1;
-            asm.b_cond(Condition::Hi, 0);
-            // Host address = host_base + (address - guest_base). The cached
-            // word may carry the inline store's writable mark in bit 63
-            // (see [`FAST_WRITABLE_BIT`]); clear it before forming the
-            // address so a load on a store-proven span reads the same bytes
-            // a store just wrote. X10 held the span length for the bounds
-            // check above and is dead here.
-            asm.ldr_uoff_64(X13, X20, BLOCK_CTX_FAST_HOST_BASE_OFFSET);
-            asm.load_imm_64(X10, !FAST_WRITABLE_BIT);
-            asm.and_reg_64(X13, X13, X10);
-            asm.sub_reg_64(X14, X1, X9);
-            asm.add_reg_64(X14, X13, X14);
+            let mirrors = [
+                (
+                    BLOCK_CTX_FAST_GUEST_BASE_OFFSET,
+                    BLOCK_CTX_FAST_GUEST_END_OFFSET,
+                    BLOCK_CTX_FAST_HOST_BASE_OFFSET,
+                ),
+                (
+                    BLOCK_CTX_FAST_GUEST_BASE2_OFFSET,
+                    BLOCK_CTX_FAST_GUEST_END2_OFFSET,
+                    BLOCK_CTX_FAST_HOST_BASE2_OFFSET,
+                ),
+            ];
+            let mut span_misses = [[(0usize, Condition::Al); 2]; 2];
+            let mut span_loads = [0usize; 2];
+            for (index, &(base, end, host)) in mirrors.iter().enumerate() {
+                if index > 0 {
+                    let here = asm.current_offset();
+                    for &(site, condition) in &span_misses[index - 1] {
+                        asm.patch_b_cond(site, condition, here as i32 - site as i32);
+                    }
+                }
+                asm.ldr_uoff_64(X9, X20, base);
+                asm.ldr_uoff_64(X10, X20, end);
+                asm.sub_reg_64(X10, X10, X9);
+                asm.sub_reg_64(X11, X1, X9);
+                asm.adds_reg_64(X11, X11, X12);
+                span_misses[index][0] = (asm.current_offset(), Condition::Cs);
+                asm.b_cond(Condition::Cs, 0);
+                asm.cmp_reg_64(X11, X10);
+                span_misses[index][1] = (asm.current_offset(), Condition::Hi);
+                asm.b_cond(Condition::Hi, 0);
+                // Host address = host_base + (address - guest_base). The
+                // cached word may carry the inline store's writable mark in
+                // bit 63 (see [`FAST_WRITABLE_BIT`]); clear it before
+                // forming the address so a load on a store-proven span
+                // reads the same bytes a store just wrote. X10 held the
+                // span length for the bounds check above and is dead here.
+                asm.ldr_uoff_64(X13, X20, host);
+                asm.load_imm_64(X10, !FAST_WRITABLE_BIT);
+                asm.and_reg_64(X13, X13, X10);
+                asm.sub_reg_64(X14, X1, X9);
+                asm.add_reg_64(X14, X13, X14);
+                span_loads[index] = asm.current_offset();
+                asm.b(0);
+            }
+            // Shared load: both span checks that passed arrive here with
+            // X14 holding the host address.
+            let load_label = asm.current_offset();
+            for site in span_loads {
+                asm.patch_b(site, load_label as i32 - site as i32);
+            }
             // LDRH (unsigned offset) at offset 0; the assembler has no
             // 16-bit form. The 8/32/64-bit forms zero-extend into `xd`
             // exactly as the load helpers do.
@@ -353,6 +380,10 @@ impl Emitter<'_> {
             done_branch = asm.current_offset();
             asm.b(0);
             miss_label = asm.current_offset();
+            asm.patch_b_cond(epoch_miss, Condition::Ne, miss_label as i32 - epoch_miss as i32);
+            for &(site, condition) in &span_misses[1] {
+                asm.patch_b_cond(site, condition, miss_label as i32 - site as i32);
+            }
         }
         // Probe miss: X1 still holds the effective address; X2 carries the
         // operand width. The probe faults exactly as the load helper would,
@@ -362,10 +393,6 @@ impl Emitter<'_> {
         self.guard(insn, completed);
         self.asm.mov_reg_64(xd, X0);
         let done = self.asm.current_offset();
-        for &(index, condition) in &misses[..miss_count] {
-            self.asm
-                .patch_b_cond(index, condition, miss_label as i32 - index as i32);
-        }
         self.asm
             .patch_b(done_branch, done as i32 - done_branch as i32);
     }

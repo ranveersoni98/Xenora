@@ -1302,13 +1302,187 @@ fn parse_stall_threshold_s(cix_trace: bool, raw: Option<&str>) -> u64 {
 /// freeze it was written for, never as a default. The previous default-on
 /// (`!= "0"`) inverted that: a live run needed the env var to stop it.
 /// Whether guest slices run on host threads (`XENORA_THREADS=host`).
-/// Whether the concurrent executor overlaps pairs of guest slices. Opt-in
-/// (`XENORA_CONCURRENT_PAIR=1`) while the title aborts deterministically in a
-/// threadpool path when slices overlap; with it off, concurrent mode keeps
-/// the cooperative one-slice dispatch (which boots and presents).
+/// Whether the concurrent executor overlaps guest slices at all. Opt-in
+/// (`XENORA_CONCURRENT_PAIR=1`); with it off, concurrent mode keeps the
+/// cooperative one-slice dispatch (which boots and presents).
 fn parallel_pairs_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var_os("XENORA_CONCURRENT_PAIR").is_some_and(|v| v == "1"))
+}
+
+/// Upper bound on slices in one parallel wave, so a mistyped environment
+/// value cannot spawn an unbounded number of host threads per turn.
+const MAX_PARALLEL_SLICES: usize = 32;
+
+/// Most guest slices one scheduler turn may run at once: overlap must be
+/// enabled (`XENORA_CONCURRENT_PAIR=1`), `XENORA_CONCURRENT_SLICES` requests
+/// the width (default 2, the original pair), and the host's available
+/// parallelism caps it. One means the cooperative dispatch.
+fn parallel_width() -> usize {
+    static WIDTH: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *WIDTH.get_or_init(|| {
+        if !parallel_pairs_enabled() {
+            return 1;
+        }
+        let requested = std::env::var("XENORA_CONCURRENT_SLICES")
+            .ok()
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .unwrap_or(2);
+        let host = std::thread::available_parallelism().map_or(1, |n| n.get());
+        requested.clamp(1, host.min(MAX_PARALLEL_SLICES))
+    })
+}
+
+/// One guest lock a parking thread still owns, found by [`park_held_locks`]:
+/// the lock address, its recursion depth and where the address was seen
+/// (`reg:r13` or `stack+0x18`).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct ParkHeldLock {
+    lock: u64,
+    depth: u32,
+    source: String,
+}
+
+/// Stack words below RSP scanned for lock addresses when a thread parks.
+/// 256 words (2 KiB) covers the saved lock address in the deadline-free wait
+/// path, whose frames sit several calls below the park: with 64 words a held
+/// mapping lock saved at frame 4-6 was outside the scanned window.
+const PARK_LOCK_STACK_WORDS: u64 = 256;
+
+/// Whether the park-while-holding-a-lock diagnostic is enabled
+/// (`XENORA_PARK_LOCK_TRACE`), latched once. Off by default: the scan is
+/// read-only but must not tax the executing path when nobody reads its log.
+fn park_lock_trace_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("XENORA_PARK_LOCK_TRACE").is_some())
+}
+
+/// Locks a guest thread still owns when it parks (diagnostic, logged as
+/// `[park-holding-lock]`): scans the general registers and a bounded window of
+/// the parked stack for addresses whose lock word is owned by this thread.
+///
+/// Two guest lock shapes are recognized:
+/// - the title's recursive mapping lock (acquire `0x140004b40`): the qword at
+///   the address holds `owner_tid << 32 | waiters` (`0xFFFF_FFFF` high half =
+///   free) and the recursion count is a u32 at `+0x10`;
+/// - a Windows `CRITICAL_SECTION`: the owning thread id is at `+0x10` and the
+///   recursion count is an i32 at `+0x0c`.
+///
+/// A park while owning a lock is the shape in which a pool worker idling on
+/// its pool event holds the mapping lock forever, blocking the mount resolve
+/// that would feed it work.
+fn park_held_locks(memory: &GuestMemory, cpu: &CpuState) -> Vec<ParkHeldLock> {
+    let teb = cpu.gs_base;
+    if teb == 0 {
+        return Vec::new();
+    }
+    let Some(teb_tid) = memory
+        .read_u64(teb.wrapping_add(0x48))
+        .ok()
+        .map(|value| value as u32)
+        .filter(|&tid| tid != 0)
+    else {
+        return Vec::new();
+    };
+    // The title's lock code identifies the owner with the id cached in its
+    // TLS block, not the TEB's ClientId (see `guest_tls_thread_id`): accept
+    // either so a stale or not-yet-repaired cache cannot hide a held lock.
+    let tls_tid = guest_tls_thread_id(memory, teb);
+    let owns = |value: u32| value != 0 && (value == teb_tid || Some(value) == tls_tid);
+    const REGISTERS: [(Register, &str); 16] = [
+        (Register::Rax, "rax"),
+        (Register::Rcx, "rcx"),
+        (Register::Rdx, "rdx"),
+        (Register::Rbx, "rbx"),
+        (Register::Rsp, "rsp"),
+        (Register::Rbp, "rbp"),
+        (Register::Rsi, "rsi"),
+        (Register::Rdi, "rdi"),
+        (Register::R8, "r8"),
+        (Register::R9, "r9"),
+        (Register::R10, "r10"),
+        (Register::R11, "r11"),
+        (Register::R12, "r12"),
+        (Register::R13, "r13"),
+        (Register::R14, "r14"),
+        (Register::R15, "r15"),
+    ];
+    let mut candidates: Vec<(u64, String)> = REGISTERS
+        .iter()
+        .map(|&(register, name)| (cpu.get(register), format!("reg:{name}")))
+        .collect();
+    let rsp = cpu.get(Register::Rsp);
+    for index in 0..PARK_LOCK_STACK_WORDS {
+        let Some(address) = rsp.checked_add(index * 8) else {
+            break;
+        };
+        let Ok(word) = memory.read_u64(address) else {
+            break;
+        };
+        candidates.push((word, format!("stack+{:#x}", index * 8)));
+    }
+    // Only image-resident candidates can be the title's global locks (the
+    // mapping lock lives in the image's zero-filled tail). A stack word that
+    // happens to carry this thread's id in its high half is a wait-block
+    // registration, not a lock: the first live sweep matched fourteen of
+    // those and none was a lock. Heap critical sections are out of scope
+    // here; this probe exists for the global lock.
+    if let Some(image) = memory.main_image {
+        let end = image.base.saturating_add(u64::from(image.size));
+        candidates.retain(|(address, _)| *address >= image.base && *address < end);
+    }
+    let mut held: std::collections::BTreeMap<u64, ParkHeldLock> = std::collections::BTreeMap::new();
+    for (candidate, source) in candidates {
+        if candidate == 0 || !candidate.is_multiple_of(8) {
+            continue;
+        }
+        let Ok(word) = memory.read_u64(candidate) else {
+            continue;
+        };
+        let owner = (word >> 32) as u32;
+        let depth = if owns(owner) && owner != u32::MAX {
+            memory.read_u32(candidate.wrapping_add(0x10)).unwrap_or(0)
+        } else if memory
+            .read_u64(candidate.wrapping_add(0x10))
+            .is_ok_and(|value| owns(value as u32))
+        {
+            memory.read_u32(candidate.wrapping_add(0x0c)).unwrap_or(0)
+        } else {
+            0
+        };
+        if depth > 0 {
+            held.entry(candidate).or_insert(ParkHeldLock {
+                lock: candidate,
+                depth,
+                source,
+            });
+        }
+    }
+    held.into_values().take(8).collect()
+}
+
+/// Thread id cached in the title's TLS block for `teb`, when readable.
+///
+/// The title's recursive mapping lock does not identify its owner with the
+/// TEB's ClientId: the acquire at RVA `0x4b40` loads `gs:0x58` (the TLS
+/// pointer array), dereferences slot 0, and reads the cached id at
+/// `+0x1454`, filling it from `GetCurrentThreadId` on first use. Following
+/// the same chain here keeps the park/lock diagnostic aligned with the value
+/// the lock word actually stores; the TEB ClientId remains the fallback for
+/// a thread whose cache is not yet written.
+fn guest_tls_thread_id(memory: &GuestMemory, teb: u64) -> Option<u32> {
+    let slots = memory.read_u64(teb.wrapping_add(0x58)).ok()?;
+    if slots == 0 {
+        return None;
+    }
+    let block = memory.read_u64(slots).ok()?;
+    if block == 0 {
+        return None;
+    }
+    memory
+        .read_u32(block.wrapping_add(0x1454))
+        .ok()
+        .filter(|&tid| tid != 0 && tid != u32::MAX)
 }
 
 fn threads_are_hosted() -> bool {
@@ -2515,7 +2689,7 @@ impl Scheduler {
         // Preempted arm's releaser boost).
         let generation_before = self.state.hooks.wake_generation();
         if self.concurrent
-            && let Some(stopped) = self.run_parallel_pair(
+            && let Some(stopped) = self.run_parallel_wave(
                 engine,
                 memory,
                 id,
@@ -3960,7 +4134,22 @@ impl Scheduler {
                             let s = threads.saturating_add(u64::from(slot) * 0x40);
                             let state = memory.read_u32(s.saturating_add(0x10)).unwrap_or(0);
                             let handle = memory.read_u64(s.saturating_add(0x18)).unwrap_or(0);
-                            let _ = write!(out, " [{slot}:st={state},ev={handle:#x}]");
+                            // The waitable's host identity beside the handle:
+                            // a thread parked on this event prints the same
+                            // pointer as `o0=...` in its wait summary, which
+                            // is what proves a slot-to-thread mapping in one
+                            // run instead of inferring it across runs.
+                            match self.state.try_waitable_address(handle) {
+                                Some(pointer) => {
+                                    let _ = write!(
+                                        out,
+                                        " [{slot}:st={state},ev={handle:#x}@{pointer:#x}]"
+                                    );
+                                }
+                                None => {
+                                    let _ = write!(out, " [{slot}:st={state},ev={handle:#x}]");
+                                }
+                            }
                         }
                     }
                 }
@@ -5128,6 +5317,20 @@ impl Scheduler {
     /// deliberately gives up its pick to tier 1 for that one pick:
     /// a just-woken waiter's recheck outranks even the chain head,
     /// and the head is simply recomputed and retaken next pick.
+    /// Whether the ready queue holds at least two runnable threads, i.e.
+    /// whether a boost can change the next pick at all. One short table
+    /// acquisition, paid only while some thread is long-blocked; when it
+    /// answers false the pick is forced and the waits-for walk is skipped.
+    fn ready_has_contention(&self) -> bool {
+        let table = self.state.threads.lock().expect("guest thread table");
+        two_runnable_queued(table.queue.iter(), |id| {
+            table
+                .threads
+                .get(&id)
+                .is_some_and(|thread| thread.suspend == 0)
+        })
+    }
+
     fn next_ready(&self, turns: usize, memory: &GuestMemory) -> Option<ReadyPick> {
         let releaser = self.releaser_boost.lock().expect("releaser boost").take();
         // One parked-map snapshot per pick feeds both the
@@ -5151,7 +5354,11 @@ impl Scheduler {
         // `last_releaser_pick` / `last_releaser_after_pick`), so the
         // rule drops only consecutive releaser-tier repeats. The
         // transitive tier keeps its repeat semantics.
-        let transitive_raw = if long_blocked {
+        // The walk can only change the pick when another runnable thread
+        // is queued; with fewer, `pick_ready` is forced and every probe the
+        // walk makes is wasted (it runs every pick while a stuck thread
+        // stays long-blocked, though transitive picks were 0 in live logs).
+        let transitive_raw = if long_blocked && self.ready_has_contention() {
             self.transitive_holder(memory, &parked_long, turns)
         } else {
             None
@@ -5299,6 +5506,19 @@ impl Scheduler {
             credit,
             uncontended: !other_ready,
         })
+    }
+
+    /// Return a thread `next_ready` just picked to the front of the queue,
+    /// restoring the leftover credit the pick took. Used when a parallel wave
+    /// is declined after gathering picks.
+    fn put_back_pick(&self, id: u32, credit: Option<usize>) {
+        let mut table = self.state.threads.lock().expect("guest thread table");
+        if let Some(thread) = table.threads.get_mut(&id)
+            && credit.is_some()
+        {
+            thread.credit = credit;
+        }
+        table.queue.push_front(id);
     }
 
     /// Run the pending call of every blocked thread, oldest first. A thread that
@@ -6341,6 +6561,29 @@ impl Scheduler {
         Ok(cpu)
     }
 
+    /// Log once per (thread, lock) when a thread that is parking still owns a
+    /// guest lock (see [`park_held_locks`]): the lock address, its recursion
+    /// depth and the register or stack slot the address was found in.
+    fn note_park_holding_lock(&self, memory: &GuestMemory, id: u32, cpu: &CpuState) {
+        let locks = park_held_locks(memory, cpu);
+        if locks.is_empty() {
+            return;
+        }
+        static LOGGED: std::sync::LazyLock<Mutex<std::collections::BTreeSet<(u32, u64)>>> =
+            std::sync::LazyLock::new(|| Mutex::new(std::collections::BTreeSet::new()));
+        let tid = memory.read_u64(cpu.gs_base.wrapping_add(0x48)).unwrap_or(0) as u32;
+        let mut logged = LOGGED.lock().unwrap_or_else(|e| e.into_inner());
+        for lock in locks {
+            if !logged.insert((id, lock.lock)) {
+                continue;
+            }
+            eprintln!(
+                "[park-holding-lock] id={id} teb={:#x} tid={tid:#x} lock={:#x} depth={} source={} rip={:#x}",
+                cpu.gs_base, lock.lock, lock.depth, lock.source, cpu.rip
+            );
+        }
+    }
+
     /// Fold one finished guest slice back into the thread table and map it to
     /// a [`Stop`]: TLS notification sequencing, thread exit and FLS cleanup,
     /// the slice's instruction accounting, and the final exit-reason class.
@@ -6463,6 +6706,14 @@ impl Scheduler {
             let mut steps = self.cix_steps.lock().expect("CIX counters");
             let count = steps.entry(id).or_default();
             *count = count.saturating_add(consumed);
+        }
+        if park_lock_trace_enabled() && matches!(result.exit_reason, ExitReason::GuestBlocked) {
+            // Diagnostic (`XENORA_PARK_LOCK_TRACE=1`): a thread parking while
+            // it still owns a guest lock is the shape that deadlocks the
+            // title's pool worker against the mapping lock (see
+            // `park_held_locks`). Off by default so the executing path stays
+            // byte-identical.
+            self.note_park_holding_lock(memory, id, &cpu);
         }
         let rip = cpu.rip;
         let returned =
@@ -6604,23 +6855,25 @@ impl Scheduler {
         }
     }
 
-    /// Run two ready guest threads' slices at once (concurrent executor).
+    /// Run a wave of ready guest threads' slices at once (concurrent executor).
     ///
-    /// The first thread is the one `turn` picked; the second is the next
-    /// ready pick. Both must be non-main threads with a CPU, no pending TLS
-    /// notification and no attach cutoff, because the pre/post slice work
-    /// runs on this thread between joins while the slices themselves run on
-    /// two scoped host threads over the shared per-region memory handle.
-    /// Returns `None` (after putting the second pick back) when any of that
-    /// does not hold, so the caller runs the ordinary single slice.
+    /// The first thread is the one `turn` picked; the rest are the following
+    /// ready picks, capped by [`parallel_width`] (`XENORA_CONCURRENT_SLICES`,
+    /// default two, bounded by the host's cores). Every slice must be a
+    /// non-main thread with a CPU, no pending TLS notification and no attach
+    /// cutoff, because the pre/post slice work runs on this thread between
+    /// joins while the slices themselves run on scoped host threads over the
+    /// shared per-region memory handle. Returns `None` (putting the extra
+    /// picks back) when fewer than two slices qualify, so the caller runs the
+    /// ordinary single slice.
     ///
     /// The counted-store scope (`with_guest_write_epochs`) is skipped for
-    /// these slices: it hands the slice `&mut GuestMemory`, which two
-    /// overlapping slices cannot both hold. CPU stores still go through the
-    /// shared handle; only the guest-backed texture epoch publication is
-    /// deferred to the next exclusive slice.
+    /// these slices: it hands the slice `&mut GuestMemory`, which overlapping
+    /// slices cannot both hold. CPU stores still go through the shared
+    /// handle; only the guest-backed texture epoch publication is deferred
+    /// to the next exclusive slice.
     #[allow(clippy::too_many_arguments)]
-    fn run_parallel_pair(
+    fn run_parallel_wave(
         &self,
         engine: &mut SliceEngine<'_>,
         memory: &mut GuestMemory,
@@ -6634,32 +6887,56 @@ impl Scheduler {
         generation_before: u64,
         report: &mut ScheduleReport,
     ) -> Option<Turn> {
-        if !self.concurrent || first == main_id || !parallel_pairs_enabled() {
+        if !self.concurrent || first == main_id {
+            return None;
+        }
+        let width = parallel_width();
+        if width < 2 {
             return None;
         }
         let SliceEngine::Dbt(main_engine) = engine else {
             return None;
         };
         let imports = main_engine.import_registry.clone();
-        let second_pick = self.next_ready(report.turns, memory)?;
-        let second = second_pick.id;
-        let put_back = |credit: Option<usize>| {
-            let mut table = self.state.threads.lock().expect("guest thread table");
-            if let Some(thread) = table.threads.get_mut(&second) {
-                if credit.is_some() {
-                    thread.credit = credit;
-                }
-            }
-            table.queue.push_front(second);
-        };
-        if second == main_id {
-            put_back(second_pick.credit);
-            return None;
+        // One slice of the wave: picked thread, its quantum and limit.
+        struct WaveSlice {
+            id: u32,
+            quantum: usize,
+            credit: Option<usize>,
+            limit: usize,
         }
-        let second_limit =
-            turn.min(budget.saturating_sub(report.instructions.saturating_add(first_limit)));
-        if second_limit == 0 {
-            put_back(second_pick.credit);
+        let mut slices = vec![WaveSlice {
+            id: first,
+            quantum: turn,
+            credit: None,
+            limit: first_limit,
+        }];
+        while slices.len() < width {
+            let Some(pick) = self.next_ready(report.turns, memory) else {
+                break;
+            };
+            if pick.id == main_id {
+                // The main thread keeps the caller's engine; hand it back to
+                // the serial path.
+                self.put_back_pick(pick.id, pick.credit);
+                break;
+            }
+            let quantum = adaptive_quantum(self.quantum, pick.credit, pick.uncontended);
+            let reserved: usize = slices.iter().map(|slice| slice.limit).sum();
+            let remaining = budget.saturating_sub(report.instructions.saturating_add(reserved));
+            let limit = quantum.min(remaining);
+            if limit == 0 {
+                self.put_back_pick(pick.id, pick.credit);
+                break;
+            }
+            slices.push(WaveSlice {
+                id: pick.id,
+                quantum,
+                credit: pick.credit,
+                limit,
+            });
+        }
+        if slices.len() < 2 {
             return None;
         }
         // A thread's first slice starts its DLL attach notification, which
@@ -6668,16 +6945,21 @@ impl Scheduler {
         // Taking two such threads here would run their pre-slice attach work
         // back to back, so the second would fault on the first's
         // `notifying` (the catalog refuses a concurrent notification).
-        // Pending attach work therefore never pairs while a notification is
-        // already in flight; the serial path front-queues the notifier and
-        // drains it before any other attach begins.
-        let [first_attach, second_attach] = {
+        // Pending attach work therefore never overlaps while a notification
+        // is already in flight, and at most one slice of a wave may carry it;
+        // the serial path front-queues the notifier and drains it before any
+        // other attach begins.
+        let attaching: Vec<u32> = {
             let table = self.state.threads.lock().expect("guest thread table");
-            [first, second].map(|id| {
-                table.threads.get(&id).is_some_and(|thread| {
-                    thread.attach_cutoff.is_some() || thread.notification.is_some()
+            slices
+                .iter()
+                .map(|slice| slice.id)
+                .filter(|id| {
+                    table.threads.get(id).is_some_and(|thread| {
+                        thread.attach_cutoff.is_some() || thread.notification.is_some()
+                    })
                 })
-            })
+                .collect()
         };
         let notifying = || {
             imports
@@ -6685,169 +6967,134 @@ impl Scheduler {
                 .and_then(|registry| registry.module_catalog.get())
                 .is_some_and(|modules| modules.notifying())
         };
-        if (first_attach || second_attach) && notifying() {
-            put_back(second_pick.credit);
+        if !attaching.is_empty() && notifying() {
+            for slice in &slices[1..] {
+                self.put_back_pick(slice.id, slice.credit);
+            }
             return None;
         }
-        // The check above kept both picks free of pending attach work, so
-        // `take_thread` starts no DLL notification here. Its remaining
-        // pre-slice work (switch note, deferred writeback drain) runs for
-        // both threads, one after the other, before the slices overlap.
-        let mut first_cpu = match self.take_thread(memory, imports.as_deref(), first) {
-            Ok(cpu) => cpu,
-            Err(stop) => {
-                put_back(second_pick.credit);
-                return Some(self.apply_stop(
-                    first,
-                    main_id,
-                    stop,
-                    turn,
-                    before,
-                    start_rip,
-                    generation_before,
-                    report,
-                ));
+        // The check above kept the wave free of concurrent attach work, so
+        // `take_thread` starts at most one DLL notification here. Its
+        // remaining pre-slice work (switch note, deferred writeback drain)
+        // runs for every slice, one after the other, before the slices
+        // overlap.
+        let mut taken: Vec<(u32, CpuState, usize, usize)> = Vec::new();
+        for (index, slice) in slices.iter().enumerate() {
+            // Starting a second DLL attach notification while one runs is
+            // refused by the module catalog; only the first attach of a wave
+            // may begin one (the pre-check above proved none is in flight).
+            if index > 0 && attaching.contains(&slice.id) && notifying() {
+                {
+                    let mut table = self.state.threads.lock().expect("guest thread table");
+                    for (id, cpu, _, _) in taken.drain(..) {
+                        if let Some(thread) = table.threads.get_mut(&id) {
+                            thread.cpu = Some(cpu);
+                        }
+                    }
+                }
+                for slice in &slices[index..] {
+                    self.put_back_pick(slice.id, slice.credit);
+                }
+                return None;
             }
-        };
-        if second_attach && notifying() {
-            // Taking the first thread started its attach notification; the
-            // second must wait for that sequence to drain instead of
-            // starting a concurrent one. The serial path runs the first,
-            // now notifying, thread.
-            self.state
-                .threads
-                .lock()
-                .expect("guest thread table")
-                .threads
-                .get_mut(&first)
-                .expect("running guest thread")
-                .cpu = Some(first_cpu);
-            put_back(second_pick.credit);
-            return None;
+            match self.take_thread(memory, imports.as_deref(), slice.id) {
+                Ok(cpu) => taken.push((slice.id, cpu, slice.quantum, slice.limit)),
+                Err(stop) => {
+                    if index == 0 {
+                        return Some(self.apply_stop(
+                            slice.id,
+                            main_id,
+                            stop,
+                            turn,
+                            before,
+                            start_rip,
+                            generation_before,
+                            report,
+                        ));
+                    }
+                    {
+                        let mut table = self.state.threads.lock().expect("guest thread table");
+                        for (id, cpu, _, _) in taken.drain(..) {
+                            if let Some(thread) = table.threads.get_mut(&id) {
+                                thread.cpu = Some(cpu);
+                            }
+                        }
+                    }
+                    // The first slice is the caller's pick: it runs on the
+                    // ordinary path while the rest go back in the queue.
+                    for slice in &slices[1..] {
+                        self.put_back_pick(slice.id, slice.credit);
+                    }
+                    return None;
+                }
+            }
         }
-        let mut second_cpu = match self.take_thread(memory, imports.as_deref(), second) {
-            Ok(cpu) => cpu,
-            Err(stop) => {
-                self.state
-                    .threads
-                    .lock()
-                    .expect("guest thread table")
-                    .threads
-                    .get_mut(&first)
-                    .expect("running guest thread")
-                    .cpu = Some(first_cpu);
-                return Some(self.apply_stop(
-                    second,
-                    main_id,
-                    stop,
-                    turn,
-                    before,
-                    start_rip,
-                    generation_before,
-                    report,
-                ));
-            }
-        };
-        let (first_engine, second_engine) = {
-            let mut engines = self.thread_engines.lock().expect("thread engines");
-            let first_engine = engines.remove(&first).unwrap_or_else(|| {
-                self.thread_engines_minted
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                main_engine.sibling()
-            });
-            let second_engine = engines.remove(&second).unwrap_or_else(|| {
-                self.thread_engines_minted
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                main_engine.sibling()
-            });
-            (first_engine, second_engine)
-        };
-        self.parallel_slices
-            .fetch_add(2, std::sync::atomic::Ordering::Relaxed);
-        let memory_view: &GuestMemory = memory;
-        let (first_cpu, first_engine, first_result, second_cpu, second_engine, second_result) =
-            std::thread::scope(|scope| {
-                let first_job = TokenBound(first_engine);
-                let second_job = TokenBound(second_engine);
-                let first_slice = scope.spawn(move || {
-                    let mut engine = first_job.into_inner();
-                    let result = engine.run_slice(
-                        &mut first_cpu,
-                        crate::dbt::GuestAccess::shared(memory_view),
-                        first_limit,
-                    );
-                    (first_cpu, engine, result)
-                });
-                let second_slice = scope.spawn(move || {
-                    let mut engine = second_job.into_inner();
-                    let result = engine.run_slice(
-                        &mut second_cpu,
-                        crate::dbt::GuestAccess::shared(memory_view),
-                        second_limit,
-                    );
-                    (second_cpu, engine, result)
-                });
-                let (first_cpu, first_engine, first_result) =
-                    first_slice.join().expect("first parallel slice");
-                let (second_cpu, second_engine, second_result) =
-                    second_slice.join().expect("second parallel slice");
-                (
-                    first_cpu,
-                    first_engine,
-                    first_result,
-                    second_cpu,
-                    second_engine,
-                    second_result,
-                )
-            });
+        let mut jobs: Vec<(u32, CpuState, DbtEngine, usize, usize)> = Vec::new();
         {
             let mut engines = self.thread_engines.lock().expect("thread engines");
-            engines.insert(first, first_engine);
-            engines.insert(second, second_engine);
+            for (id, cpu, quantum, limit) in taken {
+                let engine = engines.remove(&id).unwrap_or_else(|| {
+                    self.thread_engines_minted
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    main_engine.sibling()
+                });
+                jobs.push((id, cpu, engine, quantum, limit));
+            }
+        }
+        self.parallel_slices
+            .fetch_add(jobs.len(), std::sync::atomic::Ordering::Relaxed);
+        let memory_view: &GuestMemory = memory;
+        let results: Vec<(u32, CpuState, DbtEngine, ExecutionResult, usize)> =
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(jobs.len());
+                for (id, cpu, engine, quantum, limit) in jobs {
+                    let job = TokenBound((id, cpu, engine, quantum, limit));
+                    handles.push(scope.spawn(move || {
+                        let (id, mut cpu, mut engine, quantum, limit) = job.into_inner();
+                        let result = engine.run_slice(
+                            &mut cpu,
+                            crate::dbt::GuestAccess::shared(memory_view),
+                            limit,
+                        );
+                        (id, cpu, engine, result, quantum)
+                    }));
+                }
+                handles
+                    .into_iter()
+                    .map(|handle| handle.join().expect("parallel slice"))
+                    .collect()
+            });
+        let mut finished = Vec::with_capacity(results.len());
+        {
+            let mut engines = self.thread_engines.lock().expect("thread engines");
+            for (id, cpu, engine, result, quantum) in results {
+                engines.insert(id, engine);
+                finished.push((id, cpu, result, quantum));
+            }
         }
         let imports = imports.as_deref();
-        let first_stop = self.finish_thread(
-            imports,
-            memory,
-            first,
-            main_id,
-            first_cpu,
-            first_result,
-            report,
-        );
-        let second_stop = self.finish_thread(
-            imports,
-            memory,
-            second,
-            main_id,
-            second_cpu,
-            second_result,
-            report,
-        );
-        let first_turn = self.apply_stop(
-            first,
-            main_id,
-            first_stop,
-            turn,
-            before,
-            start_rip,
-            generation_before,
-            report,
-        );
-        let second_turn = self.apply_stop(
-            second,
-            main_id,
-            second_stop,
-            turn,
-            before,
-            start_rip,
-            generation_before,
-            report,
-        );
-        match first_turn {
-            Turn::Stop(outcome) => Some(Turn::Stop(outcome)),
-            Turn::Continue => Some(second_turn),
+        let mut wave_turn = Turn::Continue;
+        for (id, cpu, result, quantum) in finished {
+            // Each slice's accounting starts where the previous one ended:
+            // a slice's leftover credit is computed from its own
+            // instructions, never from the whole wave's.
+            let slice_before = report.instructions;
+            let stop = self.finish_thread(imports, memory, id, main_id, cpu, result, report);
+            let stopped = self.apply_stop(
+                id,
+                main_id,
+                stop,
+                quantum,
+                slice_before,
+                start_rip,
+                generation_before,
+                report,
+            );
+            if matches!(wave_turn, Turn::Continue) {
+                wave_turn = stopped;
+            }
         }
+        Some(wave_turn)
     }
 }
 
@@ -7715,6 +7962,19 @@ fn pick_ready(
     front_best.map(|(_, index)| index).or(boosted_at).or(fifo)
 }
 
+/// Whether `queue` holds at least two threads accepted by `runnable`.
+/// The transitive-holder boost can only change a pick among at least two
+/// runnable threads: with one (or none) `pick_ready` is forced regardless
+/// of the boost, so the waits-for walk would be pure overhead. Pure so
+/// the gate is testable without a scheduler.
+fn two_runnable_queued<'a>(
+    queue: impl IntoIterator<Item = &'a u32>,
+    runnable: impl Fn(u32) -> bool,
+) -> bool {
+    let mut accepted = queue.into_iter().filter(|&&id| runnable(id));
+    accepted.next().is_some() && accepted.next().is_some()
+}
+
 /// Record `id` in a front-inserted list (`wake_front_inserted`),
 /// keeping oldest-first order and at most one entry per thread: a
 /// waiter whose completion was already recorded from a signal pump
@@ -7766,6 +8026,115 @@ fn wake_probe_ready_with_signal(probe_ready: bool, signal_recorded: bool) -> boo
 /// scheduler.
 fn wake_probe_ready_confirmed(rate_limited: bool, probed_ready: bool) -> bool {
     rate_limited && probed_ready
+}
+
+#[cfg(test)]
+mod park_lock_tests {
+    use super::park_held_locks;
+    use crate::cpu::{CpuState, Register};
+    use crate::memory::{GuestMemory, MemoryPermissions};
+
+    const TEB: u64 = 0x10_0000;
+    const LOCK: u64 = 0x20_0000;
+    const STACK: u64 = 0x30_0000;
+    const TID: u64 = 0x4128;
+
+    fn setup() -> (GuestMemory, CpuState) {
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(TEB, 0x2000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory
+            .map_region(LOCK, 0x1000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory
+            .map_region(STACK, 0x2000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory.write_bytes(TEB + 0x48, &TID.to_le_bytes()).unwrap();
+        let mut cpu = CpuState::new(0, STACK + 0x1000);
+        cpu.gs_base = TEB;
+        (memory, cpu)
+    }
+
+    fn write_qword(memory: &mut GuestMemory, address: u64, value: u64) {
+        memory.write_bytes(address, &value.to_le_bytes()).unwrap();
+    }
+
+    fn write_dword(memory: &mut GuestMemory, address: u64, value: u32) {
+        memory.write_bytes(address, &value.to_le_bytes()).unwrap();
+    }
+
+    #[test]
+    fn detects_the_recursive_mapping_lock_in_a_register() {
+        let (mut memory, mut cpu) = setup();
+        write_qword(&mut memory, LOCK, (TID << 32) | 1);
+        write_dword(&mut memory, LOCK + 0x10, 5);
+        cpu.set(Register::R13, LOCK);
+        let locks = park_held_locks(&memory, &cpu);
+        assert_eq!(locks.len(), 1, "{locks:?}");
+        assert_eq!(locks[0].lock, LOCK);
+        assert_eq!(locks[0].depth, 5);
+        assert_eq!(locks[0].source, "reg:r13");
+    }
+
+    #[test]
+    fn detects_the_mapping_lock_through_the_tls_cached_thread_id() {
+        let (mut memory, mut cpu) = setup();
+        // The TEB's ClientId names a different thread than the id the lock
+        // actually recorded: the title caches GetCurrentThreadId in its TLS
+        // block (gs:0x58 -> slot 0 -> +0x1454) and the mapping lock stores
+        // that cached value, so reading only TEB+0x48 misses the held lock.
+        const CLIENT_TID: u32 = 0x1111;
+        const CACHED_TID: u32 = 0x2222;
+        const TLS_SLOTS: u64 = 0x40_0000;
+        const TLS_BLOCK: u64 = 0x50_0000;
+        write_qword(&mut memory, TEB + 0x48, u64::from(CLIENT_TID));
+        memory
+            .map_region(TLS_SLOTS, 0x1000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory
+            .map_region(TLS_BLOCK, 0x2000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        write_qword(&mut memory, TEB + 0x58, TLS_SLOTS);
+        write_qword(&mut memory, TLS_SLOTS, TLS_BLOCK);
+        write_dword(&mut memory, TLS_BLOCK + 0x1454, CACHED_TID);
+        write_qword(&mut memory, LOCK, (u64::from(CACHED_TID) << 32) | 1);
+        write_dword(&mut memory, LOCK + 0x10, 3);
+        cpu.set(Register::R13, LOCK);
+        let locks = park_held_locks(&memory, &cpu);
+        assert_eq!(locks.len(), 1, "{locks:?}");
+        assert_eq!(locks[0].lock, LOCK);
+        assert_eq!(locks[0].depth, 3);
+        assert_eq!(locks[0].source, "reg:r13");
+    }
+
+    #[test]
+    fn detects_a_critical_section_owner_on_the_stack() {
+        let (mut memory, mut cpu) = setup();
+        write_dword(&mut memory, LOCK + 0x0c, 2); // RecursionCount
+        write_qword(&mut memory, LOCK + 0x10, TID); // OwningThread
+        write_qword(&mut memory, cpu.get(Register::Rsp) + 0x18, LOCK);
+        let locks = park_held_locks(&memory, &cpu);
+        assert_eq!(locks.len(), 1, "{locks:?}");
+        assert_eq!(locks[0].lock, LOCK);
+        assert_eq!(locks[0].depth, 2);
+        assert_eq!(locks[0].source, "stack+0x18");
+    }
+
+    #[test]
+    fn free_or_foreign_locks_are_ignored() {
+        let (mut memory, mut cpu) = setup();
+        // Free mapping lock: high half all ones, stale depth left behind.
+        write_qword(&mut memory, LOCK, 0xFFFF_FFFF_0000_0001);
+        write_dword(&mut memory, LOCK + 0x10, 3);
+        cpu.set(Register::R13, LOCK);
+        // A register that is not a lock address at all.
+        cpu.set(Register::R14, 0xdead_0000);
+        assert!(park_held_locks(&memory, &cpu).is_empty());
+        // Owned by another thread.
+        write_qword(&mut memory, LOCK, (0x4242u64 << 32) | 1);
+        assert!(park_held_locks(&memory, &cpu).is_empty());
+    }
 }
 
 #[cfg(test)]
@@ -8864,6 +9233,7 @@ mod holder_boost_tests {
         aging_streak_next, any_long_blocked_in, blocked_exceeds_boost, blocked_turns,
         effective_releaser_credit, front_yield_rotates, front_yield_streak_next,
         last_releaser_after_pick, long_blocked_subset, pick_ready, tier_pick_for,
+        two_runnable_queued,
     };
     use std::collections::{BTreeMap, VecDeque};
 
@@ -8943,6 +9313,31 @@ mod holder_boost_tests {
         // Turn-counter reset (turns behind every park turn): empty.
         assert!(long_blocked_subset(&parked, 10).is_empty());
         assert!(long_blocked_subset(&BTreeMap::new(), 10_000).is_empty());
+    }
+
+    #[test]
+    fn boost_gate_needs_two_runnable_threads() {
+        // The transitive walk is skipped unless a boost can change the pick.
+        let ready = queue(&[1, 2, 3]);
+        assert!(!two_runnable_queued(ready.iter(), |_| false));
+        assert!(!two_runnable_queued(ready.iter(), |id| id == 2));
+        assert!(two_runnable_queued(ready.iter(), |id| id != 2));
+        assert!(two_runnable_queued(ready.iter(), |id| id <= 2));
+        assert!(!two_runnable_queued(queue(&[]).iter(), |_| true));
+        assert!(!two_runnable_queued(queue(&[7]).iter(), |_| true));
+    }
+
+    #[test]
+    fn a_forced_pick_is_independent_of_the_boost() {
+        // Premise of the gate: with fewer than two runnable queued threads,
+        // `pick_ready` returns the same slot for every boost value, so
+        // skipping the walk that computes the boost cannot change the pick.
+        let ready = queue(&[5, 6]);
+        let runnable = |id: u32| id == 6;
+        assert!(!two_runnable_queued(ready.iter(), runnable));
+        for boost in [None, Some(5), Some(6)] {
+            assert_eq!(pick_ready(&ready, boost, &[], runnable), Some(1));
+        }
     }
 
     #[test]

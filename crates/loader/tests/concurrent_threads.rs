@@ -38,6 +38,8 @@ const STACK_LEN: usize = 0x1_0000;
 const TEB: u64 = 0x7_0000;
 const SHARED: u64 = 0x5_0000;
 const BUDGET: usize = 20_000_000;
+/// Scans each `main_wave` worker runs (matches `WAVE_SCANS` in wave.c).
+const WAVE_SCANS: u64 = 4000;
 /// Host services of the test programs: advance the clock by RCX milliseconds,
 /// and try to run a second scheduler.
 const ADVANCE: u64 = 0x6_0000;
@@ -65,6 +67,8 @@ fn program(main: &str) -> Program {
         include_str!("threads/fls.txt")
     } else if main.starts_with("main_tq_") {
         include_str!("threads/taskqueue.txt")
+    } else if main.starts_with("main_wave") {
+        include_str!("threads/wave.txt")
     } else {
         include_str!("threads/program.txt")
     };
@@ -204,6 +208,11 @@ impl Run {
         (0..count).map(|index| self.out(index)).collect()
     }
 
+    /// `S->slots[index]` of the wave fixture (after `out[8]`).
+    fn slot(&self, index: u64) -> u64 {
+        self.memory.read_u64(SHARED + 0x40 + 8 * index).unwrap()
+    }
+
     fn halted(self) -> Self {
         assert_eq!(self.report.outcome, Outcome::Halted);
         self
@@ -297,11 +306,19 @@ fn collatz_steps(mut value: u64) -> u64 {
 
 #[test]
 fn concurrent_mode_runs_worker_threads_on_their_own_engines() {
+    // Width of one parallel wave. Four by default so the test proves more
+    // than the original pair; `XENORA_TEST_WAVE_WIDTH=8` runs the same test
+    // at eight on a host with at least eight cores.
+    let width: u64 = std::env::var("XENORA_TEST_WAVE_WIDTH")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(4);
     // SAFETY: this binary holds exactly this one test, so no other thread
     // reads or writes the environment while it runs.
     unsafe {
         std::env::set_var("XENORA_THREADS", "concurrent");
         std::env::set_var("XENORA_CONCURRENT_PAIR", "1");
+        std::env::set_var("XENORA_CONCURRENT_SLICES", width.to_string());
     }
     let run = run_with("main_independent", DEFAULT_QUANTUM, BUDGET).halted();
     // Same guest results as the cooperative run in `runtime_threads.rs`:
@@ -324,4 +341,27 @@ fn concurrent_mode_runs_worker_threads_on_their_own_engines() {
         run.parallel > 0,
         "the concurrent scheduler never overlapped two guest slices"
     );
+
+    // The wave witness: eight workers scan each other's counters; `out[7]`
+    // is the largest number seen executing at once. A one-slice-at-a-time
+    // scheduler cannot exceed two, so reaching the requested width (capped
+    // by the eight workers and the host's cores) proves a real N-way wave.
+    let wave = run_with("main_wave", DEFAULT_QUANTUM, BUDGET).halted();
+    let host = std::thread::available_parallelism().map_or(1, |n| n.get()) as u64;
+    let expected = width.min(8).min(host);
+    assert!(
+        wave.out(7) >= expected,
+        "wave witness saw {} simultaneous threads, wanted {expected} (width {width}, host {host})",
+        wave.out(7)
+    );
+    // Every worker ticked its counter exactly once per scan: overlapping
+    // execution must not lose or duplicate guest stores.
+    for index in 0..8 {
+        assert_eq!(
+            wave.slot(index),
+            WAVE_SCANS,
+            "worker {index} counter diverged under overlap"
+        );
+    }
+    assert_eq!(wave.out(6), 0, "main_wave did not wait on every worker");
 }

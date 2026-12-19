@@ -1932,3 +1932,84 @@ mod shared_memory_tests {
         );
     }
 }
+
+/// Memory handle for one guest thread's slice: exclusive (the default
+/// single-executor path) or shared (the concurrent executor, per-region
+/// locks). It exposes the byte accessors the DBT needs, so `run_slice` can
+/// take one type in both modes.
+pub(crate) enum GuestAccess<'a> {
+    Exclusive(&'a mut GuestMemory),
+    Shared(SharedMemory<'a>),
+}
+
+impl GuestAccess<'_> {
+    /// Read bytes; works in both modes (`GuestMemory` reads take `&self`).
+    pub(crate) fn read_bytes(&self, address: u64, dst: &mut [u8]) -> Result<(), MemoryError> {
+        match self {
+            Self::Exclusive(memory) => memory.read_bytes(address, dst),
+            Self::Shared(memory) => memory.read_bytes(address, dst),
+        }
+    }
+
+    /// Write bytes; the exclusive path is unchanged, the shared path takes
+    /// the region lock.
+    pub(crate) fn write_bytes(
+        &mut self,
+        address: u64,
+        src: &[u8],
+    ) -> Result<(), MemoryError> {
+        match self {
+            Self::Exclusive(memory) => memory.write_bytes(address, src),
+            Self::Shared(memory) => memory.write_bytes(address, src),
+        }
+    }
+
+    pub(crate) fn read_u64(&self, address: u64) -> Result<u64, MemoryError> {
+        let mut buf = [0u8; 8];
+        self.read_bytes(address, &mut buf)?;
+        Ok(u64::from_le_bytes(buf))
+    }
+
+    pub(crate) fn write_u64(
+        &mut self,
+        address: u64,
+        value: u64,
+    ) -> Result<(), MemoryError> {
+        self.write_bytes(address, &value.to_le_bytes())
+    }
+
+    /// The exclusive memory, when this handle owns it (the default path).
+    pub(crate) fn exclusive(&mut self) -> Option<&mut GuestMemory> {
+        match self {
+            Self::Exclusive(memory) => Some(memory),
+            Self::Shared(_) => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod guest_access_tests {
+    use super::{GuestAccess, GuestMemory, MemoryPermissions, SharedMemory};
+
+    #[test]
+    fn both_handles_read_and_write_the_same_bytes() {
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(0x4000, 0x100, MemoryPermissions::READ_WRITE, &[0u8; 0x100])
+            .unwrap();
+        // Exclusive handle: unchanged path.
+        {
+            let mut access = GuestAccess::Exclusive(&mut memory);
+            access.write_u64(0x4010, 0x1122_3344_5566_7788).unwrap();
+            assert_eq!(access.read_u64(0x4010).unwrap(), 0x1122_3344_5566_7788);
+        }
+        // Shared handle: same bytes through the region lock.
+        {
+            let mut access = GuestAccess::Shared(SharedMemory::new(&memory));
+            access.write_u64(0x4020, 0x99AA_BBCC_DDEE_FF00).unwrap();
+            assert_eq!(access.read_u64(0x4020).unwrap(), 0x99AA_BBCC_DDEE_FF00);
+        }
+        assert_eq!(memory.read_u64(0x4010).unwrap(), 0x1122_3344_5566_7788);
+        assert_eq!(memory.read_u64(0x4020).unwrap(), 0x99AA_BBCC_DDEE_FF00);
+    }
+}

@@ -158,6 +158,7 @@ fn fire_event_bumps_wake_generation_so_parked_waiter_retries_promptly() {
     let event_state = Arc::new(std::sync::Mutex::new(Waitable::Event {
         manual_reset: true,
         signaled: false,
+        pending: 0,
         pulse_epoch: 0,
     }));
     {

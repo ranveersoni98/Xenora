@@ -209,6 +209,7 @@ fn null_event_wait_registration(
     let waitable = Arc::new(Mutex::new(super::events::Waitable::Event {
         manual_reset: true,
         signaled: false,
+        pending: 0,
         pulse_epoch: 0,
     }));
     let event = {

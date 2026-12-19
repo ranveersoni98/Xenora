@@ -553,6 +553,7 @@ mod lost_wakeup_dispatch_task_tests {
             Arc::new(Mutex::new(Waitable::Event {
                 manual_reset: false,
                 signaled: true,
+                pending: 0,
                 pulse_epoch: 0,
             }))
         }).collect();

@@ -20,7 +20,11 @@ const IMAGE_BASE: u64 = 0x1_4000_0000;
 fn phoenix_d3d12_dxgi_acceptance_presents_three_ordered_frames_and_shuts_down_cleanly() {
     let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
     // Presented-frame history is opt-in; these acceptance tests read it.
-    state.graphics.lock().unwrap().set_presented_frame_history(true);
+    state
+        .graphics
+        .lock()
+        .unwrap()
+        .set_presented_frame_history(true);
     let mut registry = ImportRegistry::new();
     register_standard_services(&mut registry, Arc::clone(&state));
 
@@ -84,7 +88,11 @@ fn phoenix_d3d12_dxgi_acceptance_presents_three_ordered_frames_and_shuts_down_cl
 fn synthetic_runtime_guest_presents_pixels_and_releases_resources() {
     let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
     // Presented-frame history is opt-in; these acceptance tests read it.
-    state.graphics.lock().unwrap().set_presented_frame_history(true);
+    state
+        .graphics
+        .lock()
+        .unwrap()
+        .set_presented_frame_history(true);
     let mut registry = ImportRegistry::new();
     register_standard_services(&mut registry, Arc::clone(&state));
     register_synthetic_lifecycle(&mut registry, Arc::clone(&state));

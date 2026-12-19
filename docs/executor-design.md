@@ -84,12 +84,15 @@ handle waits keep their existing waitable queues.
   a window that cannot quiesce within 250 ms gives up so the instruction is
   retried on a later slice instead of deadlocking.
 - `XENORA_CONCURRENT_PAIR=1` overlaps a wave of guest slices per scheduler
-  turn on scoped host threads, each on its per-thread engine over the shared
-  arenas and block caches; `Scheduler::parallel_slices` counts the dispatches.
+  turn on a persistent worker pool, each slice on its per-thread engine over
+  the shared arenas and block caches; the pool spawns workers lazily up to the
+  wave width and reuses them every turn instead of spawning host threads per
+  slice. `Scheduler::parallel_slices` counts the dispatches, and
+  `parallel_workers`/`parallel_waves` expose the pool size and wave count.
   The wave width is `XENORA_CONCURRENT_SLICES` (default 2), capped by the
   host's available parallelism; the wave test in
-  `crates/loader/tests/concurrent_threads.rs` witnesses eight guest threads
-  executing at once on this ten-core host (`XENORA_TEST_WAVE_WIDTH=8`).
+  `crates/loader/tests/concurrent_threads.rs` witnesses ten guest threads
+  executing at once on this ten-core host (`XENORA_TEST_WAVE_WIDTH=10`).
 - `XENORA_PARK_LOCK_TRACE=1` logs `[park-holding-lock]` once per (thread,
   lock) when a thread parks while its registers or stack still reference a
   guest lock it owns (the title's recursive mapping lock at RVA 0x78f5e00,

@@ -45,6 +45,7 @@ impl QueueHandles {
                 id: handle,
                 ports: [0x5157_0000_0000_0000 | next, 0x5143_0000_0000_0000 | next],
                 modes: [THREAD_POOL, THREAD_POOL],
+                guest_modes: [THREAD_POOL, THREAD_POOL],
             },
         );
 

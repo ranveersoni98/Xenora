@@ -445,6 +445,10 @@ pub struct Scheduler {
     /// Persistent host worker for guest slices (`XENORA_THREADS=host`);
     /// created on first use, joined when the scheduler drops.
     host_worker: Mutex<Option<HostSliceWorker>>,
+    /// Persistent host workers for parallel guest waves: spawned on first
+    /// use, bounded by the configured wave width, reused every turn, and
+    /// joined when the scheduler drops (see [`SlicePool`]).
+    wave_pool: Mutex<SlicePool>,
     /// Per-guest-thread DBT engines (`XENORA_THREADS=concurrent`, see
     /// `threads_are_concurrent`): each guest thread executes its slices on
     /// its own engine while translations, links and block caches stay
@@ -1660,6 +1664,197 @@ impl Drop for HostSliceWorker {
     }
 }
 
+/// One guest slice handed to a [`SlicePool`] worker. The engine and CPU move
+/// by value; the memory is the raw address of the scheduler's `&mut
+/// GuestMemory` borrow, valid until the matching completion is received (see
+/// [`SlicePool`]).
+struct WaveJob {
+    id: u32,
+    cpu: CpuState,
+    engine: DbtEngine,
+    quantum: usize,
+    limit: usize,
+    memory: usize,
+}
+
+/// One completed guest slice, returned with its engine and CPU so the
+/// scheduler can put them back.
+struct WaveDone {
+    id: u32,
+    cpu: CpuState,
+    engine: DbtEngine,
+    result: ExecutionResult,
+    quantum: usize,
+}
+
+/// One persistent host worker of a [`SlicePool`]: a job channel, a completion
+/// channel and the thread running slices one at a time.
+struct SliceWorker {
+    jobs: Option<std::sync::mpsc::Sender<TokenBound<WaveJob>>>,
+    done: std::sync::mpsc::Receiver<TokenBound<WaveDone>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+    thread: std::thread::ThreadId,
+}
+
+impl SliceWorker {
+    fn spawn(index: usize) -> Self {
+        let (jobs, job_rx) = std::sync::mpsc::channel::<TokenBound<WaveJob>>();
+        let (done_tx, done) = std::sync::mpsc::channel::<TokenBound<WaveDone>>();
+        let handle = std::thread::Builder::new()
+            .name(format!("xenora-wave-{index}"))
+            .spawn(move || {
+                while let Ok(TokenBound(job)) = job_rx.recv() {
+                    let mut cpu = job.cpu;
+                    let mut engine = job.engine;
+                    // SAFETY: the scheduler holds the exclusive borrow of the
+                    // memory for the whole wave and waits for this completion
+                    // before touching it again (see `SlicePool`); the erased
+                    // reference never outlives the job.
+                    let memory = unsafe { &*(job.memory as *const GuestMemory) };
+                    let result = engine.run_slice(
+                        &mut cpu,
+                        crate::dbt::GuestAccess::shared(memory),
+                        job.limit,
+                    );
+                    let done = TokenBound(WaveDone {
+                        id: job.id,
+                        cpu,
+                        engine,
+                        result,
+                        quantum: job.quantum,
+                    });
+                    if done_tx.send(done).is_err() {
+                        break;
+                    }
+                }
+            })
+            .expect("spawn wave worker");
+        let thread = handle.thread().id();
+        Self {
+            jobs: Some(jobs),
+            done,
+            handle: Some(handle),
+            thread,
+        }
+    }
+}
+
+impl Drop for SliceWorker {
+    fn drop(&mut self) {
+        // Close the job channel so the worker leaves its loop after any
+        // in-flight slice, then join it. The pool is only dropped when no
+        // wave is in flight (dispatch drains every job before returning).
+        drop(self.jobs.take());
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Persistent host workers for the parallel guest wave.
+///
+/// The pool grows lazily to the number of slices a wave needs, bounded by
+/// the configured wave width, and keeps every worker for the scheduler's
+/// lifetime: a turn hands one slice to each worker and waits for all of
+/// them, so no host thread is spawned per slice per turn.
+///
+/// The memory address in [`WaveJob`] is a raw pointer because the workers
+/// outlive the wave's borrow. SAFETY invariant: the scheduler owns `&mut
+/// GuestMemory` for the whole dispatch, sends at most one job per worker,
+/// and receives every completion (or joins a panicked worker) before
+/// returning that borrow; a worker drops the reconstructed reference at the
+/// end of its job. On a worker panic, `dispatch` waits out the remaining
+/// jobs and resumes the first panic, so unwinding never ends the borrow
+/// while a slice is still running.
+#[derive(Default)]
+struct SlicePool {
+    workers: Vec<SliceWorker>,
+    /// Round-robin start for the next wave, so jobs rotate across workers.
+    next: usize,
+    /// Waves dispatched so far (diagnostic).
+    waves: usize,
+}
+
+impl SlicePool {
+    fn worker_count(&self) -> usize {
+        self.workers.len()
+    }
+
+    fn waves(&self) -> usize {
+        self.waves
+    }
+
+    #[cfg(test)]
+    fn thread_ids(&self) -> Vec<std::thread::ThreadId> {
+        self.workers.iter().map(|worker| worker.thread).collect()
+    }
+
+    /// Spawn workers until the pool has `count` of them. The caller bounds
+    /// `count` by the configured wave width.
+    fn ensure(&mut self, count: usize) {
+        while self.workers.len() < count {
+            let index = self.workers.len();
+            self.workers.push(SliceWorker::spawn(index));
+        }
+    }
+
+    /// Runs one job per worker and returns the completions in job order.
+    /// Waits for every dispatched slice before returning, including when a
+    /// worker panics (the panic is resumed after the rest complete).
+    fn dispatch(&mut self, jobs: Vec<WaveJob>) -> Vec<WaveDone> {
+        assert!(
+            jobs.len() <= self.workers.len(),
+            "wave wider than the worker pool"
+        );
+        if jobs.is_empty() {
+            return Vec::new();
+        }
+        self.waves += 1;
+        let len = self.workers.len();
+        let start = self.next;
+        let mut pending = Vec::with_capacity(jobs.len());
+        for (offset, job) in jobs.into_iter().enumerate() {
+            let index = (start + offset) % len;
+            self.workers[index]
+                .jobs
+                .as_ref()
+                .expect("wave worker")
+                .send(TokenBound(job))
+                .expect("wave worker");
+            pending.push(index);
+        }
+        self.next = (start + pending.len()) % len;
+        let mut done = Vec::with_capacity(pending.len());
+        let mut panicked: Option<Box<dyn std::any::Any + Send>> = None;
+        for index in pending {
+            match self.workers[index].done.recv() {
+                Ok(result) => done.push(result.into_inner()),
+                Err(_) => {
+                    // The worker left without a completion: join it to get
+                    // the panic payload, and keep draining the other jobs.
+                    match self.workers[index].handle.take() {
+                        Some(handle) => match handle.join() {
+                            Ok(()) => {
+                                panic!("wave worker {index} exited without a completion")
+                            }
+                            Err(payload) => {
+                                if panicked.is_none() {
+                                    panicked = Some(payload);
+                                }
+                            }
+                        },
+                        None => panic!("wave worker {index} exited without a completion"),
+                    }
+                }
+            }
+        }
+        if let Some(payload) = panicked {
+            std::panic::resume_unwind(payload);
+        }
+        done
+    }
+}
+
 fn stall_breaker_enabled_from(raw: Option<&str>) -> bool {
     let Some(raw) = raw else { return false };
     let raw = raw.trim();
@@ -2230,6 +2425,7 @@ impl Scheduler {
             forced_semaphore_turn: Mutex::new(std::collections::BTreeMap::new()),
             word_armed: std::sync::Arc::new(Mutex::new(std::collections::BTreeSet::new())),
             host_worker: Mutex::new(None),
+            wave_pool: Mutex::new(SlicePool::default()),
             thread_engines: Mutex::new(std::collections::BTreeMap::new()),
             concurrent,
             parallel_slices: std::sync::atomic::AtomicUsize::new(0),
@@ -2260,6 +2456,19 @@ impl Scheduler {
     pub fn parallel_slices(&self) -> usize {
         self.parallel_slices
             .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Host worker threads the parallel wave pool has spawned so far
+    /// (diagnostic: never more than the wave width, and unchanged across
+    /// turns once the pool has reached its working size).
+    pub fn parallel_workers(&self) -> usize {
+        self.wave_pool.lock().expect("wave pool").worker_count()
+    }
+
+    /// Waves dispatched through the worker pool (diagnostic: one per
+    /// scheduler turn that overlapped at least two slices).
+    pub fn parallel_waves(&self) -> usize {
+        self.wave_pool.lock().expect("wave pool").waves()
     }
 
     /// Run `main` and every thread it creates. Only one scheduler may be
@@ -2580,7 +2789,7 @@ impl Scheduler {
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
         }
-        let Some(pick) = self.next_ready(report.turns, memory) else {
+        let Some(pick) = self.next_ready(report.turns, memory, report) else {
             // When not notifying, the graphics pump above and the wake
             // retries have already run this turn without freeing a waiter.
             // A spent budget may have left waiters untried, and must not sleep.
@@ -5331,7 +5540,12 @@ impl Scheduler {
         })
     }
 
-    fn next_ready(&self, turns: usize, memory: &GuestMemory) -> Option<ReadyPick> {
+    fn next_ready(
+        &self,
+        turns: usize,
+        memory: &GuestMemory,
+        report: &mut ScheduleReport,
+    ) -> Option<ReadyPick> {
         let releaser = self.releaser_boost.lock().expect("releaser boost").take();
         // One parked-map snapshot per pick feeds both the
         // long-blocked gate and the transitive walk (previously a
@@ -5392,6 +5606,11 @@ impl Scheduler {
                 None
             };
         let mut table = self.state.threads.lock().expect("guest thread table");
+        // Peak live guest threads: sampled on every pick, not only inside a
+        // wake pass (which the wake gate may skip), so a run whose workers
+        // are dispatched while another thread waits still reports the true
+        // maximum. This is the same table hold, no extra lock.
+        report.peak_threads = report.peak_threads.max(table.threads.len());
         let owner_pick = owner_teb.and_then(|teb| {
             table.queue.iter().copied().find(|id| {
                 table
@@ -5445,7 +5664,7 @@ impl Scheduler {
             tier_pick_for(id, &front_woken, transitive, releaser_eff)
         };
         *self.last_releaser_pick.lock().expect("releaser pick") =
-            last_releaser_after_pick(tier, id);
+            last_releaser_after_pick(last_releaser, tier, id);
         if self.transitive_cap > 0 {
             let mut streak = self.transitive_streak.lock().expect("transitive streak");
             if transitive == Some(id) {
@@ -6155,6 +6374,14 @@ impl Scheduler {
                     continue;
                 }
                 self.note_wake_dispatched(id, report.turns);
+                // Object waits consume their state inside the service, so
+                // the waiter has no lock word to recheck: it can queue at
+                // the back and let the releaser finish its turn. Guest-lock
+                // waits (section, SRW, condition) keep the front insertion.
+                let object_wait = {
+                    let table = self.state.threads.lock().expect("guest thread table");
+                    table.wait_is_object(id)
+                };
                 let generation_before = self.state.hooks.wake_generation();
                 let stop = self.run_thread(engine, memory, id, main_id, 1, report);
                 match stop {
@@ -6219,6 +6446,12 @@ impl Scheduler {
                             // model's host-thread wake, where the awakened
                             // thread runs its recheck on its own core while
                             // the holder is still finishing its release.
+                            // An object waiter (above) has nothing to
+                            // recheck, so it queues normally instead.
+                            if object_wait {
+                                table.queue.push_back(id);
+                                continue;
+                            }
                             table.queue.insert(front_inserted, id);
                             front_inserted += 1;
                             // Record for the immediate pick's front-woken
@@ -6862,10 +7095,10 @@ impl Scheduler {
     /// default two, bounded by the host's cores). Every slice must be a
     /// non-main thread with a CPU, no pending TLS notification and no attach
     /// cutoff, because the pre/post slice work runs on this thread between
-    /// joins while the slices themselves run on scoped host threads over the
-    /// shared per-region memory handle. Returns `None` (putting the extra
-    /// picks back) when fewer than two slices qualify, so the caller runs the
-    /// ordinary single slice.
+    /// waits while the slices themselves run on the pool's persistent host
+    /// workers over the shared per-region memory handle. Returns `None`
+    /// (putting the extra picks back) when fewer than two slices qualify, so
+    /// the caller runs the ordinary single slice.
     ///
     /// The counted-store scope (`with_guest_write_epochs`) is skipped for
     /// these slices: it hands the slice `&mut GuestMemory`, which overlapping
@@ -6912,7 +7145,7 @@ impl Scheduler {
             limit: first_limit,
         }];
         while slices.len() < width {
-            let Some(pick) = self.next_ready(report.turns, memory) else {
+            let Some(pick) = self.next_ready(report.turns, memory, report) else {
                 break;
             };
             if pick.id == main_id {
@@ -7043,27 +7276,26 @@ impl Scheduler {
         }
         self.parallel_slices
             .fetch_add(jobs.len(), std::sync::atomic::Ordering::Relaxed);
-        let memory_view: &GuestMemory = memory;
-        let results: Vec<(u32, CpuState, DbtEngine, ExecutionResult, usize)> =
-            std::thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(jobs.len());
-                for (id, cpu, engine, quantum, limit) in jobs {
-                    let job = TokenBound((id, cpu, engine, quantum, limit));
-                    handles.push(scope.spawn(move || {
-                        let (id, mut cpu, mut engine, quantum, limit) = job.into_inner();
-                        let result = engine.run_slice(
-                            &mut cpu,
-                            crate::dbt::GuestAccess::shared(memory_view),
-                            limit,
-                        );
-                        (id, cpu, engine, result, quantum)
-                    }));
-                }
-                handles
-                    .into_iter()
-                    .map(|handle| handle.join().expect("parallel slice"))
-                    .collect()
-            });
+        let memory_view = memory as *const GuestMemory as usize;
+        let results: Vec<(u32, CpuState, DbtEngine, ExecutionResult, usize)> = {
+            let mut pool = self.wave_pool.lock().expect("wave pool");
+            pool.ensure(jobs.len().min(width));
+            let jobs: Vec<WaveJob> = jobs
+                .into_iter()
+                .map(|(id, cpu, engine, quantum, limit)| WaveJob {
+                    id,
+                    cpu,
+                    engine,
+                    quantum,
+                    limit,
+                    memory: memory_view,
+                })
+                .collect();
+            pool.dispatch(jobs)
+                .into_iter()
+                .map(|done| (done.id, done.cpu, done.engine, done.result, done.quantum))
+                .collect()
+        };
         let mut finished = Vec::with_capacity(results.len());
         {
             let mut engines = self.thread_engines.lock().expect("thread engines");
@@ -7845,8 +8077,17 @@ fn effective_releaser_credit(
 /// once can never win it again while the record survives, even after
 /// other threads have run in between. Pure; `next_ready` is the only
 /// caller.
-fn last_releaser_after_pick(tier: TierPick, picked: u32) -> Option<u32> {
-    matches!(tier, TierPick::Releaser).then_some(picked)
+fn last_releaser_after_pick(previous: Option<u32>, tier: TierPick, picked: u32) -> Option<u32> {
+    // A pick of the same thread through any tier counts as a repeat: the
+    // intervening FIFO pick must not re-arm the boost it just consumed, or
+    // a thread whose slices signal every time alternates
+    // releaser/FIFO picks of itself and starves the ready queue behind it
+    // (the SRW reader loop was exactly that shape).
+    if matches!(tier, TierPick::Releaser) || previous == Some(picked) {
+        Some(picked)
+    } else {
+        None
+    }
 }
 
 /// Tier-pick counters: bumped on a successful `next_ready` pick only
@@ -9403,7 +9644,7 @@ mod holder_boost_tests {
             let effective = transitive.or(effective_credit);
             let id = pick_id(ready, effective, front_woken, |_| true).expect("a ready thread");
             let tier = tier_pick_for(id, front_woken, transitive, effective_credit);
-            *last = last_releaser_after_pick(tier, id);
+            *last = last_releaser_after_pick(*last, tier, id);
             (id, tier)
         }
 
@@ -10446,5 +10687,74 @@ mod guest_frame_rate_tests {
             guest_frame_interval_us_for_rate(0),
             guest_frame_interval_us_for_rate(DEFAULT_GUEST_FRAME_RATE_HZ)
         );
+    }
+}
+
+#[cfg(test)]
+mod wave_pool_tests {
+    use super::{SlicePool, WaveJob};
+    use crate::cpu::{CpuState, ExitReason};
+    use crate::dbt::DbtEngine;
+    use crate::memory::{GuestMemory, MemoryPermissions};
+
+    /// Two one-instruction slices over a `hlt` at `0x1000`, addressed through
+    /// the same raw-memory contract `run_parallel_wave` uses (the caller keeps
+    /// `memory` alive across the dispatch).
+    fn jobs(memory: &GuestMemory) -> Vec<WaveJob> {
+        let address = memory as *const GuestMemory as usize;
+        (0..2)
+            .map(|id| WaveJob {
+                id,
+                cpu: CpuState::new(0x1000, 0x2000),
+                engine: DbtEngine::new(1024 * 1024).unwrap(),
+                quantum: 1,
+                limit: 1,
+                memory: address,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn second_wave_reuses_the_same_workers() {
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x1000, 0x1000, MemoryPermissions::READ_WRITE_EXECUTE)
+            .unwrap();
+        memory.write_bytes(0x1000, &[0xF4]).unwrap(); // hlt
+        let mut pool = SlicePool::default();
+        pool.ensure(2);
+        let ids = pool.thread_ids();
+        let first = pool.dispatch(jobs(&memory));
+        assert_eq!(first.len(), 2);
+        assert!(
+            first
+                .iter()
+                .all(|done| done.result.exit_reason == ExitReason::Halt),
+            "a slice did not run the guest hlt: {:?}",
+            first
+                .iter()
+                .map(|done| done.result.exit_reason)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            pool.thread_ids(),
+            ids,
+            "the first wave replaced its workers"
+        );
+        assert_eq!(pool.worker_count(), 2);
+
+        let second = pool.dispatch(jobs(&memory));
+        assert_eq!(second.len(), 2);
+        assert_eq!(
+            pool.thread_ids(),
+            ids,
+            "the second wave spawned new workers instead of reusing the pool"
+        );
+        assert_eq!(
+            pool.worker_count(),
+            2,
+            "the worker count grew after the first wave"
+        );
+        assert_eq!(pool.waves(), 2);
     }
 }

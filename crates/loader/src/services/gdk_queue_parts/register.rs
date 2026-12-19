@@ -242,11 +242,25 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                         .hooks
                         .is_attached()
                         .then(|| terminate.clock.performance_count());
-                    terminate
-                        .gdk_queues
-                        .lock()
-                        .expect("GDK queue handle table")
-                        .termination_complete(args.rcx, now, now_ticks)
+                    let mut queues =
+                        terminate.gdk_queues.lock().expect("GDK queue handle table");
+                    // Record the synchronous waiter: only it needs the pump
+                    // to drain the queue's cancelled callbacks, because it
+                    // cannot dispatch the ports itself while blocked here.
+                    let owner = queues.queues.get(&args.rcx).map(|queue| queue.id);
+                    if let Some(owner) = owner
+                        && let Some(termination) = queues.terminations.get_mut(&owner)
+                    {
+                        termination.sync_waiters.insert(cpu.gs_base);
+                    }
+                    let complete = queues.termination_complete(args.rcx, now, now_ticks);
+                    if complete
+                        && let Some(owner) = owner
+                        && let Some(termination) = queues.terminations.get_mut(&owner)
+                    {
+                        termination.sync_waiters.remove(&cpu.gs_base);
+                    }
+                    complete
                 };
                 if complete {
                     clear_task_wait(&terminate, cpu.gs_base);

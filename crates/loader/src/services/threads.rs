@@ -631,6 +631,15 @@ impl Pending {
             _ => None,
         }
     }
+
+    /// Whether this thread is parked waiting for `lock` in either slim-lock
+    /// mode. Used by the try-acquire services: a waiter that has already
+    /// queued for a free moment must not be overtaken by a barging try
+    /// (Windows' SRW lock word carries the waiters bit, so TryAcquire fails
+    /// while anyone waits).
+    fn waits_for_srw(&self, lock: u64) -> bool {
+        matches!(*self, Self::Srw { lock: waited, .. } if waited == lock)
+    }
 }
 
 #[derive(Default)]
@@ -1365,6 +1374,28 @@ impl ThreadTable {
                     .and_then(Pending::exclusive_wait)
                     .is_some_and(|(wanted, place)| wanted == lock && place < ticket)
         })
+    }
+
+    /// Whether another runnable thread is parked for `lock` in either slim-lock
+    /// mode: the try-acquire services refuse to barge ahead of it.
+    pub(super) fn any_srw_waiter(&self, lock: u64, teb: u64) -> bool {
+        self.threads.values().any(|thread| {
+            thread.teb != teb
+                && thread.suspend == 0
+                && self
+                    .waits
+                    .get(&thread.teb)
+                    .is_some_and(|pending| pending.waits_for_srw(lock))
+        })
+    }
+
+    /// Whether the thread's parked wait names kernel objects, whose state the
+    /// wait service consumes itself, rather than a guest lock whose post-wait
+    /// guest code rechecks a lock word.
+    pub(crate) fn wait_is_object(&self, id: u32) -> bool {
+        self.threads
+            .get(&id)
+            .is_some_and(|thread| matches!(self.waits.get(&thread.teb), Some(Pending::Objects(_))))
     }
 
     pub(super) fn id_of(&self, teb: u64) -> Option<u32> {
@@ -2480,16 +2511,33 @@ pub(super) fn set_thread_group_affinity_typed(
     state.set_group_affinity(teb, handle, requested, previous, memory)
 }
 
-/// SwitchToThread yields the turn when another thread is ready and not
-/// suspended, and answers whether such a thread exists.
+/// SwitchToThread yields the turn when another thread could run, and
+/// answers whether another thread was ready (the Win32 answer).
+///
+/// A blocked thread counts as "could run": a signal may already have
+/// published a wake (the generation was bumped at the signal site) while
+/// the scheduler only processes its wake pass at a turn boundary. Yielding
+/// is exactly what reaches that pass. Refusing to yield because nothing is
+/// Ready yet leaves a woken waiter behind a releaser that keeps running -
+/// the hand-off shape (release, zero-timeout poll, SwitchToThread), which
+/// deterministically starved the waiter before this. The return value stays
+/// the documented one: whether a Ready thread existed when we looked.
 pub(super) fn switch_to_thread_typed(state: &ServicesState, teb: u64) -> Result<u64, ExitReason> {
     let table = state.threads.lock().expect("guest thread table");
     let current = table.id_of(teb);
-    let other = table.threads.iter().any(|(&id, thread)| {
-        Some(id) != current && thread.run == RunState::Ready && thread.suspend == 0
-    });
+    let mut other = false;
+    let mut blocked = false;
+    for (&id, thread) in &table.threads {
+        if Some(id) == current || thread.suspend != 0 {
+            continue;
+        }
+        match thread.run {
+            RunState::Ready => other = true,
+            RunState::Blocked(_) => blocked = true,
+        }
+    }
     drop(table);
-    if other {
+    if other || blocked {
         state.hooks.yield_turn();
     }
     Ok(u64::from(other))
@@ -2910,6 +2958,7 @@ mod tests {
         let event = Arc::new(Mutex::new(Waitable::Event {
             manual_reset: false,
             signaled: false,
+            pending: 0,
             pulse_epoch: 0,
         }));
         let park =
@@ -2946,6 +2995,7 @@ mod tests {
         // A pulse past the park snapshot also reads Ready.
         if let Waitable::Event {
             signaled,
+            pending: 0,
             pulse_epoch,
             ..
         } = &mut *event.lock().unwrap()
@@ -2982,6 +3032,7 @@ mod tests {
             let mut guard = event.lock().unwrap();
             if let Waitable::Event {
                 signaled,
+                pending: 0,
                 pulse_epoch,
                 ..
             } = &mut *guard
@@ -3040,6 +3091,7 @@ mod tests {
             Arc::new(Mutex::new(Waitable::Event {
                 manual_reset: false,
                 signaled,
+                pending: 0,
                 pulse_epoch: 0,
             }))
         };
@@ -3284,6 +3336,7 @@ mod tests {
         let event = Arc::new(Mutex::new(Waitable::Event {
             manual_reset: false,
             signaled: false,
+            pending: 0,
             pulse_epoch: 0,
         }));
         park(Pending::Objects(PendingWait {
@@ -3934,5 +3987,55 @@ mod phoenix_cix_tests {
         assert_eq!(state.thread_id_at(0x1000, &memory), state.thread_id);
         // An unmapped TEB takes the same fallback.
         assert_eq!(state.thread_id_at(0x9000, &memory), state.thread_id);
+    }
+
+    #[test]
+    fn switch_to_thread_yields_for_a_blocked_peer() {
+        let state = ServicesState::new(Arc::new(super::super::MockClock::new(0)));
+        let mut memory = GuestMemory::new();
+        let mut main = CpuState::new(0x1000, 0x2000);
+        main.gs_base = 0x3000;
+        let main_id = state.attach_scheduler(&main, &memory).unwrap();
+        // No peer: nothing to switch to and nothing to yield for.
+        assert_eq!(switch_to_thread_typed(&state, main.gs_base), Ok(0));
+        assert!(!state.hooks.switch_requested());
+        // A blocked peer is not Ready, but a wake may already be published
+        // and is only probed at a turn boundary: SwitchToThread must yield
+        // so the scheduler's wake pass runs. The Win32 answer stays 0
+        // because no thread was Ready.
+        {
+            let mut table = state.threads.lock().unwrap();
+            let peer = main_id + 4;
+            table.threads.insert(
+                peer,
+                GuestThread {
+                    teb: 0x9000,
+                    start: 0,
+                    static_tls_array: None,
+                    cpu: None,
+                    run: RunState::Blocked(1),
+                    suspend: 0,
+                    credit: None,
+                    object: Arc::new(Mutex::new(Waitable::Thread {
+                        id: peer,
+                        exit_code: None,
+                    })),
+                    slot: None,
+                    allocations: Vec::new(),
+                    exit: None,
+                    clean_exit: false,
+                    attach_cutoff: None,
+                    notification: None,
+                    fls_cleanup_started: false,
+                },
+            );
+        }
+        assert_eq!(switch_to_thread_typed(&state, main.gs_base), Ok(0));
+        assert!(
+            state.hooks.switch_requested(),
+            "a blocked peer must surrender the turn so the wake pass can run"
+        );
+        state.hooks.take_switch();
+        state.detach_scheduler(&mut memory, None);
     }
 }

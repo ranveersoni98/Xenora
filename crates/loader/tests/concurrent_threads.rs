@@ -40,6 +40,8 @@ const SHARED: u64 = 0x5_0000;
 const BUDGET: usize = 20_000_000;
 /// Scans each `main_wave` worker runs (matches `WAVE_SCANS` in wave.c).
 const WAVE_SCANS: u64 = 4000;
+/// Workers `main_wave` starts (matches `WAVE_WORKERS` in wave.c).
+const WAVE_WORKERS: u64 = 10;
 /// Host services of the test programs: advance the clock by RCX milliseconds,
 /// and try to run a second scheduler.
 const ADVANCE: u64 = 0x6_0000;
@@ -197,6 +199,10 @@ struct Run {
     minted: usize,
     /// Slices dispatched in parallel pairs (see `Scheduler::parallel_slices`).
     parallel: usize,
+    /// Host workers the wave pool spawned (see `Scheduler::parallel_workers`).
+    workers: usize,
+    /// Waves dispatched through the pool (see `Scheduler::parallel_waves`).
+    waves: usize,
 }
 
 impl Run {
@@ -282,6 +288,8 @@ fn run_with(main: &str, quantum: usize, budget: usize) -> Run {
         memory: guest.memory,
         minted: scheduler.concurrent_engines_minted(),
         parallel: scheduler.parallel_slices(),
+        workers: scheduler.parallel_workers(),
+        waves: scheduler.parallel_waves(),
     }
 }
 
@@ -307,8 +315,8 @@ fn collatz_steps(mut value: u64) -> u64 {
 #[test]
 fn concurrent_mode_runs_worker_threads_on_their_own_engines() {
     // Width of one parallel wave. Four by default so the test proves more
-    // than the original pair; `XENORA_TEST_WAVE_WIDTH=8` runs the same test
-    // at eight on a host with at least eight cores.
+    // than the original pair; `XENORA_TEST_WAVE_WIDTH=10` runs the same test
+    // on every core of a ten-core host.
     let width: u64 = std::env::var("XENORA_TEST_WAVE_WIDTH")
         .ok()
         .and_then(|value| value.parse().ok())
@@ -348,15 +356,35 @@ fn concurrent_mode_runs_worker_threads_on_their_own_engines() {
     // by the eight workers and the host's cores) proves a real N-way wave.
     let wave = run_with("main_wave", DEFAULT_QUANTUM, BUDGET).halted();
     let host = std::thread::available_parallelism().map_or(1, |n| n.get()) as u64;
-    let expected = width.min(8).min(host);
+    let expected = width.min(WAVE_WORKERS).min(host);
     assert!(
         wave.out(7) >= expected,
         "wave witness saw {} simultaneous threads, wanted {expected} (width {width}, host {host})",
         wave.out(7)
     );
+    // The wave pool is persistent: the run dispatched more than one wave,
+    // never spawned more workers than the configured width, and dispatched
+    // more slices than it has workers - so at least one worker ran a later
+    // turn's slice instead of a thread being spawned per slice.
+    assert!(
+        wave.waves >= 2,
+        "only {} wave(s) dispatched; a second wave is needed to prove reuse",
+        wave.waves
+    );
+    assert!(
+        (2..=width as usize).contains(&wave.workers),
+        "wave pool has {} workers, wanted 2..={width}",
+        wave.workers
+    );
+    assert!(
+        wave.parallel > wave.workers,
+        "{} slices on {} workers: no worker was reused across waves",
+        wave.parallel,
+        wave.workers
+    );
     // Every worker ticked its counter exactly once per scan: overlapping
     // execution must not lose or duplicate guest stores.
-    for index in 0..8 {
+    for index in 0..WAVE_WORKERS {
         assert_eq!(
             wave.slot(index),
             WAVE_SCANS,

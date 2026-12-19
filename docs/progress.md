@@ -1281,6 +1281,23 @@ Next discriminators: dump the queue object at class `+0x30` in addition to
 the worker array at `+0x0`, and follow `0x142746960`/`0x14275b000` into
 `0x1403c9020`.
 
+Follow-up runs (v13/v14, same configuration; the body is shared by many
+nodes, so each run was kept only until an invocation whose node key was
+`0xb8d56eb` appeared): the body blocks at a different call each time. In
+v13 it stopped at `0x1521b8ff1` (`call 0x142746960`), followed the callee
+into `0x142747600` - a string-keyed lookup over the graph owner's
+`0x210`-stride table, which in turn calls `0x145984260` - and never
+returned to `0x1521b8ff6`. In v14 the same first call did return (its
+epilogue at `0x152746db5` was traced and the body resumed at
+`0x1521b8ff6`), and the body then blocked at `0x1521b9015`
+(`call 0x14275b000`). Both callees take the same allocator/hash-table
+path, so the block is a shared resource inside it, not one fixed call.
+The executor's release (`0x150063e9b`) was never reached with this
+node's RBX in any run, and no waiter registration at `0x150054c06` was
+ever observed. A dump of `[class+0x30]` as the pool queue was also tried,
+but that word points back at the class table itself, so its tail/head
+values are not evidence of pending entries and the dump was not kept.
+
 ## Remaining work
 
 The proposed 32-byte Xbox descriptor heap layout remains unverified (evidence

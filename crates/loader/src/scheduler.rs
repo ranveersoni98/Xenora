@@ -2928,6 +2928,21 @@ impl Scheduler {
             .lock()
             .expect("CIX counters")
             .retain(|id, _| table.threads.contains_key(id));
+        // Debugger-grade stack walk of a body that never returns
+        // (`XENORA_STACK_WALK_RIP`, see `stack_walk`): walks every parked
+        // thread's saved context through the same unwind machinery the SEH
+        // dispatcher uses, and after a bounded threshold dumps the full
+        // frame chain, registers and pending wait of any thread still
+        // sitting inside the configured range.
+        crate::stack_walk::watch(
+            &table,
+            memory,
+            main_id,
+            now / 10_000,
+            memory
+                .main_image
+                .map(|main| (main.base, u64::from(main.size))),
+        );
         // Title watchdog heartbeat (reference-measured offsets, gated on
         // the trap instruction bytes so a different build never reads
         // meaning into unrelated data): a changing heartbeat with the

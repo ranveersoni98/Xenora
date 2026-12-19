@@ -22,6 +22,7 @@ pub mod graphics_pipeline;
 mod host_memory;
 pub use host_memory::{log_phase_footprint, log_phase_footprint_first_storage};
 mod host_threads;
+mod stack_walk;
 mod tso;
 pub mod import_table;
 pub mod imports;

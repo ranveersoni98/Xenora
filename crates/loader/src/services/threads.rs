@@ -661,6 +661,89 @@ impl ThreadTable {
         })
     }
 
+    /// Diagnostics: describe what a parked thread is waiting for. The wait
+    /// entry is keyed by TEB, so a thread that has never blocked yields
+    /// `None`. Object entries are `try_lock`ed and report `locked` instead
+    /// of contending; nothing here signals, consumes or mutates a wait.
+    pub(crate) fn describe_wait(&self, teb: u64) -> Option<String> {
+        use std::fmt::Write as _;
+        let pending = self.waits.get(&teb)?;
+        let mut out = String::new();
+        match pending {
+            Pending::Objects(wait) => {
+                let _ = write!(
+                    out,
+                    "objects all={} deadline={:?} count={}",
+                    wait.all,
+                    wait.deadline,
+                    wait.objects.len()
+                );
+                for (index, object) in wait.objects.iter().take(4).enumerate() {
+                    let pointer = Arc::as_ptr(object) as u64;
+                    match object.try_lock() {
+                        Ok(state) => {
+                            let _ = write!(out, " o{index}={pointer:#x}[{}]", state.describe());
+                        }
+                        Err(_) => {
+                            let _ = write!(out, " o{index}={pointer:#x}[locked]");
+                        }
+                    }
+                }
+            }
+            Pending::Srw {
+                lock,
+                mode,
+                ticket,
+                deadline,
+            } => {
+                let _ = write!(
+                    out,
+                    "srw lock={lock:#x} mode={mode:?} ticket={ticket} deadline={deadline:?}"
+                );
+            }
+            Pending::Condition(sleep) => {
+                let lock = match sleep.lock {
+                    SleepLock::Section(section) => format!("section={section:#x}"),
+                    SleepLock::Srw(srw, mode) => format!("srw={srw:#x} mode={mode:?}"),
+                };
+                let _ = write!(
+                    out,
+                    "condition variable={:#x} lock={lock} recursion={} phase={:?} ticket={} deadline={:?}",
+                    sleep.variable, sleep.recursion, sleep.phase, sleep.ticket, sleep.deadline
+                );
+            }
+            Pending::Address(wait) => {
+                let _ = write!(
+                    out,
+                    "address={:#x} size={} woken={} ticket={} deadline={:?} compare={:x?}",
+                    wait.address, wait.size, wait.woken, wait.ticket, wait.deadline, wait.compare
+                );
+            }
+            Pending::Sleep(deadline) => {
+                let _ = write!(out, "sleep deadline={deadline:?}");
+            }
+            Pending::TaskQueue {
+                timeout_deadline,
+                deadline,
+            } => {
+                let _ = write!(
+                    out,
+                    "task_queue timeout_deadline={timeout_deadline:?} deadline={deadline:?}"
+                );
+            }
+            Pending::Threadpool { deadline } => {
+                let _ = write!(out, "threadpool deadline={deadline:?}");
+            }
+            Pending::Section { lock } => {
+                let _ = write!(out, "section lock={lock:#x}");
+            }
+            Pending::InitOnce { once } => {
+                let _ = write!(out, "init_once once={once:#x}");
+            }
+        }
+        Some(out)
+    }
+
     /// Cheap readiness snapshot for the scheduler's wake pass: everything
     /// needed to decide a retry without holding the thread table.
     /// Contended waitables report ready (optimistic dispatch; see the

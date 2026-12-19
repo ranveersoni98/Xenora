@@ -497,11 +497,27 @@ fn wait_trace_max() -> u64 {
 /// The sampling body of the waiter trace, called from the emitted in-block
 /// hook (`wait_trace_instruction`) with the RIP that is about to execute.
 fn wait_trace_sample(cpu: &crate::cpu::CpuState, memory: &GuestMemory, rip: u64) {
-    static HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // The cap is per guest thread (TEB), not per run: one thread's long
+    // boot-time parse (the main thread walking the descriptor graph) must
+    // not consume the budget of the thread under investigation, which may
+    // start minutes later. Tracing is opt-in, so the map is only touched
+    // when the hook is emitted.
+    static HITS: std::sync::Mutex<std::collections::BTreeMap<u64, u64>> =
+        std::sync::Mutex::new(std::collections::BTreeMap::new());
+    let teb = cpu.gs_base;
+    let n = {
+        let mut counts = HITS.lock().expect("wait trace counters");
+        let n = counts.entry(teb).or_insert(0);
+        let seen = *n;
+        *n = n.saturating_add(1);
+        seen
+    };
     if n >= wait_trace_max() {
         if n == wait_trace_max() {
-            eprintln!("[wait-trace] cap reached rip={rip:#x} hits={}", n + 1);
+            eprintln!(
+                "[wait-trace] cap reached teb={teb:#x} rip={rip:#x} hits={}",
+                n + 1
+            );
         }
         return;
     }
@@ -542,8 +558,13 @@ fn wait_trace_sample(cpu: &crate::cpu::CpuState, memory: &GuestMemory, rip: u64)
                 );
             }
         }
+        // `desc8`/`desc1c` follow the descriptor's own `[+0x8]` pointer to
+        // its type word (`+0x1c`), the byte the variant dispatcher switches
+        // on; for objects of other shapes they are just two more sampled
+        // fields.
+        let desc = u64_at(addr, 0x8);
         format!(
-            "{name}={addr:#x}[fn={:#x},k={:#x},f0={:#x},e0={:#x},own={:#x},body={:#x},w100={:#x},m108={:#x},i110={:#x},cb={:#x},cnt={:#x},cls={:#x},flags8={:#x},c={:#x},d={:#x},self18={:#x},rc12c={:#x}{objects}]",
+            "{name}={addr:#x}[fn={:#x},k={:#x},f0={:#x},e0={:#x},own={:#x},body={:#x},w100={:#x},m108={:#x},i110={:#x},cb={:#x},cnt={:#x},cls={:#x},flags8={:#x},c={:#x},d={:#x},self18={:#x},rc12c={:#x},desc8={desc:#x},desc1c={:#x}{objects}]",
             u64_at(addr, 0),
             u32_at(addr, 0xdc),
             u32_at(addr, 0xf0),
@@ -556,11 +577,12 @@ fn wait_trace_sample(cpu: &crate::cpu::CpuState, memory: &GuestMemory, rip: u64)
             u64_at(addr, 0xb0),
             u32_at(addr, 0xcc),
             u8_at(addr, 0xb),
-            u64_at(addr, 0x8),
+            desc,
             u32_at(addr, 0xc),
             u32_at(addr, 0xd),
             u64_at(addr, 0x18),
             u32_at(addr, 0x12c),
+            u8_at(desc, 0x1c),
         )
     };
     // The wait descriptor (RSI at registration): flags at `+8`, object at

@@ -196,7 +196,7 @@ pub(crate) fn lookup(memory: &GuestMemory, pc: u64) -> Result<Option<(u64, u64)>
     Ok(None)
 }
 
-fn in_image(memory: &GuestMemory, pc: u64) -> bool {
+pub(crate) fn in_image(memory: &GuestMemory, pc: u64) -> bool {
     memory
         .function_tables
         .iter()

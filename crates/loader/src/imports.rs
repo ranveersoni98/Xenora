@@ -520,6 +520,14 @@ pub(crate) struct CallbackFrame {
     after: u64,
 }
 
+impl CallbackFrame {
+    /// Diagnostics: the guest context this frame resumes and the RSP it
+    /// restores, as the dispatcher applies them on a task return.
+    pub(crate) fn resume_context(&self) -> (u64, u64) {
+        (self.resume, self.after)
+    }
+}
+
 /// Registry for resolving and binding import symbols to guest trampoline VAs.
 pub struct ImportRegistry {
     image_providers: std::collections::BTreeSet<String>,

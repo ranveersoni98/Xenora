@@ -1298,6 +1298,94 @@ ever observed. A dump of `[class+0x30]` as the pool queue was also tried,
 but that word points back at the class table itself, so its tail/head
 values are not evidence of pending entries and the dump was not kept.
 
+### The b8d56eb body recurses through the descriptor graph (2026-12-19, live stack chains)
+
+Evidence class L (live frame chains from one run, cross-checked with static
+decode); the root cause is not yet named.
+
+Stack heuristics are replaced by the real unwind chain: the `stack_walk`
+instrument (`XENORA_STACK_WALK_RIP`, see the changelog) walks each parked
+thread's saved context with the SEH dispatcher's own `RtlLookupFunctionEntry`
++ `RtlVirtualUnwind` implementation and dumps after a bounded threshold. A
+run with the splash stall reproduced (`0xb8d56eb` at `st0x1000300000004`,
+`0x8512cc92` at `dc2/0/2`) captured eight chains of the body thread (TEB
+`0x608f00000`); every one still contained the body return address
+`0x1521b8ff6`, so the body call was outstanding across the whole window.
+One chain, innermost first (guest VAs, main image):
+
+```
+0x154dd1930 (leaf, no .pdata) <- 0x155059f40 <- 0x155059eeb <- 0x155059b4f
+<- 0x150788818 <- 0x150788411 <- 0x150787e7d <- 0x1553c3e72
+<- 0x15047bc86 <- 0x15047bc14 <- 0x1509dfd4d <- 0x1509dfac9
+<- 0x151621ca0 <- 0x151621abe <- 0x1559842af <- 0x15274841b
+<- 0x152746acc <- 0x1521b8ff6 <- 0x150063e78 <- 0x154eaa05a
+<- 0x15221c29c <- 0x152215eca <- 0x7efffff90
+```
+
+Later samples of the same thread repeat one four-function motif at growing
+depth: the variant dispatcher `0x294130` (D), the container walk `0x4f83540`
+(B), `0x5161050` (C) and `0xf2280` (A, which iterates a child array at
+`[r13+0x20]`, count `+0x28`, and calls D per element). The same motif also
+recurses inside the CRT file-open path (`0x9dfaf6`/`0x9dfee6` in
+`0x9df9d0`) reached from `0x145984260`. D dispatches on the byte at
+`[[rcx+8]+0x1c]` (a variant type id, jump table at `0x146763b84`), and A
+looks element types up in the global registry at `0x14abcd240` by a 32-bit
+id (`0x40862b7e` compared in its binary search). The thread keeps executing
+in this path rather than parking: its saved context is `Ready`, and the
+leaf RIP differs in every sample.
+
+Open question: whether the recursion is a cycle in the descriptor data or a
+large shared-type tree. The next run traces D's descriptor pointer (and its
+type id) together with the recursive call and return points per TEB, so
+re-entry of a pointer already on the stack is distinguishable from forward
+progress.
+
+### Reference-port sweep: descriptor walk, graph bodies, CRC paths (2026-12-19)
+
+All Apple Silicon ExampleGame ports under `~/Developer/clones-vi` were swept
+(the native Metal reference, the native reference port, larp, the city reference port, the GDK reference,
+the GDK reference-neonframes, native-victory-macos, the Rust reference port, the Metal reference port, vodka,
+the Wine reference launcher) for recursive descriptor traversal, descriptor caching, node
+re-entry, long-running graph bodies, worker-pool behaviour and the
+`platformcrc:`/`commoncrc:` path schemes. Evidence table:
+
+| Port | What it documents or implements for this class | file:line |
+|---|---|---|
+| the Wine reference launcher | Live Wine run of the same title: the guest's own mount-prefix table includes `platformcrc:/`, `commoncrc:/`, `platform:/`, `common:/`, `packroot:/`, `packcache:/`; CRC schemes are resolved inside the guest onto `G:/...` archive paths before any host call. Nothing on the descriptor walk. | `bench-logs/filtered.log:2967947`, `:2968705`, `:2969518`, `:2970274` |
+| the Metal reference port | Guest `G:\...` drive paths translate onto the package root (same drive model Xenora implements). Host thread pool is a thin host-backed wrapper; no guest wait-manager model. Descriptor mirror cache is content-keyed and bounded; heap syncs revisit slots each submission (`VICTORY_MIRROR_CACHE=0` disables it). | `crates/victory-hle/src/modules/files.rs:873`, `:895`; `docs/native-host.md:47`, `:86`, `:127`, `:644`; `crates/victory-gpu/src/descriptor/host.rs:721` |
+| the Rust reference port | Same platform notes as the Metal reference port; `NATIVE_MIRROR_CACHE_KEEP` is the kill switch for cached descriptor snapshots; handoff note limits revisiting to matched evidence. | `docs/native-host-platform.md:94`, `:133`, `:178`; `docs/switches.md:219`; `HANDOFF-BUGA.md:2996` |
+| the native Metal reference | Same engine family docs; descriptor host slot revisit note. | `engine/docs/native-host-platform.md:94`, `:133`, `:178`; `engine/crates/baremetal-gpu/src/descriptor/host.rs:721` |
+| native-victory-macos | Same platform doc, and the one directly transferable lesson: a recursive search to a fixed depth went exponential (9 s to minutes per program); replacing it with a greatest fixpoint plus memoized `(block, pred, succ)` reachability takes well under a second. | `docs/native-host.md:47`, `:84`, `:125`, `:546` |
+| the native reference port | Same platform doc; shader-side memoized OBDD checks with cycle-safe recursion capped at 32 phis. | `docs/native-host-platform.md:94`, `:132`, `:177`; `docs/native-host-shaders.md:1601`, `:1662-1663` |
+| the GDK reference | Placed-texture descriptor-cache sweep amortization only. | `docs/macos.md:113`; `README.md:294` |
+| the GDK reference-neonframes | Same descriptor-cache amortization. | `docs/macos.md:64`; `crates/gdk-gpu/src/descriptor/host.rs:1284` |
+| larp | Hooks document the title's per-frame job graph (the settings node's condition at `vt+0x20`; the tick runs the graph) but not the resource graph. Troubleshooting documents RPF mount failures (exe must sit beside the archives) and truncated/zero-filled RPF files. | `crates/larp-game/src/hooks.rs:724`, `:1340`; `docs/troubleshooting-and-crashes.md:191-196` |
+| the city reference port | Same hooks and notes as larp. | `crates/larp-game/src/hooks.rs:724`, `:1348`; `docs/environment-variables.md:238` |
+| vodka | Same hooks; descriptor-cache poisoning fix (never cache fallbacks/refused views); "revisit only with matched clean runs" lesson. | `crates/larp-game/src/hooks.rs:718`, `:1232`; `CHANGELOG.md:131`; `docs/engineering/lessons.md:9` |
+
+What transfers, and what does not:
+
+- No port documents the RAGE descriptor/container walk itself, its caching
+  or its re-entry guard; the only live evidence of the CRC schemes is the
+  Wine log above, where the guest resolves them itself. Xenora's drive
+  therefore needs no `platformcrc:` scheme of its own (it anchors
+  `platform:` and `xg:` only), and this sweep does not change that.
+- The transferable pattern is the documented cost lesson: recursion over a
+  shared/cyclic structure without memoization is exponential, and a visited
+  or fixpoint set is the remedy (`native-victory-macos/docs/native-host.md:546`,
+  `the native reference port/docs/native-host-shaders.md:1601`). That matches the live
+  observation below - the same descriptor object is re-entered at
+  increasing depth - and says the walk in the title is paying repeated work,
+  not that Xenora hands it different bytes.
+- The per-TEB trace decides re-entry from progress directly: in the main
+  thread's boot parse, descriptor object `0x1c015893e0` (type `0xc`) was
+  pushed 26 times and appeared 12 times consecutively on the final stack at
+  depth 140, while the same thread later returned to its frame loop. So
+  re-entrant edges exist (not a pure tree) but the walk is guarded and does
+  unwind; it is repeated work over a shared/cyclic type graph, not an
+  unguarded endless loop. Whether the title's own guard is a depth limit or
+  a per-type flag is not yet decoded.
+
 ## Remaining work
 
 The proposed 32-byte Xbox descriptor heap layout remains unverified (evidence

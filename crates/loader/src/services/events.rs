@@ -203,6 +203,33 @@ fn trace_polled_object(state: &ServicesState, handle: u64, teb: u64, timeout: u3
 }
 
 impl Waitable {
+    /// Diagnostics: one-line identity and live state of the object a parked
+    /// thread waits on. Read-only; the caller holds the waitable's lock.
+    pub(super) fn describe(&self) -> String {
+        match self {
+            Self::Event {
+                manual_reset,
+                signaled,
+                pulse_epoch,
+            } => format!(
+                "event manual_reset={manual_reset} signaled={signaled} pulse_epoch={pulse_epoch}"
+            ),
+            Self::Semaphore { count, maximum, .. } => format!("semaphore count={count}/{maximum}"),
+            Self::Mutex {
+                owner,
+                recursion,
+                abandoned,
+                ..
+            } => format!(
+                "mutex owner={} recursion={recursion} abandoned={abandoned}",
+                owner.map_or_else(|| "none".to_owned(), |teb| format!("{teb:#x}"))
+            ),
+            Self::Thread { id, exit_code } => {
+                format!("thread id={id} exit_code={exit_code:?}")
+            }
+        }
+    }
+
     pub(super) fn is_ready(&self, teb: u64) -> bool {
         match self {
             Self::Event { signaled, .. } => *signaled,

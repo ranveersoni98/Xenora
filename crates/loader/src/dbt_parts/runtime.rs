@@ -515,29 +515,34 @@ struct BlockContext {
     /// code fills it before a store helper writes it. One helper call checks
     /// and transfers the whole operand, so a fault leaves no half written.
     vector_scratch: [u128; 2],
-    /// Emitter-visible mirror of the dense-span cache, holding the span
+    /// Emitter-visible mirror of the dense-span cache, holding the two spans
     /// most recently proven by [`fast_load_probe`] or [`fast_store_probe`]:
-    /// `[fast_guest_base, fast_guest_end)`, its host base pointer, and the
-    /// block epoch the proof was made in. The emitted inline checks compare
-    /// against these words and access directly on a hit; see
-    /// [`fast_load_probe`] for why the host pointer stays valid for the
-    /// rest of the epoch. The probes keep the full multi-entry cache in
-    /// [`FAST_SPAN_CACHE`] (8 direct-mapped slots with independent
-    /// load/store proofs) and mirror every hit or refill into these words,
-    /// so a load of one span no longer evicts another span's proof — only
-    /// the mirror moves. Bit 63 of `fast_host_base`
-    /// ([`FAST_WRITABLE_BIT`], defined with the emitter) marks the mirrored
-    /// region proven writable in this epoch; a hit store requires it, and a
-    /// load *refill* (a fresh read proof) overwrites the whole word and so
-    /// clears the mark, while a load *hit* on an entry keeps that entry's
-    /// own writable proof. Zero-initialised, which can never match: a real
-    /// epoch is never 0 or [`STOPPED_EPOCH`], and the empty range rejects
-    /// every address. `fast_epoch == 0` also marks a fresh context, which
-    /// the probes use to drop probe-cache entries left by an earlier call
-    /// on this thread (see [`fast_span_cache_reset_if_fresh`]).
+    /// each `[fast_guest_base, fast_guest_end)` (second span in the `2`
+    /// fields), its host base pointer, and the block epoch both proofs were
+    /// made in. The emitted inline checks compare against these words and
+    /// access directly on a hit; see [`fast_load_probe`] for why the host
+    /// pointer stays valid for the rest of the epoch. The probes keep the
+    /// full multi-entry cache in [`FAST_SPAN_CACHE`] (8 direct-mapped slots
+    /// with independent load/store proofs) and mirror every hit or refill
+    /// into these words, newest first: a load of one span no longer evicts
+    /// another span's proof, and alternating accesses over two regions hit
+    /// inline for both instead of calling the probe every other access. Bit
+    /// 63 of `fast_host_base` ([`FAST_WRITABLE_BIT`], defined with the
+    /// emitter) marks the mirrored region proven writable in this epoch; a
+    /// hit store requires it, and a load *refill* (a fresh read proof)
+    /// overwrites the whole word and so clears the mark, while a load *hit*
+    /// on an entry keeps that entry's own writable proof. Zero-initialised,
+    /// which can never match: a real epoch is never 0 or [`STOPPED_EPOCH`],
+    /// and the empty range rejects every address. `fast_epoch == 0` also
+    /// marks a fresh context, which the probes use to drop probe-cache
+    /// entries left by an earlier call on this thread (see
+    /// [`fast_span_cache_reset_if_fresh`]).
     fast_guest_base: u64,
     fast_guest_end: u64,
     fast_host_base: u64,
+    fast_guest_base2: u64,
+    fast_guest_end2: u64,
+    fast_host_base2: u64,
     fast_epoch: u64,
     /// A translated PAUSE or MWAITX, or a taken polling-loop backedge,
     /// ended this chain.
@@ -572,6 +577,12 @@ const BLOCK_CTX_FAST_GUEST_END_OFFSET: u32 =
     std::mem::offset_of!(BlockContext, fast_guest_end) as u32;
 const BLOCK_CTX_FAST_HOST_BASE_OFFSET: u32 =
     std::mem::offset_of!(BlockContext, fast_host_base) as u32;
+const BLOCK_CTX_FAST_GUEST_BASE2_OFFSET: u32 =
+    std::mem::offset_of!(BlockContext, fast_guest_base2) as u32;
+const BLOCK_CTX_FAST_GUEST_END2_OFFSET: u32 =
+    std::mem::offset_of!(BlockContext, fast_guest_end2) as u32;
+const BLOCK_CTX_FAST_HOST_BASE2_OFFSET: u32 =
+    std::mem::offset_of!(BlockContext, fast_host_base2) as u32;
 const BLOCK_CTX_FAST_EPOCH_OFFSET: u32 = std::mem::offset_of!(BlockContext, fast_epoch) as u32;
 
 const BLOCK_CTX_FAULTED_OFFSET: u32 = 8;
@@ -1152,6 +1163,174 @@ fn shared_semantics_epoch_effect(cpu: &CpuState, insn: &Insn) -> SharedEpochEffe
     }
 }
 
+/// Elements one probed chunk of a repeated string operation moves. A chunk
+/// is validated as a whole before it is touched, so this trades probe
+/// overhead against the granularity at which an inaccessible range falls
+/// back to one element at a time (the exact architectural step).
+const REP_STRING_CHUNK_ELEMENTS: u64 = 64;
+
+/// Whether `[address, address + len)` stays inside one canonical half of the
+/// 64-bit address space. `len` can exceed the `u8` width of
+/// [`x86_exec::canonical_access`], so the ends are checked here instead.
+fn canonical_span(address: u64, len: usize) -> bool {
+    len > 0
+        && x86_exec::is_canonical(address)
+        && address
+            .checked_add(len as u64 - 1)
+            .is_some_and(x86_exec::is_canonical)
+}
+
+/// Execute one element of a repeated MOVS or STOS exactly as the shared
+/// semantics does: read the source (MOVS), write the destination, then move
+/// RSI (MOVS) and RDI by the operand size in the DF direction and decrement
+/// RCX. A fault returns before any register update, so the pointers and the
+/// count stay at the faulting element.
+fn move_string_element(
+    cpu: &mut CpuState,
+    memory: &mut GuestMemory,
+    insn: &Insn,
+    stored: u64,
+) -> Result<(), ExitReason> {
+    let size = insn.size;
+    let destination = cpu.gpr[Register::Rdi as usize];
+    match insn.op {
+        Op::Movs => {
+            let operand = insn.memory().ok_or(ExitReason::IllegalInstruction(0))?;
+            let source = x86_exec::address(cpu, &operand);
+            let value = x86_exec::read_mem(memory, source, size)?;
+            x86_exec::write_mem(memory, destination, size, value)?;
+        }
+        Op::Stos => x86_exec::write_mem(memory, destination, size, stored)?,
+        _ => return Err(ExitReason::IllegalInstruction(0)),
+    }
+    let step = if cpu.df {
+        u64::from(size).wrapping_neg()
+    } else {
+        u64::from(size)
+    };
+    if insn.op == Op::Movs {
+        cpu.gpr[Register::Rsi as usize] =
+            cpu.gpr[Register::Rsi as usize].wrapping_add(step);
+    }
+    cpu.gpr[Register::Rdi as usize] = cpu.gpr[Register::Rdi as usize].wrapping_add(step);
+    cpu.gpr[Register::Rcx as usize] -= 1;
+    Ok(())
+}
+
+/// Execute a repeated MOVS or STOS in one helper call, so the whole repeat
+/// costs one block dispatch instead of one per element. `None` means the
+/// instruction is not one this helper completes (an unusual prefix or form)
+/// and the caller runs the shared semantics unchanged.
+///
+/// The architectural element loop is preserved exactly. Every completed
+/// element moves RSI (MOVS only) and RDI by the operand size in the DF
+/// direction and decrements RCX, so a fault leaves the count and pointers at
+/// the faulting element with the elements already done visible in memory.
+/// A chunk is copied whole only after [`GuestMemory::can_read`] and
+/// [`GuestMemory::can_write`] proved every byte accessible and both spans
+/// canonical; anything else falls back to [`move_string_element`], whose
+/// accesses and faults are the shared semantics' own. A chunk also never
+/// spans more elements than the byte distance between source and destination,
+/// so overlapping ranges keep their element-by-element propagation (in both
+/// directions) instead of behaving like memmove.
+fn execute_rep_string(
+    cpu: &mut CpuState,
+    memory: &mut GuestMemory,
+    insn: &Insn,
+) -> Option<Result<(), ExitReason>> {
+    if !insn.rep
+        || insn.repne
+        || insn.lock
+        || insn.vex.is_some()
+        || insn.addr32
+        || insn.encoding != Encoding::String
+        || !matches!(insn.op, Op::Movs | Op::Stos)
+        || !matches!(insn.size, 1 | 2 | 4 | 8)
+        || insn.rm_size != insn.size
+        || (insn.op == Op::Movs && insn.memory().is_none())
+    {
+        return None;
+    }
+    Some(move_rep_string(cpu, memory, insn))
+}
+
+fn move_rep_string(
+    cpu: &mut CpuState,
+    memory: &mut GuestMemory,
+    insn: &Insn,
+) -> Result<(), ExitReason> {
+    let size = insn.size;
+    let element = u64::from(size);
+    let backward = cpu.df;
+    // MOVS reads through DS:[RSI], which FS or GS may override; the
+    // destination is ES:[RDI], which in 64-bit mode takes no override. STOS
+    // has no source. This is exactly how the shared semantics computes them.
+    let segment = match (insn.op, insn.memory().and_then(|operand| operand.segment)) {
+        (Op::Movs, Some(Segment::Fs)) => cpu.fs_base,
+        (Op::Movs, Some(Segment::Gs)) => cpu.gs_base,
+        _ => 0,
+    };
+    let stored = cpu.gpr[Register::Rax as usize] & (u64::MAX >> (64 - 8 * u32::from(size)));
+    let stored_bytes = stored.to_le_bytes();
+    let mut buffer = [0u8; REP_STRING_CHUNK_ELEMENTS as usize * 8];
+    while cpu.gpr[Register::Rcx as usize] != 0 {
+        let source = cpu.gpr[Register::Rsi as usize].wrapping_add(segment);
+        let destination = cpu.gpr[Register::Rdi as usize];
+        let mut elements = cpu.gpr[Register::Rcx as usize].min(REP_STRING_CHUNK_ELEMENTS);
+        if insn.op == Op::Movs {
+            // No element of a chunk may read a byte another element of the
+            // same chunk writes: cap the chunk at the byte distance between
+            // the pointers. At least one element always runs, which is the
+            // plain element step when the ranges are closer than one element.
+            elements = elements.min((source.abs_diff(destination) / element).max(1));
+        }
+        let bytes = elements as usize * usize::from(size);
+        // Lowest element address of the chunk, whichever way DF walks it.
+        let (source_at, destination_at) = if backward {
+            (
+                source.wrapping_sub((elements - 1) * element),
+                destination.wrapping_sub((elements - 1) * element),
+            )
+        } else {
+            (source, destination)
+        };
+        let accessible = canonical_span(destination_at, bytes)
+            && memory.can_write(destination_at, bytes)
+            && (insn.op == Op::Stos
+                || (canonical_span(source_at, bytes) && memory.can_read(source_at, bytes)));
+        if !accessible {
+            move_string_element(cpu, memory, insn, stored)?;
+            continue;
+        }
+        if insn.op == Op::Movs {
+            memory
+                .guest_read_bytes(source_at, &mut buffer[..bytes])
+                .map_err(ExitReason::MemoryFault)?;
+        } else {
+            for lane in buffer[..bytes].chunks_mut(usize::from(size)) {
+                lane.copy_from_slice(&stored_bytes[..usize::from(size)]);
+            }
+        }
+        memory
+            .guest_write_bytes(destination_at, &buffer[..bytes])
+            .map_err(ExitReason::MemoryFault)?;
+        let moved = elements * element;
+        let delta = if backward {
+            moved.wrapping_neg()
+        } else {
+            moved
+        };
+        if insn.op == Op::Movs {
+            cpu.gpr[Register::Rsi as usize] =
+                cpu.gpr[Register::Rsi as usize].wrapping_add(delta);
+        }
+        cpu.gpr[Register::Rdi as usize] = cpu.gpr[Register::Rdi as usize].wrapping_add(delta);
+        cpu.gpr[Register::Rcx as usize] -= elements;
+    }
+    cpu.rip = insn.next_rip();
+    Ok(())
+}
+
 /// Execute one decoded instruction through the shared semantics.
 extern "C" fn execute_helper<const PRESERVE_EPOCH: bool>(
     ctx: *mut BlockContext,
@@ -1193,7 +1372,13 @@ extern "C" fn execute_helper<const PRESERVE_EPOCH: bool>(
         }
         let outcome = {
             let _fallback = DbtFallbackScope::enter();
-            x86_exec::execute(&mut *cpu, &mut *(*ctx).memory_ptr, &*insn)
+            // A repeated MOVS/STOS completes here in one dispatch; every
+            // other form keeps the shared semantics' per-instruction step.
+            let bulk = execute_rep_string(&mut *cpu, &mut *(*ctx).memory_ptr, &*insn);
+            match bulk {
+                Some(outcome) => outcome.map(|()| None),
+                None => x86_exec::execute(&mut *cpu, &mut *(*ctx).memory_ptr, &*insn),
+            }
         };
         match outcome {
             Ok(None) => {
@@ -1497,9 +1682,13 @@ fn fast_span_lookup(
 
 /// Record a fresh proof for `address`'s slot and mirror it into the
 /// emitter-visible words (so repeated accesses to the most recent span
-/// hit inline with no helper call at all). `tagged_host_base` carries the
-/// writable mark exactly when the proof is a store proof. Callers hold a
-/// live epoch; the mirrored `fast_epoch` is that epoch.
+/// hit inline with no helper call at all). The previous mirror entry is
+/// demoted to the second mirrored span, so two alternating regions stay
+/// inline-hit for both; across an epoch change the old entry is dropped
+/// instead, because a proof is valid for one epoch only and the shared
+/// `fast_epoch` word would otherwise stamp it as current. `tagged_host_base`
+/// carries the writable mark exactly when the proof is a store proof.
+/// Callers hold a live epoch; the mirrored `fast_epoch` is that epoch.
 #[inline]
 fn fast_span_remember(
     ctx: *mut BlockContext,
@@ -1510,6 +1699,15 @@ fn fast_span_remember(
 ) {
     unsafe {
         let epoch = (*ctx).epoch;
+        if (*ctx).fast_epoch == epoch {
+            (*ctx).fast_guest_base2 = (*ctx).fast_guest_base;
+            (*ctx).fast_guest_end2 = (*ctx).fast_guest_end;
+            (*ctx).fast_host_base2 = (*ctx).fast_host_base;
+        } else {
+            (*ctx).fast_guest_base2 = 0;
+            (*ctx).fast_guest_end2 = 0;
+            (*ctx).fast_host_base2 = 0;
+        }
         (*ctx).fast_guest_base = guest_base;
         (*ctx).fast_guest_end = guest_end;
         (*ctx).fast_host_base = tagged_host_base;
@@ -1830,6 +2028,9 @@ mod fast_load_probe_tests {
             fast_guest_base: 0,
             fast_guest_end: 0,
             fast_host_base: 0,
+            fast_guest_base2: 0,
+            fast_guest_end2: 0,
+            fast_host_base2: 0,
             fast_epoch: 0,
             wait_hint: 0,
             fallback_hist: [0; FALLBACK_HISTOGRAM_CLASSES],

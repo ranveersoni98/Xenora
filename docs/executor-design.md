@@ -1,10 +1,20 @@
 # Concurrent guest executor: design
 
 Status: in progress. The concurrent executor runs the title (concurrent mode
-boots and presents without overlap), and overlapping pairs of guest slices are
-implemented but opt-in (`XENORA_CONCURRENT_PAIR=1`) while a deterministic
-guest abort in a threadpool path remains under investigation. See
+boots and presents without overlap), and overlapping waves of guest slices are
+implemented but opt-in (`XENORA_CONCURRENT_PAIR=1`; the wave width is
+`XENORA_CONCURRENT_SLICES`, default 2, capped by the host's cores). See
 `docs/progress.md`, "The submitter lost post".
+
+The one recorded paired abort was an unhandled breakpoint (`0x80000003` at
+`rip=0x1555db933`) in a pool worker: the exclusive retry of a shared-semantics
+instruction overwrote a committed memory-indirect dispatch target with the
+instruction's fall-through. That is fixed in `dbt.rs` (commit "dbt: keep a
+retried dispatch's control-flow target") and pinned by
+`shared_slice_keeps_a_memory_indirect_dispatch_target`; the later paired run
+`artifacts/phoenix-concurrent-v25-pairedsplash.log` contains no `[guest-int3]`.
+The title has not been re-run to completion here, so the pair path stays
+opt-in.
 
 ## Why
 
@@ -73,9 +83,18 @@ handle waits keep their existing waitable queues.
   boundaries for the window, blocks wait while a window is queued or held, and
   a window that cannot quiesce within 250 ms gives up so the instruction is
   retried on a later slice instead of deadlocking.
-- `XENORA_CONCURRENT_PAIR=1` overlaps two guest slices per scheduler turn on
-  two scoped host threads, each on its per-thread engine over the shared
+- `XENORA_CONCURRENT_PAIR=1` overlaps a wave of guest slices per scheduler
+  turn on scoped host threads, each on its per-thread engine over the shared
   arenas and block caches; `Scheduler::parallel_slices` counts the dispatches.
+  The wave width is `XENORA_CONCURRENT_SLICES` (default 2), capped by the
+  host's available parallelism; the wave test in
+  `crates/loader/tests/concurrent_threads.rs` witnesses eight guest threads
+  executing at once on this ten-core host (`XENORA_TEST_WAVE_WIDTH=8`).
+- `XENORA_PARK_LOCK_TRACE=1` logs `[park-holding-lock]` once per (thread,
+  lock) when a thread parks while its registers or stack still reference a
+  guest lock it owns (the title's recursive mapping lock at RVA 0x78f5e00,
+  or a `CRITICAL_SECTION`). This is the diagnostic for the pool worker that
+  idles on its pool event while holding the mapping lock.
 - The shared code arena is sized for the whole engine family in concurrent
   mode (256 MiB floor on this host) because the family never reclaims it.
 

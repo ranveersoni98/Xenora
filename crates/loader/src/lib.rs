@@ -23,7 +23,6 @@ mod host_memory;
 pub use host_memory::{log_phase_footprint, log_phase_footprint_first_storage};
 mod host_threads;
 mod stack_walk;
-mod tso;
 pub mod import_table;
 pub mod imports;
 pub mod jit;
@@ -47,6 +46,7 @@ pub mod probe;
 pub mod reloc;
 pub(crate) mod root_signature_codec;
 pub mod runtime;
+mod tso;
 #[cfg(feature = "native-xsd")]
 pub mod xml_schema;
 #[rustfmt::skip]

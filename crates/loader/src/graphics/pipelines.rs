@@ -572,6 +572,7 @@ impl GraphicsContext {
             history_charge: GraphicsCacheCharge::new(),
             pressure_owner: None,
             presented_frames: Arc::new(Mutex::new(Vec::new())),
+            presented_frame_history: present_frame_history_enabled(),
             last_swapchain_presentation: Arc::new(Mutex::new(None)),
             swapchains: HashMap::new(),
             next_swapchain_id: 1,

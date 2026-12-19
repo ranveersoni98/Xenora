@@ -1958,6 +1958,22 @@ impl ServicesState {
             .unwrap_or(self.thread_id)
     }
 
+    /// ID of the guest thread whose TEB is `teb`, answered from the TEB's
+    /// own published CLIENT_ID when it carries one and from the thread table
+    /// otherwise.
+    ///
+    /// `GetCurrentThreadId` is on nearly every service path, and the table
+    /// lookup takes a global lock and scans every thread. The two sources
+    /// always agree: mapping a thread writes its creator's ID into the TEB,
+    /// and `repair_teb_client_id` completes the main thread's before the
+    /// guest runs on. A zero or unreadable CLIENT_ID keeps the old answer.
+    pub(super) fn thread_id_at(&self, teb: u64, memory: &GuestMemory) -> u32 {
+        match memory.read_u32(teb + TEB_CLIENT_THREAD) {
+            Ok(id) if id != 0 => id,
+            _ => self.thread_id_of(teb),
+        }
+    }
+
     /// Whether the main thread can still be named by its ID.
     pub(super) fn main_thread_alive(&self) -> bool {
         let table = self.threads.lock().expect("guest thread table");
@@ -3901,5 +3917,22 @@ mod phoenix_cix_tests {
                 .cix_defer_sleep(id, 1000 * TICKS_PER_MILLI)
         );
         state.detach_scheduler(&mut memory, None);
+    }
+
+    #[test]
+    fn get_current_thread_id_reads_the_teb_client_id_with_a_table_fallback() {
+        let state = ServicesState::new(Arc::new(super::super::MockClock::new(0)));
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x1000, 0x1000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory.write_u32(0x1000 + TEB_CLIENT_THREAD, 1234).unwrap();
+        assert_eq!(state.thread_id_at(0x1000, &memory), 1234);
+        // An unpublished CLIENT_ID falls back to the thread table; this
+        // synthetic TEB has no entry, so the main thread's ID answers.
+        memory.write_u32(0x1000 + TEB_CLIENT_THREAD, 0).unwrap();
+        assert_eq!(state.thread_id_at(0x1000, &memory), state.thread_id);
+        // An unmapped TEB takes the same fallback.
+        assert_eq!(state.thread_id_at(0x9000, &memory), state.thread_id);
     }
 }

@@ -547,6 +547,39 @@ fn profile_counts_each_checked_guest_memory_helper_once() {
     assert_eq!(profile.verified_cache_bytes, code.len() as u64);
 }
 
+/// Two mirrored spans keep alternating loads inline: the first access to
+/// each region calls the probe once, and every later access alternates
+/// between the two mirror entries without a helper call. A single-entry
+/// mirror would call the probe on all four loads.
+#[test]
+fn alternating_loads_hit_both_mirrored_spans_inline() {
+    // mov eax, [0x2000]; mov ebx, [0x3000]; mov ecx, [0x2000];
+    // mov edx, [0x3000]; hlt  (absolute SIB addressing).
+    let code = [
+        0x8B, 0x04, 0x25, 0x00, 0x20, 0x00, 0x00, 0x8B, 0x1C, 0x25, 0x00, 0x30, 0x00, 0x00, 0x8B,
+        0x0C, 0x25, 0x00, 0x20, 0x00, 0x00, 0x8B, 0x14, 0x25, 0x00, 0x30, 0x00, 0x00, 0xF4,
+    ];
+    let (mut engine, mut memory) = writable_fixture(&code);
+    engine.set_profiling(true);
+    memory
+        .map_region_with_data(0x2000, 16, MemoryPermissions::READ_WRITE, &[0x11; 16])
+        .unwrap();
+    memory
+        .map_region_with_data(0x3000, 16, MemoryPermissions::READ_WRITE, &[0x22; 16])
+        .unwrap();
+    let mut cpu = CpuState::new(ENTRY, 0);
+    let result = engine.run(&mut cpu, &mut memory, 16);
+    assert_eq!(result.exit_reason, ExitReason::Halt);
+    assert_eq!(cpu.get(Register::Rax), 0x1111_1111);
+    assert_eq!(cpu.get(Register::Rbx), 0x2222_2222);
+    assert_eq!(cpu.get(Register::Rcx), 0x1111_1111);
+    assert_eq!(cpu.get(Register::Rdx), 0x2222_2222);
+    assert_eq!(
+        engine.profile().guest_memory_helper_calls, 2,
+        "one probe per region; the alternating repeats must hit the mirror"
+    );
+}
+
 #[test]
 fn profile_ratios_match_the_code_cache_and_emitted_bytes() {
     let (mut engine, mut memory) = writable_fixture(&mov_eax(7));
@@ -6496,4 +6529,281 @@ fn a_sibling_epoch_advance_reverifies_shared_translations() {
     let result = first.run(&mut cpu, &mut memory, 8);
     assert_eq!(result.exit_reason, ExitReason::Halt);
     assert_eq!(cpu.get(Register::Rax), 2);
+}
+
+/// A lone engine increments its epoch locally (no atomic RMW); creating a
+/// sibling publishes that epoch into the shared counter first, so the
+/// sibling can never reuse a number the lone engine already verified
+/// blocks under.
+#[test]
+fn lone_engine_epoch_increments_are_published_before_a_sibling_runs() {
+    let mut first = DbtEngine::new(64 * 1024).unwrap();
+    first.advance_epoch();
+    first.advance_epoch();
+    let lone = first.epoch;
+    assert_eq!(lone, 2, "two local increments from RETIRED_EPOCH");
+    let mut second = first.sibling();
+    second.observe_shared_epoch();
+    assert_eq!(
+        second.epoch, lone,
+        "the sibling adopts the published lone epoch, never an older counter"
+    );
+    second.advance_epoch();
+    assert_eq!(second.epoch, lone + 1);
+    first.advance_epoch();
+    assert_eq!(
+        first.epoch,
+        lone + 2,
+        "the parent now draws from the shared counter too"
+    );
+}
+
+/// Data page for the repeated string-operation tests. The page after it
+/// stays unmapped, so a pointer running off the end faults exactly where the
+/// byte count says it should.
+const STRING_DATA: u64 = 0x8000;
+
+fn string_fixture(code: &[u8]) -> (DbtEngine, CpuState, GuestMemory) {
+    let (engine, cpu, mut memory) = fixture(code);
+    memory
+        .map_region(STRING_DATA, 0x1000, MemoryPermissions::READ_WRITE)
+        .unwrap();
+    (engine, cpu, memory)
+}
+
+/// Run one string program on the native DBT and on the interpreter from
+/// identical CPU and memory state, require the same final state, exit reason
+/// and data page, and return the DBT's. The DBT must reach the repeat as one
+/// shared-semantics step: without the bulk lowering every element would be
+/// its own fallback.
+fn assert_rep_string_agrees(
+    code: &[u8],
+    setup: impl Fn(&mut CpuState, &mut GuestMemory),
+) -> (CpuState, ExitReason, Vec<u8>) {
+    let (mut engine, mut native, mut native_memory) = string_fixture(code);
+    setup(&mut native, &mut native_memory);
+    let translated = engine.run(&mut native, &mut native_memory, 10_000);
+    assert_eq!(
+        engine.metrics.interpreter_fallbacks, 1,
+        "the whole repeat must run as one shared-semantics step"
+    );
+
+    let (_, mut interpreted, mut memory) = string_fixture(code);
+    setup(&mut interpreted, &mut memory);
+    let result = crate::cpu::Interpreter::new(interpreted, &mut memory, 10_000).run();
+
+    assert_eq!(result.exit_reason, translated.exit_reason);
+    assert_eq!(result.final_state, translated.final_state);
+    let mut native_data = vec![0u8; 0x1000];
+    native_memory
+        .read_bytes(STRING_DATA, &mut native_data)
+        .unwrap();
+    let mut interpreted_data = vec![0u8; 0x1000];
+    memory.read_bytes(STRING_DATA, &mut interpreted_data).unwrap();
+    assert_eq!(native_data, interpreted_data, "data page");
+    (translated.final_state, translated.exit_reason, native_data)
+}
+
+#[test]
+fn rep_movs_bulk_lowering_matches_the_interpreter() {
+    let pattern: Vec<u8> = (0..0x200u32).map(|i| (i * 7 + 3) as u8).collect();
+    let fill = |memory: &mut GuestMemory| {
+        let mut page = vec![0u8; 0x1000];
+        page[..pattern.len()].copy_from_slice(&pattern);
+        memory.write_bytes(STRING_DATA, &page).unwrap();
+    };
+
+    // Forward MOVSB: 40 bytes from DATA+0x10 to DATA+0x100.
+    let (state, exit, data) = assert_rep_string_agrees(&[0xF3, 0xA4, 0xF4], |cpu, memory| {
+        cpu.set(Register::Rcx, 40);
+        cpu.set(Register::Rsi, STRING_DATA + 0x10);
+        cpu.set(Register::Rdi, STRING_DATA + 0x100);
+        fill(memory);
+    });
+    assert_eq!(exit, ExitReason::Halt);
+    assert_eq!(state.get(Register::Rcx), 0);
+    assert_eq!(state.get(Register::Rsi), STRING_DATA + 0x38);
+    assert_eq!(state.get(Register::Rdi), STRING_DATA + 0x128);
+    assert_eq!(&data[0x100..0x128], &pattern[0x10..0x38]);
+
+    // Backward MOVSQ (DF=1): four qwords step down.
+    let (state, exit, data) = assert_rep_string_agrees(&[0xF3, 0x48, 0xA5, 0xF4], |cpu, memory| {
+        cpu.df = true;
+        cpu.set(Register::Rcx, 4);
+        cpu.set(Register::Rsi, STRING_DATA + 0x48);
+        cpu.set(Register::Rdi, STRING_DATA + 0x148);
+        fill(memory);
+    });
+    assert_eq!(exit, ExitReason::Halt);
+    assert_eq!(state.get(Register::Rcx), 0);
+    assert_eq!(state.get(Register::Rsi), STRING_DATA + 0x28);
+    assert_eq!(state.get(Register::Rdi), STRING_DATA + 0x128);
+    assert_eq!(&data[0x128..0x148], &pattern[0x28..0x48]);
+
+    // Overlapping ranges: destination inside source and source inside
+    // destination, each forward and backward, byte and qword wide. Each case
+    // must propagate element by element exactly as the interpreter does.
+    for code in [&[0xF3, 0xA4, 0xF4][..], &[0xF3, 0x48, 0xA5, 0xF4][..]] {
+        for backward in [false, true] {
+            for offset in [-0x18i64, 0x18] {
+                let (state, exit, _) = assert_rep_string_agrees(&code, |cpu, memory| {
+                    cpu.df = backward;
+                    cpu.set(Register::Rcx, 0x40);
+                    // The whole window, 0x40 elements either way from the
+                    // middle of the page, stays mapped for the widest element.
+                    cpu.set(Register::Rsi, STRING_DATA + 0x400);
+                    cpu.set(
+                        Register::Rdi,
+                        (STRING_DATA + 0x400).wrapping_add_signed(offset),
+                    );
+                    fill(memory);
+                });
+                assert_eq!(
+                    exit, ExitReason::Halt,
+                    "{code:02X?} backward={backward} offset={offset:#x}"
+                );
+                assert_eq!(state.get(Register::Rcx), 0);
+            }
+        }
+    }
+
+    // FS overrides the source only: the bytes come from FS:RSI, while RSI
+    // itself still moves by the element size.
+    let (state, exit, data) = assert_rep_string_agrees(&[0xF3, 0x64, 0xA4, 0xF4], |cpu, memory| {
+        cpu.fs_base = STRING_DATA;
+        cpu.set(Register::Rcx, 16);
+        cpu.set(Register::Rsi, 0x10);
+        cpu.set(Register::Rdi, STRING_DATA + 0x300);
+        fill(memory);
+    });
+    assert_eq!(exit, ExitReason::Halt);
+    assert_eq!(state.get(Register::Rsi), 0x20);
+    assert_eq!(&data[0x300..0x310], &pattern[0x10..0x20]);
+
+    // A zero count touches nothing, not even an unmapped pointer pair.
+    let (state, exit, _) = assert_rep_string_agrees(&[0xF3, 0xA4, 0xF4], |cpu, memory| {
+        cpu.set(Register::Rcx, 0);
+        cpu.set(Register::Rsi, STRING_DATA + 0x2000);
+        cpu.set(Register::Rdi, STRING_DATA + 0x2000);
+        fill(memory);
+    });
+    assert_eq!(exit, ExitReason::Halt);
+    assert_eq!(state.get(Register::Rsi), STRING_DATA + 0x2000);
+    assert_eq!(state.get(Register::Rdi), STRING_DATA + 0x2000);
+    assert_eq!(state.get(Register::Rcx), 0);
+}
+
+#[test]
+fn rep_stos_bulk_lowering_matches_the_interpreter() {
+    let fill = |memory: &mut GuestMemory| {
+        let page: Vec<u8> = (0..0x1000u32).map(|i| i as u8).collect();
+        memory.write_bytes(STRING_DATA, &page).unwrap();
+    };
+
+    // Forward STOSD repeats the low 32 bits of RAX.
+    let (state, exit, data) = assert_rep_string_agrees(&[0xF3, 0xAB, 0xF4], |cpu, memory| {
+        cpu.set(Register::Rax, 0xFFFF_FFFF_1122_3344);
+        cpu.set(Register::Rcx, 5);
+        cpu.set(Register::Rdi, STRING_DATA + 0x200);
+        fill(memory);
+    });
+    assert_eq!(exit, ExitReason::Halt);
+    assert_eq!(state.get(Register::Rcx), 0);
+    assert_eq!(state.get(Register::Rdi), STRING_DATA + 0x214);
+    assert_eq!(&data[0x200..0x214], [0x44, 0x33, 0x22, 0x11].repeat(5));
+
+    // Backward STOSW walks down and writes the low 16 bits of RAX.
+    let (state, exit, data) = assert_rep_string_agrees(&[0xF3, 0x66, 0xAB, 0xF4], |cpu, memory| {
+        cpu.df = true;
+        cpu.set(Register::Rax, 0xBEEF);
+        cpu.set(Register::Rcx, 3);
+        cpu.set(Register::Rdi, STRING_DATA + 0x105);
+        fill(memory);
+    });
+    assert_eq!(exit, ExitReason::Halt);
+    assert_eq!(state.get(Register::Rdi), STRING_DATA + 0xFF);
+    assert_eq!(&data[0x101..0x107], [0xEF, 0xBE].repeat(3));
+    assert_eq!((data[0xFF], data[0x100]), (0xFF, 0x00), "untouched");
+
+    // A zero count leaves the destination pointer and the page alone.
+    let (state, exit, data) = assert_rep_string_agrees(&[0xF3, 0xAA, 0xF4], |cpu, memory| {
+        cpu.set(Register::Rax, 0x5A);
+        cpu.set(Register::Rcx, 0);
+        cpu.set(Register::Rdi, STRING_DATA + 0x2000);
+        fill(memory);
+    });
+    assert_eq!(exit, ExitReason::Halt);
+    assert_eq!(state.get(Register::Rdi), STRING_DATA + 0x2000);
+    assert_eq!(data[..], (0..0x1000u32).map(|i| i as u8).collect::<Vec<_>>());
+}
+
+#[test]
+fn rep_string_fault_keeps_exact_partial_progress() {
+    let fill = |memory: &mut GuestMemory| {
+        let page: Vec<u8> = (0..0x1000u32).map(|i| i as u8).collect();
+        memory.write_bytes(STRING_DATA, &page).unwrap();
+    };
+
+    // REP MOVSB: the source stays mapped, the destination runs off the page
+    // after 0x100 elements. RCX, RSI and RDI describe the faulting element.
+    let (state, exit, _) = assert_rep_string_agrees(&[0xF3, 0xA4, 0xF4], |cpu, memory| {
+        cpu.set(Register::Rcx, 0x200);
+        cpu.set(Register::Rsi, STRING_DATA);
+        cpu.set(Register::Rdi, STRING_DATA + 0xF00);
+        fill(memory);
+    });
+    assert_eq!(
+        exit,
+        ExitReason::MemoryFault(MemoryError::UnmappedAddress(STRING_DATA + 0x1000))
+    );
+    assert_eq!(state.rip, ENTRY, "a fault stays on the instruction");
+    assert_eq!(state.get(Register::Rcx), 0x100);
+    assert_eq!(state.get(Register::Rsi), STRING_DATA + 0x100);
+    assert_eq!(state.get(Register::Rdi), STRING_DATA + 0x1000);
+
+    // REP MOVSQ with the source running off instead: the read faults, so
+    // no destination byte of the faulting element is written.
+    let (state, exit, _) = assert_rep_string_agrees(&[0xF3, 0x48, 0xA5, 0xF4], |cpu, memory| {
+        cpu.set(Register::Rcx, 0x100);
+        cpu.set(Register::Rsi, STRING_DATA + 0xFF0);
+        cpu.set(Register::Rdi, STRING_DATA + 0x800);
+        fill(memory);
+    });
+    assert_eq!(
+        exit,
+        ExitReason::MemoryFault(MemoryError::UnmappedAddress(STRING_DATA + 0x1000))
+    );
+    assert_eq!(state.get(Register::Rcx), 0xFE);
+    assert_eq!(state.get(Register::Rsi), STRING_DATA + 0x1000);
+    assert_eq!(state.get(Register::Rdi), STRING_DATA + 0x810);
+
+    // REP STOSD: four dwords fit before the page ends.
+    let (state, exit, _) = assert_rep_string_agrees(&[0xF3, 0xAB, 0xF4], |cpu, memory| {
+        cpu.set(Register::Rax, 0x1122_3344);
+        cpu.set(Register::Rcx, 100);
+        cpu.set(Register::Rdi, STRING_DATA + 0xFF0);
+        fill(memory);
+    });
+    assert_eq!(
+        exit,
+        ExitReason::MemoryFault(MemoryError::UnmappedAddress(STRING_DATA + 0x1000))
+    );
+    assert_eq!(state.get(Register::Rcx), 96);
+    assert_eq!(state.get(Register::Rdi), STRING_DATA + 0x1000);
+
+    // Backward REP STOSQ: two qwords fit at the start of the page, then
+    // the write would leave it.
+    let (state, exit, _) = assert_rep_string_agrees(&[0xF3, 0x48, 0xAB, 0xF4], |cpu, memory| {
+        cpu.df = true;
+        cpu.set(Register::Rax, 0x1122_3344_5566_7788);
+        cpu.set(Register::Rcx, 5);
+        cpu.set(Register::Rdi, STRING_DATA + 0x0F);
+        fill(memory);
+    });
+    assert_eq!(
+        exit,
+        ExitReason::MemoryFault(MemoryError::UnmappedAddress(STRING_DATA - 1))
+    );
+    assert_eq!(state.get(Register::Rcx), 3);
+    assert_eq!(state.get(Register::Rdi), STRING_DATA - 1);
 }

@@ -886,6 +886,9 @@ struct BlockEntryHooks {
     predicate_trace: bool,
     bink_writeback_watch: bool,
     intro_splash_force: bool,
+    /// Opt-in A/B diagnostic (`XENORA_FORCE_FREE_LOCK`), see
+    /// [`crate::cpu::force_free_lock_before_block`].
+    force_free_lock: bool,
     /// Traced block entries for the four diagnostic hooks below: their
     /// RIPs are OnceLock-latched here once per slice instead of loaded
     /// per block entry on the hottest dispatch loop.
@@ -902,6 +905,7 @@ impl BlockEntryHooks {
             predicate_trace: phoenix_predicate_trace_enabled(),
             bink_writeback_watch: crate::cpu::bink_writeback_watch_enabled(),
             intro_splash_force: crate::cpu::intro_splash_force_armed(),
+            force_free_lock: crate::cpu::force_free_lock_armed(),
             node_trace: node_trace_rip(),
             dep_trace: dep_trace_rip(),
             notify_trace: notify_trace_rip(),
@@ -1366,6 +1370,12 @@ impl DbtEngine {
     pub(crate) fn sibling(&self) -> Self {
         use std::sync::atomic::Ordering;
         self.epoch_shared.store(true, Ordering::Relaxed);
+        // A lone engine advances its epoch locally without touching the
+        // shared counter (see `advance_epoch`). Publish that epoch before
+        // handing out a sibling: the sibling adopts the counter, and it
+        // must never mint an epoch number this engine has already verified
+        // blocks under.
+        self.epoch_source.fetch_max(self.epoch, Ordering::AcqRel);
         let mut sibling = Self::with_parts(
             self.jit.clone(),
             self.links.clone(),
@@ -1675,7 +1685,7 @@ impl DbtEngine {
     fn replay_cached_block(
         &mut self,
         start_rip: u64,
-        source: Box<[u8]>,
+        source: std::sync::Arc<[u8]>,
         block_limit: usize,
     ) -> Option<CachedBlock> {
         let mut source_memory = GuestMemory::new();
@@ -2078,13 +2088,22 @@ impl DbtEngine {
     /// Make every link target unverified until the dispatcher selects and
     /// checks it again.
     fn advance_epoch(&mut self) {
-        // The counter is shared with sibling engines, so the new epoch is
-        // unique across the whole family: a value another engine stamped
-        // into the shared block cache can never be mistaken for this
-        // engine's own verification. A u64 does not wrap back to
-        // RETIRED_EPOCH within any real run.
         use std::sync::atomic::Ordering;
-        self.epoch = self.epoch_source.fetch_add(1, Ordering::AcqRel) + 1;
+        if self.epoch_shared.load(Ordering::Relaxed) {
+            // The counter is shared with sibling engines, so the new epoch
+            // is unique across the whole family: a value another engine
+            // stamped into the shared block cache can never be mistaken for
+            // this engine's own verification. A u64 does not wrap back to
+            // RETIRED_EPOCH within any real run.
+            self.epoch = self.epoch_source.fetch_add(1, Ordering::AcqRel) + 1;
+        } else {
+            // Lone engine: no sibling can observe the counter, so a plain
+            // increment avoids an atomic read-modify-write on every service
+            // call and chain break. `sibling` publishes this epoch into the
+            // counter before any sibling can run, so the numbers are never
+            // reused.
+            self.epoch = self.epoch.wrapping_add(1);
+        }
         self.link_metrics.epochs += 1;
     }
 
@@ -2369,6 +2388,14 @@ impl DbtEngine {
                 });
             }
 
+            // Lock-force A/B (`XENORA_FORCE_FREE_LOCK`, see
+            // `cpu::force_free_lock_before_block`): same exclusive-window
+            // rule as the forcing diagnostic above. It writes once, then the
+            // latched bool makes it a no-op.
+            if hooks.force_free_lock {
+                access.with_exclusive(crate::cpu::force_free_lock_before_block);
+            }
+
             // Refresh only when a load has registered a new watch. The
             // version load stays per block entry: a module load during
             // a service call earlier in this slice must be reflected at
@@ -2593,6 +2620,9 @@ impl DbtEngine {
                 fast_guest_base: 0,
                 fast_guest_end: 0,
                 fast_host_base: 0,
+                fast_guest_base2: 0,
+                fast_guest_end2: 0,
+                fast_host_base2: 0,
                 fast_epoch: 0,
                 wait_hint: 0,
                 fallback_hist: [0; FALLBACK_HISTOGRAM_CLASSES],
@@ -2813,180 +2843,167 @@ impl DbtEngine {
         let epoch = self.epoch;
         let stamp = self.next_cache_access_stamp();
         if block_limit == MAX_BLOCK_INSTRUCTIONS {
-            // Probe under `get_mut` so the access stamp and, after a real
-            // comparison, the verification epoch can be restamped in the
-            // same slot visit. Everything the dispatcher needs afterwards
-            // is copied out before the borrow ends and metrics/compile run.
-            enum Outcome {
-                Hit {
-                    code: *const u8,
-                    links: *mut BlockLinks,
-                    source_len: usize,
-                    native_bytes: usize,
-                    compared: bool,
-                },
-                Stale {
-                    links: *mut BlockLinks,
-                },
-                Miss,
-            }
-            let outcome = self
-                .block_cache
-                .with_entry_mut(&rip, |cached| {
-                    cached.last_used = stamp;
-                    // Epoch 0 is RETIRED_EPOCH, never a live epoch: a block
-                    // stamped 0 (direct `select_block` use outside `run`, or
-                    // a compaction survivor) must still pay the comparison.
-                    let epoch_fresh = epoch != RETIRED_EPOCH && cached.verified_epoch == epoch;
-                    let compared = !epoch_fresh;
-                    if epoch_fresh || cached.is_current(memory) {
+            // A selection repeats only when a sibling sharing this cache
+            // replaces an entry between the unlocked verification and the
+            // restamp, or wins the publication of a block this engine just
+            // translated. The miss is counted once across those repeats.
+            let mut miss_counted = false;
+            loop {
+                match probe_block(&self.block_cache, &rip, memory, epoch, stamp) {
+                    Some(BlockProbe::Hit {
+                        code,
+                        links,
+                        source_len,
+                        native_bytes,
+                        compared,
+                    }) => {
+                        if !miss_counted {
+                            self.metrics.cache_hits += 1;
+                        }
                         if compared {
-                            cached.verified_epoch = epoch;
+                            self.link_metrics.bytes_verified += source_len;
+                            self.profile.verified_cache_bytes += source_len as u64;
+                        } else {
+                            self.profile.epoch_skipped_verifications += 1;
                         }
-                        Outcome::Hit {
-                            code: cached.code,
-                            links: cached.links,
-                            source_len: cached.source.len(),
-                            native_bytes: cached.native_bytes,
-                            compared,
+                        return Ok(SelectedBlock {
+                            code,
+                            links,
+                            key,
+                            source_len,
+                            native_bytes,
+                        });
+                    }
+                    Some(BlockProbe::Stale { links }) => {
+                        // Blocks linked to the old translation fall back to the
+                        // dispatcher from now on. A stale block stays cached when
+                        // its new translation fails, so it is retired only once.
+                        // SAFETY: as before, the record belongs to the entry this
+                        // engine just probed and no translated code runs for it.
+                        if !links.is_null()
+                            && unsafe { (*links).target.verified_epoch } != RETIRED_EPOCH
+                        {
+                            unsafe { (*links).target.verified_epoch = RETIRED_EPOCH };
+                            self.link_metrics.targets_retired += 1;
                         }
-                    } else {
-                        Outcome::Stale {
-                            links: cached.links,
+                        self.metrics.blocks_invalidated += 1;
+                        if !miss_counted {
+                            self.metrics.cache_misses += 1;
+                        }
+                        let mut compiled = self.compile_block(rip, memory, block_limit)?;
+                        compiled.verified_epoch = epoch;
+                        compiled.last_used = stamp;
+                        let selected = SelectedBlock {
+                            code: compiled.code,
+                            links: compiled.links,
+                            key,
+                            source_len: compiled.source.len(),
+                            native_bytes: compiled.native_bytes,
+                        };
+                        // Replace the stale entry: a translation that no
+                        // longer matches guest memory must never be executed
+                        // again. A concurrent inserter may replace it once
+                        // more; the next selection verifies what is published
+                        // then.
+                        self.block_cache.insert(rip, compiled);
+                        return Ok(selected);
+                    }
+                    None => {
+                        if !miss_counted {
+                            self.metrics.cache_misses += 1;
+                            miss_counted = true;
+                        }
+                        let mut compiled = self.compile_block(rip, memory, block_limit)?;
+                        compiled.verified_epoch = epoch;
+                        compiled.last_used = stamp;
+                        let ours = std::sync::Arc::clone(&compiled.source);
+                        // Publish once per key. If a sibling published while
+                        // this block was translated, its translation wins and
+                        // is probed - and verified - on the next pass instead
+                        // of being overwritten by ours.
+                        let published = self.block_cache.insert_if_absent(rip, compiled);
+                        if std::sync::Arc::ptr_eq(&published.source, &ours) {
+                            return Ok(SelectedBlock {
+                                code: published.code,
+                                links: published.links,
+                                key,
+                                source_len: published.source.len(),
+                                native_bytes: published.native_bytes,
+                            });
                         }
                     }
-                })
-                .unwrap_or(Outcome::Miss);
-            match outcome {
-                Outcome::Hit {
+                }
+            }
+        }
+
+        // Keep budget-limited blocks separate so they cannot shorten a later run.
+        let mut miss_counted = false;
+        loop {
+            match probe_block(&self.limited_block_cache, &key, memory, epoch, stamp) {
+                Some(BlockProbe::Hit {
                     code,
-                    links,
                     source_len,
                     native_bytes,
                     compared,
-                } => {
-                    self.metrics.cache_hits += 1;
+                    ..
+                }) => {
+                    if !miss_counted {
+                        self.metrics.cache_hits += 1;
+                    }
                     if compared {
                         self.link_metrics.bytes_verified += source_len;
                         self.profile.verified_cache_bytes += source_len as u64;
                     } else {
                         self.profile.epoch_skipped_verifications += 1;
                     }
-                    if !links.is_null() {
-                        // SAFETY: owned by `self.links`; no translated code
-                        // runs while the dispatcher selects a block.
-                        unsafe { (*links).target.verified_epoch = epoch };
-                    }
                     return Ok(SelectedBlock {
                         code,
-                        links,
+                        links: std::ptr::null_mut(),
                         key,
                         source_len,
                         native_bytes,
                     });
                 }
-                Outcome::Stale { links } => {
-                    // Blocks linked to the old translation fall back to the
-                    // dispatcher from now on. A stale block stays cached when
-                    // its new translation fails, so it is retired only once.
-                    // SAFETY: as above.
-                    if !links.is_null()
-                        && unsafe { (*links).target.verified_epoch } != RETIRED_EPOCH
-                    {
-                        unsafe { (*links).target.verified_epoch = RETIRED_EPOCH };
-                        self.link_metrics.targets_retired += 1;
-                    }
+                Some(BlockProbe::Stale { .. }) => {
                     self.metrics.blocks_invalidated += 1;
-                }
-                Outcome::Miss => {}
-            }
-            self.metrics.cache_misses += 1;
-            let mut compiled = self.compile_block(rip, memory, block_limit)?;
-            compiled.verified_epoch = epoch;
-            compiled.last_used = stamp;
-            let selected = SelectedBlock {
-                code: compiled.code,
-                links: compiled.links,
-                key,
-                source_len: compiled.source.len(),
-                native_bytes: compiled.native_bytes,
-            };
-            self.block_cache.insert(rip, compiled);
-            return Ok(selected);
-        }
-
-        // Keep budget-limited blocks separate so they cannot shorten a later run.
-        enum LimitedOutcome {
-            Hit {
-                code: *const u8,
-                source_len: usize,
-                native_bytes: usize,
-                compared: bool,
-            },
-            Stale,
-            Miss,
-        }
-        let outcome = self
-            .limited_block_cache
-            .with_entry_mut(&key, |cached| {
-                cached.last_used = stamp;
-                let epoch_fresh = epoch != RETIRED_EPOCH && cached.verified_epoch == epoch;
-                let compared = !epoch_fresh;
-                if epoch_fresh || cached.is_current(memory) {
-                    if compared {
-                        cached.verified_epoch = epoch;
+                    if !miss_counted {
+                        self.metrics.cache_misses += 1;
                     }
-                    LimitedOutcome::Hit {
-                        code: cached.code,
-                        source_len: cached.source.len(),
-                        native_bytes: cached.native_bytes,
-                        compared,
+                    let mut compiled = self.compile_block(rip, memory, block_limit)?;
+                    compiled.verified_epoch = epoch;
+                    compiled.last_used = stamp;
+                    let selected = SelectedBlock {
+                        code: compiled.code,
+                        links: std::ptr::null_mut(),
+                        key,
+                        source_len: compiled.source.len(),
+                        native_bytes: compiled.native_bytes,
+                    };
+                    self.limited_block_cache.insert(key, compiled);
+                    return Ok(selected);
+                }
+                None => {
+                    if !miss_counted {
+                        self.metrics.cache_misses += 1;
+                        miss_counted = true;
                     }
-                } else {
-                    LimitedOutcome::Stale
+                    let mut compiled = self.compile_block(rip, memory, block_limit)?;
+                    compiled.verified_epoch = epoch;
+                    compiled.last_used = stamp;
+                    let ours = std::sync::Arc::clone(&compiled.source);
+                    let published = self.limited_block_cache.insert_if_absent(key, compiled);
+                    if std::sync::Arc::ptr_eq(&published.source, &ours) {
+                        return Ok(SelectedBlock {
+                            code: published.code,
+                            links: std::ptr::null_mut(),
+                            key,
+                            source_len: published.source.len(),
+                            native_bytes: published.native_bytes,
+                        });
+                    }
                 }
-            })
-            .unwrap_or(LimitedOutcome::Miss);
-        match outcome {
-            LimitedOutcome::Hit {
-                code,
-                source_len,
-                native_bytes,
-                compared,
-            } => {
-                self.metrics.cache_hits += 1;
-                if compared {
-                    self.link_metrics.bytes_verified += source_len;
-                    self.profile.verified_cache_bytes += source_len as u64;
-                } else {
-                    self.profile.epoch_skipped_verifications += 1;
-                }
-                return Ok(SelectedBlock {
-                    code,
-                    links: std::ptr::null_mut(),
-                    key,
-                    source_len,
-                    native_bytes,
-                });
             }
-            LimitedOutcome::Stale => {
-                self.metrics.blocks_invalidated += 1;
-            }
-            LimitedOutcome::Miss => {}
         }
-        self.metrics.cache_misses += 1;
-        let mut compiled = self.compile_block(rip, memory, block_limit)?;
-        compiled.verified_epoch = epoch;
-        compiled.last_used = stamp;
-        let selected = SelectedBlock {
-            code: compiled.code,
-            links: std::ptr::null_mut(),
-            key,
-            source_len: compiled.source.len(),
-            native_bytes: compiled.native_bytes,
-        };
-        self.limited_block_cache.insert(key, compiled);
-        Ok(selected)
     }
 
     fn compile_block(
@@ -3045,7 +3062,7 @@ impl DbtEngine {
                     return Ok(CachedBlock {
                         code: emitted,
                         start: start_rip,
-                        source,
+                        source: source.into(),
                         // Restored blocks never carry direct links. Their
                         // successors go through the dispatcher, which
                         // re-checks the source whenever the epoch changes.
@@ -3191,7 +3208,7 @@ impl DbtEngine {
         Ok(CachedBlock {
             code: emitted,
             start: start_rip,
-            source,
+            source: source.into(),
             links,
             native_bytes,
             // Decoded from current guest memory in this epoch; the

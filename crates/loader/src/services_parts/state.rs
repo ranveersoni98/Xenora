@@ -9,6 +9,62 @@ pub(crate) struct PendingChild {
     pub environment: Option<Vec<(String, String)>>,
 }
 
+/// Number of independent last-error shards. Each guest TEB belongs to
+/// exactly one shard, so two guest threads only contend when their TEBs hash
+/// together, and no service call ever takes a process-wide last-error lock.
+const LAST_ERROR_SHARDS: usize = 64;
+
+// The shard index keeps the top bits of a multiplied TEB, so the count must
+// be a power of two greater than one.
+const _: () = assert!(LAST_ERROR_SHARDS.is_power_of_two() && LAST_ERROR_SHARDS > 1);
+
+/// One shard of the per-TEB last-error table.
+///
+/// The guest last-error value belongs to a thread, not to the process, and
+/// nearly every service call touches it. Keeping every TEB in one map made
+/// every call acquire the same global mutex. Sharding keeps the exact
+/// guest-visible semantics (one value per TEB, zero means absent, a retired
+/// TEB starts clean) while spreading concurrent guest threads over
+/// independent locks. It must stay a shared table, not thread-local
+/// storage: the scheduler may run one guest thread's slices on different
+/// host threads, and a value set in one slice must be visible in the next.
+#[derive(Default)]
+struct LastErrorShard {
+    errors: Mutex<BTreeMap<u64, u32>>,
+}
+
+impl LastErrorShard {
+    /// Shard of `teb`. TEBs are page-aligned and usually sequential, so the
+    /// low address bits barely vary; a multiply-shift of the whole value
+    /// spreads them over the shards instead.
+    fn of(teb: u64) -> usize {
+        const MULTIPLIER: u64 = 0x9E37_79B9_7F4A_7C15;
+        (teb.wrapping_mul(MULTIPLIER) >> (64 - LAST_ERROR_SHARDS.trailing_zeros())) as usize
+    }
+}
+
+impl ServicesState {
+    /// Diagnostic: the host address of the waitable object named by
+    /// `handle`, when that handle names one. It is the same identity a
+    /// parked thread's wait summary prints (`o0=<ptr>`), so a wait-manager
+    /// slot's event handle can be matched to the thread parked on it.
+    ///
+    /// Takes the object table with `try_lock` on purpose: the caller may
+    /// already hold the thread table, and the established order is objects
+    /// then threads (`SetEvent` takes the object, then wakes through the
+    /// thread table). A contended table yields `None` instead of blocking
+    /// or inverting that order.
+    pub(crate) fn try_waitable_address(&self, handle: u64) -> Option<u64> {
+        let objects = self.objects.try_lock().ok()?;
+        match objects.handles.get(&handle) {
+            Some(crate::services::GuestObject::Waitable { state, .. }) => {
+                Some(Arc::as_ptr(state) as u64)
+            }
+            _ => None,
+        }
+    }
+}
+
 pub struct ServicesState {
     pub clock: Arc<dyn Clock>,
     clock_origin: u64,
@@ -24,7 +80,9 @@ pub struct ServicesState {
     objects: Arc<Mutex<ObjectState>>,
     windows: Arc<Mutex<user32::WindowState>>,
     provisioned_modules: Mutex<Option<Arc<crate::module_store::ProvisionedModuleStore>>>,
-    last_errors: Mutex<BTreeMap<u64, u32>>,
+    /// Per-guest-thread last-error values, sharded by TEB (see
+    /// [`LastErrorShard`]).
+    last_errors: [LastErrorShard; LAST_ERROR_SHARDS],
     error_mode: Mutex<u32>,
     /// The mode reported by AreFileApisANSI. The synthetic drive keeps its
     /// UTF-8 narrow paths in either mode.
@@ -422,7 +480,7 @@ impl ServicesState {
             crt_strtok_position: Mutex::new(0),
             safer_levels: Mutex::new(advapi::SaferLevels::default()),
             provisioned_modules: Mutex::new(None),
-            last_errors: Mutex::default(),
+            last_errors: std::array::from_fn(|_| LastErrorShard::default()),
             error_mode: Mutex::new(0),
             file_apis_ansi: AtomicBool::new(true),
             crt_arguments: Mutex::default(),
@@ -917,9 +975,17 @@ impl ServicesState {
         self.com.lock().expect("COM state")
     }
 
+    /// The shard holding `teb`'s last-error value. One TEB always maps to
+    /// the same shard, so every operation on that thread's value is atomic
+    /// under that shard's lock.
+    fn last_error_shard(&self, teb: u64) -> &LastErrorShard {
+        &self.last_errors[LastErrorShard::of(teb)]
+    }
+
     /// Read the last-error value for a guest thread's TEB.
     pub fn last_error(&self, teb: u64) -> u32 {
-        self.last_errors
+        self.last_error_shard(teb)
+            .errors
             .lock()
             .expect("guest last-error state")
             .get(&teb)
@@ -931,11 +997,13 @@ impl ServicesState {
     /// later thread given the same TEB address starts at zero. Returns
     /// whether a nonzero value was dropped.
     ///
-    /// Each service call names its own TEB and the values sit behind one
-    /// lock, so calls for different threads may run concurrently. Retire a
-    /// TEB only once no service call for that thread is still running.
+    /// Each service call names its own TEB and the values are sharded by TEB
+    /// behind independent locks, so calls for different threads may run
+    /// concurrently. Retire a TEB only once no service call for that thread
+    /// is still running.
     pub fn retire_thread_last_error(&self, teb: u64) -> bool {
-        self.last_errors
+        self.last_error_shard(teb)
+            .errors
             .lock()
             .expect("guest last-error state")
             .remove(&teb)
@@ -943,7 +1011,11 @@ impl ServicesState {
     }
 
     pub(crate) fn set_last_error(&self, teb: u64, error: u32) {
-        let mut errors = self.last_errors.lock().expect("guest last-error state");
+        let mut errors = self
+            .last_error_shard(teb)
+            .errors
+            .lock()
+            .expect("guest last-error state");
         if error == 0 {
             errors.remove(&teb);
         } else {
@@ -1015,5 +1087,67 @@ impl ServicesState {
         }
         self.set_last_error(teb, ERROR_INVALID_HANDLE);
         false
+    }
+}
+
+#[cfg(test)]
+mod last_error_tests {
+    use super::*;
+
+    fn state() -> ServicesState {
+        ServicesState::new(Arc::new(MockClock::new(0)))
+    }
+
+    #[test]
+    fn last_error_round_trips_and_isolates_per_teb() {
+        let state = state();
+        const FIRST: u64 = 0x7ffd_0000;
+        const SECOND: u64 = 0x7ffd_4000;
+        assert_eq!(state.last_error(FIRST), 0);
+        assert_eq!(state.last_error(SECOND), 0);
+
+        state.set_last_error(FIRST, 1234);
+        state.set_last_error(SECOND, 5678);
+        assert_eq!(state.last_error(FIRST), 1234);
+        assert_eq!(state.last_error(SECOND), 5678);
+
+        // A different TEB hashing to the same shard must not alias the
+        // first one's value.
+        let same_shard = (1..100_000u64)
+            .map(|i| FIRST + i * 0x1000)
+            .find(|&teb| LastErrorShard::of(teb) == LastErrorShard::of(FIRST))
+            .expect("another TEB in the first TEB's shard");
+        assert_eq!(state.last_error(same_shard), 0);
+        state.set_last_error(same_shard, 9);
+        assert_eq!(state.last_error(FIRST), 1234);
+        assert_eq!(state.last_error(same_shard), 9);
+
+        // Zero clears the entry: a later thread reusing the TEB starts at
+        // zero and retirement has nothing to drop.
+        state.set_last_error(FIRST, 0);
+        assert_eq!(state.last_error(FIRST), 0);
+        assert!(!state.retire_thread_last_error(FIRST));
+
+        // Retiring one TEB drops its value and leaves every other TEB alone.
+        assert!(state.retire_thread_last_error(SECOND));
+        assert!(!state.retire_thread_last_error(SECOND));
+        assert_eq!(state.last_error(SECOND), 0);
+        assert_eq!(state.last_error(same_shard), 9);
+    }
+
+    #[test]
+    fn last_error_follows_the_teb_across_host_threads() {
+        // The scheduler may run one guest thread's slices on different host
+        // threads, so the value is keyed by TEB, not by host thread.
+        let state = Arc::new(state());
+        let teb = 0x5000;
+        std::thread::spawn({
+            let state = Arc::clone(&state);
+            move || state.set_last_error(teb, 42)
+        })
+        .join()
+        .unwrap();
+        assert_eq!(state.last_error(teb), 42);
+        assert!(state.retire_thread_last_error(teb));
     }
 }

@@ -1041,6 +1041,66 @@ pub(crate) fn force_intro_splash_before_block(memory: &mut GuestMemory, rip: u64
 const INTRO_SPLASH_DRIVER_RVA: u64 = 0x81b270;
 const INTRO_SPLASH_SKIP_RVA: u64 = 0x684841e;
 
+/// Opt-in A/B diagnostic: `XENORA_FORCE_FREE_LOCK=<hex image RVA>` writes the
+/// free word (`0xffffffff00000000`) once to the 64-bit lock at
+/// `main_image.base + RVA` when it first observes that lock held.
+///
+/// The address used in the 2026-12-19 investigation is RVA `0x78f5e00`, the
+/// base of the guest's global mapping lock. That word packs the owner thread
+/// id in the high dword and a recursive hold count in the low dword (the
+/// acquire at RVA `0x4b40`, the unlock at RVA `0x4d9dab0`). The experiment
+/// exists only to answer whether that lock is what wedges the boot: freeing it
+/// abandons the owner's critical section, so concurrent access to what it
+/// protects is possible and a later guest fault is an expected outcome of the
+/// experiment, never of a normal run. It is never a fix and stays off by
+/// default; the disabled cost per block entry is one latched bool.
+pub(crate) fn force_free_lock_armed() -> bool {
+    static ARMED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ARMED.get_or_init(|| std::env::var_os("XENORA_FORCE_FREE_LOCK").is_some())
+}
+
+pub(crate) fn force_free_lock_before_block(memory: &mut GuestMemory) {
+    if !force_free_lock_armed() {
+        return;
+    }
+    static RVA: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let rva = *RVA.get_or_init(|| {
+        std::env::var("XENORA_FORCE_FREE_LOCK")
+            .ok()
+            .and_then(|value| u64::from_str_radix(value.trim().trim_start_matches("0x"), 16).ok())
+    });
+    let Some(rva) = rva else {
+        return;
+    };
+    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if DONE.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let Some(image) = memory.main_image else {
+        return;
+    };
+    if image.size != 0 && rva >= u64::from(image.size) {
+        return;
+    }
+    let Some(addr) = image.base.checked_add(rva) else {
+        return;
+    };
+    let Ok(word) = memory.read_u64(addr) else {
+        return;
+    };
+    // Free is owner -1 with a zero hold count; anything else is held (or
+    // mid-handoff), which is the state worth breaking.
+    if word == 0 || word == 0xffff_ffff_0000_0000 {
+        return;
+    }
+    if memory.write_u64(addr, 0xffff_ffff_0000_0000).is_ok() {
+        DONE.store(true, std::sync::atomic::Ordering::Relaxed);
+        eprintln!(
+            "[phoenix-cix] forced global lock free at {addr:#x}: word {word:#x} -> 0xffffffff00000000 (XENORA_FORCE_FREE_LOCK)"
+        );
+    }
+}
+
 /// Guest VA of the writeback function: main-image base + RVA when the image
 /// is known (and the RVA lies inside it), else the preferred VA.
 fn bink_writeback_func_va(memory: &GuestMemory) -> Option<u64> {

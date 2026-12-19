@@ -1386,6 +1386,82 @@ What transfers, and what does not:
   unguarded endless loop. Whether the title's own guard is a depth limit or
   a per-type flag is not yet decoded.
 
+### The b8d56eb body is bounded, and main drains the graph gate (2026-12-19, live traces and static decode)
+
+Evidence class L (live traces) with static decode of the title image. No fix is
+claimed.
+
+The main thread's park is the job graph's drain barrier, not a bare latch
+event. Its unwound chain is `0x15258dba6 <- 0x1521b8be4 <- 0x1521b8a75`: the
+drain calls `0x14258db70`, a generic "wait for the count at `[obj+0x68]` to
+drain" helper, on `graph+0x5a0`, so the count is `graph+0x608` and the event
+`graph+0x610`. `0x1421b8b20` increments that count (`lock incl 0x608`), and
+`0x1421c3b60` releases it (`lock xadd -1`; when the old value is
+`0x80000001` it signals `[obj+0x70]`). Main therefore waits for outstanding
+graph work, and the work is outstanding because node `0xb8d56eb` stays in
+executor state 4 (`dc2/0/0`), leaving dependent `0x260f14aa` at `dc1/0/1`.
+
+The body thread was caught under the executor's body call (`0x21b901a`) in the
+mount path `0x14275b000 -> 0x142a89a70 -> 0x1428c8ec0` (the mount-table walk)
+and then a handler's yield-poll loop at `0x141def267`: it reads a state word at
+`[rsp+0x210]`, and while it is not `0xd` it yields and retries. Across 64
+samples over 70 s the unwound chain went from 20 frames to 9 and never grew; the
+leaf stayed in that poll loop. The peer summaries of the same 64 snapshots show
+a static wait set: the pool workers parked on their per-thread events, main on
+the drain event, and no thread changing its wait object. Wait-manager class 0
+reads `pending=80` with four claimed slots whose threads are parked on their
+slot events - the shape the class-table comment calls a lost signal, not proof
+of one.
+
+The executor wrapper (`fn 0x1421b8f70`) resolves four obfuscated mount literals,
+recovered statically from `.rdata` constants: `platformcrc:/data/startup`,
+`commoncrc:/data/contentpatch.xml`, `commoncrc:/data/contentpatch` and
+`platformcrc:/data/default`. `0x142746960` saves a per-thread context at
+`TEB+0x1258` with no depth limit (save/restore only), the pointer-keyed cache in
+`0x142a89a70` inserts its entry only after resolution returns, and the
+mount-table lock taken at `0x1428c8edd` is recursive per thread and held across
+the handler call. Those are the structural conditions for repeated work on
+re-entry; whether the observed poll is a lost load completion or a long
+dependency chain is not yet decided. Next discriminators: trace the cache key
+compare/insert (`0x142a89cc2`/`0x142a8a025`) and the writer of the polled state
+word.
+
+Follow-up (v24, live): a stack-walk dump of the body thread while it was
+parked shows the body call outstanding at `0x21b9141` (the third mount
+resolve, `0x142746960` for `commoncrc:/data/contentpatch`) and, below it,
+`0x274841b` (inside `0x142747600`, returning from the `0x145984260` read) ->
+`0x59842af` -> ... -> `0x314008` -> `0x4bd6` -> `0xa7c3f3` -> futex manager
+`0x56a0d`. The leaf is the global lock taken at `0x140314003` on
+`0x1478f5e00` (runtime `0x1578f5e00`) inside the file-read path, and six
+threads appear queued on that same lock in every one of the 16 snapshots. The
+graph drain gate was traced in the same run: main's `lock xadd 0x80000000` on
+`graph+0x608` read old value `1`, so another holder of the graph count never
+released it. A run watching the lock's owner word (owner thread id in the
+high dword) is in flight to name the holder.
+
+Method note for future traces: guest addresses in Xenora logs are runtime
+addresses (image base `0x150000000`), while `llvm-objdump` on the PE uses the
+file's preferred base `0x140000000`; convert with `runtime - 0x10000000`.
+
+The force-free A/B was negative and is recorded as rejected: a diagnostic
+that writes the free word once to the mapping lock when observed held
+(`XENORA_FORCE_FREE_LOCK`, off by default) fired on `0x1578f5e00` with the word
+`0x410400000001` (owner = main, hold count 1), and the guest died with
+`0xC0000005` within 36 s (a deliberate null-write trap at runtime
+`0x152215c35` reached from the exit path) while the same binary without the
+switch ran past that point in a control run. Externally freeing a recursive
+lock is not a workaround; the remaining question is why the owner parks
+holding it.
+
+The first live park sweep (`[park-holding-lock]`, v37) matched fourteen
+candidates and every one was a false positive: stack addresses
+(`stack+0x78`) whose qword carried the thread's own id in its high half -
+wait-block registrations, not locks - with the "depth" field reading another
+thread's id. The probe now accepts only candidates inside the main image,
+where the title's global locks live (heap critical sections are out of its
+scope by design). The mapping lock is at image RVA `0x78f5e00`, so a
+reproducing run has an unambiguous target.
+
 ## Remaining work
 
 The proposed 32-byte Xbox descriptor heap layout remains unverified (evidence

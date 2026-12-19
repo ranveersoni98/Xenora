@@ -324,6 +324,49 @@ mod tests {
         assert_eq!(cpu.get(Register::Rsp), 0x3000);
     }
 
+    /// Every return sentinel sits on one contiguous stride grid below the
+    /// trampoline base, and `is_service_trampoline` accepts exactly that
+    /// grid: this pins the arithmetic test that replaced the nine-way
+    /// comparison chain.
+    #[test]
+    fn return_sentinels_are_one_stride_grid_and_off_grid_addresses_are_refused() {
+        let registry = ImportRegistry::new();
+        let sentinels = [
+            crate::exceptions::EH3_CATCH,
+            crate::exceptions::EH3_RETURN,
+            crate::services::threads::THREAD_RETURN,
+            crate::tls::TLS_CALLBACK_RETURN,
+            crate::exceptions::FILTER_RETURN,
+            crate::exceptions::SCOPE_RETURN,
+            crate::exceptions::EXCEPTION_RETURN,
+            ENTRY_RETURN,
+            CALLBACK_RETURN,
+        ];
+        for (index, &sentinel) in sentinels.iter().enumerate() {
+            assert_eq!(
+                sentinel,
+                crate::exceptions::EH3_CATCH + index as u64 * IMPORT_TRAMPOLINE_STRIDE,
+                "sentinel {index} left the stride grid"
+            );
+            assert!(registry.is_service_trampoline(sentinel), "{sentinel:#x}");
+        }
+        // The grid ends exactly at the trampoline base, which carries no
+        // registered service index in an empty registry.
+        assert_eq!(
+            CALLBACK_RETURN + IMPORT_TRAMPOLINE_STRIDE,
+            IMPORT_TRAMPOLINE_BASE_VA
+        );
+        assert!(!registry.is_service_trampoline(IMPORT_TRAMPOLINE_BASE_VA));
+        // Off-grid words are refused, including one just below the grid and
+        // one just inside it.
+        assert!(!registry.is_service_trampoline(
+            crate::exceptions::EH3_CATCH - IMPORT_TRAMPOLINE_STRIDE
+        ));
+        assert!(!registry.is_service_trampoline(crate::exceptions::EH3_CATCH + 1));
+        assert!(!registry.is_service_trampoline(CALLBACK_RETURN - 8));
+        assert!(!registry.is_service_trampoline(IMPORT_TRAMPOLINE_BASE_VA + 8));
+    }
+
     /// Manual microbenchmark for the per-call cost of the import registry,
     /// isolated from the DBT: the `is_service_trampoline` check performed at
     /// every block entry (hit and ordinary-guest-code miss), and a full

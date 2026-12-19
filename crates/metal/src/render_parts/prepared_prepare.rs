@@ -160,23 +160,90 @@ fn prepared_key_bytes(key: &PreparedPipelineKey) -> usize {
     key.msl.len() + key.entries[0].len() + key.entries[1].len()
 }
 
+/// Recency order for the prepared-pipeline cache, bounded like it.
+///
+/// The cache map itself is declared in `NativeCompute`
+/// (`compute.rs`: `render_pipelines`), so the order cannot live beside it
+/// in this file; this side table holds it instead, least recently prepared
+/// at the front (the eviction victim) and most recent at the back. It is a
+/// hint only: eviction validates every candidate against the live cache and
+/// falls back to an arbitrary entry when nothing tracked is live, so stale
+/// entries (evicted elsewhere, or inserted before tracking) can never make
+/// eviction drop a key that is not cached, and correctness never depends on
+/// it. Lock order is cache mutex then this one; nothing locks this first.
+static PREPARED_PIPELINE_RECENCY: std::sync::Mutex<PreparedPipelineRecency> =
+    std::sync::Mutex::new(PreparedPipelineRecency::new());
+
+struct PreparedPipelineRecency {
+    order: std::collections::VecDeque<PreparedPipelineKey>,
+}
+
+impl PreparedPipelineRecency {
+    const fn new() -> Self {
+        Self {
+            order: std::collections::VecDeque::new(),
+        }
+    }
+
+    /// Records a prepare (fast-path hit, leader re-check hit, or insertion)
+    /// of `key` as the most recently used entry.
+    fn touch(&mut self, key: &PreparedPipelineKey) {
+        if let Some(at) = self.order.iter().position(|held| held == key) {
+            self.order.remove(at);
+        }
+        self.order.push_back(key.clone());
+        while self.order.len() > MAX_CACHED_PREPARED_PIPELINES {
+            self.order.pop_front();
+        }
+    }
+
+    /// Removes and returns the least recently used key that is still in
+    /// `cache`, pruning tracked keys that are no longer cached. `None` when
+    /// the order tracks nothing live (the caller then evicts arbitrarily).
+    fn victim<V>(
+        &mut self,
+        cache: &std::collections::HashMap<PreparedPipelineKey, V>,
+    ) -> Option<PreparedPipelineKey> {
+        while let Some(candidate) = self.order.front() {
+            if cache.contains_key(candidate) {
+                break;
+            }
+            self.order.pop_front();
+        }
+        self.order.pop_front()
+    }
+
+    /// Drops `key` from the order after it left the cache.
+    fn forget(&mut self, key: &PreparedPipelineKey) {
+        if let Some(at) = self.order.iter().position(|held| held == key) {
+            self.order.remove(at);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.order.clear();
+    }
+}
+
+fn prepared_recency() -> std::sync::MutexGuard<'static, PreparedPipelineRecency> {
+    PREPARED_PIPELINE_RECENCY
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// Drop one entry from a full prepared-pipeline cache, returning its
-/// key-text bytes. Prefers an entry whose only strong reference is the
-/// cache itself (dropping it frees the pipeline state immediately); if
-/// every entry is also held by a caller, drops an arbitrary one (the
-/// caller keeps the pipeline alive through its own `Arc`). The caller
-/// holds the cache lock.
-fn evict_one_prepared_pipeline(
-    cache: &mut std::collections::HashMap<
-        PreparedPipelineKey,
-        std::sync::Arc<PreparedRenderPipeline>,
-    >,
+/// key-text bytes. The victim is the least recently used entry tracked by
+/// `recency` (hits refresh an entry, so a repeatedly prepared pipeline is
+/// not dropped while a never-reused one survives); entries the order does
+/// not track fall back to an arbitrary key. The caller holds the cache lock.
+fn evict_one_prepared_pipeline<V>(
+    recency: &mut PreparedPipelineRecency,
+    cache: &mut std::collections::HashMap<PreparedPipelineKey, V>,
 ) -> Option<usize> {
-    let victim = cache
-        .iter()
-        .find(|(_, pipeline)| std::sync::Arc::strong_count(pipeline) == 1)
-        .map(|(key, _)| key.clone())
+    let victim = recency
+        .victim(cache)
         .or_else(|| cache.keys().next().cloned())?;
+    recency.forget(&victim);
     let freed = cache
         .get_key_value(&victim)
         .map_or(0, |(key, _)| prepared_key_bytes(key));
@@ -375,6 +442,7 @@ impl NativeCompute {
             if let Some(hit) = cache.get(&key) {
                 self.prepared_cache_hits
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                prepared_recency().touch(&key);
                 return Ok(std::sync::Arc::clone(hit));
             }
         }
@@ -417,6 +485,7 @@ impl NativeCompute {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     if let Some(hit) = cache.get(&key) {
+                        prepared_recency().touch(&key);
                         return Ok(std::sync::Arc::clone(hit));
                     }
                 }
@@ -939,12 +1008,14 @@ impl NativeCompute {
                 // way, so followers and this caller share the one
                 // built pipeline state.
                 if let Some(hit) = cache.get(&key) {
+                    prepared_recency().touch(&key);
                     return Ok(std::sync::Arc::clone(hit));
                 }
                 let new_key_bytes = prepared_key_bytes(&key);
                 if new_key_bytes > MAX_CACHED_PREPARED_PIPELINE_KEY_BYTES {
                     return Ok(arc);
                 }
+                let mut recency = prepared_recency();
                 let mut evicted = 0usize;
                 if cache.len() >= MAX_CACHED_PREPARED_PIPELINES {
                     // Batch-evict down to the low-water mark (3/4) in
@@ -954,22 +1025,22 @@ impl NativeCompute {
                     let low_water = MAX_CACHED_PREPARED_PIPELINES * 3 / 4;
                     while cache.len() > low_water {
                         let before = cache.len();
-                        let _ = evict_one_prepared_pipeline(&mut cache);
+                        let _ = evict_one_prepared_pipeline(&mut recency, &mut cache);
                         if cache.len() == before {
                             break;
                         }
                         evicted += 1;
                     }
                 }
-                // Byte budget: evict (oldest-arbitrary, per the helper)
-                // until the new key fits. The total is recomputed from
+                // Byte budget: evict least-recently-used entries until
+                // the new key fits. The total is recomputed from
                 // the live keys under this one lock hold, so it cannot
                 // desync from entries removed by any other path.
                 let mut cached_bytes: usize = cache.keys().map(prepared_key_bytes).sum();
                 while cached_bytes.saturating_add(new_key_bytes)
                     > MAX_CACHED_PREPARED_PIPELINE_KEY_BYTES
                 {
-                    match evict_one_prepared_pipeline(&mut cache) {
+                    match evict_one_prepared_pipeline(&mut recency, &mut cache) {
                         Some(freed) => {
                             cached_bytes = cached_bytes.saturating_sub(freed);
                             evicted += 1;
@@ -981,6 +1052,10 @@ impl NativeCompute {
                     self.prepared_cache_evictions
                         .fetch_add(evicted, std::sync::atomic::Ordering::Relaxed);
                 }
+                // The key is about to be cached, so it is the most
+                // recently used entry regardless of whether `entry`
+                // finds a racing build already inserted.
+                recency.touch(&key);
                 Ok(std::sync::Arc::clone(cache.entry(key).or_insert(arc)))
             },
             super::SingleflightPoison::Recover,
@@ -1020,6 +1095,7 @@ impl NativeCompute {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
+        prepared_recency().clear();
     }
 }
 
@@ -1194,6 +1270,109 @@ mod prepared_abi_slots_tests {
         assert!(pipeline.vertex_sampler_slots.is_empty());
         assert!(pipeline.fragment_texture_slots.is_empty());
         assert!(pipeline.fragment_sampler_slots.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod prepared_cache_lru_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn test_key(msl: &str) -> PreparedPipelineKey {
+        PreparedPipelineKey {
+            msl: msl.into(),
+            entries: ["vs".to_string(), "ps".to_string()],
+            color_formats: vec![PreparedRenderTargetFormat::Rgba8Unorm],
+            depth_format: PreparedDepthFormat::None,
+            sample_count: 1,
+            attachments: vec![PreparedBlendAttachment::default()],
+        }
+    }
+
+    #[test]
+    fn prepared_recency_hit_moves_entry_to_most_recent() {
+        let mut recency = PreparedPipelineRecency::new();
+        let keys = [test_key("a"), test_key("b"), test_key("c")];
+        for key in &keys {
+            recency.touch(key);
+        }
+        // A hit on the oldest entry refreshes it: b becomes the victim.
+        recency.touch(&keys[0]);
+        let cache: HashMap<PreparedPipelineKey, ()> =
+            keys.iter().cloned().map(|key| (key, ())).collect();
+        assert_eq!(recency.victim(&cache), Some(keys[1].clone()));
+        assert_eq!(recency.victim(&cache), Some(keys[2].clone()));
+        assert_eq!(recency.victim(&cache), Some(keys[0].clone()));
+        assert_eq!(recency.victim(&cache), None);
+    }
+
+    #[test]
+    fn prepared_recency_existing_key_is_not_duplicated() {
+        let mut recency = PreparedPipelineRecency::new();
+        let key = test_key("a");
+        recency.touch(&key);
+        recency.touch(&key);
+        assert_eq!(recency.order.len(), 1);
+        let cache = HashMap::from([(key.clone(), ())]);
+        assert_eq!(recency.victim(&cache), Some(key));
+        assert_eq!(recency.victim(&cache), None);
+    }
+
+    #[test]
+    fn prepared_recency_skips_keys_no_longer_cached() {
+        let mut recency = PreparedPipelineRecency::new();
+        let (a, b) = (test_key("a"), test_key("b"));
+        recency.touch(&a);
+        recency.touch(&b);
+        // `a` left the cache through another path: skip it, evict `b`.
+        let cache = HashMap::from([(b.clone(), ())]);
+        assert_eq!(recency.victim(&cache), Some(b));
+        assert_eq!(recency.victim(&cache), None);
+    }
+
+    #[test]
+    fn prepared_eviction_picks_the_least_recent_entry() {
+        let mut recency = PreparedPipelineRecency::new();
+        let keys = [test_key("a"), test_key("b"), test_key("c")];
+        let mut cache: HashMap<PreparedPipelineKey, u32> = HashMap::new();
+        for (value, key) in keys.iter().enumerate() {
+            cache.insert(key.clone(), value as u32);
+            recency.touch(key);
+        }
+        // `b` was prepared again: `a` is now the least recently used.
+        recency.touch(&keys[1]);
+        assert_eq!(
+            evict_one_prepared_pipeline(&mut recency, &mut cache),
+            Some(prepared_key_bytes(&keys[0]))
+        );
+        assert!(!cache.contains_key(&keys[0]));
+        assert!(cache.contains_key(&keys[1]) && cache.contains_key(&keys[2]));
+        assert_eq!(
+            evict_one_prepared_pipeline(&mut recency, &mut cache),
+            Some(prepared_key_bytes(&keys[2]))
+        );
+        assert_eq!(
+            evict_one_prepared_pipeline(&mut recency, &mut cache),
+            Some(prepared_key_bytes(&keys[1]))
+        );
+        assert_eq!(
+            evict_one_prepared_pipeline(&mut recency, &mut cache),
+            None
+        );
+        assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn prepared_recency_clear_forgets_everything() {
+        let mut recency = PreparedPipelineRecency::new();
+        let key = test_key("a");
+        recency.touch(&key);
+        recency.clear();
+        assert!(
+            recency
+                .victim(&HashMap::from([(key, ())]))
+                .is_none()
+        );
     }
 }
 

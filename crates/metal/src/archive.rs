@@ -1139,31 +1139,108 @@ pub(crate) fn library_cache_stats() -> LibraryCacheStats {
     }
 }
 
-/// Upper bound on hashed in-memory library entries, mirroring the legacy
-/// cache's `MAX_CACHED_LIBRARIES` insertion bound (no eviction): past it,
-/// libraries stay served by their disk entry or recompile, exactly as the
-/// legacy cache stops inserting. No byte budget is needed beside the count:
-/// hashed keys retain no source text (32 bytes each), unlike the legacy key.
+/// Upper bound on hashed in-memory library entries. Unlike the legacy cache's
+/// `MAX_CACHED_LIBRARIES` insertion bound, reaching it does not stop caching:
+/// [`LruCache::insert`] evicts the least recently used entry, so a pipeline
+/// that is bound after a long tail of one-shot libraries still finds its
+/// library in memory instead of reloading it from disk. No byte budget is
+/// needed beside the count: hashed keys retain no source text (32 bytes each),
+/// unlike the legacy key.
 const MAX_HASHED_LIBRARIES: usize = 256;
 
-fn hashed_libraries() -> &'static std::sync::Mutex<
-    HashMap<(u64, LibraryCacheId), Retained<ProtocolObject<dyn MTLLibrary>>>,
-> {
+/// Small LRU map backing the hashed in-memory library cache.
+///
+/// `entries` owns the values; `recency` lists keys least- to most-recently
+/// used (front is the eviction victim). Both are mutated together under the
+/// one mutex, so the two structures can never be observed out of sync.
+struct LruCache<K, V> {
+    capacity: usize,
+    entries: HashMap<K, V>,
+    recency: VecDeque<K>,
+}
+
+impl<K, V> LruCache<K, V>
+where
+    K: std::hash::Hash + Eq + Clone,
+{
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            entries: HashMap::new(),
+            recency: VecDeque::new(),
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Looks `key` up and, on a hit, refreshes its recency.
+    fn get(&mut self, key: &K) -> Option<&V> {
+        if !self.entries.contains_key(key) {
+            return None;
+        }
+        self.touch(key);
+        self.entries.get(key)
+    }
+
+    /// Moves `key` to the most-recently-used end. `key` must be present.
+    fn touch(&mut self, key: &K) {
+        if let Some(position) = self.recency.iter().position(|present| present == key) {
+            self.recency.remove(position);
+        }
+        self.recency.push_back(key.clone());
+    }
+
+    /// Inserts `key` unless it is already present (the existing entry wins
+    /// and only its recency is refreshed). At capacity the least recently
+    /// used entry is evicted; its value is returned.
+    fn insert(&mut self, key: K, value: V) -> Option<V> {
+        if self.entries.contains_key(&key) {
+            self.touch(&key);
+            return None;
+        }
+        if self.capacity == 0 {
+            return Some(value);
+        }
+        let evicted = if self.entries.len() >= self.capacity {
+            let victim = self
+                .recency
+                .pop_front()
+                .expect("a full cache always has a recency entry");
+            self.entries.remove(&victim)
+        } else {
+            None
+        };
+        self.entries.insert(key.clone(), value);
+        self.recency.push_back(key);
+        evicted
+    }
+}
+
+/// The hashed in-memory library cache, scoped by `(device_registry_id,
+/// LibraryCacheId)` and bounded as an LRU by [`MAX_HASHED_LIBRARIES`].
+type HashedLibrary = Retained<ProtocolObject<dyn MTLLibrary>>;
+type HashedLibraryKey = (u64, LibraryCacheId);
+
+fn hashed_libraries() -> &'static std::sync::Mutex<LruCache<HashedLibraryKey, HashedLibrary>> {
     static LIBRARIES: std::sync::OnceLock<
-        std::sync::Mutex<HashMap<(u64, LibraryCacheId), Retained<ProtocolObject<dyn MTLLibrary>>>>,
+        std::sync::Mutex<LruCache<HashedLibraryKey, HashedLibrary>>,
     > = std::sync::OnceLock::new();
-    LIBRARIES.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+    LIBRARIES.get_or_init(|| std::sync::Mutex::new(LruCache::new(MAX_HASHED_LIBRARIES)))
 }
 
 /// Warm hashed-memory lookup scoped by `device_registry_id`
 /// (`MTLDevice.registryID`, unique per GPU across wrappers), so a library
-/// compiled on one device is never handed to another. The lock is held only
-/// to clone the `Retained` handle out; no compile and no serial gate.
+/// compiled on one device is never handed to another. A hit refreshes the
+/// entry's LRU recency. The lock is held only to clone the `Retained` handle
+/// out; no compile and no serial gate.
 pub(crate) fn hashed_library_memory_hit(
     device_registry_id: u64,
     id: &LibraryCacheId,
 ) -> Option<Retained<ProtocolObject<dyn MTLLibrary>>> {
-    let cache = hashed_libraries()
+    let mut cache = hashed_libraries()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let hit = cache.get(&(device_registry_id, *id)).cloned();
@@ -1175,9 +1252,9 @@ pub(crate) fn hashed_library_memory_hit(
     hit
 }
 
-/// Inserts `library` into the hashed in-memory cache unless the bound is
-/// reached (existing entries are never displaced, mirroring the legacy
-/// cache). An existing entry for the same key wins.
+/// Inserts `library` into the hashed in-memory LRU cache. An existing entry
+/// for the same key wins; at capacity the least recently used entry is
+/// evicted so later libraries keep getting cached.
 pub(crate) fn store_hashed_library(
     device_registry_id: u64,
     id: &LibraryCacheId,
@@ -1186,14 +1263,7 @@ pub(crate) fn store_hashed_library(
     let mut cache = hashed_libraries()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let key = (device_registry_id, *id);
-    if cache.contains_key(&key) {
-        return;
-    }
-    if cache.len() >= MAX_HASHED_LIBRARIES {
-        return;
-    }
-    cache.insert(key, Retained::clone(library));
+    cache.insert((device_registry_id, *id), Retained::clone(library));
 }
 
 /// Subdirectory name, under the binary-archive root, holding persisted
@@ -4231,8 +4301,8 @@ mod tests {
         BinaryArchiveStats, CachedLibraryLoad, CompletedArchiveSave, CountingSemaphore,
         DEFAULT_ARCHIVE_DIR_MAX_BYTES, DEFAULT_BYTES_PER_ADD_ESTIMATE,
         DEFAULT_LIBRARY_COMPILE_PARALLELISM, DEFAULT_MISS_BUILD_PARALLELISM,
-        HARVEST_SIZE_BUDGET_BYTES, HarvestAdmission, LIBRARY_CACHE_DIR_NAME, MAX_ARCHIVE_BYTES,
-        MAX_ATTACHED_BINARY_ARCHIVES, MAX_BYTES_PER_ADD_ESTIMATE,
+        HARVEST_SIZE_BUDGET_BYTES, HarvestAdmission, LIBRARY_CACHE_DIR_NAME, LruCache,
+        MAX_ARCHIVE_BYTES, MAX_ATTACHED_BINARY_ARCHIVES, MAX_BYTES_PER_ADD_ESTIMATE,
         MAX_HARVESTED_FUNCTIONS_PER_SHARD, MAX_MISS_BUILD_PARALLELISM, MIN_BYTES_PER_ADD_ESTIMATE,
         RENDER_ARCHIVE_AUTOSAVE_EVERY_ADDS, RENDER_ARCHIVE_AUTOSAVE_MIN_INTERVAL_MS,
         RENDER_ARCHIVE_UNMEASURED_AUTOSAVE_EVERY_ADDS, Sha256,
@@ -5449,6 +5519,42 @@ mod tests {
             library_cache_dir_from_save_path(Path::new("shard-00.metallib")),
             None
         );
+    }
+
+    #[test]
+    fn hashed_library_lru_hit_refreshes_recency() {
+        let mut cache = LruCache::new(2);
+        assert_eq!(cache.insert(1, "one"), None);
+        assert_eq!(cache.insert(2, "two"), None);
+        // Touching 1 makes 2 the least recently used entry.
+        assert_eq!(cache.get(&1), Some(&"one"));
+        assert_eq!(cache.insert(3, "three"), Some("two"));
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.get(&1), Some(&"one"));
+        assert_eq!(cache.get(&2), None);
+        assert_eq!(cache.get(&3), Some(&"three"));
+    }
+
+    #[test]
+    fn hashed_library_lru_insert_at_cap_evicts_least_recent() {
+        let mut cache = LruCache::new(2);
+        cache.insert(1, "one");
+        cache.insert(2, "two");
+        // No hit intervenes: insertion order is recency order, so 1 goes.
+        assert_eq!(cache.insert(3, "three"), Some("one"));
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.get(&1), None);
+        assert_eq!(cache.get(&2), Some(&"two"));
+        assert_eq!(cache.get(&3), Some(&"three"));
+    }
+
+    #[test]
+    fn hashed_library_lru_existing_key_wins() {
+        let mut cache = LruCache::new(2);
+        assert_eq!(cache.insert(1, "first"), None);
+        assert_eq!(cache.insert(1, "second"), None);
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.get(&1), Some(&"first"));
     }
 
     #[test]

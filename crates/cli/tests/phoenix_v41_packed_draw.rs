@@ -124,6 +124,12 @@ fn input_element(format: u32, slot: u32, offset: u32) -> [u8; 32] {
 // PHOENIX_V39_PRODUCTION_DRAW: the CLI production adapter, not a test substitute.
 fn install_production_backend(g: &mut Guest) {
     install_metal(&g.state).expect("install production Metal runner");
+    // Presented-frame history is opt-in; this test reads it back.
+    g.state
+        .graphics
+        .lock()
+        .unwrap()
+        .set_presented_frame_history(true);
 }
 
 fn packed_pixel_code() -> Vec<u8> {

@@ -141,6 +141,9 @@ fn install_native_abi_backend(g: &mut Guest, gpu: Arc<NativeCompute>) {
     let draw_gpu = Arc::clone(&gpu);
     let fence_gpu = Arc::clone(&gpu);
     let mut gfx = g.state.graphics.lock().unwrap();
+    // The presented-frame history is opt-in; these acceptance tests read
+    // it back through `presented_frames_snapshot`.
+    gfx.set_presented_frame_history(true);
     gfx.set_native_fence_factory(move |initial| {
         let fence = fence_gpu
             .new_render_fence(initial)
@@ -1368,6 +1371,9 @@ fn install_v44_backend(g: &mut Guest, gpu: Arc<NativeCompute>) {
     let compile_gpu = Arc::clone(&gpu);
     let draw_gpu = Arc::clone(&gpu);
     let mut gfx = g.state.graphics.lock().unwrap();
+    // The presented-frame history is opt-in; these acceptance tests read
+    // it back through `presented_frames_snapshot`.
+    gfx.set_presented_frame_history(true);
     gfx.set_native_fence_factory(move |initial| {
         let fence = fence_gpu
             .new_render_fence(initial)

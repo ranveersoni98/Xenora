@@ -165,6 +165,12 @@ fn metal_phoenix_d3d12_dxgi_present_verifies_cli_session_and_validation_layers()
 #[ignore = "requires native Metal on Apple Silicon"]
 fn metal_phoenix_d3d12_dxgi_present_verifies_per_frame_metal_pixels_and_ordering() {
     let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+    // Presented-frame history is opt-in; this test reads it back.
+    state
+        .graphics
+        .lock()
+        .unwrap()
+        .set_presented_frame_history(true);
     install_metal(&state).expect("install native Metal backend and presenter");
     let mut registry = ImportRegistry::new();
     register_standard_services(&mut registry, Arc::clone(&state));

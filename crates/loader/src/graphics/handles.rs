@@ -5552,6 +5552,11 @@ pub struct GraphicsContext {
     root_signatures: HashMap<GraphicsHandle, RootSignature>,
     pub last_presentation: Arc<Mutex<FramePresentation>>,
     pub presented_frames: Arc<Mutex<Vec<SwapChainPresentedFrame>>>,
+    /// Whether presents retain `presented_frames` (opt-in; see
+    /// `GraphicsContext::set_presented_frame_history`). Off by default, so
+    /// the 256-entry / 320 MiB evidence history costs nothing unless asked
+    /// for; `last_swapchain_presentation` keeps the newest frame regardless.
+    presented_frame_history: bool,
     history_charge: GraphicsCacheCharge,
     pressure_owner: Option<Arc<dyn Fn() + Send + Sync>>,
     pub last_swapchain_presentation: Arc<Mutex<Option<SwapChainPresentedFrame>>>,

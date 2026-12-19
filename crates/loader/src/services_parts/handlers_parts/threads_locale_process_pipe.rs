@@ -382,7 +382,7 @@
     }
 
     pub fn get_current_thread_id(context: &mut ServiceContext<'_>) -> Outcome<u32> {
-        Ok(context.state.thread_id_of(context.teb))
+        Ok(context.state.thread_id_at(context.teb, context.memory))
     }
 
     pub fn open_thread(

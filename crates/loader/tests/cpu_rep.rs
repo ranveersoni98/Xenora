@@ -8,14 +8,17 @@
 //! assembled with `clang -target x86_64-apple-macos` and read with `objdump`.
 //! Nothing was compared with x86 hardware.
 //!
-//! A REP form runs one element per step and stays on the instruction until RCX
-//! is zero. The tests check that rule through the step counts, so a repeat can
-//! never outrun the step budget.
+//! The interpreter runs a REP form one element per step and stays on the
+//! instruction until RCX is zero, so a repeat can never outrun the step
+//! budget; the tests keep checking that rule through the interpreter step
+//! counts. The DBT instead completes the whole repeat in one block dispatch
+//! (one shared-semantics helper call, see `execute_rep_string`), and its step
+//! counts are checked against that rule.
 
 use std::collections::BTreeSet;
 use xenora_loader::cpu::{CpuState, ExecutionResult, ExitReason, Interpreter, RFlags};
 use xenora_loader::dbt::{DbtEngine, is_native};
-use xenora_loader::memory::{GuestMemory, MemoryPermissions};
+use xenora_loader::memory::{GuestMemory, MemoryError, MemoryPermissions};
 use xenora_loader::x86_decode::decode;
 use xenora_loader::x86_table::{FORMS, Op};
 
@@ -157,7 +160,7 @@ const FLAGS: RFlags = RFlags {
 };
 
 #[test]
-fn every_form_matches_a_byte_array_model_and_counts_one_step_per_element() {
+fn every_form_matches_a_byte_array_model() {
     let mut random = Random(0x1234_5678_9ABC_DEF1);
     for kind in [Kind::Movs, Kind::Stos] {
         for size in [1, 2, 4, 8] {
@@ -206,10 +209,6 @@ fn every_form_matches_a_byte_array_model_and_counts_one_step_per_element() {
                         if rep {
                             wanted.gpr[RCX] = 0;
                         }
-                        // One step per element, one for a REP with a zero
-                        // count, and one for the HLT.
-                        let steps = elements.max(1) as usize + 1;
-
                         for run in both(&cpu, &memory, 64) {
                             let what = format!(
                                 "{kind:?} size {size} rep={rep} backward={backward} count={count} \
@@ -219,6 +218,15 @@ fn every_form_matches_a_byte_array_model_and_counts_one_step_per_element() {
                             assert_eq!(run.result.exit_reason, ExitReason::Halt, "{what}");
                             assert_eq!(run.result.final_state, wanted, "{what}");
                             assert!(bytes(&run.memory) == wanted_data, "{what}: memory");
+                            // The interpreter takes one step per element (one
+                            // for a REP with a zero count) plus the HLT. The
+                            // DBT completes the whole repeat in one dispatch,
+                            // then halts: two steps, whatever the count.
+                            let steps = if run.name == "interpreter" {
+                                elements.max(1) as usize + 1
+                            } else {
+                                2
+                            };
                             assert_eq!(run.result.instructions_executed, steps, "{what}");
                         }
                     }
@@ -238,7 +246,25 @@ fn step_budget_stops_a_repeat_part_way_and_it_resumes() {
     cpu.gpr[RCX] = 100;
     cpu.gpr[RDI] = DATA + 0x200;
     for run in both(&cpu, &memory, 10) {
-        // Ten steps store ten bytes and leave RIP on the instruction.
+        if run.name == "DBT" {
+            // The DBT completes the whole repeat in one dispatch, inside
+            // the ten-instruction budget, then halts on the next block.
+            assert_eq!(run.result.exit_reason, ExitReason::Halt, "{}", run.name);
+            assert_eq!(run.result.instructions_executed, 2, "{}", run.name);
+            let state = &run.result.final_state;
+            assert_eq!(state.gpr[RCX], 0, "{}", run.name);
+            assert_eq!(state.gpr[RDI], DATA + 0x264, "{}", run.name);
+            assert_eq!(
+                bytes(&run.memory)[0x200..0x264],
+                [0x5A; 100],
+                "{}",
+                run.name
+            );
+            assert_eq!(run.helpers, 1, "{}", run.name);
+            continue;
+        }
+        // Ten interpreter steps store ten bytes and leave RIP on the
+        // instruction.
         assert_eq!(
             run.result.exit_reason,
             ExitReason::StepLimitExceeded,
@@ -256,9 +282,6 @@ fn step_budget_stops_a_repeat_part_way_and_it_resumes() {
         let written = bytes(&run.memory);
         assert_eq!(written[0x200..0x20A], [0x5A; 10], "{}", run.name);
         assert_eq!(written[0x20A..0x264], [0; 90], "{}", run.name);
-        if run.name == "DBT" {
-            assert_eq!(run.helpers, 10);
-        }
 
         // Resuming from that state finishes the remaining ninety and halts.
         let [rest, _] = both(state, &run.memory, 1000);
@@ -276,12 +299,36 @@ fn step_budget_stops_a_repeat_part_way_and_it_resumes() {
 
 #[test]
 fn the_count_is_all_of_rcx() {
-    // rep stosb with a count above 32 bits: two steps take exactly two off it.
+    // rep stosb with a count above 32 bits.
     let memory = image(&[0xF3, 0xAA, 0xF4], &[0; PAGE]);
     let mut cpu = CpuState::new(ENTRY, 0);
     cpu.gpr[RCX] = 0x0000_0001_0000_0001;
     cpu.gpr[RDI] = DATA;
     for run in both(&cpu, &memory, 2) {
+        if run.name == "DBT" {
+            // One dispatch writes the whole mapped page and faults on the
+            // next byte: the 33-bit count was consumed, not just ECX.
+            assert_eq!(
+                run.result.exit_reason,
+                ExitReason::MemoryFault(MemoryError::UnmappedAddress(DATA + PAGE as u64)),
+                "{}",
+                run.name
+            );
+            assert_eq!(
+                run.result.final_state.gpr[RCX], 0x0000_0000_FFFF_F001,
+                "{}",
+                run.name
+            );
+            assert_eq!(
+                run.result.final_state.gpr[RDI],
+                DATA + PAGE as u64,
+                "{}",
+                run.name
+            );
+            assert_eq!(run.result.final_state.rip, ENTRY, "{}", run.name);
+            continue;
+        }
+        // Two interpreter steps take exactly two off the 64-bit count.
         assert_eq!(
             run.result.exit_reason,
             ExitReason::StepLimitExceeded,
@@ -362,7 +409,15 @@ fn a_fault_keeps_the_elements_already_done() {
             );
             assert_eq!(run.result.final_state, wanted, "{what}");
             assert!(bytes(&run.memory) == wanted_data, "{what}: memory");
-            assert_eq!(run.result.instructions_executed, done as usize, "{what}");
+            // The interpreter retires each completed element; the DBT runs
+            // the whole repeat as one dispatch, so none of it retires when
+            // the dispatch faults.
+            let steps = if run.name == "interpreter" {
+                done as usize
+            } else {
+                0
+            };
+            assert_eq!(run.result.instructions_executed, steps, "{what}");
         }
     }
 }

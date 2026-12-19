@@ -910,7 +910,7 @@ fn signal_and_wait(
     drop(objects);
     // The scheduler only switches after the service returns. Drop the signal
     // lock before waiting, including when the two handles name one object.
-    wait_for_resolved_objects(state, teb, &[&wait], false, timeout)
+    wait_for_resolved_objects(state, teb, &[&wait], &[wait_handle], false, timeout)
 }
 
 fn signal_waitable(object: &mut Waitable, access: u32, teb: u64) -> Result<bool, u32> {
@@ -1013,7 +1013,7 @@ pub(super) fn wait_for_objects(
         }
         waitables.push(event);
     }
-    wait_for_resolved_objects(state, teb, &waitables, all, timeout)
+    wait_for_resolved_objects(state, teb, &waitables, handles, all, timeout)
 }
 
 /// Per-object anti-barging reservations for a fresh wait, aligned with
@@ -1128,6 +1128,10 @@ fn wait_for_resolved_objects(
     state: &ServicesState,
     teb: u64,
     waitables: &[&Arc<Mutex<Waitable>>],
+    // Guest handles naming `waitables`, for the park trace only: the wait
+    // keeps the objects, so a handle closed or renumbered after parking
+    // cannot change it. Empty when the caller has no handle form.
+    handles: &[u64],
     all: bool,
     timeout: u32,
 ) -> Result<u64, ExitReason> {
@@ -1228,8 +1232,12 @@ fn wait_for_resolved_objects(
             .iter()
             .map(|w| format!("{:p}", Arc::as_ptr(w)))
             .collect();
+        // Handles beside the object pointers: the log then ties a parked
+        // wait's host objects to the guest handles that name them, which
+        // is what lets a later set/wake trace be attributed to a creator.
+        let handles: Vec<String> = handles.iter().map(|handle| format!("{handle:#x}")).collect();
         eprintln!(
-            "[event-trace] park teb={teb:#x} ptrs={ptrs:?} all={all} timeout={timeout} gen={}",
+            "[event-trace] park teb={teb:#x} handles={handles:?} ptrs={ptrs:?} all={all} timeout={timeout} gen={}",
             state.hooks.wake_generation()
         );
     }
@@ -3646,6 +3654,7 @@ mod tests {
                 &waiter_state,
                 waiter_teb,
                 &[&waiter_object],
+                &[],
                 false,
                 INFINITE,
             );
@@ -3729,7 +3738,7 @@ mod tests {
         // consuming the latch in its post-insert re-evaluation.
         let late_arc = waitable_arc(&state, event);
         assert!(matches!(
-            wait_for_resolved_objects(&state, late, &[&late_arc], false, INFINITE),
+            wait_for_resolved_objects(&state, late, &[&late_arc], &[], false, INFINITE),
             Err(ExitReason::GuestBlocked)
         ));
         // The parked worker takes the one latch on its retry.
@@ -3793,7 +3802,7 @@ mod tests {
         );
         let late_arc = waitable_arc(&state, semaphore);
         assert!(matches!(
-            wait_for_resolved_objects(&state, late, &[&late_arc], false, INFINITE),
+            wait_for_resolved_objects(&state, late, &[&late_arc], &[], false, INFINITE),
             Err(ExitReason::GuestBlocked)
         ));
         assert_eq!(resume_wait(&state, worker), Some(Ok(WAIT_OBJECT_0)));

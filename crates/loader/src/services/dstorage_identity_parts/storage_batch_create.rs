@@ -788,6 +788,11 @@
         pub(super) since: Instant,
         pub(super) polls: u64,
         pub(super) reported: bool,
+        /// Whether the always-on `[DS-POLL-STUCK]` snapshot was already
+        /// emitted for this episode (it is taken at the first due poll,
+        /// which may find no marker and therefore never set
+        /// `reported`; this flag keeps that case to one line).
+        stuck_reported: bool,
     }
 
     /// How long held page reads wait for the guest's Submit before they
@@ -1110,6 +1115,7 @@
                     since: now,
                     polls: 0,
                     reported: false,
+                    stuck_reported: false,
                 });
             episode.polls = episode.polls.saturating_add(1);
             let elapsed = now
@@ -1123,6 +1129,21 @@
         pub(super) fn mark_status_poll_reported(&mut self, status: u64, index: usize) {
             if let Some(episode) = self.status_polls.get_mut(&(status, index)) {
                 episode.reported = true;
+            }
+        }
+
+        /// Takes the once-per-episode `[DS-POLL-STUCK]` report flag:
+        /// true exactly on the first call for an episode. Separate from
+        /// `reported`, which gates the breaker's one-time widening: a
+        /// due poll that finds no marker never sets that one, yet its
+        /// snapshot must still be emitted only once.
+        pub(super) fn note_status_stuck_report(&mut self, status: u64, index: usize) -> bool {
+            match self.status_polls.get_mut(&(status, index)) {
+                Some(episode) if !episode.stuck_reported => {
+                    episode.stuck_reported = true;
+                    true
+                }
+                _ => false,
             }
         }
 
@@ -1246,6 +1267,14 @@
         /// Queues with a deferred drain awaiting watchdog retry.
         pub(super) fn deferred_queues(&self) -> Vec<u64> {
             self.deferred_lanes.keys().copied().collect()
+        }
+
+        /// Whether `queue` has work the held-batch watchdog could replay
+        /// from a captured address-space snapshot: held page reads waiting
+        /// for their release, or a deferred drain awaiting retry. A Submit
+        /// with neither has no use for a fresh capture.
+        pub(super) fn needs_watchdog_capture(&self, queue: u64) -> bool {
+            self.held_page_count(queue) > 0 || self.deferred_lanes.contains_key(&queue)
         }
 
         /// Forget a lane's deferred flag (queue removed, cancelled

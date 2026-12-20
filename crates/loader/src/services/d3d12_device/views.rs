@@ -314,6 +314,7 @@ fn guest_format_name(format: u32) -> &'static str {
         42 => "R32_UINT",
         43 => "R32_SINT",
         61 => "R8_UNORM",
+        65 => "A8_UNORM",
         87 => "B8G8R8A8_UNORM",
         91 => "B8G8R8A8_UNORM_SRGB",
         _ => "unnamed",
@@ -338,6 +339,7 @@ fn texture_srv_route(format: u32, volume: bool) -> Option<TextureSrvRoute> {
     match format {
         28 if volume => Some(TextureSrvRoute::TypedMetadata(TextureFormat::Rgba8Unorm)),
         61 => Some(TextureSrvRoute::Executable(TextureFormat::R8Unorm)),
+        65 => Some(TextureSrvRoute::Executable(TextureFormat::A8Unorm)),
         28 => Some(TextureSrvRoute::Executable(TextureFormat::Rgba8Unorm)),
         // The observed typed formats are decided by the TextureFormat
         // table, not by a second hand-written list: a named format keeps

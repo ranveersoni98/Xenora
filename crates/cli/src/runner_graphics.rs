@@ -2089,6 +2089,7 @@ fn install_metal_backend(
                         TextureFormat::Rgba8Unorm => {}
                         TextureFormat::Rgba16Float
                         | TextureFormat::R8Unorm
+                        | TextureFormat::A8Unorm
                         | TextureFormat::Bc3Unorm
                         | TextureFormat::Bc7Unorm => {
                             if tex.bytes.len() != tex.format.level_size(tex.width, tex.height) {
@@ -2136,6 +2137,14 @@ fn install_metal_backend(
                             }
                             TextureFormat::Rgba16Float => {
                                 expanded = xenora_loader::graphics::decode_rgba16f_rgba8(tex.bytes);
+                                expanded.as_slice()
+                            }
+                            TextureFormat::A8Unorm => {
+                                // Metal has no A8 pixel format; expand the
+                                // alpha byte to the (0,0,0,a) value an A8
+                                // sample returns instead of reinterpreting
+                                // it as red.
+                                expanded = xenora_loader::graphics::decode_a8_rgba8(tex.bytes);
                                 expanded.as_slice()
                             }
                             TextureFormat::Bc3Unorm => {
@@ -2219,6 +2228,17 @@ fn install_metal_backend(
     // PHOENIX_V44_EXPLICIT_NATIVE: translated explicit IA with exact
     // attachment formats and separately bound VS/PS streams.
     let v44_render_gpu = Arc::clone(&gpu);
+    // Prepared-state prewarm: the PSO worker builds a pipeline's Metal state
+    // ahead of the first draw through this hook (see
+    // `PipelinePrepareBackend`); the draw closures below fall back to their
+    // own prepare when no state was parked.
+    let prepare_gpu = Arc::clone(&gpu);
+    graphics.set_pipeline_prepare_backend(move |descriptor| {
+        prepare_gpu
+            .prepare_render_pipeline(descriptor)
+            .map(|prepared| prepared as Arc<dyn std::any::Any + Send + Sync>)
+            .map_err(backend_error)
+    });
     // Identity-keyed reprepare cache (see `cached_prepare_render_pipeline`):
     // the V44 draw closure prepares from the descriptor on every draw.
     let v44_reprepare_cache = Arc::new(Mutex::new(ReprepareCache {
@@ -4081,6 +4101,7 @@ fn render_sampled(
     match draw.texture.format {
         TextureFormat::Rgba8Unorm
         | TextureFormat::R8Unorm
+        | TextureFormat::A8Unorm
         | TextureFormat::Rgba16Float
         | TextureFormat::X32TypelessG8X24Uint
         | TextureFormat::Bc3Unorm
@@ -4130,6 +4151,11 @@ fn render_sampled(
                 let expanded;
                 let bytes = if draw.texture.format == TextureFormat::Rgba16Float {
                     expanded = xenora_loader::graphics::decode_rgba16f_rgba8(draw.texture.bytes);
+                    expanded.as_slice()
+                } else if draw.texture.format == TextureFormat::A8Unorm {
+                    // A8 is alpha, not red: expand to (0,0,0,a) rather than
+                    // uploading the byte as Metal R8 and losing alpha.
+                    expanded = xenora_loader::graphics::decode_a8_rgba8(draw.texture.bytes);
                     expanded.as_slice()
                 } else if draw.texture.format == TextureFormat::X32TypelessG8X24Uint {
                     expanded = xenora_loader::graphics::decode_stencil_view_rgba8(

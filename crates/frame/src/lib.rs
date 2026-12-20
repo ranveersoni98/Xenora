@@ -52,6 +52,9 @@ pub enum Format {
     Rgba8Unorm,
     /// `DXGI_FORMAT_B8G8R8A8_UNORM`.
     Bgra8Unorm,
+    /// `DXGI_FORMAT_A8_UNORM`: one alpha byte per texel, sampled as
+    /// `(0, 0, 0, a)`.
+    A8Unorm,
     /// `DXGI_FORMAT_R16G16B16A16_FLOAT`.
     Rgba16Float,
     /// `DXGI_FORMAT_D32_FLOAT`.
@@ -73,6 +76,7 @@ impl Format {
             10 => Some(Self::Rgba16Float),
             20 => Some(Self::D32FloatS8X24Uint),
             28 => Some(Self::Rgba8Unorm),
+            65 => Some(Self::A8Unorm),
             40 => Some(Self::D32Float),
             45 => Some(Self::D24UnormS8Uint),
             87 => Some(Self::Bgra8Unorm),
@@ -86,6 +90,7 @@ impl Format {
             Self::Rgba16Float => 10,
             Self::D32FloatS8X24Uint => 20,
             Self::Rgba8Unorm => 28,
+            Self::A8Unorm => 65,
             Self::D32Float => 40,
             Self::D24UnormS8Uint => 45,
             Self::Bgra8Unorm => 87,
@@ -95,6 +100,7 @@ impl Format {
     /// Bytes of one texel as a readback or upload lays it out.
     pub const fn bytes_per_texel(self) -> usize {
         match self {
+            Self::A8Unorm => 1,
             Self::Rgba8Unorm | Self::Bgra8Unorm | Self::D32Float | Self::D24UnormS8Uint => 4,
             // `D32_FLOAT_S8X24_UINT` is an eight-byte texel: the stencil
             // byte sits at offset 4 beside the 32 depth bits and padding.
@@ -960,6 +966,7 @@ mod tests {
             (10, Format::Rgba16Float),
             (20, Format::D32FloatS8X24Uint),
             (28, Format::Rgba8Unorm),
+            (65, Format::A8Unorm),
             (40, Format::D32Float),
             (45, Format::D24UnormS8Uint),
             (87, Format::Bgra8Unorm),
@@ -989,5 +996,9 @@ mod tests {
         assert_eq!(Format::D24UnormS8Uint.bytes_per_texel(), 4);
         assert!(Format::D24UnormS8Uint.is_depth());
         assert!(Format::D24UnormS8Uint.has_stencil());
+        // A8 is one alpha byte, not a four-byte colour texel.
+        assert_eq!(Format::A8Unorm.bytes_per_texel(), 1);
+        assert!(!Format::A8Unorm.is_depth());
+        assert!(!Format::A8Unorm.has_stencil());
     }
 }

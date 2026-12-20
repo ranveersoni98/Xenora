@@ -188,3 +188,43 @@ fn concurrent_positioned_reads_observe_distinct_ranges() {
     });
     assert_eq!(file.stream_position().unwrap(), 37);
 }
+
+#[test]
+fn read_range_into_reuses_a_warm_buffer() {
+    let directory = FixtureDirectory::create();
+    let mut file = directory.file();
+    let origin: Vec<u8> = (0..8192).map(|i| (i * 7 % 251) as u8).collect();
+    file.write_all(&origin).unwrap();
+    let asset = AssetFile::from_file(file).unwrap();
+
+    let mut buffer = Vec::new();
+    assert_eq!(
+        asset.read_range_into(0, 1024, &mut buffer).unwrap(),
+        &origin[..1024]
+    );
+    // Dirty the tail past a shorter read: the positioned read overwrites
+    // exactly its prefix, and no growth or zero-fill happens for it.
+    buffer.extend_from_slice(&[0xAA; 3072]);
+    let warmed = buffer.as_ptr();
+    assert_eq!(
+        asset.read_range_into(512, 512, &mut buffer).unwrap(),
+        &origin[512..1024]
+    );
+    assert_eq!(
+        buffer.as_ptr(),
+        warmed,
+        "a shorter read reallocated the buffer"
+    );
+    assert_eq!(buffer.len(), 4096);
+    // A larger request grows once; the next equal-size read keeps it.
+    assert_eq!(
+        asset.read_range_into(0, 8192, &mut buffer).unwrap(),
+        &origin[..]
+    );
+    let grown = buffer.as_ptr();
+    assert_eq!(
+        asset.read_range_into(0, 8192, &mut buffer).unwrap(),
+        &origin[..]
+    );
+    assert_eq!(buffer.as_ptr(), grown);
+}

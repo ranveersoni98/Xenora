@@ -311,7 +311,7 @@ fn phoenix_v64_native_slot(
     }
     let slot = dw / width;
     // Do not limit to the *declared table range*; the actual bound heap's
-    // capacity is checked by resolve_table at draw time. Still bound the
+    // capacity is checked by resolve_binding at draw time. Still bound the
     // logical slot using the runtime's own supported heap capacity.
     if slot >= MAX_DESCRIPTORS_PER_HEAP {
         return Err(GraphicsError::InvalidDescriptor);

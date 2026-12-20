@@ -230,6 +230,11 @@ impl SchedulerHooks {
     pub(super) fn signal(&self) {
         self.generation.fetch_add(1, Ordering::Relaxed);
         self.wake_parker();
+        // Release-driven host parks (`XENORA_PREEMPTIVE_WAITS`): a blocked
+        // slice parked in `WaitPark` wakes here, on the same channel the
+        // scheduler samples, so it never needs the turn-based retry to
+        // notice this release.
+        crate::host_threads::notify_wait_park();
         if self.is_attached() {
             self.switch.fetch_max(SWITCH_SIGNAL, Ordering::SeqCst);
         }
@@ -243,6 +248,7 @@ impl SchedulerHooks {
     pub(crate) fn bump_wake_generation(&self) {
         self.generation.fetch_add(1, Ordering::Relaxed);
         self.wake_parker();
+        crate::host_threads::notify_wait_park();
     }
 
     /// Current wake generation.
@@ -648,6 +654,11 @@ pub(crate) struct ThreadTable {
     /// Ready threads in the order they run.
     pub(crate) queue: VecDeque<u32>,
     pub(super) waits: BTreeMap<u64, Pending>,
+    /// Threads a parked slice's backstop asked to dispatch once for a
+    /// recheck (see the owner rescue in `scheduler::park_blocked_slice`).
+    /// Entries are taken by the target's own park loop; ids are never
+    /// reused, so a stale entry can only cost one recheck.
+    park_rescue: BTreeSet<u32>,
     /// Main thread wait of a run that stopped on its budget, and the context
     /// that continues it.
     continued: Option<(CpuState, Pending)>,
@@ -658,9 +669,30 @@ pub(crate) struct ThreadTable {
     module_catalog: super::modules::ModuleCatalog,
 }
 
+/// What a parked thread's wait exposes to the scheduler's owner rescue:
+/// the address of the lock it waits behind, or the one-time-initialization
+/// guard. Only the waits whose owner the scheduler's existing probes can
+/// name (the same edges the deadlock-cycle alarm builds) appear here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ParkRescueWait {
+    Section(u64),
+    InitOnce(u64),
+}
+
 // PHOENIX_CIX_SCHEDULER: a finite Sleep cannot complete early.
 fn cix_sleep_not_due(wait: Option<&Pending>, now: u64) -> bool {
     matches!(wait, Some(Pending::Sleep(Some(deadline))) if now < *deadline)
+}
+
+/// `XENORA_PREEMPTIVE_GUEST_LOCKS=1`, latched once: extends the release-driven
+/// host park to guest-lock waits (section, SRW, condition, init-once).
+/// Default off: a live run hung with a section waiter parked and its owner
+/// never scheduled, so the shape needs its own A/B before it is trusted.
+fn guest_lock_parking_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("XENORA_PREEMPTIVE_GUEST_LOCKS").is_some_and(|value| value == "1")
+    })
 }
 
 impl ThreadTable {
@@ -1398,6 +1430,61 @@ impl ThreadTable {
             .is_some_and(|thread| matches!(self.waits.get(&thread.teb), Some(Pending::Objects(_))))
     }
 
+    /// Whether thread `id` is blocked in a wait shape the release-driven host
+    /// park (`XENORA_PREEMPTIVE_WAITS`) covers: kernel-object waits
+    /// (`Pending::Objects`), the shape the title's futex/wait-manager slot
+    /// waits and event handoffs use. Guest-lock waits (section, SRW,
+    /// condition, init-once) keep the cooperative retry path: parking their
+    /// owner can invert the guest lock order the scheduler's holder boost
+    /// exists to break, and their wakes already bump the generation.
+    pub(crate) fn wait_is_host_parkable(&self, id: u32) -> bool {
+        let Some(thread) = self.threads.get(&id) else {
+            return false;
+        };
+        match self.waits.get(&thread.teb) {
+            Some(Pending::Objects(_)) => true,
+            // Experimental guest-lock parking
+            // (`XENORA_PREEMPTIVE_GUEST_LOCKS=1`, default off): a live
+            // hang was observed when a section waiter parked while the
+            // section owner never got scheduled, so this stays opt-in
+            // until a run proves the generation park + idle park resolve
+            // the owner's release.
+            Some(
+                Pending::Section { .. }
+                | Pending::Srw { .. }
+                | Pending::Condition(_)
+                | Pending::InitOnce { .. },
+            ) => guest_lock_parking_enabled(),
+            _ => false,
+        }
+    }
+
+    /// Request one dispatch for `id` after its next park backstop, from a
+    /// parked slice that found it named as a lock owner. Returns whether the
+    /// request is new: the set dedupes several rescuers in one window.
+    pub(crate) fn request_park_rescue(&mut self, id: u32) -> bool {
+        self.park_rescue.insert(id)
+    }
+
+    /// Take (and clear) a pending rescue for `id`.
+    pub(crate) fn take_park_rescue(&mut self, id: u32) -> bool {
+        self.park_rescue.remove(&id)
+    }
+
+    /// The wait shape the owner rescue can name an owner for, if any.
+    pub(crate) fn park_rescue_wait(&self, id: u32) -> Option<ParkRescueWait> {
+        let thread = self.threads.get(&id)?;
+        match self.waits.get(&thread.teb)? {
+            Pending::Section { lock } => Some(ParkRescueWait::Section(*lock)),
+            Pending::Condition(sleep) => match sleep.lock {
+                SleepLock::Section(address) => Some(ParkRescueWait::Section(address)),
+                SleepLock::Srw(..) => None,
+            },
+            Pending::InitOnce { once } => Some(ParkRescueWait::InitOnce(*once)),
+            _ => None,
+        }
+    }
+
     pub(super) fn id_of(&self, teb: u64) -> Option<u32> {
         self.threads
             .iter()
@@ -1969,6 +2056,25 @@ impl ServicesState {
             wait.woken = true;
             self.hooks.signal();
             self.hooks.bump_wake_generation();
+        }
+    }
+
+    /// Whether the event `handle` names is signaled (stored latch or counted
+    /// waiter signals), for the wait-manager rescue below. `None` for an
+    /// unknown handle, a non-event waitable, or a contended table: the
+    /// caller is a diagnostic snapshot and must never block or invert the
+    /// objects-then-waitable order.
+    fn try_event_signaled(&self, handle: u64) -> Option<bool> {
+        let objects = self.objects.try_lock().ok()?;
+        let GuestObject::Waitable { state, .. } = objects.handles.get(&handle)? else {
+            return None;
+        };
+        let waitable = state.try_lock().ok()?;
+        match &*waitable {
+            Waitable::Event {
+                signaled, pending, ..
+            } => Some(*signaled || *pending > 0),
+            _ => None,
         }
     }
 
@@ -2624,6 +2730,58 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         registry.set_status(KERNEL32, symbol, ServiceStatus::Partial);
     }
     const _: () = assert!(THREAD_ALL_ACCESS & SYNCHRONIZE != 0);
+}
+
+/// One wait-manager class's rescue decision (the `[wait-mgr]` snapshot in
+/// `scheduler.rs`). Reads the class entry at `entry`: worker array at `+0`,
+/// thread count at `+0x14`, pending work at `+0x1c`; slots are 0x40 apart
+/// with a state word at `+0x10` and the event handle at `+0x18`. Work is
+/// signalled by claiming a slot and `SetEvent` on its handle, so pending
+/// work with every slot parked on an unsignalled event means that signal was
+/// lost: re-deliver it by signalling one parked slot's event.
+///
+/// Bounded and conservative: at most one slot per call, at most
+/// `MAX_RESCUE_SLOTS` slots scanned, and any unreadable field, non-event
+/// handle, already-signalled event or non-parked slot leaves the class
+/// alone. It never grows the worker array: its capacity is the guest's
+/// allocation, which this side does not know. Returns the rescued slot.
+pub(crate) fn rescue_wait_manager_class(
+    state: &ServicesState,
+    memory: &GuestMemory,
+    entry: u64,
+) -> Option<u32> {
+    const SLOT_STRIDE: u64 = 0x40;
+    const SLOT_STATE: u64 = 0x10;
+    const SLOT_EVENT: u64 = 0x18;
+    const MAX_RESCUE_SLOTS: u32 = 64;
+    let threads = memory.read_u64(entry).ok()?;
+    let count = memory.read_u32(entry + 0x14).ok()?;
+    let pending = memory.read_u32(entry + 0x1c).ok()?;
+    if threads == 0 || count == 0 || count > MAX_RESCUE_SLOTS || pending == 0 {
+        return None;
+    }
+    let mut candidate = None;
+    for slot in 0..count {
+        let base = threads.checked_add(u64::from(slot) * SLOT_STRIDE)?;
+        // Any slot that is not in the parked state (0) may be draining the
+        // pending work itself: leave the class alone.
+        if memory.read_u32(base + SLOT_STATE).ok()? != 0 {
+            return None;
+        }
+        let event = memory.read_u64(base + SLOT_EVENT).ok()?;
+        match state.try_event_signaled(event)? {
+            // A signal is already pending for this slot; nothing was lost.
+            true => return None,
+            false => {
+                candidate.get_or_insert(slot);
+            }
+        }
+    }
+    let slot = candidate?;
+    let event = memory
+        .read_u64(threads + u64::from(slot) * SLOT_STRIDE + SLOT_EVENT)
+        .ok()?;
+    super::events::signal_event_handle(state, event).then_some(slot)
 }
 
 #[cfg(test)]
@@ -4037,5 +4195,209 @@ mod phoenix_cix_tests {
         );
         state.hooks.take_switch();
         state.detach_scheduler(&mut memory, None);
+    }
+
+    /// A state with the main thread attached and one created worker:
+    /// `(state, memory, main TEB, worker TEB, worker id)`.
+    fn attached_with_worker() -> (Arc<ServicesState>, GuestMemory, u64, u64, u32) {
+        let state = Arc::new(ServicesState::new(Arc::new(super::super::MockClock::new(
+            0,
+        ))));
+        let mut memory = GuestMemory::new();
+        let mut main = CpuState::new(0x1000, 0x2000);
+        main.gs_base = 0x3000;
+        let main_id = state.attach_scheduler(&main, &memory).unwrap();
+        assert_ne!(
+            state
+                .create_thread(
+                    main.gs_base,
+                    &mut memory,
+                    &ThreadRequest {
+                        stack: 0,
+                        start: 0x1000,
+                        parameter: 0,
+                        suspended: false,
+                        reservation: false,
+                        id_output: 0,
+                    },
+                )
+                .unwrap(),
+            0
+        );
+        let (worker_teb, worker_id) = {
+            let table = state.threads.lock().unwrap();
+            table
+                .threads
+                .iter()
+                .find(|(id, _)| **id != main_id)
+                .map(|(&id, thread)| (thread.teb, id))
+                .unwrap()
+        };
+        (state, memory, main.gs_base, worker_teb, worker_id)
+    }
+
+    fn waitable(state: &ServicesState, handle: u64) -> Arc<Mutex<Waitable>> {
+        let objects = state.objects.lock().unwrap();
+        match objects.handles.get(&handle) {
+            Some(GuestObject::Waitable { state, .. }) => Arc::clone(state),
+            _ => panic!("handle {handle:#x} is not a waitable"),
+        }
+    }
+
+    #[test]
+    fn rescued_parked_owner_releases_its_mutex_on_recheck() {
+        // A slice parks on an unsignaled event while owning a mutex, and a
+        // word wake for it is already latched (the lost-wake shape the park
+        // probe cannot see). After the backstop the owner rescue dispatches
+        // it; the recheck consumes the word wake and the owner releases the
+        // mutex, which the next waiter can then take.
+        let (state, mut memory, _main, owner_teb, owner_id) = attached_with_worker();
+        let mutex =
+            super::super::events::create_mutex_typed(&state, &memory, owner_teb, 0, 1, 0, true)
+                .unwrap();
+        let mutex_arc = waitable(&state, mutex);
+        let event =
+            super::super::events::create_event_typed(&state, owner_teb, 0, 0, 0, 0).unwrap();
+        let event_arc = waitable(&state, event);
+        {
+            let mut table = state.threads.lock().unwrap();
+            table.waits.insert(
+                owner_teb,
+                Pending::Objects(PendingWait {
+                    objects: vec![event_arc],
+                    pulse_epochs: vec![0],
+                    all: false,
+                    deadline: None,
+                }),
+            );
+            table.threads.get_mut(&owner_id).unwrap().run = RunState::Blocked(1);
+        }
+        // Latched word wake: the probe ignores it, only a dispatched recheck
+        // consumes it.
+        state.note_word_woken(owner_teb);
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let parked_state = Arc::clone(&state);
+        let parked_shutdown = Arc::clone(&shutdown);
+        let lock_address = Arc::as_ptr(&mutex_arc) as u64;
+        let worker = std::thread::spawn(move || {
+            crate::scheduler::park_blocked_slice_with_backstop(
+                &parked_state,
+                owner_id,
+                &parked_shutdown,
+                Some(lock_address),
+                std::time::Duration::from_millis(20),
+            );
+            sender.send(()).unwrap();
+        });
+        receiver
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the parked owner was never rescued");
+        worker.join().unwrap();
+        // The recheck: the word wake resumes the wait without taking a unit
+        // (WAIT_OBJECT_0)...
+        assert_eq!(
+            super::super::events::resume_wait(&state, owner_teb),
+            Some(Ok(0))
+        );
+        // ...and the owner's release frees the mutex for the next waiter.
+        assert_eq!(
+            super::super::events::release_mutex_typed(&state, owner_teb, mutex).unwrap(),
+            1
+        );
+        match &*mutex_arc.lock().unwrap() {
+            Waitable::Mutex {
+                owner,
+                recursion,
+                abandoned,
+                ..
+            } => assert_eq!((*owner, *recursion, *abandoned), (None, 0, false)),
+            _ => panic!("expected a mutex"),
+        }
+        state.detach_scheduler(&mut memory, None);
+    }
+
+    #[test]
+    fn parked_section_waiter_names_its_owner_for_rescue() {
+        // The cycle-member leg: a waiter parked behind a section names the
+        // section's owner (the same edge the deadlock-cycle alarm builds), so
+        // the owner's park backstop can dispatch it for a recheck.
+        let (state, mut memory, main_teb, worker_teb, worker_id) = attached_with_worker();
+        let section = 0x50000;
+        memory
+            .map_region(section, 0x1000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        // Static critical section: LockCount (-1 = free) at +8, everything
+        // else zero (the shape `lazy_init_section` accepts).
+        memory.write_u32(section + 8, u32::MAX).unwrap();
+        assert!(
+            super::super::synch::enter_section(&state, &mut memory, section, main_teb).unwrap()
+        );
+        {
+            let mut table = state.threads.lock().unwrap();
+            table
+                .waits
+                .insert(worker_teb, Pending::Section { lock: section });
+            table.threads.get_mut(&worker_id).unwrap().run = RunState::Blocked(1);
+        }
+        assert_eq!(
+            crate::scheduler::park_rescue_target(&state, worker_id, None),
+            Some(state.thread_id_of(main_teb))
+        );
+        // A free section names no owner.
+        super::super::synch::leave_section(&state, &mut memory, section, main_teb).unwrap();
+        assert_eq!(
+            crate::scheduler::park_rescue_target(&state, worker_id, None),
+            None
+        );
+        state.detach_scheduler(&mut memory, None);
+    }
+
+    #[test]
+    fn wait_manager_rescue_redelivers_a_lost_signal_to_one_parked_slot() {
+        // Class 0 with pending work and every slot parked on an unsignalled
+        // event: the SetEvent that claims a slot was lost. The rescue wakes
+        // one parked slot, never grows the worker array, and stops as soon as
+        // a signal is pending or a slot is running.
+        let state = Arc::new(ServicesState::new(Arc::new(super::super::MockClock::new(
+            0,
+        ))));
+        let mut memory = GuestMemory::new();
+        const ENTRY: u64 = 0x4_0000;
+        const SLOTS: u64 = 0x5_0000;
+        memory
+            .map_region(ENTRY, 0x1000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory
+            .map_region(SLOTS, 0x1000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let first = super::super::events::create_event_typed(&state, 1, 0, 0, 0, 0).unwrap();
+        let second = super::super::events::create_event_typed(&state, 1, 0, 0, 0, 0).unwrap();
+        memory.write_u64(ENTRY, SLOTS).unwrap();
+        memory.write_u32(ENTRY + 0x14, 2).unwrap();
+        memory.write_u32(ENTRY + 0x1c, 5).unwrap();
+        for (slot, event) in [(0u64, first), (1, second)] {
+            memory.write_u32(SLOTS + slot * 0x40 + 0x10, 0).unwrap();
+            memory.write_u64(SLOTS + slot * 0x40 + 0x18, event).unwrap();
+        }
+        assert_eq!(rescue_wait_manager_class(&state, &memory, ENTRY), Some(0));
+        assert_eq!(state.try_event_signaled(first), Some(true));
+        // The signal is pending now: a second rescue would over-release.
+        assert_eq!(rescue_wait_manager_class(&state, &memory, ENTRY), None);
+        // The worker consumes it; pending work remains, so the next pass
+        // re-delivers another wake.
+        assert_eq!(
+            super::super::events::wait_for_single(&state, &mut memory, 1, first, 0, 0, false)
+                .unwrap(),
+            0
+        );
+        assert_eq!(rescue_wait_manager_class(&state, &memory, ENTRY), Some(0));
+        // Nothing pending: no rescue.
+        memory.write_u32(ENTRY + 0x1c, 0).unwrap();
+        assert_eq!(rescue_wait_manager_class(&state, &memory, ENTRY), None);
+        // A running slot means the class is draining itself.
+        memory.write_u32(ENTRY + 0x1c, 5).unwrap();
+        memory.write_u32(SLOTS + 0x40 + 0x10, 1).unwrap();
+        assert_eq!(rescue_wait_manager_class(&state, &memory, ENTRY), None);
     }
 }

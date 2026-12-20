@@ -611,6 +611,10 @@ fn phoenix_physical_fill(view: &PhoenixPhysicalSlice, offset: usize, len: usize,
 /// [`Self::get_mut`] and pays no lock at all.
 pub(crate) struct DenseRegion {
     bytes: std::sync::RwLock<Vec<u8>>,
+    /// Cached `bytes` length, so a lookup reads it without taking the lock.
+    /// Only [`Self::resize`] changes it, under exclusive `&mut self`, so it
+    /// always equals the vector's length while any `&self` reader runs.
+    len: usize,
 }
 
 impl Clone for DenseRegion {
@@ -622,6 +626,7 @@ impl Clone for DenseRegion {
 impl DenseRegion {
     pub(crate) fn new(bytes: Vec<u8>) -> Self {
         Self {
+            len: bytes.len(),
             bytes: std::sync::RwLock::new(bytes),
         }
     }
@@ -631,7 +636,21 @@ impl DenseRegion {
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.guard().len()
+        self.len
+    }
+
+    /// Grow or shrink to `new_len`, zero-filling, and keep the cached
+    /// length exact. Exclusive access means no reader holds the lock, and
+    /// a failed reservation leaves both the vector and the cache untouched.
+    pub(crate) fn resize(
+        &mut self,
+        new_len: usize,
+    ) -> Result<(), std::collections::TryReserveError> {
+        let bytes = self.bytes.get_mut().unwrap_or_else(|e| e.into_inner());
+        bytes.try_reserve_exact(new_len.saturating_sub(bytes.len()))?;
+        bytes.resize(new_len, 0);
+        self.len = bytes.len();
+        Ok(())
     }
 
     /// Base pointer of the bytes. Valid while the region is not exclusively
@@ -1065,9 +1084,12 @@ impl RegionData {
         }
     }
 
-    fn dense_mut(&mut self) -> &mut Vec<u8> {
+    fn resize_dense(
+        &mut self,
+        new_len: usize,
+    ) -> Result<(), std::collections::TryReserveError> {
         match self {
-            Self::Dense(bytes) => bytes.get_mut(),
+            Self::Dense(bytes) => bytes.resize(new_len),
             Self::Wave49 { .. } | Self::MappedView { .. } | Self::PhoenixPhysical { .. } => {
                 unreachable!("only ordinary heap allocations can resize")
             }

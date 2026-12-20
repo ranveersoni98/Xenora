@@ -235,12 +235,13 @@ fn next_audio_deadline(deadline: u64, now: u64) -> (u64, u64) {
 
 impl ServicesState {
     /// Audio's next deadline participates in the guest scheduler's idle wait.
-    pub(crate) fn audio_deadline(&self) -> Option<u64> {
-        self.audio_schedule().map(|(deadline, _)| deadline)
+    /// `now` is the caller's clock reading (one per scheduler turn/idle round).
+    pub(crate) fn audio_deadline(&self, now: u64) -> Option<u64> {
+        self.audio_schedule(now).map(|(deadline, _)| deadline)
     }
 
     // A device that is still draining needs an idle wake but no render worker.
-    fn audio_schedule(&self) -> Option<(u64, bool)> {
+    fn audio_schedule(&self, now: u64) -> Option<(u64, bool)> {
         let wasapi_started = self.has_started_wasapi();
         let mut audio = self.xaudio2();
         if audio.pump_worker.is_some() || audio.callback_tasks != 0 {
@@ -248,14 +249,10 @@ impl ServicesState {
         }
         if audio.pump_trampoline == 0 || !(wasapi_started || audio.runtime.has_started_voices()) {
             audio.pump_deadline = None;
-            return audio.quiesce_output().then(|| {
-                (
-                    self.clock.performance_count().saturating_add(PUMP_INTERVAL),
-                    false,
-                )
-            });
+            return audio
+                .quiesce_output()
+                .then(|| (now.saturating_add(PUMP_INTERVAL), false));
         }
-        let now = self.clock.performance_count();
         Some((
             *audio
                 .pump_deadline
@@ -266,11 +263,14 @@ impl ServicesState {
 
     /// Enqueue an ordinary scheduled guest thread for a due audio quantum.
     /// No audio device thread can enter guest code or touch guest memory.
-    pub(crate) fn schedule_audio_pump(&self, memory: &mut GuestMemory) -> Result<(), ExitReason> {
-        let Some((deadline, true)) = self.audio_schedule() else {
+    pub(crate) fn schedule_audio_pump(
+        &self,
+        memory: &mut GuestMemory,
+        now: u64,
+    ) -> Result<(), ExitReason> {
+        let Some((deadline, true)) = self.audio_schedule(now) else {
             return Ok(());
         };
-        let now = self.clock.performance_count();
         if now < deadline {
             return Ok(());
         }

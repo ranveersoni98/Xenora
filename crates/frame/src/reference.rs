@@ -301,6 +301,11 @@ fn decode(format: Format, level: &Level<'_>, x: usize, y: usize) -> [f32; 4] {
             ]))
         });
     }
+    if format == Format::A8Unorm {
+        // One byte per texel and it is alpha: D3D12 samples A8 as
+        // (0, 0, 0, a), never as red.
+        return [0.0, 0.0, 0.0, UNORM8[level.texels[index] as usize]];
+    }
     let at = index * 4;
     let raw: [f32; 4] = std::array::from_fn(|i| UNORM8[level.texels[at + i] as usize]);
     if format == Format::Bgra8Unorm {

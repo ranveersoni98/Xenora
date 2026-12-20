@@ -193,9 +193,13 @@ impl PreparedPipelineDesc {
     }
 }
 
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct PreparedPipelineKey {
     msl: std::sync::Arc<str>,
+    /// SHA-256 of `msl` (see `archive::msl_content_id_cached`). Hashing the
+    /// key uses this 32-byte id instead of the whole source text; `msl`
+    /// still participates in equality, so a hash collision is only a miss.
+    content: [u8; 32],
     entries: [String; 2],
     color_formats: Vec<PreparedRenderTargetFormat>,
     depth_format: PreparedDepthFormat,
@@ -203,19 +207,30 @@ pub(crate) struct PreparedPipelineKey {
     attachments: Vec<PreparedBlendAttachment>,
 }
 
+impl std::hash::Hash for PreparedPipelineKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.content.hash(state);
+        self.entries.hash(state);
+        self.color_formats.hash(state);
+        self.depth_format.hash(state);
+        self.sample_count.hash(state);
+        self.attachments.hash(state);
+    }
+}
+
 /// Stable FNV-1a hash of a prepared-pipeline key's identity inputs: the
-/// MSL, both entry names, the debug forms of the color formats, depth
-/// format and attachments, and the sample count as little-endian bytes,
-/// separator-joined by the archive module's `fnv1a_64`. Used both to select
-/// a binary-archive shard and as the key stored on the prepared pipeline
-/// for drawn-pipeline bookkeeping; it is not a cryptographic hash.
+/// MSL content id, both entry names, the debug forms of the color formats,
+/// depth format and attachments, and the sample count as little-endian
+/// bytes, separator-joined by the archive module's `fnv1a_64`. Used both to
+/// select a binary-archive shard and as the key stored on the prepared
+/// pipeline for drawn-pipeline bookkeeping; it is not a cryptographic hash.
 pub(crate) fn prepared_key_hash(key: &PreparedPipelineKey) -> u64 {
     let color_formats_debug = format!("{:?}", key.color_formats);
     let depth_format_debug = format!("{:?}", key.depth_format);
     let sample_count_bytes = key.sample_count.to_le_bytes();
     let attachments_debug = format!("{:?}", key.attachments);
     crate::archive::fnv1a_64(&[
-        key.msl.as_bytes(),
+        &key.content,
         key.entries[0].as_bytes(),
         key.entries[1].as_bytes(),
         color_formats_debug.as_bytes(),

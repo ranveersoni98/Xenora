@@ -326,7 +326,11 @@ impl PipelineRegistry {
     fn intern(&mut self, value: CompiledRdna2Pipeline) -> Arc<CompiledRdna2Pipeline> {
         use std::hash::{Hash, Hasher};
         let mut hash = std::collections::hash_map::DefaultHasher::new();
-        value.msl.hash(&mut hash);
+        // Content id of the MSL, memoized by allocation and shared with the
+        // prepare path's key (see `archive::msl_content_id_cached` in
+        // `xenora-metal`): one 32-byte hash instead of a SipHash over the
+        // whole source on every intern.
+        xenora_metal::archive::msl_content_id_cached(&value.msl).hash(&mut hash);
         value.uses_textures.hash(&mut hash);
         // The runner's V44/V36 compilers store the identical `Arc<str>`
         // allocation in both `msl` and `prepared_desc.msl`. Hashing the
@@ -549,6 +553,7 @@ impl GraphicsContext {
             phoenix_v44_compiler: None,
             phoenix_v44_renderer: None,
             rdna2_abi_compiler: None,
+            pipeline_prepare: None,
             rdna2_geometry_renderer: None,
             next_id: 1,
             devices: HashMap::new(),
@@ -2651,9 +2656,9 @@ impl GraphicsContext {
             None => {
                 // Bound through a descriptor table instead of a raw root
                 // SRV: resolve slot 0 of the table to its source address.
-                let desc = self.resolve_table(
+                let desc = self.resolve_binding(
                     &st.bindings,
-                    RequiredTableBinding {
+                    RequiredBinding::Table {
                         parameter: slot,
                         descriptor_offset: 0,
                     },
@@ -3599,6 +3604,74 @@ impl GraphicsContext {
             + 'static,
     {
         self.phoenix_v43_stage_compiler = Some(Arc::new(compiler));
+    }
+
+    /// Install the backend that turns a stored pipeline descriptor into the
+    /// prepared state a draw consumes (see [`PipelinePrepareBackend`]).
+    /// With one installed, a prewarm worker builds the Metal pipeline ahead of
+    /// the first draw instead of leaving that build to the draw thread.
+    pub fn set_pipeline_prepare_backend<F>(&mut self, prepare: F)
+    where
+        F: Fn(
+                &xenora_metal::PreparedPipelineDesc,
+            ) -> Result<Arc<dyn std::any::Any + Send + Sync>, GraphicsError>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.pipeline_prepare = Some(Arc::new(prepare));
+    }
+
+    /// Prepare `handle`'s stored descriptor when a prepare backend is
+    /// installed and the entry carries a reconstructible descriptor but no
+    /// prepared state yet. Returns whether a prepared state was installed.
+    ///
+    /// The descriptor is cloned out before the backend runs, so the backend
+    /// never runs under a registry borrow. A missing entry, a handle without a
+    /// compiled entry, or one without a stored descriptor is a no-op `false`;
+    /// a backend error is returned to the caller, which decides whether to
+    /// keep the uncompiled handle (the draw path re-prepares and reports the
+    /// same error there).
+    pub(crate) fn prepare_rdna2_pipeline(
+        &mut self,
+        handle: GraphicsHandle,
+    ) -> Result<bool, GraphicsError> {
+        let Some(prepare) = self.pipeline_prepare.clone() else {
+            return Ok(false);
+        };
+        let descriptor = match self.rdna2_pipelines.get_mut(&handle) {
+            Some(entry) => match entry.compiled.as_ref() {
+                Some(compiled) if compiled.prepared.is_none() => match &compiled.prepared_desc {
+                    Some(descriptor) => descriptor.clone(),
+                    None => return Ok(false),
+                },
+                _ => return Ok(false),
+            },
+            None => return Ok(false),
+        };
+        let prepared = prepare(&descriptor)?;
+        let Some(entry) = self.rdna2_pipelines.get_mut(&handle) else {
+            return Ok(false);
+        };
+        let Some(compiled) = entry.compiled.as_mut() else {
+            return Ok(false);
+        };
+        let compiled = Arc::make_mut(compiled);
+        if compiled.prepared.is_none() {
+            compiled.prepared = Some(prepared);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Test-only view: whether `handle`'s compiled entry carries a prepared
+    /// state (see [`Self::prepare_rdna2_pipeline`]).
+    #[cfg(test)]
+    pub(crate) fn rdna2_pipeline_prepared_is_some(&self, handle: GraphicsHandle) -> bool {
+        self.rdna2_pipelines
+            .get(&handle)
+            .and_then(|entry| entry.compiled.as_ref())
+            .is_some_and(|compiled| compiled.prepared.is_some())
     }
 
     fn phoenix_v43_create_direct_pipeline(

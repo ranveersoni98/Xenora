@@ -812,13 +812,23 @@ impl GraphicsContext {
         depth_state: [u32; 2],
         stencil: [u32; 7],
     ) -> Result<GraphicsHandle, GraphicsError> {
-        if vs.slot != "VS"
-            || ps.slot != "PS"
-            || !spec.abi.scalar_constants.is_empty()
-            || !spec.abi.scalar_buffers.is_empty()
-            || !spec.abi.constant_buffers.is_empty()
-            || !spec.abi.texture_bindings.is_empty()
-        {
+        // Stage planning below resolves each ABI entry against the root
+        // signature (root constants, table CBVs, scalar buffers, texture and
+        // sampler pairs) and `phoenix_v46_create_explicit` revalidates the
+        // resulting bindings and stage ABIs. A blanket refusal of any ABI
+        // carrying scalars, constant buffers or textures is therefore not a
+        // capability boundary: it would refuse exactly the UI shape this
+        // path was built for. Unsupported individual entries still fail
+        // closed in the planner with their own named error.
+        // Stage planning below resolves each ABI entry against the root
+        // signature (root constants, table CBVs, scalar buffers, texture and
+        // sampler pairs) and `phoenix_v46_create_explicit` revalidates the
+        // resulting bindings and stage ABIs. A blanket refusal of any ABI
+        // carrying scalars, constant buffers or textures is therefore not a
+        // capability boundary: it would refuse exactly the UI shape this
+        // path was built for. Unsupported individual entries still fail
+        // closed in the planner with their own named error.
+        if vs.slot != "VS" || ps.slot != "PS" {
             return Err(phoenix_v61_invalid());
         }
         let layout = self
@@ -1593,9 +1603,9 @@ impl GraphicsContext {
                     {
                         return Err(GraphicsError::InvalidDescriptor);
                     }
-                    let d = self.resolve_table(
+                    let d = self.resolve_binding(
                         &st.bindings,
-                        RequiredTableBinding {
+                        RequiredBinding::Table {
                             parameter,
                             descriptor_offset: table_offset
                                 .ok_or(GraphicsError::InvalidDescriptor)?,
@@ -1801,9 +1811,9 @@ impl GraphicsContext {
                     {
                         return Err(GraphicsError::InvalidDescriptor);
                     }
-                    let d = self.resolve_table(
+                    let d = self.resolve_binding(
                         &st.bindings,
-                        RequiredTableBinding {
+                        RequiredBinding::Table {
                             parameter,
                             descriptor_offset: table_offset
                                 .ok_or(GraphicsError::InvalidDescriptor)?,
@@ -1925,9 +1935,9 @@ impl GraphicsContext {
             {
                 return Err(GraphicsError::InvalidDescriptor);
             }
-            let d = self.resolve_table(
+            let d = self.resolve_binding(
                 &st.bindings,
-                RequiredTableBinding {
+                RequiredBinding::Table {
                     parameter,
                     descriptor_offset: slot,
                 },

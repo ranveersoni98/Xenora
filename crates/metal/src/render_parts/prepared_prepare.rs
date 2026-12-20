@@ -421,7 +421,13 @@ impl NativeCompute {
         // so an oversized source is rejected without copying it.
         validate_source(&desc.msl, &entries_ref)?;
 
+        // One pass over the MSL feeds the prepared-cache key, the archive
+        // shard selection and the Metal library cache id (see
+        // `archive::msl_hasher_cached`); the full source is never hashed
+        // again on this path.
+        let content_hasher = crate::archive::msl_hasher_cached(&desc.msl);
         let key = PreparedPipelineKey {
+            content: crate::archive::msl_content_id(&content_hasher),
             msl: desc.msl.clone(),
             entries: desc.entries.clone(),
             color_formats: desc.color_formats.clone(),
@@ -555,7 +561,11 @@ impl NativeCompute {
                                 ));
                             }
                         }
-                        let library = self.compile_library(&desc.msl, &options)?;
+                        let library = self.compile_library_with_content(
+                            &desc.msl,
+                            &options,
+                            Some(content_hasher),
+                        )?;
                         let vertex = find_function(&library, &desc.entries[0])?;
                         let fragment = find_function(&library, &desc.entries[1])?;
                         let descriptor = MTLRenderPipelineDescriptor::new();
@@ -1280,6 +1290,7 @@ mod prepared_cache_lru_tests {
 
     fn test_key(msl: &str) -> PreparedPipelineKey {
         PreparedPipelineKey {
+            content: crate::archive::msl_content_id(&crate::archive::msl_content_hasher(msl)),
             msl: msl.into(),
             entries: ["vs".to_string(), "ps".to_string()],
             color_formats: vec![PreparedRenderTargetFormat::Rgba8Unorm],
@@ -1372,6 +1383,21 @@ mod prepared_cache_lru_tests {
             recency
                 .victim(&HashMap::from([(key, ())]))
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn prepared_key_hash_is_content_addressed_not_allocation_keyed() {
+        // `test_key` allocates a fresh `Arc<str>` per call: equal text must
+        // hash equally, distinct text must not, because the key's `Hash`
+        // consumes the content id instead of the source string.
+        let first = test_key("kernel void a() {}");
+        let second = test_key("kernel void a() {}");
+        assert_eq!(first, second);
+        assert_eq!(prepared_key_hash(&first), prepared_key_hash(&second));
+        assert_ne!(
+            prepared_key_hash(&first),
+            prepared_key_hash(&test_key("kernel void b() {}"))
         );
     }
 }

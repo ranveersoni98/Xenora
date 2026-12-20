@@ -874,7 +874,7 @@ mod pump_delivery_tests {
                 });
         }
         assert_eq!(
-            serialized_deadline(&manual_state),
+            serialized_deadline(&manual_state, manual_state.clock.performance_count()),
             None,
             "Manual-only queued work reports no pump deadline"
         );
@@ -887,7 +887,7 @@ mod pump_delivery_tests {
             queues.queues[&queue].ports[0]
         };
         assert_eq!(
-            serialized_deadline(&state),
+            serialized_deadline(&state, state.clock.performance_count()),
             None,
             "empty queues: no deadline"
         );
@@ -918,7 +918,7 @@ mod pump_delivery_tests {
         let now = clock.performance_count.load(std::sync::atomic::Ordering::Relaxed);
         push(&state, None);
         assert_eq!(
-            serialized_deadline(&state),
+            serialized_deadline(&state, now),
             Some(now),
             "ready_ticks: None must be due-now for idle()"
         );
@@ -930,12 +930,12 @@ mod pump_delivery_tests {
         }
         let future = now + 5 * TICKS_PER_MILLI;
         push(&state, Some(future));
-        assert_eq!(serialized_deadline(&state), Some(future));
+        assert_eq!(serialized_deadline(&state, now), Some(future));
         {
             let mut queues = state.gdk_queues.lock().expect("GDK queue handle table");
             queues.pending.get_mut(&port_handle).unwrap().clear();
         }
-        assert_eq!(serialized_deadline(&state), None);
+        assert_eq!(serialized_deadline(&state, now), None);
         state.detach_scheduler(&mut memory, None);
     }
 
@@ -1027,14 +1027,14 @@ mod pump_delivery_tests {
             pending[0].ready_ticks = None;
         }
         let now = state.clock.performance_count();
-        assert_eq!(serialized_deadline(&state), Some(now));
+        assert_eq!(serialized_deadline(&state, now), Some(now));
         pump_serialized_callback(&state, teb, &mut memory).unwrap();
         {
             let queues = state.gdk_queues.lock().expect("GDK queue handle table");
             assert_eq!(queues.pending[&port_handle].len(), 1);
             assert!(queues.pool_workers.is_empty());
         }
-        assert_eq!(serialized_deadline(&state), Some(now));
+        assert_eq!(serialized_deadline(&state, now), Some(now));
 
         // A slot frees (a blocked callback exits/times out): the next
         // pump turn delivers the queued submission.
@@ -1086,8 +1086,7 @@ mod pump_delivery_tests {
 /// here would spin `idle()` without ever making the port
 /// deliverable. Manual ports are excluded likewise (only a guest
 /// dispatch can deliver them).
-pub(crate) fn serialized_deadline(state: &ServicesState) -> Option<u64> {
-    let now = state.clock.performance_count();
+pub(crate) fn serialized_deadline(state: &ServicesState, now: u64) -> Option<u64> {
     let queues = state.gdk_queues.lock().expect("GDK queue handle table");
     queues
         .queues

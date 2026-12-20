@@ -222,6 +222,15 @@ const GAMEUI_VTABLE_SLOTS: usize = 20;
 /// signed-in user through `xuser::synthetic_id` (the same derivation
 /// `XUserGetId` uses) so the two agree for named profiles too, not
 /// only for the legacy fixture user.
+///
+/// The picker's selectable/preselected lists are read from the guest, so
+/// they are bounded: a title offering more players than this is refused
+/// rather than truncated. Remembered picker outcomes are bounded too;
+/// one entry is evicted when the bound is reached, and slots 12/13 look
+/// the outcome up by the block slot 11 completed instead of re-deriving
+/// a user.
+const PICKER_MAX_PLAYERS: usize = 64;
+const PICKER_MAX_RESULTS: usize = 16;
 
 /// Game saves provider class (also asked for as its own interface id) and
 /// the 2026 interface id.
@@ -606,6 +615,12 @@ struct Inner {
     // without a strong cycle back into this provider.
     state: std::sync::Weak<ServicesState>,
     next_token: u64,
+    /// Outcome of each completed player-picker async, keyed by its block:
+    /// `Some(xuid)` is the one synthetic selection, `None` means nothing
+    /// was selected. Written at slot 11 before the block completes and
+    /// read by slots 12/13, so all three answer for the same request.
+    /// Bounded by `PICKER_MAX_RESULTS`; one entry is evicted at the bound.
+    picker_results: BTreeMap<u64, Option<u64>>,
     /// Occurrence counts per distinct rejected initialization argument set,
     /// so the rejection trace can be sampled instead of repeating on every
     /// retry. See `init_rejection_sampled`.
@@ -2668,20 +2683,6 @@ fn gameui_text_result(
     Ok(S_OK)
 }
 
-/// Whether the offline signed-in user exists, resolved through the same
-/// `XUsers` state `user_find_for_device` serves, so the picker answers
-/// for the same user find-for-device serves. The temporary find reference
-/// is released: the picker never hands this handle to the guest.
-fn offline_user_exists(state_ref: &std::sync::Weak<ServicesState>) -> Result<(), u64> {
-    let Some(state) = state_ref.upgrade() else {
-        return Err(E_HANDLE);
-    };
-    let mut users = state.xusers.lock().expect("XUser state");
-    let handle = users.find_for_device_handle()?;
-    users.release_handle(handle);
-    Ok(())
-}
-
 /// The signed-in offline user's XUID, derived exactly as `XUserGetId`
 /// derives it (`xuser::synthetic_id`) so picker entries match. The
 /// temporary find reference is released after the derivation.
@@ -2698,9 +2699,159 @@ fn offline_user_xuid(state_ref: &std::sync::Weak<ServicesState>) -> Result<u64, 
     xuid
 }
 
-/// Game-UI player-picker result count `(this, block, &u32 count)`:
-/// exactly one picked player, Xenora's signed-in offline user. A session
-/// with no local user answers the find failure instead of inventing one.
+/// The bounded answer one player-picker request gets.
+enum PickerAnswer {
+    /// The one XUID the synthetic no-UI picker selected.
+    Selected(u64),
+    /// Nothing selected, the documented shape of a cancelled picker.
+    Nothing,
+    /// The request cannot be answered honestly; the HRESULT is what the
+    /// async slot returns.
+    Refused(u64),
+}
+
+/// Read a caller-bounded XUID list from the guest. `count` is at most
+/// `PICKER_MAX_PLAYERS` and a nonzero count always has a non-null list
+/// (checked by the caller), so only guest-memory faults can fail here.
+fn read_xuid_list(memory: &GuestMemory, count: u64, list: u64) -> Result<Vec<u64>, ExitReason> {
+    let mut values = Vec::with_capacity(count as usize);
+    for index in 0..count {
+        let offset = index
+            .checked_mul(8)
+            .ok_or(ExitReason::MemoryFault(MemoryError::Overflow))?;
+        let at = list
+            .checked_add(offset)
+            .ok_or(ExitReason::MemoryFault(MemoryError::Overflow))?;
+        values.push(memory.read_u64(at).map_err(fault)?);
+    }
+    Ok(values)
+}
+
+/// Decide the synthetic no-UI picker's answer for one request. Documented
+/// argument order (`XGameUiShowPlayerPickerAsync`): after `this`, block,
+/// requesting user, prompt, then the selectable and preselected counts and
+/// lists, minimum and maximum selection on the stack. Only the requesting
+/// user and the two lists are inspected; the prompt and bounds are not
+/// needed to answer.
+fn picker_answer(
+    state_ref: &std::sync::Weak<ServicesState>,
+    args: &Win64Args,
+    memory: &GuestMemory,
+) -> Result<PickerAnswer, ExitReason> {
+    let Some(state) = state_ref.upgrade() else {
+        return Ok(PickerAnswer::Refused(E_HANDLE));
+    };
+    let select_count = args.get(4, memory).map_err(fault)?;
+    let select_list = args.get(5, memory).map_err(fault)?;
+    let preselected_count = args.get(6, memory).map_err(fault)?;
+    let preselected_list = args.get(7, memory).map_err(fault)?;
+    if select_count > PICKER_MAX_PLAYERS as u64 || preselected_count > PICKER_MAX_PLAYERS as u64 {
+        return Ok(PickerAnswer::Refused(E_INVALIDARG));
+    }
+    if (select_count != 0 && select_list == 0) || (preselected_count != 0 && preselected_list == 0)
+    {
+        return Ok(PickerAnswer::Refused(E_INVALIDARG));
+    }
+    // The picker acts for the requesting user, so its XUID is the one
+    // `XUserGetId` would return for that handle. No handle means the
+    // default offline user, as in the find-for-device pairing.
+    let xuid = if args.r8 != 0 {
+        let users = state.xusers.lock().expect("XUser state");
+        match users
+            .user(args.r8)
+            .and_then(super::super::xuser::synthetic_id)
+        {
+            Ok(xuid) => xuid,
+            Err(_) => return Ok(PickerAnswer::Refused(E_INVALIDARG)),
+        }
+    } else {
+        match offline_user_xuid(state_ref) {
+            Ok(xuid) => xuid,
+            Err(error) => return Ok(PickerAnswer::Refused(error)),
+        }
+    };
+    let selectable = read_xuid_list(memory, select_count, select_list)?;
+    let preselected = read_xuid_list(memory, preselected_count, preselected_list)?;
+    // The title's own set is authoritative: confirm the offline user when
+    // it was offered (or when no set was offered), else take the first
+    // preselection the title itself offered, else select nothing.
+    let chosen = if selectable.is_empty() || selectable.contains(&xuid) {
+        Some(xuid)
+    } else {
+        preselected
+            .into_iter()
+            .find(|candidate| selectable.contains(candidate))
+    };
+    Ok(match chosen {
+        Some(chosen) => PickerAnswer::Selected(chosen),
+        None => PickerAnswer::Nothing,
+    })
+}
+
+/// The selection remembered for one completed picker block, if any.
+fn picker_selection(inner: &Arc<Mutex<Inner>>, block: u64) -> Option<Option<u64>> {
+    inner
+        .lock()
+        .expect("private runtime objects")
+        .picker_results
+        .get(&block)
+        .copied()
+}
+
+/// Whether the remembered selection is the offline user itself, so only that
+/// pick counts as engagement: a friend chosen from a multiplayer list must
+/// not sign anyone in.
+fn picker_selected_offline_user(
+    inner: &Arc<Mutex<Inner>>,
+    state_ref: &std::sync::Weak<ServicesState>,
+    block: u64,
+) -> bool {
+    let Some(Some(selected)) = picker_selection(inner, block) else {
+        return false;
+    };
+    matches!(offline_user_xuid(state_ref), Ok(xuid) if xuid == selected)
+}
+
+/// Game-UI player-picker async `(this, block, requesting user, prompt,
+/// selectable count/list, preselected count/list, min, max)`: reads the
+/// bounded lists, remembers the one-player synthetic answer and completes
+/// the block at once. A request outside the model (unbounded list, unknown
+/// requesting user) is refused from the begin call instead of completing.
+fn gameui_picker_begin(
+    inner: &Arc<Mutex<Inner>>,
+    state_ref: &std::sync::Weak<ServicesState>,
+    args: &Win64Args,
+    memory: &mut GuestMemory,
+) -> Result<u64, ExitReason> {
+    if !owned(inner, args.rcx) {
+        return Ok(E_INVALIDARG);
+    }
+    let block = args.rdx;
+    if block == 0 {
+        return Ok(E_INVALIDARG);
+    }
+    let selection = match picker_answer(state_ref, args, memory)? {
+        PickerAnswer::Selected(xuid) => Some(xuid),
+        PickerAnswer::Nothing => None,
+        PickerAnswer::Refused(error) => return Ok(error),
+    };
+    {
+        let mut state = inner.lock().expect("private runtime state");
+        if !state.picker_results.contains_key(&block)
+            && state.picker_results.len() >= PICKER_MAX_RESULTS
+            && let Some(oldest) = state.picker_results.keys().next().copied()
+        {
+            state.picker_results.remove(&oldest);
+        }
+        state.picker_results.insert(block, selection);
+    }
+    async_complete(inner, state_ref, args, memory, block)
+}
+
+/// Game-UI player-picker result count `(this, block, &u32 count)`: the
+/// number of players the synthetic picker selected for this block (0 or
+/// 1), as remembered by slot 11. A block the picker never began is
+/// `E_INVALIDARG`.
 fn gameui_picker_count(
     inner: &Arc<Mutex<Inner>>,
     state_ref: &std::sync::Weak<ServicesState>,
@@ -2711,23 +2862,24 @@ fn gameui_picker_count(
     if status != 0 {
         return Ok(status);
     }
+    let Some(selection) = picker_selection(inner, args.rdx) else {
+        return Ok(E_INVALIDARG);
+    };
     if args.r8 == 0 {
         return Ok(E_POINTER);
     }
-    if let Err(error) = offline_user_exists(state_ref) {
-        return Ok(error);
-    }
     memory.check_write(args.r8, 4).map_err(fault)?;
-    memory.write_u32(args.r8, 1).map_err(fault)?;
+    memory
+        .write_u32(args.r8, u32::from(selection.is_some()))
+        .map_err(fault)?;
     Ok(S_OK)
 }
 
 /// Game-UI player-picker result
-/// `(this, block, buffer_count, buffer, &u32 used)`: the picked player
-/// list holds the one offline user's synthetic XUID (the value
-/// `XUserGetId` returns for that user, not its handle), written when
-/// the caller's buffer has room for it; `used` (optional) reports how
-/// many entries were written.
+/// `(this, block, buffer_count, buffer, &u32 used)`: the selected player
+/// XUIDs (the values `XUserGetId` returns, not handles) from the answer
+/// slot 11 remembered, written up to the caller's buffer count; `used`
+/// (optional) reports how many entries were written.
 fn gameui_picker_result(
     inner: &Arc<Mutex<Inner>>,
     state_ref: &std::sync::Weak<ServicesState>,
@@ -2738,18 +2890,19 @@ fn gameui_picker_result(
     if status != 0 {
         return Ok(status);
     }
-    let xuid = match offline_user_xuid(state_ref) {
-        Ok(xuid) => xuid,
-        Err(error) => return Ok(error),
+    let Some(selection) = picker_selection(inner, args.rdx) else {
+        return Ok(E_INVALIDARG);
     };
     let mut written: u32 = 0;
     if args.r8 > 0 {
         if args.r9 == 0 {
             return Ok(E_POINTER);
         }
-        memory.check_write(args.r9, 8).map_err(fault)?;
-        memory.write_u64(args.r9, xuid).map_err(fault)?;
-        written = 1;
+        if let Some(xuid) = selection {
+            memory.check_write(args.r9, 8).map_err(fault)?;
+            memory.write_u64(args.r9, xuid).map_err(fault)?;
+            written = 1;
+        }
     }
     let used = args.get(4, memory).map_err(fault)?;
     if used != 0 {
@@ -2757,6 +2910,20 @@ fn gameui_picker_result(
         memory.write_u32(used, written).map_err(fault)?;
     }
     Ok(S_OK)
+}
+
+/// Game-UI notification position hint `(this, position)`: the documented
+/// enum (`XGameUiNotificationPositionHint`, 0-5) is accepted. Xenora shows
+/// no toast notifications, so the hint has no effect - the API documents
+/// that the system may ignore it - and a value outside the enum is refused.
+fn gameui_notification_position(inner: &Arc<Mutex<Inner>>, args: &Win64Args) -> u64 {
+    if !owned(inner, args.rcx) {
+        return E_INVALIDARG;
+    }
+    if args.rdx > 5 {
+        return E_INVALIDARG;
+    }
+    S_OK
 }
 
 /// Fallback game-save initialize result `(this, block, &provider)`: the
@@ -4360,16 +4527,17 @@ impl PrivateRuntimeApi {
                                     args.rcx, args.rdx, args.r8, args.r9
                                 ));
                             }
-                            let result =
-                                async_complete(&shared, &state_ref, args, memory, args.rdx);
+                            let result = gameui_picker_begin(&shared, &state_ref, args, memory);
                             if matches!(result, Ok(0))
+                                && picker_selected_offline_user(&shared, &state_ref, args.rdx)
                                 && let Some(state) = state_ref.upgrade()
                             {
                                 // The picker is the engagement path: the
                                 // picked offline user becomes signed in and
                                 // the association/change callbacks a menu
                                 // registered are delivered (idempotent with
-                                // the XUserAddResult trigger).
+                                // the XUserAddResult trigger). A picker that
+                                // selected nobody is a cancel, not engagement.
                                 let (associations, changes) = state
                                     .xusers
                                     .lock()
@@ -4458,6 +4626,15 @@ impl PrivateRuntimeApi {
                             }
                             result
                         },
+                    );
+                    Ok(())
+                }
+                16 => {
+                    registry.register_with_status(
+                        GAMEUI_SLOTS,
+                        name,
+                        ServiceStatus::Partial,
+                        move |args, _, _| Ok(gameui_notification_position(&shared, args)),
                     );
                     Ok(())
                 }
@@ -5712,12 +5889,33 @@ mod tests {
         r9: u64,
         stack0: u64,
     ) -> u64 {
+        dispatch_slot_stack(registry, memory, object, slot, rdx, r8, r9, &[stack0])
+    }
+
+    /// Dispatch one vtable slot with every stack argument after the shadow
+    /// space (the first lands at `rsp + 40`), for methods that take more
+    /// than one stack argument such as the player picker.
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_slot_stack(
+        registry: &ImportRegistry,
+        memory: &mut GuestMemory,
+        object: u64,
+        slot: usize,
+        rdx: u64,
+        r8: u64,
+        r9: u64,
+        stack: &[u64],
+    ) -> u64 {
         let vtable = memory.read_u64(object).unwrap();
         let method = memory.read_u64(vtable + slot as u64 * 8).unwrap();
         let mut cpu = CpuState::new(0x1000, 0x8000);
         cpu.set(Register::Rsp, 0x10100);
         memory.write_u64(0x10100, RETURN).unwrap();
-        memory.write_u64(0x10100 + 40, stack0).unwrap();
+        for (index, value) in stack.iter().enumerate() {
+            memory
+                .write_u64(0x10100 + 40 + index as u64 * 8, *value)
+                .unwrap();
+        }
         cpu.set(Register::Rcx, object);
         cpu.set(Register::Rdx, rdx);
         cpu.set(Register::R8, r8);
@@ -6829,6 +7027,26 @@ mod tests {
     }
 
     #[test]
+    fn gameui_notification_position_hint_is_accepted_and_bounded() {
+        let (_state, registry, _private, mut memory) = setup();
+        let object = acquire_pair(&registry, &mut memory, &GAMEUI_CLASS, &GAMEUI_IID);
+        // Slot 16 (0x80): every documented XGameUiNotificationPositionHint
+        // value is accepted. The hint has no effect because Xenora shows no
+        // toast notifications, which the API documents as allowed.
+        for position in 0..=5 {
+            assert_eq!(
+                dispatch_slot(&registry, &mut memory, object, 16, position, 0, 0, 0),
+                S_OK,
+                "position {position}"
+            );
+        }
+        assert_eq!(
+            dispatch_slot(&registry, &mut memory, object, 16, 6, 0, 0, 0),
+            E_INVALIDARG
+        );
+    }
+
+    #[test]
     fn gameui_player_picker_completes_with_the_offline_user() {
         let (state, registry, _private, mut memory) = setup();
         let object = acquire_pair(&registry, &mut memory, &GAMEUI_CLASS, &GAMEUI_IID);
@@ -6866,8 +7084,8 @@ mod tests {
         let change_token = memory.read_u64(0x10110).unwrap();
         assert_ne!(change_token, 0);
         assert_eq!(state.xusers.lock().unwrap().change_pending(change_token), 0);
-        // Slot 11 (0x58) picker async completes at once; the prompt and
-        // player-list arguments are not dereferenced offline.
+        // Slot 11 (0x58) picker async completes at once; no player list is
+        // supplied, so the request is answered for the offline user.
         assert_eq!(
             dispatch_slot(&registry, &mut memory, object, 11, 0x10180, 0, 0, 0),
             S_OK
@@ -6916,6 +7134,141 @@ mod tests {
         );
         assert_eq!(memory.read_u64(0x10198).unwrap(), 0xdead_beef);
         assert_eq!(memory.read_u32(0x101a0).unwrap(), 0);
+    }
+
+    /// The picker's selection must come from the set the title offered:
+    /// confirming a XUID the title never presented would hand it a player it
+    /// cannot resolve. With no offered match and no preselection the
+    /// documented cancelled shape (zero results) is returned instead.
+    #[test]
+    fn gameui_player_picker_stays_within_the_titles_player_set() {
+        let (state, registry, _private, mut memory) = setup();
+        let object = acquire_pair(&registry, &mut memory, &GAMEUI_CLASS, &GAMEUI_IID);
+        let offline_xuid = {
+            let mut users = state.xusers.lock().unwrap();
+            let handle = users.find_for_device_handle().unwrap();
+            let xuid = users
+                .user(handle)
+                .and_then(crate::services::xuser::synthetic_id)
+                .unwrap();
+            users.release_handle(handle);
+            xuid
+        };
+        // Slot 11 stack arguments: selectable count/list, preselected
+        // count/list, minimum and maximum selection.
+        let begin = |registry: &ImportRegistry,
+                     memory: &mut GuestMemory,
+                     block: u64,
+                     select_count: u64,
+                     select_list: u64,
+                     preselected_count: u64,
+                     preselected_list: u64| {
+            dispatch_slot_stack(
+                registry,
+                memory,
+                object,
+                11,
+                block,
+                0,
+                0,
+                &[
+                    select_count,
+                    select_list,
+                    preselected_count,
+                    preselected_list,
+                    0,
+                    1,
+                ],
+            )
+        };
+        let count = |registry: &ImportRegistry, memory: &mut GuestMemory, block: u64, out: u64| {
+            assert_eq!(
+                dispatch_slot(registry, memory, object, 12, block, out, 0, 0),
+                S_OK
+            );
+            memory.read_u32(out).unwrap()
+        };
+        let result = |registry: &ImportRegistry, memory: &mut GuestMemory, block: u64, out: u64| {
+            assert_eq!(
+                dispatch_slot(registry, memory, object, 13, block, 1, out + 8, out),
+                S_OK
+            );
+            (
+                memory.read_u64(out + 8).unwrap(),
+                memory.read_u32(out).unwrap(),
+            )
+        };
+
+        // The title offers two players, neither of them the offline user,
+        // and preselects nobody: nothing is selected.
+        memory.write_u64(0x10500, 0x1111).unwrap();
+        memory.write_u64(0x10508, 0x2222).unwrap();
+        memory.write_u64(0x10618, 0xdead_beef).unwrap();
+        assert_eq!(
+            begin(&registry, &mut memory, 0x10400, 2, 0x10500, 0, 0),
+            S_OK
+        );
+        assert_eq!(count(&registry, &mut memory, 0x10400, 0x10600), 0);
+        assert_eq!(
+            result(&registry, &mut memory, 0x10400, 0x10610),
+            (0xdead_beef, 0)
+        );
+
+        // The offline user is selected when the title offered it.
+        memory.write_u64(0x10510, 0x1111).unwrap();
+        memory.write_u64(0x10518, offline_xuid).unwrap();
+        assert_eq!(
+            begin(&registry, &mut memory, 0x10440, 2, 0x10510, 0, 0),
+            S_OK
+        );
+        assert_eq!(count(&registry, &mut memory, 0x10440, 0x10600), 1);
+        assert_eq!(
+            result(&registry, &mut memory, 0x10440, 0x10610),
+            (offline_xuid, 1)
+        );
+
+        // A preselection the title offered wins when the offline user is
+        // absent from the list.
+        memory.write_u64(0x10520, 0x1111).unwrap();
+        memory.write_u64(0x10528, 0x2222).unwrap();
+        memory.write_u64(0x10530, 0x2222).unwrap();
+        assert_eq!(
+            begin(&registry, &mut memory, 0x10480, 2, 0x10520, 1, 0x10530),
+            S_OK
+        );
+        assert_eq!(count(&registry, &mut memory, 0x10480, 0x10600), 1);
+        assert_eq!(
+            result(&registry, &mut memory, 0x10480, 0x10610),
+            (0x2222, 1)
+        );
+
+        // A list past the bound is refused instead of truncated.
+        assert_eq!(
+            begin(
+                &registry,
+                &mut memory,
+                0x104c0,
+                PICKER_MAX_PLAYERS as u64 + 1,
+                0x10500,
+                0,
+                0
+            ),
+            E_INVALIDARG
+        );
+        // A requesting user that is not a live handle is refused too.
+        assert_eq!(
+            dispatch_slot_stack(
+                &registry,
+                &mut memory,
+                object,
+                11,
+                0x104c0,
+                0xdead,
+                0,
+                &[0, 0, 0, 0, 0, 1]
+            ),
+            E_INVALIDARG
+        );
     }
 
     #[test]

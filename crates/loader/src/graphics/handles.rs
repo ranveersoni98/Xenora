@@ -2271,7 +2271,10 @@ pub const MAX_LINEAR_TEXTURE_DIMENSION: u32 = 16384;
 /// Most mip levels a committed 2D texture may have.
 pub const MAX_TEXTURE_MIP_LEVELS: u32 = 8;
 /// `GetDescriptorHandleIncrementSize` for both supported heap types. Guests
-/// must query it rather than assume a value, as on D3D12.
+/// must query it rather than assume a value, as on D3D12. The 16-byte RDNA2
+/// sampler encoding (an S# is four dwords) is the hardware descriptor
+/// payload, not this heap stride: the runtime reports 32 for both heap types
+/// and decodes every recorded handle with that reported stride.
 pub const DESCRIPTOR_HANDLE_INCREMENT: u32 = 32;
 /// `D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND`.
 pub const DESCRIPTOR_RANGE_OFFSET_APPEND: u32 = 0xffff_ffff;
@@ -2437,6 +2440,12 @@ impl GpuDescriptorHandle {
 pub enum TextureFormat {
     Rgba8Unorm,
     R8Unorm,
+    /// DXGI A8_UNORM (65), 1 byte per texel. A shader samples it as
+    /// `(0, 0, 0, a)`, so the byte is alpha, not colour. Metal has no A8
+    /// pixel format: the native placement stores the byte in `R8Unorm` and
+    /// the sampled upload expands it to RGBA8 (see
+    /// [`decode_a8_rgba8`](crate::graphics::decode_a8_rgba8)).
+    A8Unorm,
     /// DXGI R8_UINT (62), 1 byte per texel (integer, not normalized).
     R8Uint,
     R32Uint,
@@ -2546,6 +2555,7 @@ impl TextureFormat {
         match format {
             DXGI_FORMAT_R8G8B8A8_UNORM => Some(Self::Rgba8Unorm),
             61 => Some(Self::R8Unorm),
+            65 => Some(Self::A8Unorm),
             62 => Some(Self::R8Uint),
             DXGI_FORMAT_R32_UINT => Some(Self::R32Uint),
             DXGI_FORMAT_BC1_UNORM => Some(Self::Bc1Unorm),
@@ -2634,7 +2644,7 @@ impl TextureFormat {
             | Self::R16Uint
             | Self::R16Snorm
             | Self::R16Sint => width as usize * height as usize * 2,
-            Self::R8Unorm | Self::R8Uint | Self::R8Snorm | Self::R8Sint => {
+            Self::R8Unorm | Self::A8Unorm | Self::R8Uint | Self::R8Snorm | Self::R8Sint => {
                 width as usize * height as usize
             }
             Self::Bc1Unorm => width.div_ceil(4) as usize * height.div_ceil(4) as usize * 8,
@@ -2988,33 +2998,46 @@ pub enum RootParameter {
     },
 }
 
-/// `D3D12_ROOT_SIGNATURE_DESC`, unserialized. Static samplers are counted only:
-/// any is unsupported.
+/// `D3D12_ROOT_SIGNATURE_DESC`, unserialized. Static samplers are carried as a
+/// count only: the record array (filter, address modes, LOD range, border,
+/// register/space/visibility) is not part of this description, so a nonzero
+/// count cannot be validated or bound and is refused by name. The RTS0 payload
+/// path carries the records and does support them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RootSignatureDesc {
     pub parameters: Vec<RootParameter>,
     pub static_sampler_count: u32,
 }
 
-/// One table/register binding the current translated graphics ABI requires.
+/// One t0/s0 binding the current translated graphics ABI requires,
+/// independent of how the root signature names it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct RequiredTableBinding {
-    parameter: usize,
-    /// Descriptor offset from the table base that names register zero.
-    descriptor_offset: u32,
+enum RequiredBinding {
+    /// A descriptor table at `parameter`; the descriptor naming register zero
+    /// sits `descriptor_offset` slots past the table base.
+    Table {
+        parameter: usize,
+        descriptor_offset: u32,
+    },
+    /// A root descriptor (CBV/SRV/UAV) set directly at `parameter`.
+    RootDescriptor { parameter: usize },
+    /// The static sampler record at `index` in the root signature model.
+    StaticSampler { index: usize },
 }
 
 /// The runtime root signature. The validated RTS0 model is the authoritative
 /// layout; pixel-stage `t0` and `s0` are present for textured pipelines, while
 /// COM root signatures may be empty or contain root constants / CBV / UAV tables.
+/// The t0/s0 sources are recorded by origin (table, root descriptor, root
+/// constants or static sampler), not by one hard-coded table shape.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct RootSignature {
     preserve_equal_com_layout: bool,
     /// The device that created this root signature.
     device: GraphicsHandle,
     model: Rts0RootSignature,
-    srv: Option<RequiredTableBinding>,
-    sampler: Option<RequiredTableBinding>,
+    srv: Option<RequiredBinding>,
+    sampler: Option<RequiredBinding>,
 }
 
 impl RootSignature {
@@ -3029,13 +3052,11 @@ impl RootSignature {
         }
     }
 
-    fn range_kind(kind: u32, allow_cbv_uav: bool) -> Result<DescriptorRangeType, GraphicsError> {
+    fn range_kind(kind: u32) -> Result<DescriptorRangeType, GraphicsError> {
         match kind {
             0 => Ok(DescriptorRangeType::Srv),
-            1 if allow_cbv_uav => Ok(DescriptorRangeType::Uav),
-            2 if allow_cbv_uav => Ok(DescriptorRangeType::Cbv),
-            1 => Err(GraphicsError::Unsupported("UAV descriptor range")),
-            2 => Err(GraphicsError::Unsupported("CBV descriptor range")),
+            1 => Ok(DescriptorRangeType::Uav),
+            2 => Ok(DescriptorRangeType::Cbv),
             3 => Ok(DescriptorRangeType::Sampler),
             _ => Err(GraphicsError::Unsupported("descriptor range type")),
         }
@@ -3095,6 +3116,20 @@ impl RootSignature {
         Ok(offsets)
     }
 
+    /// Record the one source for a shader binding. Two sources for the same
+    /// register are ambiguous and fail closed instead of picking one.
+    fn require_unique(
+        slot: &mut Option<RequiredBinding>,
+        binding: RequiredBinding,
+    ) -> Result<(), GraphicsError> {
+        if slot.replace(binding).is_some() {
+            return Err(GraphicsError::Unsupported(
+                "ambiguous pixel register-zero descriptor binding",
+            ));
+        }
+        Ok(())
+    }
+
     fn from_model(device: GraphicsHandle, model: Rts0RootSignature) -> Result<Self, GraphicsError> {
         Self::from_model_policy(device, model, true)
     }
@@ -3117,22 +3152,44 @@ impl RootSignature {
         if model.flags & !ADMITTED_ROOT_SIGNATURE_FLAGS != 0 {
             return Err(GraphicsError::Unsupported("root signature flags"));
         }
-        if !model.static_samplers.is_empty() {
-            if require_textured_pair {
-                return Err(GraphicsError::Unsupported("static sampler execution"));
-            }
-            // Codec validates structure; do not infer an executable binding
-            // from the legacy t0/s0 authored path for static-sampler signatures.
-            return Ok(Self {
-                preserve_equal_com_layout: !require_textured_pair,
-                device,
-                model,
-                srv: None,
-                sampler: None,
-            });
-        }
         let mut srv = None;
         let mut sampler = None;
+        // Static samplers stay in the model (the codec validated every record).
+        // Only a pixel-visible record naming s0 in register space 0 is the
+        // sampler source; one the draw never references is preserved but never
+        // bound. The register space is part of the identity: a static sampler
+        // in another space cannot shadow the space-0 sampler a draw reads.
+        for (index, record) in model.static_samplers.iter().enumerate() {
+            if matches!(record[12], 0 | 5)
+                && record[10] == 0
+                && (!require_textured_pair || record[11] == 0)
+            {
+                Self::require_unique(&mut sampler, RequiredBinding::StaticSampler { index })?;
+            }
+        }
+        // The native static-sampler identity authority is
+        // `xenora_metal::resources::find_static_sampler`: it matches the
+        // s-register, register space and stage visibility and refuses
+        // ambiguity. Confirm the record selected above is the one it names,
+        // so the runtime and the Metal sampler plan cannot disagree.
+        if require_textured_pair {
+            if let Some(RequiredBinding::StaticSampler { index }) = sampler {
+                let records = model
+                    .static_samplers
+                    .iter()
+                    .map(|words| {
+                        xenora_metal::resources::StaticSamplerDesc::from_words(*words)
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|_| GraphicsError::Unsupported("static sampler record"))?;
+                let selected =
+                    xenora_metal::resources::find_static_sampler(&records, 0, 0, 5)
+                        .map_err(|_| GraphicsError::Unsupported("static sampler s0"))?;
+                if selected.words() != records[index].words() {
+                    return Err(GraphicsError::Unsupported("static sampler s0"));
+                }
+            }
+        }
         for (parameter, parameter_desc) in model.parameters.iter().enumerate() {
             match &parameter_desc.binding {
                 Binding::Table(ranges) => {
@@ -3200,58 +3257,43 @@ impl RootSignature {
                         cursor = start
                             .checked_add(range.count)
                             .expect("range extent validated in the pass above");
-                        let kind = Self::range_kind(range.kind, !require_textured_pair)?;
-                        // PHOENIX_GRAPHICS_BATCH_V5: DESCRIPTORS_VOLATILE is
-                        // admitted as COM metadata for nonzero register spaces.
-                        // Never derive the executable t0/s0 pair from a flagged
-                        // range; its binding lifetime has not been implemented.
-                        if range.flags != 0 {
-                            if !require_textured_pair
-                                && model.version == 2
-                                && range.flags == 1
-                                && range.space != 0
-                            {
-                                continue;
-                            }
-                            return Err(GraphicsError::Unsupported(
-                                "descriptor range flags in the bounded runtime",
-                            ));
-                        }
-                        if !pixel_visible || range.register != 0 || range.space != 0 {
+                        // CBV and UAV ranges are metadata here: they are
+                        // capacity-checked and bound like every other range,
+                        // while only SRV/sampler ranges name t0/s0.
+                        let kind = Self::range_kind(range.kind)?;
+                        // Range flags describe descriptor/data lifetime. The
+                        // codec already validated them (version, mask, one
+                        // data lifetime, sampler restriction); resolution reads
+                        // the live descriptor and checks the recorded heap
+                        // revision at the draw, which is conservative for every
+                        // admitted flag. They are preserved, never ignored.
+                        // t0/s0 are identified by register, not by origin:
+                        // a table range in any register space resolves the
+                        // same way a root descriptor or static sampler does.
+                        if !pixel_visible || range.register != 0 {
                             continue;
                         }
-                        let required = RequiredTableBinding {
+                        let required = RequiredBinding::Table {
                             parameter,
                             descriptor_offset: start,
                         };
                         match kind {
                             DescriptorRangeType::Srv => {
-                                if srv.replace(required).is_some() {
-                                    return Err(GraphicsError::Unsupported(
-                                        "ambiguous pixel register-zero descriptor binding",
-                                    ));
-                                }
+                                Self::require_unique(&mut srv, required)?;
                             }
                             DescriptorRangeType::Sampler => {
-                                if sampler.replace(required).is_some() {
-                                    return Err(GraphicsError::Unsupported(
-                                        "ambiguous pixel register-zero descriptor binding",
-                                    ));
-                                }
+                                Self::require_unique(&mut sampler, required)?;
                             }
                             DescriptorRangeType::Cbv | DescriptorRangeType::Uav => {}
                         }
                     }
                 }
                 Binding::Constants { count, .. } => {
-                    if require_textured_pair {
-                        return Err(GraphicsError::Unsupported(
-                            "root constants or root descriptors",
-                        ));
-                    }
                     if *count == 0 || *count > 64 {
                         return Err(GraphicsError::Unsupported("invalid root constant count"));
                     }
+                    // Root constants can back a constant buffer (resolved by
+                    // the draw's constant-buffer path); they never name t0/s0.
                 }
                 Binding::Descriptor {
                     kind,
@@ -3259,33 +3301,37 @@ impl RootSignature {
                     space,
                     flags,
                 } => {
-                    // CXCV/CXCVII: root CBV, SRV and UAV descriptors are
-                    // admitted as bounded metadata. `RootSignature::validate`
-                    // already bounds the kind (CBV 2, SRV 3, UAV 4), the
-                    // version-2-only descriptor flags with at most one set
-                    // bit, the visibility and the 64-dword root cost, so no
-                    // dense host storage is derived from a register number.
-                    // Creation stays separate from pipeline execution:
-                    // consuming a root descriptor during a draw remains
-                    // unsupported until the draw path resolves it.
-                    if require_textured_pair {
-                        return Err(GraphicsError::Unsupported(
-                            "root constants or root descriptors",
-                        ));
+                    // Root CBV, SRV and UAV descriptors are bounded by
+                    // `RootSignature::validate` (kind, version-2 flag bits,
+                    // visibility, 64-dword root cost). A root SRV at t0 is the
+                    // same t0 source as a table range; a root CBV backs a
+                    // constant buffer; a root UAV is not a pixel texture.
+                    let _ = (space, flags);
+                    if !matches!(parameter_desc.visibility, 0 | 5) || *register != 0 {
+                        continue;
                     }
-                    let _ = (kind, register, space, flags);
+                    match kind {
+                        3 => Self::require_unique(
+                            &mut srv,
+                            RequiredBinding::RootDescriptor { parameter },
+                        )?,
+                        2 | 4 => {}
+                        _ => {
+                            return Err(GraphicsError::Unsupported("root descriptor kind"));
+                        }
+                    }
                 }
             }
         }
         if require_textured_pair && (srv.is_none() || sampler.is_none()) {
             return Err(GraphicsError::Unsupported(
-                "root signature without both an SRV and a sampler table",
+                "root signature without both an SRV and a sampler",
             ));
         }
         if srv.is_some() != sampler.is_some() {
             if require_textured_pair {
                 return Err(GraphicsError::Unsupported(
-                    "root signature without both an SRV and a sampler table",
+                    "root signature without both an SRV and a sampler",
                 ));
             }
             // No incomplete legacy pair is exposed. Typed V46 resolves each
@@ -3304,7 +3350,11 @@ impl RootSignature {
 
     fn from_desc(device: GraphicsHandle, desc: &RootSignatureDesc) -> Result<Self, GraphicsError> {
         if desc.static_sampler_count != 0 {
-            return Err(GraphicsError::Unsupported("static samplers"));
+            // A count alone names no filter/address/LOD/border/register/
+            // space/visibility, so no record can be validated or bound.
+            return Err(GraphicsError::Unsupported(
+                "static samplers require the RTS0 record path",
+            ));
         }
         let mut parameters = Vec::with_capacity(desc.parameters.len());
         for parameter in &desc.parameters {
@@ -4435,6 +4485,23 @@ pub type Rdna2AbiPipelineCompiler = Arc<
         + Send
         + Sync,
 >;
+
+/// Prepares a translated pipeline descriptor into the opaque prepared state a
+/// draw backend consumes (`CompiledRdna2Pipeline::prepared`).
+///
+/// Installed by the runner so the PSO prewarm worker can run the Metal pipeline
+/// build that would otherwise happen on the first draw. The descriptor is the
+/// exact one stored in the pipeline registry entry, so a state prepared here is
+/// interchangeable with one the draw path builds from the same descriptor.
+/// `None` (the default, and every headless test) means nothing can be prepared
+/// ahead of time and the draw path prepares as before.
+pub type PipelinePrepareBackend = Arc<
+    dyn Fn(
+            &xenora_metal::PreparedPipelineDesc,
+        ) -> Result<Arc<dyn std::any::Any + Send + Sync>, GraphicsError>
+        + Send
+        + Sync,
+>;
 /// Renderer for an explicit-ABI triangle-list draw.
 pub type Rdna2GeometryRenderer =
     Arc<dyn Fn(&AbiGeometryDraw<'_>) -> Result<Vec<u8>, GraphicsError> + Send + Sync>;
@@ -5490,6 +5557,9 @@ pub struct GraphicsContext {
     phoenix_v44_compiler: Option<PhoenixV44Compiler>,
     phoenix_v44_renderer: Option<PhoenixV44Renderer>,
     rdna2_abi_compiler: Option<Rdna2AbiPipelineCompiler>,
+    /// Optional backend that prepares a stored pipeline descriptor ahead of
+    /// its first draw (see [`PipelinePrepareBackend`]).
+    pipeline_prepare: Option<PipelinePrepareBackend>,
     rdna2_geometry_renderer: Option<Rdna2GeometryRenderer>,
     next_id: u32,
     /// Process-unique identity of this context. Process-wide caches keyed by

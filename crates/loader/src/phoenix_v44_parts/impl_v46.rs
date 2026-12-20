@@ -20,9 +20,9 @@ impl GraphicsContext {
         {
             return Err(GraphicsError::InvalidDescriptor);
         }
-        self.resolve_table(
+        self.resolve_binding(
             &st.bindings,
-            RequiredTableBinding {
+            RequiredBinding::Table {
                 parameter,
                 descriptor_offset: offset,
             },
@@ -714,6 +714,7 @@ impl GraphicsContext {
                         let expected_dxgi = match format {
                             TextureFormat::Rgba8Unorm => 28,
                             TextureFormat::R8Unorm => 61,
+                            TextureFormat::A8Unorm => 65,
                             TextureFormat::Rgba16Float => 10,
                             _ => 0,
                         };
@@ -896,6 +897,7 @@ impl GraphicsContext {
                 format,
                 TextureFormat::Rgba8Unorm
                     | TextureFormat::R8Unorm
+                    | TextureFormat::A8Unorm
                     | TextureFormat::Rgba16Float
                     | TextureFormat::Bc3Unorm
                     | TextureFormat::Bc7Unorm
@@ -1037,6 +1039,100 @@ fn phoenix_v46_placed_srv_sampled_resolution_succeeds() {
     let out = out.unwrap();
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].2, TextureFormat::Rgba8Unorm);
+    assert_eq!((out[0].3, out[0].4), (4, 2));
+    assert_eq!(out[0].5, pattern);
+}
+
+#[cfg(test)]
+#[test]
+fn phoenix_v46_placed_a8_srv_sampled_resolution_succeeds() {
+    PHOENIX_V64_TEST_ENABLED.with(|c| c.set(true));
+    let mut g = GraphicsContext::new();
+    let device = g.create_device().unwrap();
+    g.set_phoenix_v16_msaa_factory(|_, _| Ok(std::sync::Arc::new(1u32)));
+    let mut clear = [0u8; 20];
+    clear[..4].copy_from_slice(&65u32.to_le_bytes());
+    let placed = g
+        .create_phoenix_v16_msaa(
+            device,
+            PhoenixV16MsaaDesc {
+                base: 0x10_0000,
+                bytes: 32,
+                width: 4,
+                height: 2,
+                samples: 1,
+                mip_levels: 1,
+                depth: false,
+                clear,
+            },
+        )
+        .unwrap();
+    let heap = g.create_descriptor_heap(device, 0, 4, true).unwrap();
+    let start = g.cpu_descriptor_handle_for_heap_start(heap).unwrap();
+    g.create_shader_resource_view(
+        placed,
+        &ShaderResourceViewDesc {
+            format: 65,
+            view_dimension: SrvDimension::Texture2D,
+            most_detailed_mip: 0,
+            mip_levels: 1,
+        },
+        start,
+    )
+    .unwrap();
+    let model = Rts0RootSignature {
+        version: 2,
+        flags: 0,
+        static_samplers: vec![],
+        parameters: vec![Rts0Parameter {
+            visibility: 5,
+            binding: Binding::Table(vec![Rts0Range {
+                kind: 0,
+                count: 1,
+                register: 0,
+                space: 0,
+                flags: 0,
+                offset: 0,
+            }]),
+        }],
+    };
+    let root = g.create_com_root_signature_model(device, model).unwrap();
+    let mut st = PhoenixV36ExecState::new();
+    st.bindings.root_signature = Some((root, g.root_signatures[&root].clone()));
+    st.bindings.srv_heap = Some(heap.id);
+    st.bindings.tables[0] = Some(g.gpu_descriptor_handle_for_heap_start(heap).unwrap());
+    st.bindings.table_revisions[0] = Some(g.descriptor_heap(heap).unwrap().revision);
+    let plan = PhoenixV44Plan {
+        topology: crate::pipeline_stream::PrimitiveTopology::Triangle,
+        root,
+        bindings: vec![],
+        textures: vec![PhoenixV44Texture {
+            texture: 0,
+            sampler: 0,
+            visibility: 5,
+            source: PhoenixV44Source::NativeTableSrv {
+                parameter: 0,
+                offset: 0,
+            },
+            sampler_source: PhoenixV46SamplerSource::LoadOnly,
+        }],
+        color: 28,
+        additional_formats: vec![],
+        depth: 0,
+        depth_state: [8, 0],
+        stencil: [0; 7],
+    };
+    let mut memory = GuestMemory::new();
+    memory
+        .map_region(0x10_0000, 4096, crate::memory::MemoryPermissions::READ_WRITE)
+        .unwrap();
+    let pattern: Vec<u8> = (0..8u8).collect();
+    memory.write_bytes(0x10_0000, &pattern).unwrap();
+    let out = g.phoenix_v46_sampled(&st, &plan, device, &memory, &[]);
+    PHOENIX_V64_TEST_ENABLED.with(|c| c.set(false));
+    let out = out.unwrap();
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].2, TextureFormat::A8Unorm);
     assert_eq!((out[0].3, out[0].4), (4, 2));
     assert_eq!(out[0].5, pattern);
 }

@@ -730,13 +730,34 @@ impl FileWorkers {
     /// consumed in any slot order, but at most one is ever
     /// outstanding per slot, so a finished early result simply waits
     /// in its channel until the caller asks for that slot.
+    ///
+    /// A worker read that never returns would stall the whole drain
+    /// (the drain holds the Factory mutex while waiting) with no
+    /// witness at all, so the wait names itself every
+    /// `REPEAT_REPORT` past the first `FIRST_REPORT` while still
+    /// blocked, then keeps waiting. The timeout changes no behavior
+    /// (the same result is still consumed, disconnect still fails)
+    /// and costs one deadline per wait on the healthy path.
     fn wait(&self, slot: usize) -> Result<FileResult, u64> {
-        self.workers
-            .get(slot)
-            .ok_or(FAIL)?
-            .results
-            .recv()
-            .map_err(|_| FAIL)
+        const FIRST_REPORT: Duration = Duration::from_secs(10);
+        const REPEAT_REPORT: Duration = Duration::from_secs(30);
+        let worker = self.workers.get(slot).ok_or(FAIL)?;
+        let started = Instant::now();
+        let mut report_in = FIRST_REPORT;
+        loop {
+            match worker.results.recv_timeout(report_in) {
+                Ok(result) => return Ok(result),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    eprintln!(
+                        "[DS-WORKER-STALL] slot={slot} waited_ms={} workers={}",
+                        started.elapsed().as_millis(),
+                        self.workers.len(),
+                    );
+                    report_in = REPEAT_REPORT;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Err(FAIL),
+            }
+        }
     }
 }
 

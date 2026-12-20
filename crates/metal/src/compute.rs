@@ -41,9 +41,9 @@ pub use render::{
     BlendDraw, BlendFactor, BlendOperation, BlendPass, BlendState, ColorWriteMask, DepthCompare,
     DepthDraw, DepthFill, DepthOutput, DepthPass, DepthState, IndexBuffer, IndexedDraw,
     IndexedPass, MetalBufferStream, MetalRenderFence, MetalResourceStage, MetalSamplerBinding,
-    MetalTextureBinding, PhoenixV366DepthDraw, PreparedBlendAttachment, PreparedColorAttachment,
-    PreparedDepthFormat, PreparedPipelineDesc, PreparedRenderPipeline, PreparedRenderTargetFormat,
-    RetainedDrawQueue,
+    MetalTextureBinding, PhoenixV366DepthDraw, PreparedBatchDraw, PreparedBlendAttachment,
+    PreparedColorAttachment, PreparedDepthFormat, PreparedPipelineDesc, PreparedRenderPipeline,
+    PreparedRenderTargetFormat, RetainedDrawQueue,
 };
 
 const MAX_THREADS_PER_GROUP: usize = 64;
@@ -511,6 +511,15 @@ pub struct NativeCompute {
     fail_on_binary_archive_miss: std::sync::atomic::AtomicBool,
     // Number of buffer barriers encoded by the most recent successful batch.
     batch_barriers: AtomicUsize,
+    // Prepared-batch encode counters (see `render_prepared_batch` in
+    // render_parts/prepared_impl.rs): same-pass groups executed, command
+    // buffers committed, completion waits performed. One group commits one
+    // command buffer and waits once, so a successful run keeps all three
+    // equal. Cumulative for the life of this device context; both the serial
+    // and the opt-in parallel batch encoders count.
+    batch_groups: AtomicUsize,
+    batch_command_buffers: AtomicUsize,
+    batch_waits: AtomicUsize,
 }
 
 /// A submitted dispatch whose result can be collected by its issuing context.
@@ -821,6 +830,9 @@ impl NativeCompute {
                 drawn_manifest: Mutex::default(),
                 fail_on_binary_archive_miss: std::sync::atomic::AtomicBool::new(false),
                 batch_barriers: AtomicUsize::new(0),
+                batch_groups: AtomicUsize::new(0),
+                batch_command_buffers: AtomicUsize::new(0),
+                batch_waits: AtomicUsize::new(0),
             })
         })
     }

@@ -2764,4 +2764,56 @@ mod planned_write_tests {
             .unwrap();
         assert_eq!(memory.read_u8(committed + W49 as u64), Ok(0x33));
     }
+
+    #[test]
+    fn access_probes_resolve_once_and_keep_the_same_permission_answers() {
+        use crate::memory::{FIRST_ENDING_AFTER_CALLS, GuestMemory, MemoryPermissions};
+        let mut memory = GuestMemory::new();
+        // Adjacent read-write regions, and a read-only one further up.
+        memory
+            .map_region(0x10_0000, 0x1000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory
+            .map_region(0x10_1000, 0x1000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory
+            .map_region(0x20_0000, 0x1000, MemoryPermissions::READ_ONLY)
+            .unwrap();
+        let reset = || FIRST_ENDING_AFTER_CALLS.with(|calls| calls.set(0));
+        let resolves = || FIRST_ENDING_AFTER_CALLS.with(std::cell::Cell::get);
+
+        // Single-region hit: one resolve, accepted.
+        reset();
+        assert!(memory.can_read(0x10_0000, 8));
+        assert_eq!(resolves(), 1);
+        // Cross-region span: the first region is resolved once and the walk
+        // continues from it - a second full resolve would count two.
+        reset();
+        assert!(memory.can_read(0x10_0ffc, 8));
+        assert_eq!(resolves(), 1);
+        reset();
+        assert!(memory.can_write(0x10_0ffc, 8));
+        assert_eq!(resolves(), 1);
+        // Permission refusal stays a refusal, still one resolve.
+        reset();
+        assert!(!memory.can_write(0x20_0000, 8));
+        assert_eq!(resolves(), 1);
+        assert!(memory.can_read(0x20_0000, 8));
+        // Unmapped refusal.
+        reset();
+        assert!(!memory.can_read(0x30_0000, 8));
+        assert_eq!(resolves(), 1);
+        // Zero-length keeps the resolver's inclusive-end rule.
+        assert!(memory.can_read(0x10_1000, 0));
+        // Dense span with permission: one resolve, and the write answer
+        // matches the read span + can_write pair it replaced.
+        reset();
+        assert!(memory.dense_write_span(0x10_0000, 8).is_some());
+        assert_eq!(resolves(), 1);
+        reset();
+        assert!(memory.dense_write_span(0x20_0000, 8).is_none());
+        assert_eq!(resolves(), 1);
+        assert!(memory.dense_read_span(0x20_0000, 8).is_some());
+        assert!(!memory.can_write(0x20_0000, 8));
+    }
 }

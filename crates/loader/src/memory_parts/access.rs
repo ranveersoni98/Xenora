@@ -60,6 +60,39 @@ fn interp_va_watch_possible() -> bool {
     *POSSIBLE.get_or_init(|| std::env::var_os("XENORA_WATCH_VA").is_some())
 }
 
+/// Permission kind a piece walk requires, decoded once from the last word
+/// of the `required` string.
+#[derive(Clone, Copy)]
+enum Want {
+    Read,
+    Write,
+    Execute,
+}
+
+fn want_for(required: Option<&'static str>) -> Option<Want> {
+    match required {
+        None => None,
+        Some(text) if text.ends_with("read") => Some(Want::Read),
+        Some(text) if text.ends_with("write") => Some(Want::Write),
+        Some(_) => Some(Want::Execute),
+    }
+}
+
+fn permission_granted(region: &MappedRegion, want: Want) -> bool {
+    match want {
+        Want::Read => region.permissions.read,
+        Want::Write => region.permissions.write,
+        Want::Execute => region.permissions.execute,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only count of first-region resolutions, so the access tests can
+    /// assert one resolve per probe.
+    static FIRST_ENDING_AFTER_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl GuestMemory {
     /// The first region, in table order, that ends after `address`: where
     /// every data access and the resolver start (#102). It is the region a
@@ -83,6 +116,8 @@ impl GuestMemory {
     /// table, which starts above `address`.
     #[inline]
     fn first_ending_after(&self, address: u64) -> Option<(usize, &MappedRegion)> {
+        #[cfg(test)]
+        FIRST_ENDING_AFTER_CALLS.with(|calls| calls.set(calls.get() + 1));
         let regions = &self.regions;
         let front = regions.len().min(FRONT_SCAN);
         let found = regions[..front]
@@ -308,24 +343,31 @@ impl GuestMemory {
         }
         // Decode the permission kind once for the whole walk; the string
         // itself stays the error evidence in the violation below.
-        #[derive(Clone, Copy)]
-        enum Want {
-            Read,
-            Write,
-            Execute,
-        }
-        let want = match required {
-            None => None,
-            Some(text) if text.ends_with("read") => Some(Want::Read),
-            Some(text) if text.ends_with("write") => Some(Want::Write),
-            Some(_) => Some(Want::Execute),
-        };
-        let mut cursor = address;
+        let want = want_for(required);
         // Every region before this one ends at or before `address`, so the
         // loop below would skip it.
         let start = self
             .first_ending_after(address)
             .map_or(self.regions.len(), |(index, _)| index);
+        self.walk_pieces_from(start, address, end, want, required, on_piece)
+    }
+
+    /// [`Self::walk_pieces`]' region loop from an already-resolved first
+    /// region index: callers that had to resolve the first region anyway do
+    /// not search for it a second time.
+    fn walk_pieces_from<F>(
+        &self,
+        start: usize,
+        address: u64,
+        end: u64,
+        want: Option<Want>,
+        required: Option<&'static str>,
+        mut on_piece: F,
+    ) -> Result<(), MemoryError>
+    where
+        F: FnMut(usize, usize, usize),
+    {
+        let mut cursor = address;
         for (skip, region) in self.regions[start..].iter().enumerate() {
             let index = start + skip;
             let region_end = region.base + region.data.len() as u64;
@@ -348,9 +390,7 @@ impl GuestMemory {
             // once per walk (see `want` above), not once per piece.
             let permitted = match want {
                 None => true,
-                Some(Want::Read) => region.permissions.read,
-                Some(Want::Write) => region.permissions.write,
-                Some(Want::Execute) => region.permissions.execute,
+                Some(want) => permission_granted(region, want),
             };
             if let (false, Some(required)) = (permitted, required) {
                 return Err(MemoryError::PermissionViolation {
@@ -366,6 +406,38 @@ impl GuestMemory {
             }
         }
         Err(MemoryError::UnmappedAddress(cursor))
+    }
+
+    /// Whether `[address, address + len)` is fully mapped and grants `want`,
+    /// resolving the first region once: the single-region answer when the
+    /// span lies inside it, otherwise the ordinary resolver walk started
+    /// from that same region instead of searching for it again. Permission,
+    /// guard and fault rules are exactly the walk's.
+    fn span_permitted(&self, address: u64, len: usize, want: Want, required: &'static str) -> bool {
+        if len == 0 {
+            return self
+                .walk_pieces(address, len, Some(required), |_, _, _| {})
+                .is_ok();
+        }
+        let Some(end) = address.checked_add(len as u64) else {
+            return false;
+        };
+        let Some((index, region)) = self.first_ending_after(address) else {
+            return false;
+        };
+        // Fast accept: the whole span inside the first ending-after region
+        // with the permission and no guard is exactly the walk's first (and
+        // only) piece, so the walk would succeed.
+        let fits = address
+            .checked_sub(region.base)
+            .and_then(|offset| usize::try_from(offset).ok())
+            .and_then(|offset| offset.checked_add(len))
+            .is_some_and(|offset_end| offset_end <= region.data.len());
+        if fits && !region.guard && permission_granted(region, want) {
+            return true;
+        }
+        self.walk_pieces_from(index, address, end, Some(want), Some(required), |_, _, _| {})
+            .is_ok()
     }
 
     /// [`Self::walk_pieces`] collecting into a heap piece list. Retained
@@ -571,34 +643,17 @@ impl GuestMemory {
     }
 
     /// Return whether the complete span is writable without mutating it.
+    /// One resolution per call: the probe's fast answer when the span lies
+    /// in the first ending-after region, otherwise the resolver walk from
+    /// that same region (see [`Self::span_permitted`]).
     pub(crate) fn can_write(&self, address: u64, len: usize) -> bool {
-        // Single-region shortcut: the whole span inside the first
-        // ending-after region with the permission and no guard is exactly
-        // the walk's first (and only) piece, so the walk would succeed.
-        // Every other shape falls through to the resolver unchanged, so
-        // zero-length, guard-page, cross-region and fault semantics stay
-        // the resolver's. This is the write probe's common case (the DBT
-        // store proof re-validates a span it just resolved as dense).
-        (len > 0
-            && self
-                .contiguous_region(address, len)
-                .is_some_and(|(index, _)| {
-                    let region = &self.regions[index];
-                    region.permissions.write && !region.guard
-                }))
-            || self.resolve_validated(address, len, Some("write")).is_ok()
+        self.span_permitted(address, len, Want::Write, "write")
     }
 
     /// Return whether the complete span is readable without mutating it.
+    /// One resolution per call, like [`Self::can_write`].
     pub(crate) fn can_read(&self, address: u64, len: usize) -> bool {
-        (len > 0
-            && self
-                .contiguous_region(address, len)
-                .is_some_and(|(index, _)| {
-                    let region = &self.regions[index];
-                    region.permissions.read && !region.guard
-                }))
-            || self.resolve_validated(address, len, Some("read")).is_ok()
+        self.span_permitted(address, len, Want::Read, "read")
     }
 
     /// Validate a complete guest span without mutating it, preserving the
@@ -970,6 +1025,32 @@ impl GuestMemory {
         true
     }
 
+    /// One resolution of the single dense region containing `[address,
+    /// address + size)`, with the read permission (and, for `write`, the
+    /// write permission) required on that same region.
+    fn dense_span_with(
+        &self,
+        address: u64,
+        size: u64,
+        write: bool,
+    ) -> Option<(*const u8, u64, u64)> {
+        let end = address.checked_add(size)?;
+        let (_, region) = self.first_ending_after(address)?;
+        let region_end = region.base + region.data.len() as u64;
+        if region.guard
+            || !region.permissions.read
+            || (write && !region.permissions.write)
+            || address < region.base
+            || end > region_end
+        {
+            return None;
+        }
+        let RegionData::Dense(bytes) = &region.data else {
+            return None;
+        };
+        Some((bytes.as_ptr(), region.base, region_end))
+    }
+
     /// Host base pointer and guest span of the single dense region that
     /// wholly contains `[address, address + size)`, when that region is
     /// readable and not a guard region; `None` otherwise (including spans
@@ -978,16 +1059,23 @@ impl GuestMemory {
     /// moves dense bytes while using it. The DBT probe upholds that by
     /// caching the span only for the current block epoch.
     pub(crate) fn dense_read_span(&self, address: u64, size: u64) -> Option<(*const u8, u64, u64)> {
-        let end = address.checked_add(size)?;
-        let (_, region) = self.first_ending_after(address)?;
-        let region_end = region.base + region.data.len() as u64;
-        if region.guard || !region.permissions.read || address < region.base || end > region_end {
-            return None;
-        }
-        let RegionData::Dense(bytes) = &region.data else {
-            return None;
-        };
-        Some((bytes.as_ptr(), region.base, region_end))
+        self.dense_span_with(address, size, false)
+    }
+
+    /// [`Self::dense_read_span`] additionally proven writable: readable,
+    /// writable and not a guard region, resolved once. Exactly the pair
+    /// `dense_read_span` then `can_write` used to check, since a successful
+    /// read span already lies wholly inside one region. The mutable pointer
+    /// is what lets a guest synchronization word be waited on directly
+    /// (Mach ULW in `host_threads`), since the wait must name the guest
+    /// word's own host address rather than a copy.
+    pub(crate) fn dense_write_span(
+        &self,
+        address: u64,
+        size: u64,
+    ) -> Option<(*mut u8, u64, u64)> {
+        let (host, guest_base, region_end) = self.dense_span_with(address, size, true)?;
+        Some((host.cast_mut(), guest_base, region_end))
     }
 
     /// A stable host address for the 4-byte guest word at `address`, for
@@ -1015,31 +1103,6 @@ impl GuestMemory {
         })
     }
 
-    /// Writable form of [`Self::dense_read_span`]: host base pointer and
-    /// guest span of the single dense region wholly containing
-    /// `[address, address + size)`, when it is readable and writable and
-    /// not a guard region. Same borrowing rule: callers must not mutate
-    /// this `GuestMemory` while using the pointer. This is what lets a
-    /// guest synchronization word be waited on directly (Mach ULW in
-    /// `host_threads`), since the wait must name the guest word's own
-    /// host address rather than a copy.
-    pub(crate) fn dense_write_span(&self, address: u64, size: u64) -> Option<(*mut u8, u64, u64)> {
-        let end = address.checked_add(size)?;
-        let (_, region) = self.first_ending_after(address)?;
-        let region_end = region.base + region.data.len() as u64;
-        if region.guard
-            || !region.permissions.read
-            || !region.permissions.write
-            || address < region.base
-            || end > region_end
-        {
-            return None;
-        }
-        let RegionData::Dense(bytes) = &region.data else {
-            return None;
-        };
-        Some((bytes.as_ptr().cast_mut(), region.base, region_end))
-    }
 }
 
 /// A reserved 4-byte guest word with a stable host address, obtained

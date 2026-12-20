@@ -1047,30 +1047,41 @@ pub(super) fn wait_for_objects(
     timeout: u32,
 ) -> Result<u64, ExitReason> {
     poll_graphics_fence_events(state);
-    // The object table remains locked through validation and consumption.
-    let objects = state.objects.lock().expect("guest object state");
-    let mut waitables: Vec<&Arc<Mutex<Waitable>>> = Vec::with_capacity(handles.len());
-    for (index, handle) in handles.iter().enumerate() {
-        // A repeated handle is invalid only for a wait-all, which could
-        // otherwise consume the same object twice. A wait-any names the
-        // object at its lowest index (the dedup in `try_satisfy_pulsed`)
-        // and takes that one signal once, so duplicates are allowed there.
-        if all && handles[..index].contains(handle) {
-            return state.fail(teb, ERROR_INVALID_PARAMETER, WAIT_FAILED);
+    // Resolve the handles to objects under the object table, but do not
+    // keep that table locked through the wait: the parking path takes the
+    // thread table and every waited object's lock, and holding the global
+    // object table across them serializes every other wait in the process
+    // (the futex-manager semaphores have ~17 waiters each) behind one
+    // park. The resolved `Arc`s keep the objects alive if a handle is
+    // closed meanwhile, exactly as a Windows wait holds its objects, and
+    // the check-and-park window is still closed by the post-insert
+    // re-evaluation in `wait_for_resolved_objects`.
+    let mut waitables: Vec<Arc<Mutex<Waitable>>> = Vec::with_capacity(handles.len());
+    {
+        let objects = state.objects.lock().expect("guest object state");
+        for (index, handle) in handles.iter().enumerate() {
+            // A repeated handle is invalid only for a wait-all, which could
+            // otherwise consume the same object twice. A wait-any names the
+            // object at its lowest index (the dedup in `try_satisfy_pulsed`)
+            // and takes that one signal once, so duplicates are allowed there.
+            if all && handles[..index].contains(handle) {
+                return state.fail(teb, ERROR_INVALID_PARAMETER, WAIT_FAILED);
+            }
+            let event = match waitable_for_handle(objects.handles.get(handle), *handle) {
+                Ok(event) => event,
+                Err(error) => return state.fail(teb, error, WAIT_FAILED),
+            };
+            if all
+                && waitables
+                    .iter()
+                    .any(|existing| Arc::ptr_eq(existing, event))
+            {
+                return state.fail(teb, ERROR_INVALID_PARAMETER, WAIT_FAILED);
+            }
+            waitables.push(Arc::clone(event));
         }
-        let event = match waitable_for_handle(objects.handles.get(handle), *handle) {
-            Ok(event) => event,
-            Err(error) => return state.fail(teb, error, WAIT_FAILED),
-        };
-        if all
-            && waitables
-                .iter()
-                .any(|existing| Arc::ptr_eq(existing, event))
-        {
-            return state.fail(teb, ERROR_INVALID_PARAMETER, WAIT_FAILED);
-        }
-        waitables.push(event);
     }
+    let waitables: Vec<&Arc<Mutex<Waitable>>> = waitables.iter().collect();
     wait_for_resolved_objects(state, teb, &waitables, handles, all, timeout)
 }
 
@@ -1110,17 +1121,25 @@ fn parked_reservations(
     let Ok(table) = state.threads.try_lock() else {
         return reserved;
     };
+    // A suspended waiter cannot take anything (docs/runtime/threads.md:
+    // "A wait is not satisfied while its thread is suspended"), so it must
+    // not reserve a latch either: the permit stays available to running
+    // threads until the waiter is resumed. A wait with no thread entry (a
+    // restored or synthetic park) is not suspended. Collect the suspended
+    // TEBs once: scanning every thread for every waiter and object made the
+    // reservation quadratic in the blocked set (17 futex waiters x 17
+    // threads on every fresh park of the shared slot semaphore). A Vec
+    // (usually empty, hence no allocation) beats a set here: suspensions
+    // are rare and few, so the linear membership test is the cheaper one.
+    let suspended: Vec<u64> = table
+        .threads
+        .values()
+        .filter(|thread| thread.suspend != 0)
+        .map(|thread| thread.teb)
+        .collect();
     for (index, object) in waitables.iter().enumerate() {
         reserved[index] = table.waits.iter().any(|(&waiter, pending)| {
-            // A suspended waiter cannot take anything (docs/runtime/threads.md:
-            // "A wait is not satisfied while its thread is suspended"), so it
-            // must not reserve a latch either: the permit stays available to
-            // running threads until the waiter is resumed. A wait with no
-            // thread entry (a restored or synthetic park) is not suspended.
-            !table
-                .threads
-                .values()
-                .any(|thread| thread.teb == waiter && thread.suspend != 0)
+            !suspended.contains(&waiter)
                 && waiter != teb
                 && matches!(pending, Pending::Objects(wait) if wait.objects.iter().any(|parked| Arc::ptr_eq(parked, object)))
         });
@@ -1162,6 +1181,12 @@ fn consumable_latch_present(waitable: &Waitable) -> bool {
 /// movie-to-gameplay transition whose pulses land back to back.
 /// Duplicated handles share the epoch read at their lowest index.
 fn pulse_snapshot(waitables: &[&Arc<Mutex<Waitable>>]) -> Vec<u64> {
+    // The common shape is one object (the futex-manager slot semaphore):
+    // no ordering, dedup or aligned fill is needed, and this runs on every
+    // fresh park, so skip the three temporary vectors.
+    if let [object] = waitables {
+        return vec![object.lock().expect("guest waitable state").pulse_epoch()];
+    }
     let mut order: Vec<(usize, &Arc<Mutex<Waitable>>)> = waitables
         .iter()
         .enumerate()
@@ -1213,19 +1238,12 @@ fn wait_for_resolved_objects(
     // re-park below would then park the waiter forever on pulse-only
     // readiness (the signaled latch survives a re-snapshot; a pulse does
     // not). `resume_parked_wait` is the fence-poll-free core of
-    // `resume_wait` — the handle-based caller already polled fences
-    // before locking the object table, and polling here would re-take
-    // that lock and deadlock.
-    let already_parked = matches!(
-        state
-            .threads
-            .lock()
-            .expect("guest thread table")
-            .waits
-            .get(&teb),
-        Some(Pending::Objects(_))
-    );
-    if already_parked && let Some(result) = resume_parked_wait(state, teb) {
+    // `resume_wait`; it answers `None` when this thread has no parked
+    // object wait, so one table lock both tests and evaluates the park
+    // (the previous shape locked once just to ask `already_parked` and
+    // again to resume). Fence polling happened in the caller and must not
+    // repeat here: it re-takes the object table.
+    if let Some(result) = resume_parked_wait(state, teb) {
         return result;
     }
     // Zero-timeout single-object fast path (the busy-poll shape: a guest
@@ -1240,7 +1258,7 @@ fn wait_for_resolved_objects(
     // A ready object falls through to the full evaluation unchanged, so
     // consumption, anti-barging preservation and the mutex recursion
     // limit keep their existing semantics.
-    if timeout == 0 && !already_parked && waitables.len() == 1 {
+    if timeout == 0 && waitables.len() == 1 {
         let ready = waitables[0]
             .lock()
             .expect("guest waitable state")
@@ -1261,20 +1279,19 @@ fn wait_for_resolved_objects(
     // before me" rather than merely "parked now" (which would include
     // this wait itself).
     let reserved = parked_reservations(state, teb, waitables);
-    // Check-and-park: the handle-based caller (`wait_for_objects`) holds
-    // the object-table lock across this call, and the in-module release
-    // paths (SetEvent, ReleaseSemaphore/Mutex, abandonment,
-    // SignalObjectAndWait) take that lock before mutating their waitable,
-    // so those signals cannot land between the `try_satisfy` check below
-    // and the Pending insert. Signaler paths outside this module mutate
-    // the waitable under its own lock only (child-process completion,
-    // DirectStorage event landings, thread exit), and host-thread
-    // signalers are not excluded by the table lock at all, so the window
-    // is closed at the park itself instead: after inserting the pending
-    // entry, re-evaluate against the stored snapshot (below). A signal
-    // landing in the window is then consumed by this call rather than
-    // left latched behind a park the scheduler already sampled as tried
-    // at the current wake generation.
+    // Check-and-park: the in-module release paths (SetEvent,
+    // ReleaseSemaphore/Mutex, abandonment, SignalObjectAndWait) mutate
+    // their waitable under its own lock, so a signal cannot land between
+    // the `try_satisfy` check below and the Pending insert while the
+    // waiter holds that object's lock. Signaler paths outside this module
+    // mutate the waitable under its own lock only (child-process
+    // completion, DirectStorage event landings, thread exit), and
+    // host-thread signalers are not serialized with this thread at all,
+    // so the window is closed at the park itself instead: after inserting
+    // the pending entry, re-evaluate against the stored snapshot (below).
+    // A signal landing in the window is then consumed by this call rather
+    // than left latched behind a park the scheduler already sampled as
+    // tried at the current wake generation.
     if let Some(result) = try_satisfy_pulsed(waitables, None, all, teb, Some(&reserved)) {
         return result;
     }
@@ -1390,14 +1407,27 @@ fn resume_parked_wait_reserved(
         table.waits.remove(&teb);
         return Some(Ok(WAIT_TIMEOUT));
     }
-    let objects: Vec<&Arc<Mutex<Waitable>>> = pending.objects.iter().collect();
-    let satisfied = try_satisfy_pulsed(
-        &objects,
-        Some(&pending.pulse_epochs),
-        pending.all,
-        teb,
-        reserved,
-    );
+    // A single-object park (the futex-manager slot semaphores) evaluates
+    // from a stack slice: collecting into a Vec here allocated on every
+    // scheduler recheck of every parked waiter.
+    let satisfied = if let [object] = pending.objects.as_slice() {
+        try_satisfy_pulsed(
+            &[object],
+            Some(&pending.pulse_epochs),
+            pending.all,
+            teb,
+            reserved,
+        )
+    } else {
+        let objects: Vec<&Arc<Mutex<Waitable>>> = pending.objects.iter().collect();
+        try_satisfy_pulsed(
+            &objects,
+            Some(&pending.pulse_epochs),
+            pending.all,
+            teb,
+            reserved,
+        )
+    };
     // Hybrid word wake: either a host helper observed the guest's own
     // release store on the parked futex word, or the scheduler's bounded
     // futex recheck (XENORA_FUTEX_RECHECK=1) decided the waiter has
@@ -1465,6 +1495,41 @@ fn try_satisfy(
     try_satisfy_pulsed(waitables, None, all, teb, None)
 }
 
+/// One-object case of [`try_satisfy_pulsed`], which is the common shape:
+/// the futex-manager slot semaphores are single-object waits and every
+/// scheduler recheck of one runs here. Exactly the general path's decision
+/// for `waitables.len() == 1` (one distinct object at position 0, wait
+/// index 0), without the three temporary vectors and the sort/dedup.
+fn try_satisfy_one(
+    object: &Arc<Mutex<Waitable>>,
+    snapshot: Option<u64>,
+    teb: u64,
+    reserved: bool,
+) -> Option<Result<u64, ExitReason>> {
+    let mut guard = object.lock().expect("guest waitable state");
+    if !guard.is_ready_with_pulse(teb, snapshot) {
+        return None;
+    }
+    let advanced = guard.pulse_advanced(snapshot);
+    if reserved && !advanced && consumable_latch_present(&guard) {
+        return None;
+    }
+    if guard.at_recursion_limit() {
+        eprintln!(
+            "[mutant-limit] teb={teb:#x} mutex recursion at the i32::MAX limit (STATUS_MUTANT_LIMIT_EXCEEDED; trapping as an unsupported exception)"
+        );
+        return Some(Err(ExitReason::IllegalInstruction(0xFE)));
+    }
+    let latch_is_preserved = reserved && consumable_latch_present(&guard);
+    let via_pulse = advanced && (!guard.is_ready(teb) || latch_is_preserved);
+    let abandoned = guard.consume_satisfied(teb, via_pulse, snapshot.is_some());
+    Some(Ok(if abandoned {
+        WAIT_ABANDONED_0
+    } else {
+        WAIT_OBJECT_0
+    }))
+}
+
 /// `try_satisfy` for a parked waiter: `pulse_epochs` is the snapshot the
 /// waiter took when it parked, aligned with `waitables`. An event whose
 /// epoch advanced past its snapshot is ready for this waiter (and only
@@ -1483,6 +1548,16 @@ fn try_satisfy_pulsed(
     teb: u64,
     reserved: Option<&[bool]>,
 ) -> Option<Result<u64, ExitReason>> {
+    if let [object] = waitables {
+        return try_satisfy_one(
+            object,
+            pulse_epochs.and_then(|epochs| epochs.first().copied()),
+            teb,
+            reserved
+                .and_then(|flags| flags.first().copied())
+                .unwrap_or(false),
+        );
+    }
     // Distinct objects in stable pointer order (the sort is stable, so a
     // duplicated object keeps its lowest wait index; wait-all callers
     // reject duplicates upstream, wait-any takes the first ready index).
@@ -3567,6 +3642,154 @@ mod tests {
         // ...and the former owner is now refused.
         assert_eq!(poll(&state, &mut memory, mutex), WAIT_TIMEOUT);
         state.detach_scheduler(&mut memory, None);
+    }
+
+    /// A park resolves its handles under the object table and then takes the
+    /// thread table (resume, snapshot, insert). It must not keep the object
+    /// table across that second lock: every other wait in the process needs
+    /// it, and the futex-manager slot semaphores have ~17 waiters each.
+    /// Choreography: this thread holds the thread table, the waiter blocks on
+    /// it inside the park, and the object table must stay available while it
+    /// waits. Fails on the previous shape (object table held while gated),
+    /// passes once the park drops it after resolving the handles.
+    #[test]
+    fn multi_waiter_park_does_not_hold_the_object_table() {
+        let (state, memory) = test_state();
+        attach_main(&state, &memory);
+        let semaphore =
+            create_semaphore_typed(&state, &memory, TEST_TEB, 0, 0, 32767, 0, true).unwrap();
+        let waitable = waitable_arc(&state, semaphore);
+        // Older waiters on the same slot semaphore: the contention shape.
+        for index in 1..=3 {
+            park_wait(
+                &state,
+                TEST_TEB + index * 0x1000,
+                vec![Arc::clone(&waitable)],
+                false,
+            );
+        }
+        let waiter_teb = TEST_TEB + 0x4000;
+        let threads_guard = state.threads.lock().unwrap();
+        let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let waiter_started = Arc::clone(&started);
+        let waiter_state = Arc::clone(&state);
+        let waiter = std::thread::spawn(move || {
+            waiter_started.store(true, std::sync::atomic::Ordering::SeqCst);
+            wait_for_objects(&waiter_state, waiter_teb, &[semaphore], false, INFINITE)
+        });
+        while !started.load(std::sync::atomic::Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+        // Time for the waiter to reach the thread-table gate. While it waits
+        // there, the object table must be available to everyone else.
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        assert!(
+            state.objects.try_lock().is_ok(),
+            "the object table is held while a park waits for the thread table"
+        );
+        drop(threads_guard);
+        assert!(matches!(
+            waiter.join().unwrap(),
+            Err(ExitReason::GuestBlocked)
+        ));
+    }
+
+    /// The one-object fast path must decide and consume exactly like the
+    /// general path: same result, same resulting object state, across every
+    /// waitable kind and the reservation/pulse combinations that change the
+    /// decision.
+    #[test]
+    fn single_object_fast_path_matches_the_general_path() {
+        fn case(build: impl Fn() -> Waitable, snapshot: Option<u64>, reserved: bool) {
+            let fast = Arc::new(Mutex::new(build()));
+            let general = Arc::new(Mutex::new(build()));
+            let fast_result = try_satisfy_one(&fast, snapshot, TEST_TEB, reserved);
+            let epochs = snapshot.map(|epoch| vec![epoch]);
+            let reservations = reserved.then(|| vec![true]);
+            let general_result = try_satisfy_pulsed(
+                &[&general],
+                epochs.as_deref(),
+                false,
+                TEST_TEB,
+                reservations.as_deref(),
+            );
+            assert_eq!(fast_result, general_result);
+            assert_eq!(
+                fast.lock().unwrap().describe(),
+                general.lock().unwrap().describe()
+            );
+        }
+        let event = |manual_reset, signaled, pending, pulse_epoch| {
+            move || Waitable::Event {
+                manual_reset,
+                signaled,
+                pending,
+                pulse_epoch,
+            }
+        };
+        for reserved in [false, true] {
+            case(event(false, true, 0, 0), None, reserved);
+            case(event(false, false, 2, 0), None, reserved);
+            case(event(true, true, 0, 0), None, reserved);
+            // A pulse after the snapshot readies without consuming.
+            case(event(false, false, 0, 1), Some(0), reserved);
+            // A pulse at or below the snapshot is already seen.
+            case(event(false, false, 0, 1), Some(1), reserved);
+        }
+        case(
+            || Waitable::Semaphore {
+                count: 2,
+                maximum: 32767,
+                name: None,
+            },
+            None,
+            false,
+        );
+        for owner in [None, Some(TEST_TEB), Some(TEST_TEB + 0x1000)] {
+            for abandoned in [false, true] {
+                case(
+                    move || Waitable::Mutex {
+                        owner,
+                        recursion: u32::from(owner.is_some()),
+                        abandoned,
+                        name: None,
+                    },
+                    None,
+                    false,
+                );
+            }
+        }
+        for exit_code in [None, Some(7)] {
+            case(move || Waitable::Thread { id: 3, exit_code }, None, false);
+        }
+    }
+
+    /// One semaphore permit releases exactly one parked waiter, oldest
+    /// first, and leaves nothing half-resumed: the remaining waiters stay
+    /// parked and a fresh poll times out.
+    #[test]
+    fn one_semaphore_permit_releases_exactly_one_parked_waiter() {
+        let (state, mut memory) = test_state();
+        let semaphore =
+            create_semaphore_typed(&state, &memory, TEST_TEB, 0, 0, 32767, 0, true).unwrap();
+        let waitable = waitable_arc(&state, semaphore);
+        let waiters: Vec<u64> = (1..=4).map(|index| TEST_TEB + index * 0x1000).collect();
+        for &waiter in &waiters {
+            park_wait(&state, waiter, vec![Arc::clone(&waitable)], false);
+        }
+        assert_eq!(
+            release_semaphore_typed(&state, &mut memory, TEST_TEB, semaphore, 1, 0).unwrap(),
+            1
+        );
+        assert_eq!(resume_wait(&state, waiters[0]), Some(Ok(WAIT_OBJECT_0)));
+        for &waiter in &waiters[1..] {
+            assert!(matches!(
+                resume_wait(&state, waiter),
+                Some(Err(ExitReason::GuestBlocked))
+            ));
+        }
+        // The one permit is gone and no waiter took it twice.
+        assert_eq!(poll(&state, &mut memory, semaphore), WAIT_TIMEOUT);
     }
 
     #[test]

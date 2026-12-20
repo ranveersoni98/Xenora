@@ -119,6 +119,20 @@ impl Default for X87State {
     }
 }
 
+/// AMD `MONITORX`/`MWAITX` monitor: the address armed by `MONITORX` and the
+/// 32-bit word read there at arm time. This is a hint, not architectural
+/// state: it never touches guest memory and changes no guest-visible register
+/// or flag, so a slice boundary, a migration or an unavailable monitor may
+/// drop it and `MWAITX` still behaves as the architecture allows (it may
+/// return immediately). Kept in [`CpuState`] because that state moves with
+/// the guest thread, exactly like `repeat_flags`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct MonitorState {
+    address: u64,
+    value: u32,
+    armed: bool,
+}
+
 /// x86-64 CPU state. Native DBT accesses the general registers and RIP by offset.
 #[repr(C)]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -151,6 +165,8 @@ pub struct CpuState {
     pub x87_fop: u16,
     pub x87_fcs: u16,
     pub x87_fds: u16,
+    /// AMD MONITORX/MWAITX monitor; see [`MonitorState`]. Not architectural.
+    pub(crate) monitor: MonitorState,
 }
 
 impl CpuState {
@@ -175,7 +191,26 @@ impl CpuState {
             x87_fop: 0,
             x87_fcs: 0,
             x87_fds: 0,
+            monitor: MonitorState::default(),
         }
+    }
+
+    /// Arm the `MONITORX` monitor for this guest thread. The word is read once
+    /// at arm time; `MWAITX` compares it with the word it is about to park on.
+    pub(crate) fn arm_monitor(&mut self, address: u64, value: u32) {
+        self.monitor = MonitorState {
+            address,
+            value,
+            armed: true,
+        };
+    }
+
+    /// Consume the monitor, if armed: `MONITORX`/`MWAITX` are one-shot, and a
+    /// second `MWAITX` without a new `MONITORX` must not wait on the old word.
+    pub(crate) fn take_monitor(&mut self) -> Option<(u64, u32)> {
+        let armed = self.monitor.armed;
+        self.monitor.armed = false;
+        armed.then_some((self.monitor.address, self.monitor.value))
     }
 
     /// Scratch image for the checked extended-state model. CpuState remains
@@ -1248,12 +1283,15 @@ pub(crate) fn take_bink_writeback_spans() -> Vec<BinkPlaneSpan> {
 /// `note_cpu_store`), so the counted-store scope and this span drain
 /// are complementary freshness channels, with the sampled-content hash
 /// covering anything neither can key.
+pub(crate) fn bink_writeback_pending() -> bool {
+    BINK_WRITEBACK_SPANS.with(|queue| !queue.borrow().is_empty())
+}
+
 pub(crate) fn drain_bink_writeback_spans(
     graphics: &std::sync::Mutex<crate::graphics::GraphicsContext>,
     memory: &GuestMemory,
 ) -> Vec<crate::graphics::GraphicsHandle> {
-    let queued = BINK_WRITEBACK_SPANS.with(|queue| !queue.borrow().is_empty());
-    if !queued {
+    if !bink_writeback_pending() {
         return Vec::new();
     }
     // Take the lock before draining the queue (the previous order):
@@ -1301,8 +1339,7 @@ pub(crate) fn drain_bink_writeback_spans_locked(
     graphics: &mut crate::graphics::GraphicsContext,
     memory: &GuestMemory,
 ) -> Vec<crate::graphics::GraphicsHandle> {
-    let queued = BINK_WRITEBACK_SPANS.with(|queue| !queue.borrow().is_empty());
-    if !queued {
+    if !bink_writeback_pending() {
         return Vec::new();
     }
     let spans = take_bink_writeback_spans();
@@ -3159,25 +3196,24 @@ impl<'a> Interpreter<'a> {
     /// writeback watch runs before the instruction at RIP executes (see
     /// [`bink_writeback_before_block`]).
     ///
-    /// `PAUSE`/`MWAITX` parity with the DBT lowering: both engines treat
-    /// `MONITORX` as a plain NOP and give `MWAITX` no host yield word,
-    /// but the DBT blocks for `PAUSE` (ARM64 `yield`) and `MWAITX` also
-    /// set `wait_hint`, ending a scheduled slice at the block boundary
-    /// once the coalescing threshold is met, whereas the interpreter's
-    /// shared semantics (`x86_exec`) are a bare NOP for all three and a
-    /// spin loop here burned its whole slice budget before the scheduler
-    /// could run the writer thread. So after a successful `PAUSE`/
-    /// `MWAITX` step this applies the same split the DBT emitter does:
-    /// `PAUSE` first reaches the host spin hint ([`std::hint::spin_loop`],
-    /// the interpreter-side form of the emitted ARM64 `yield`), then —
-    /// for either hint — a slice that has executed at least
-    /// [`INTERPRETER_WAIT_HINT_MIN_INSTRUCTIONS`] instructions (counting
-    /// this one, as both callers charge it after `step` returns) ends
-    /// with `Ok(Some(StepLimitExceeded))` and RIP already past the hint,
-    /// exactly the resumable shape the DBT slice break returns. Returning
-    /// the budget reason rather than `GuestYield` keeps the scheduler's
-    /// requeue-at-back treatment identical to a `wait_hint` break.
-    /// `MONITORX` never breaks, matching its DBT NOP lowering.
+    /// `PAUSE`/`MWAITX` parity with the DBT lowering: `MONITORX` arms the
+    /// per-thread, non-architectural monitor in both engines (it changes no
+    /// guest-visible state and never ends a slice), and `MWAITX` consumes it.
+    /// The DBT lowers `PAUSE` and `MWAITX` to ARM64 `yield` plus `wait_hint`
+    /// (and the shared-slice `MWAITX` helper may park on the monitored word),
+    /// ending a scheduled slice at the block boundary once the coalescing
+    /// threshold is met. The interpreter's shared semantics (`x86_exec`) cannot
+    /// park - its slice is exclusive - so after a successful `PAUSE`/`MWAITX`
+    /// step this applies the same slice-break split: `PAUSE` first reaches the
+    /// host spin hint ([`std::hint::spin_loop`], the interpreter-side form of
+    /// the emitted ARM64 `yield`), then - for either hint - a slice that has
+    /// executed at least [`INTERPRETER_WAIT_HINT_MIN_INSTRUCTIONS`]
+    /// instructions (counting this one, as both callers charge it after `step`
+    /// returns) ends with `Ok(Some(StepLimitExceeded))` and RIP already past
+    /// the hint, exactly the resumable shape the DBT slice break returns.
+    /// Returning the budget reason rather than `GuestYield` keeps the
+    /// scheduler's requeue-at-back treatment identical to a `wait_hint` break.
+    /// `MONITORX` never breaks.
     ///
     /// After a successful `Call`/`Jmp`/`Ret`, a transfer whose committed
     /// target is an unmapped address 0 is refused here instead of being
@@ -3449,6 +3485,17 @@ mod wait_hint_tests {
         assert_eq!(result.exit_reason, ExitReason::StepLimitExceeded);
         assert_eq!(result.instructions_executed, 7);
         assert_eq!(result.final_state.rip, CODE_BASE + 2);
+    }
+
+    /// The monitor is per-thread hint state: one `MONITORX` arms one
+    /// `MWAITX`, and a second wait without a new arm sees nothing.
+    #[test]
+    fn monitor_is_armed_and_consumed_once() {
+        let mut cpu = CpuState::default();
+        assert_eq!(cpu.take_monitor(), None);
+        cpu.arm_monitor(0x4000, 7);
+        assert_eq!(cpu.take_monitor(), Some((0x4000, 7)));
+        assert_eq!(cpu.take_monitor(), None);
     }
 }
 

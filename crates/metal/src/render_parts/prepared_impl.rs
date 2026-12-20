@@ -1044,6 +1044,34 @@ fn consecutive_group_ranges(keys: &[BatchPassKey]) -> Vec<(usize, usize)> {
     ranges
 }
 
+/// How one consecutive same-pass group is encoded.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BatchGroupMode {
+    /// One command buffer, one serial render encoder, one commit and one
+    /// completion wait for the whole group (the default).
+    SerialBatch,
+    /// One command buffer and one wait, encoded across the planner's child
+    /// encoders of one `MTLParallelRenderCommandEncoder` (env-gated).
+    Parallel,
+    /// The pre-existing per-draw implementation, one call per draw
+    /// (ungroupable attachments only).
+    PerDraw,
+}
+
+/// Decide how one consecutive group is encoded. Pure so the default-on
+/// serial batching decision is unit-tested without Metal objects: every
+/// groupable group takes exactly one command buffer and one wait, whether
+/// the parallel planner accepts it or not.
+fn batch_group_mode(groupable: bool, parallel_plan_accepted: bool) -> BatchGroupMode {
+    if !groupable {
+        BatchGroupMode::PerDraw
+    } else if parallel_plan_accepted {
+        BatchGroupMode::Parallel
+    } else {
+        BatchGroupMode::SerialBatch
+    }
+}
+
 /// Depth/stencil identity for a snapshot (record only; replay resolves
 /// the object from the draw spec's resolved state).
 fn batch_depth_state_key(draw: &PreparedBatchDraw<'_>) -> Option<u64> {
@@ -1545,6 +1573,38 @@ impl NativeCompute {
         }
     }
 
+    /// The single render-pass descriptor shared by every draw in one grouped
+    /// batch: attachment identity, extent, depth token and load/store shape
+    /// are equal across the group by [`BatchPassKey`], so the first draw's
+    /// attachments describe the whole group.
+    fn batch_pass_descriptor(
+        first: &PreparedBatchDraw<'_>,
+    ) -> Result<Retained<MTLRenderPassDescriptor>, MetalError> {
+        let pass = MTLRenderPassDescriptor::renderPassDescriptor();
+        for (index, attachment) in first.attachments.iter().enumerate() {
+            // SAFETY: index is below the prepared color-format count
+            // (validated 1..=8); the descriptor always has eight color
+            // attachments. Grouping proved every attachment in the group
+            // is this same retained texture with Load/Store.
+            let color = unsafe { pass.colorAttachments().objectAtIndexedSubscript(index) };
+            color.setTexture(attachment.retained.map(|texture| &**texture));
+            color.setLoadAction(MTLLoadAction::Load);
+            color.setStoreAction(MTLStoreAction::Store);
+        }
+        if let Some((token, _)) = first.depth {
+            let tex = token.phoenix_v368_depth_texture()?;
+            let z = pass.depthAttachment();
+            z.setTexture(Some(tex));
+            z.setLoadAction(MTLLoadAction::Load);
+            z.setStoreAction(MTLStoreAction::Store);
+            let stencil = pass.stencilAttachment();
+            stencil.setTexture(Some(tex));
+            stencil.setLoadAction(MTLLoadAction::Load);
+            stencil.setStoreAction(MTLStoreAction::Store);
+        }
+        Ok(pass)
+    }
+
     /// Encode one same-pass group through a single pass descriptor, one
     /// command buffer, and one completion wait, across the planner's
     /// child-encoder segments of one parallel encoder.
@@ -1564,28 +1624,7 @@ impl NativeCompute {
             .collect::<Result<Vec<_>, _>>()?;
         autoreleasepool(|_| {
             let first = &group[0];
-            let pass = MTLRenderPassDescriptor::renderPassDescriptor();
-            for (index, attachment) in first.attachments.iter().enumerate() {
-                // SAFETY: index is below the prepared color-format count
-                // (validated 1..=8); the descriptor always has eight
-                // color attachments. Grouping proved every attachment in
-                // the group is this same retained texture with Load/Store.
-                let color = unsafe { pass.colorAttachments().objectAtIndexedSubscript(index) };
-                color.setTexture(attachment.retained.map(|texture| &**texture));
-                color.setLoadAction(MTLLoadAction::Load);
-                color.setStoreAction(MTLStoreAction::Store);
-            }
-            if let Some((token, _)) = first.depth {
-                let tex = token.phoenix_v368_depth_texture()?;
-                let z = pass.depthAttachment();
-                z.setTexture(Some(tex));
-                z.setLoadAction(MTLLoadAction::Load);
-                z.setStoreAction(MTLStoreAction::Store);
-                let stencil = pass.stencilAttachment();
-                stencil.setTexture(Some(tex));
-                stencil.setLoadAction(MTLLoadAction::Load);
-                stencil.setStoreAction(MTLStoreAction::Store);
-            }
+            let pass = Self::batch_pass_descriptor(first)?;
             let command = self.queue.commandBuffer().ok_or_else(|| {
                 MetalError::new("commandBuffer", "command buffer creation failed")
             })?;
@@ -1610,7 +1649,10 @@ impl NativeCompute {
                     }
                 },
             )?;
+            self.batch_groups.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             command.commit();
+            self.batch_command_buffers
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             // One wait for the whole batch (the serial sync path waits
             // per draw). Retained targets return empty outputs, exactly
             // like the single-draw path.
@@ -1623,9 +1665,79 @@ impl NativeCompute {
                     .attachments
                     .first()
                     .and_then(|attachment| attachment.retained)
-                    .map(|texture| texture.clone()),
+                    .map(Retained::clone),
             };
-            draw.finish()?;
+            let finished = draw.finish();
+            self.batch_waits
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            finished?;
+            Ok(group
+                .iter()
+                .map(|draw| vec![Vec::new(); draw.attachments.len()])
+                .collect())
+        })
+    }
+
+    /// Encode one same-pass group on one serial render encoder: one command
+    /// buffer, one commit and one completion wait for the whole group.
+    ///
+    /// Draws are encoded in batch order on a single encoder, so
+    /// order-dependent state (blending, feedback into the target) keeps
+    /// exactly the semantics of the per-draw path, which issued the same
+    /// draws in the same order on the same queue. Only the command-buffer
+    /// and wait count changes.
+    fn encode_batch_group_serially(
+        &self,
+        group: &[PreparedBatchDraw<'_>],
+        snapshots: &[crate::parallel_encode::DrawSnapshot],
+    ) -> Result<Vec<Vec<Vec<u8>>>, MetalError> {
+        let resolved = group
+            .iter()
+            .zip(snapshots)
+            .map(|(draw, snapshot)| self.resolve_batch_draw(draw, snapshot))
+            .collect::<Result<Vec<_>, _>>()?;
+        autoreleasepool(|_| {
+            let first = &group[0];
+            let pass = Self::batch_pass_descriptor(first)?;
+            let command = self.queue.commandBuffer().ok_or_else(|| {
+                MetalError::new("commandBuffer", "command buffer creation failed")
+            })?;
+            let encoder = command
+                .renderCommandEncoderWithDescriptor(&pass)
+                .ok_or_else(|| {
+                    MetalError::new(
+                        "renderCommandEncoderWithDescriptor",
+                        "encoder creation failed",
+                    )
+                })?;
+            for position in 0..group.len() {
+                Self::encode_batch_draw_on_encoder(
+                    &encoder,
+                    &group[position],
+                    &snapshots[position],
+                    &resolved[position],
+                );
+            }
+            encoder.endEncoding();
+            self.batch_groups.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            command.commit();
+            self.batch_command_buffers
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let draw = PendingDraw {
+                command,
+                fault: None,
+                started: None,
+                extent: first.extent,
+                target: first
+                    .attachments
+                    .first()
+                    .and_then(|attachment| attachment.retained)
+                    .map(Retained::clone),
+            };
+            let finished = draw.finish();
+            self.batch_waits
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            finished?;
             Ok(group
                 .iter()
                 .map(|draw| vec![Vec::new(); draw.attachments.len()])
@@ -1659,20 +1771,38 @@ impl NativeCompute {
         )
     }
 
-    /// Execute a batch of prepared draws into retained targets with at
-    /// most one command buffer (and one host wait) per same-pass group.
+    /// Cumulative `(groups, command buffers, waits)` for prepared batch
+    /// encoding on this device context. One same-pass group commits exactly
+    /// one command buffer and performs exactly one completion wait, so a
+    /// successful run has all three counts equal; read deltas around one
+    /// [`Self::render_prepared_batch`] call to prove it.
+    #[must_use]
+    pub fn prepared_batch_encode_stats(&self) -> (usize, usize, usize) {
+        (
+            self.batch_groups
+                .load(std::sync::atomic::Ordering::Relaxed),
+            self.batch_command_buffers
+                .load(std::sync::atomic::Ordering::Relaxed),
+            self.batch_waits
+                .load(std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+
+    /// Execute a batch of prepared draws into retained targets with
+    /// exactly one command buffer (and one host wait) per same-pass group.
     ///
     /// Grouping is by consecutive equal pass identity (attachment
-    /// textures, extent, depth token, all-retained Load/Store). With
-    /// `XENORA_PARALLEL_ENCODE` unset (the default), below the planner
-    /// threshold, or for any ineligible group, draws run through the
-    /// exact single-draw implementation — semantics and error behaviour
-    /// are unchanged. With the gate on, an eligible group of at least
-    /// [`crate::parallel_encode::DEFAULT_PARALLEL_THRESHOLD`] draws whose
-    /// snapshots the planner accepts (single pass, strictly ordered,
-    /// every draw attested order-insensitive) is encoded across
-    /// `MTLParallelRenderCommandEncoder` child segments; the planner
-    /// retains a serial decision for everything else.
+    /// textures, extent, depth token, all-retained Load/Store). Every
+    /// groupable group is encoded in order on one serial render encoder by
+    /// default, so `N` same-pass draws cost one command buffer, one commit
+    /// and one wait instead of `N` of each. With `XENORA_PARALLEL_ENCODE=1`
+    /// and at least [`crate::parallel_encode::DEFAULT_PARALLEL_THRESHOLD`]
+    /// draws whose snapshots the planner accepts (single pass, strictly
+    /// ordered, every draw attested order-insensitive), the group is
+    /// encoded across `MTLParallelRenderCommandEncoder` child segments
+    /// instead; a group the planner refuses stays on the serial batch.
+    /// Ungroupable draws (fresh or seeded attachments, no attachments) run
+    /// through the exact single-draw implementation unchanged.
     ///
     /// Returns one output vector per draw: one empty vector per
     /// attachment (bytes stay in the caller's retained textures), as in
@@ -1686,9 +1816,7 @@ impl NativeCompute {
         let mut outputs = Vec::with_capacity(draws.len());
         for (start, end) in consecutive_group_ranges(&keys) {
             let group = &draws[start..end];
-            let eligible =
-                config.enabled && keys[start].groupable && group.len() >= config.threshold;
-            if !eligible {
+            if !keys[start].groupable {
                 for draw in group {
                     outputs.push(self.render_one_batch_draw_serially(draw)?);
                 }
@@ -1706,14 +1834,24 @@ impl NativeCompute {
                 .enumerate()
                 .map(|(index, draw)| capture_batch_snapshot((start + index) as u64, pass_key, draw))
                 .collect();
-            match crate::parallel_encode::plan_parallel_encode(&snapshots, &config) {
-                crate::parallel_encode::EncodePlan::Parallel { segments } => {
+            let parallel_segments = if config.enabled && group.len() >= config.threshold {
+                match crate::parallel_encode::plan_parallel_encode(&snapshots, &config) {
+                    crate::parallel_encode::EncodePlan::Parallel { segments } => Some(segments),
+                    crate::parallel_encode::EncodePlan::Serial { .. } => None,
+                }
+            } else {
+                None
+            };
+            match batch_group_mode(keys[start].groupable, parallel_segments.is_some()) {
+                BatchGroupMode::Parallel => {
+                    let segments = parallel_segments.expect("parallel mode has segments");
                     outputs.extend(self.encode_batch_group(group, &snapshots, &segments)?);
                 }
-                crate::parallel_encode::EncodePlan::Serial { .. } => {
-                    for draw in group {
-                        outputs.push(self.render_one_batch_draw_serially(draw)?);
-                    }
+                BatchGroupMode::SerialBatch => {
+                    outputs.extend(self.encode_batch_group_serially(group, &snapshots)?);
+                }
+                BatchGroupMode::PerDraw => {
+                    unreachable!("ungroupable draws were handled above")
                 }
             }
         }
@@ -1778,6 +1916,25 @@ mod batch_grouping_tests {
         assert_ne!(hash, batch_pass_key_hash(&key(1, [320, 480], 9, true)));
         assert_ne!(hash, batch_pass_key_hash(&key(1, [640, 480], 10, true)));
         assert_ne!(hash, batch_pass_key_hash(&key(1, [640, 480], 9, false)));
+    }
+
+    #[test]
+    fn groupable_runs_serial_batch_by_default_and_parallel_only_when_accepted() {
+        // Default: no parallel plan, so the whole group takes one serial
+        // batch (one command buffer, one commit, one wait).
+        assert_eq!(batch_group_mode(true, false), BatchGroupMode::SerialBatch);
+        // Planner accepted under the env gate: the parallel encoder.
+        assert_eq!(batch_group_mode(true, true), BatchGroupMode::Parallel);
+        // Ungroupable attachments always keep the per-draw path.
+        assert_eq!(batch_group_mode(false, false), BatchGroupMode::PerDraw);
+        assert_eq!(batch_group_mode(false, true), BatchGroupMode::PerDraw);
+        // A run of equal groupable keys is exactly one group, so the mode
+        // is applied once for the whole run.
+        let a = key(1, [64, 64], 0, true);
+        assert_eq!(
+            consecutive_group_ranges(&[a.clone(), a.clone(), a]),
+            vec![(0, 3)]
+        );
     }
 }
 

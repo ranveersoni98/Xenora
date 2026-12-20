@@ -1380,6 +1380,25 @@ struct ParkHeldLock {
     source: String,
 }
 
+/// Where a candidate lock address was seen, kept formatting-free until a
+/// lock is actually held: the per-park scan tests hundreds of candidates
+/// and almost none is a lock, so a `String` per candidate was pure cost.
+#[derive(Clone, Copy)]
+enum ParkLockSource {
+    Register(&'static str),
+    Stack(u64),
+}
+
+impl ParkLockSource {
+    /// The diagnostic spelling, built only for a lock actually held.
+    fn describe(self) -> String {
+        match self {
+            Self::Register(name) => format!("reg:{name}"),
+            Self::Stack(offset) => format!("stack+{offset:#x}"),
+        }
+    }
+}
+
 /// Stack words below RSP scanned for lock addresses when a thread parks.
 /// 256 words (2 KiB) covers the saved lock address in the deadline-free wait
 /// path, whose frames sit several calls below the park: with 64 words a held
@@ -1421,11 +1440,22 @@ fn park_held_locks(memory: &GuestMemory, cpu: &CpuState) -> Vec<ParkHeldLock> {
     else {
         return Vec::new();
     };
-    // The title's lock code identifies the owner with the id cached in its
-    // TLS block, not the TEB's ClientId (see `guest_tls_thread_id`): accept
-    // either so a stale or not-yet-repaired cache cannot hide a held lock.
-    let tls_tid = guest_tls_thread_id(memory, teb);
-    let owns = |value: u32| value != 0 && (value == teb_tid || Some(value) == tls_tid);
+    // Only image-resident candidates can be the title's global locks (the
+    // mapping lock lives in the image's zero-filled tail). A stack word that
+    // happens to carry this thread's id in its high half is a wait-block
+    // registration, not a lock: the first live sweep matched fourteen of
+    // those and none was a lock. Heap critical sections are out of scope
+    // here; this probe exists for the global lock. Filtering before any
+    // guest read keeps the scan off the read path for every candidate that
+    // cannot match.
+    let image = memory
+        .main_image
+        .map(|image| (image.base, image.base.saturating_add(u64::from(image.size))));
+    let plausible = |address: u64| {
+        address != 0
+            && address.is_multiple_of(8)
+            && image.is_none_or(|(start, end)| address >= start && address < end)
+    };
     const REGISTERS: [(Register, &str); 16] = [
         (Register::Rax, "rax"),
         (Register::Rcx, "rcx"),
@@ -1444,44 +1474,64 @@ fn park_held_locks(memory: &GuestMemory, cpu: &CpuState) -> Vec<ParkHeldLock> {
         (Register::R14, "r14"),
         (Register::R15, "r15"),
     ];
-    let mut candidates: Vec<(u64, String)> = REGISTERS
+    let mut candidates: Vec<(u64, ParkLockSource)> = REGISTERS
         .iter()
-        .map(|&(register, name)| (cpu.get(register), format!("reg:{name}")))
+        .filter_map(|&(register, name)| {
+            let address = cpu.get(register);
+            plausible(address).then_some((address, ParkLockSource::Register(name)))
+        })
         .collect();
+    // One guest read for the whole stack window instead of one region
+    // lookup per word. A faulting window keeps the old partial-window rule
+    // (words in order, stop at the first unreadable one).
     let rsp = cpu.get(Register::Rsp);
-    for index in 0..PARK_LOCK_STACK_WORDS {
-        let Some(address) = rsp.checked_add(index * 8) else {
-            break;
-        };
-        let Ok(word) = memory.read_u64(address) else {
-            break;
-        };
-        candidates.push((word, format!("stack+{:#x}", index * 8)));
+    let mut stack = [0u8; (PARK_LOCK_STACK_WORDS * 8) as usize];
+    if memory.read_bytes(rsp, &mut stack).is_ok() {
+        for (index, word) in stack.chunks_exact(8).enumerate() {
+            let address = u64::from_le_bytes(word.try_into().expect("eight bytes"));
+            if plausible(address) {
+                candidates.push((address, ParkLockSource::Stack(index as u64 * 8)));
+            }
+        }
+    } else {
+        for index in 0..PARK_LOCK_STACK_WORDS {
+            let Some(address) = rsp.checked_add(index * 8) else {
+                break;
+            };
+            let Ok(word) = memory.read_u64(address) else {
+                break;
+            };
+            if plausible(word) {
+                candidates.push((word, ParkLockSource::Stack(index * 8)));
+            }
+        }
     }
-    // Only image-resident candidates can be the title's global locks (the
-    // mapping lock lives in the image's zero-filled tail). A stack word that
-    // happens to carry this thread's id in its high half is a wait-block
-    // registration, not a lock: the first live sweep matched fourteen of
-    // those and none was a lock. Heap critical sections are out of scope
-    // here; this probe exists for the global lock.
-    if let Some(image) = memory.main_image {
-        let end = image.base.saturating_add(u64::from(image.size));
-        candidates.retain(|(address, _)| *address >= image.base && *address < end);
-    }
+    // The title's lock code identifies the owner with the id cached in its
+    // TLS block, not the TEB's ClientId (see `guest_tls_thread_id`): accept
+    // either so a stale or not-yet-repaired cache cannot hide a held lock.
+    // The TLS chain is read only when a candidate owner is neither zero nor
+    // the TEB id, so an ordinary park pays none of its three guest reads.
+    let mut tls_tid: Option<Option<u32>> = None;
+    let owns = |value: u32, tls_tid: &mut Option<Option<u32>>| {
+        if value == 0 {
+            return false;
+        }
+        if value == teb_tid {
+            return true;
+        }
+        *tls_tid.get_or_insert_with(|| guest_tls_thread_id(memory, teb)) == Some(value)
+    };
     let mut held: std::collections::BTreeMap<u64, ParkHeldLock> = std::collections::BTreeMap::new();
     for (candidate, source) in candidates {
-        if candidate == 0 || !candidate.is_multiple_of(8) {
-            continue;
-        }
         let Ok(word) = memory.read_u64(candidate) else {
             continue;
         };
         let owner = (word >> 32) as u32;
-        let depth = if owns(owner) && owner != u32::MAX {
+        let depth = if owns(owner, &mut tls_tid) && owner != u32::MAX {
             memory.read_u32(candidate.wrapping_add(0x10)).unwrap_or(0)
         } else if memory
             .read_u64(candidate.wrapping_add(0x10))
-            .is_ok_and(|value| owns(value as u32))
+            .is_ok_and(|value| owns(value as u32, &mut tls_tid))
         {
             memory.read_u32(candidate.wrapping_add(0x0c)).unwrap_or(0)
         } else {
@@ -1491,7 +1541,7 @@ fn park_held_locks(memory: &GuestMemory, cpu: &CpuState) -> Vec<ParkHeldLock> {
             held.entry(candidate).or_insert(ParkHeldLock {
                 lock: candidate,
                 depth,
-                source,
+                source: source.describe(),
             });
         }
     }
@@ -1762,6 +1812,17 @@ struct WaveDone {
     quantum: usize,
 }
 
+/// One completed slice held for the exclusive post-slice fold: its CPU,
+/// engine and result are reused only after the whole wave is quiescent (see
+/// `run_parallel_wave`).
+struct WaveTicket {
+    id: u32,
+    cpu: CpuState,
+    engine: DbtEngine,
+    result: ExecutionResult,
+    quantum: usize,
+}
+
 /// How one dispatched slice finished: normally (CPU and engine returned) or
 /// parked on its wait (CPU and engine stay with the worker until
 /// [`ParkedReady`]).
@@ -1774,13 +1835,17 @@ enum WaveCompletion {
     /// No free worker was available: the job never started and is returned
     /// so the scheduler can put its thread back and run it serially.
     Skipped(WaveJob),
+    /// The worker panicked while running its slice. The payload is resumed on
+    /// the scheduler thread once every other slice of the wave has completed,
+    /// so unwinding never ends the memory borrow while a slice is still
+    /// running.
+    Panicked(Box<dyn std::any::Any + Send>),
 }
 
-/// One persistent host worker of a [`SlicePool`]: a job channel, a completion
-/// channel and the thread running slices one at a time.
+/// One persistent host worker of a [`SlicePool`]: a job channel, a handle on
+/// the thread running slices one at a time, and the shared completion sender.
 struct SliceWorker {
     jobs: Option<std::sync::mpsc::Sender<TokenBound<WaveJob>>>,
-    done: std::sync::mpsc::Receiver<TokenBound<WaveCompletion>>,
     handle: Option<std::thread::JoinHandle<()>>,
     thread: std::thread::ThreadId,
     /// Set while this worker's slice is parked on a wait: the pool must not
@@ -1789,9 +1854,8 @@ struct SliceWorker {
 }
 
 impl SliceWorker {
-    fn spawn(index: usize) -> Self {
+    fn spawn(index: usize, done_tx: std::sync::mpsc::Sender<TokenBound<WaveCompletion>>) -> Self {
         let (jobs, job_rx) = std::sync::mpsc::channel::<TokenBound<WaveJob>>();
-        let (done_tx, done) = std::sync::mpsc::channel::<TokenBound<WaveCompletion>>();
         let parked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let worker_parked = std::sync::Arc::clone(&parked);
         let handle = std::thread::Builder::new()
@@ -1800,92 +1864,110 @@ impl SliceWorker {
                 while let Ok(TokenBound(job)) = job_rx.recv() {
                     let mut cpu = job.cpu;
                     let mut engine = job.engine;
-                    // The shared-memory reference ends with this block: a
-                    // parked worker below must hold no reference into the
-                    // scheduler's `&mut GuestMemory` borrow, which the
-                    // scheduler takes back as soon as `dispatch` returns.
-                    let result = {
+                    // One completion per job, set before either send: a
+                    // panic after the send must not be reported as a second
+                    // completion the wave is not waiting for.
+                    let mut completed = false;
+                    // The whole job body is caught, not just the slice: a
+                    // panic anywhere before the completion must still reach
+                    // the scheduler as a completion, or the wave would wait
+                    // forever. Unwinding straight out of the worker would
+                    // also end the memory borrow while sibling slices run.
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         // SAFETY: the scheduler holds the exclusive borrow of
                         // the memory for the whole wave and waits for this
                         // completion before touching it again (see
                         // [`SlicePool`]); the erased reference never outlives
                         // the job.
                         let memory = unsafe { &*(job.memory as *const GuestMemory) };
-                        engine.run_slice(
+                        let result = engine.run_slice(
                             &mut cpu,
                             crate::dbt::GuestAccess::shared(memory),
                             job.limit,
-                        )
-                    };
-                    if job.preemptive
-                        && result.exit_reason == ExitReason::GuestBlocked
-                        && job
-                            .state
-                            .threads
-                            .lock()
-                            .expect("guest thread table")
-                            .wait_is_host_parkable(job.id)
-                    {
-                        // Any guest lock this slice still owns when it parks:
-                        // the owner rescue in `park_blocked_slice` uses it
-                        // after the park backstop. The memory borrow is still
-                        // valid here - the Parked completion below hands it
-                        // back to the scheduler - and the reference is
-                        // dropped before this worker blocks.
-                        let held_lock = {
-                            let memory = unsafe { &*(job.memory as *const GuestMemory) };
-                            let locks = park_held_locks(memory, &cpu);
-                            if park_lock_trace_enabled() {
-                                log_park_held_locks(memory, job.id, &cpu, &locks);
+                        );
+                        if job.preemptive
+                            && result.exit_reason == ExitReason::GuestBlocked
+                            && job
+                                .state
+                                .threads
+                                .lock()
+                                .expect("guest thread table")
+                                .wait_is_host_parkable(job.id)
+                        {
+                            // Any guest lock this slice still owns when it
+                            // parks: the owner rescue in `park_blocked_slice`
+                            // uses it after the park backstop. The memory
+                            // borrow is still valid here - the Parked
+                            // completion below hands it back to the
+                            // scheduler - and the reference is dropped
+                            // before this worker blocks.
+                            let held_lock = {
+                                let memory = unsafe { &*(job.memory as *const GuestMemory) };
+                                let locks = park_held_locks(memory, &cpu);
+                                if park_lock_trace_enabled() {
+                                    log_park_held_locks(memory, job.id, &cpu, &locks);
+                                }
+                                locks.first().map(|lock| lock.lock)
+                            };
+                            // Hand the completion back first so the
+                            // scheduler's wave returns and it can keep
+                            // running other guest threads. This worker then
+                            // blocks on the wait's real host primitive; the
+                            // release path advances `WaitPark`'s generation
+                            // and wakes it. Mark the worker busy *before*
+                            // handing the completion back: the scheduler may
+                            // dispatch the next wave as soon as it receives
+                            // it, and must not queue a job on a worker that
+                            // is about to park.
+                            worker_parked.store(true, std::sync::atomic::Ordering::SeqCst);
+                            completed = true;
+                            let parked = TokenBound(WaveCompletion::Parked { id: job.id, result });
+                            if done_tx.send(parked).is_err() {
+                                return false;
                             }
-                            locks.first().map(|lock| lock.lock)
-                        };
-                        // Hand the completion back first so the scheduler's
-                        // wave returns and it can keep running other guest
-                        // threads. This worker then blocks on the wait's real
-                        // host primitive; the release path advances
-                        // `WaitPark`'s generation and wakes it.
-                        // Mark the worker busy *before* handing the
-                        // completion back: the scheduler may dispatch the
-                        // next wave as soon as it receives it, and must not
-                        // queue a job on a worker that is about to park.
-                        worker_parked.store(true, std::sync::atomic::Ordering::SeqCst);
-                        let parked = TokenBound(WaveCompletion::Parked {
-                            id: job.id,
-                            result,
-                        });
-                        if done_tx.send(parked).is_err() {
-                            break;
+                            park_blocked_slice(&job.state, job.id, &job.shutdown, held_lock);
+                            worker_parked.store(false, std::sync::atomic::Ordering::SeqCst);
+                            // Wake (or shutdown): give the CPU and engine
+                            // back. The scheduler may have ended the thread
+                            // meanwhile; it drops them then.
+                            if job
+                                .ready
+                                .send(ParkedReady {
+                                    id: job.id,
+                                    cpu,
+                                    engine,
+                                })
+                                .is_err()
+                            {
+                                return false;
+                            }
+                            // The scheduler may be parked in `idle` (no
+                            // ready guest thread) when the backstop timeout
+                            // wakes this worker without a release-side bump:
+                            // wake it so the restored thread is drained now,
+                            // not at the next unrelated deadline.
+                            job.state.hooks.bump_wake_generation();
+                            return true;
                         }
-                        park_blocked_slice(&job.state, job.id, &job.shutdown, held_lock);
-                        worker_parked.store(false, std::sync::atomic::Ordering::SeqCst);
-                        // Wake (or shutdown): give the CPU and engine back.
-                        // The scheduler may have ended the thread meanwhile;
-                        // it drops them then.
-                        if job.ready.send(ParkedReady {
+                        completed = true;
+                        let done = TokenBound(WaveCompletion::Done(WaveDone {
                             id: job.id,
                             cpu,
                             engine,
-                        }).is_err() {
+                            result,
+                            quantum: job.quantum,
+                        }));
+                        done_tx.send(done).is_ok()
+                    }));
+                    match outcome {
+                        Ok(true) => {}
+                        Ok(false) => break,
+                        Err(payload) => {
+                            if !completed {
+                                let _ = done_tx.send(TokenBound(WaveCompletion::Panicked(payload)));
+                            }
                             break;
                         }
-                        // The scheduler may be parked in `idle` (no ready
-                        // guest thread) when the backstop timeout wakes this
-                        // worker without a release-side bump: wake it so the
-                        // restored thread is drained now, not at the next
-                        // unrelated deadline.
-                        job.state.hooks.bump_wake_generation();
-                        continue;
-                    }
-                    let done = TokenBound(WaveCompletion::Done(WaveDone {
-                        id: job.id,
-                        cpu,
-                        engine,
-                        result,
-                        quantum: job.quantum,
-                    }));
-                    if done_tx.send(done).is_err() {
-                        break;
                     }
                 }
             })
@@ -1893,7 +1975,6 @@ impl SliceWorker {
         let thread = handle.thread().id();
         Self {
             jobs: Some(jobs),
-            done,
             handle: Some(handle),
             thread,
             parked,
@@ -1923,13 +2004,14 @@ impl Drop for SliceWorker {
 /// The memory address in [`WaveJob`] is a raw pointer because the workers
 /// outlive the wave's borrow. SAFETY invariant: the scheduler owns `&mut
 /// GuestMemory` for the whole dispatch, sends at most one job per worker,
-/// and receives every completion (or joins a panicked worker) before
-/// returning that borrow; a worker drops the reconstructed reference at the
-/// end of its job. A slice that parks sends its completion before blocking,
-/// holds no memory reference while parked, and returns its CPU and engine
-/// through `ready_rx` later. On a worker panic, `dispatch` waits out the
-/// remaining jobs and resumes the first panic, so unwinding never ends the
-/// borrow while a slice is still running.
+/// and receives every completion (or drains a panicked worker's payload)
+/// before returning that borrow; a worker drops the reconstructed reference
+/// at the end of its job. A slice that parks sends its completion before
+/// blocking, holds no memory reference while parked, and returns its CPU and
+/// engine through `ready_rx` later. A worker panic travels as
+/// [`WaveCompletion::Panicked`]; the pool waits out the remaining jobs and
+/// resumes the first panic, so unwinding never ends the borrow while a slice
+/// is still running.
 struct SlicePool {
     workers: Vec<SliceWorker>,
     /// Round-robin start for the next wave, so jobs rotate across workers.
@@ -1939,6 +2021,11 @@ struct SlicePool {
     /// CPU/engine of parked slices that woke, drained by the scheduler.
     ready_rx: Option<std::sync::mpsc::Receiver<ParkedReady>>,
     ready_tx: std::sync::mpsc::Sender<ParkedReady>,
+    /// Completions of the running wave, in arrival order. Every worker holds
+    /// a sender clone, so the scheduler sees each slice the moment it
+    /// finishes instead of waiting for the whole wave.
+    done_rx: std::sync::mpsc::Receiver<TokenBound<WaveCompletion>>,
+    done_tx: std::sync::mpsc::Sender<TokenBound<WaveCompletion>>,
     /// Set when the pool drops: parked workers wake and leave instead of
     /// blocking the join.
     shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -1947,12 +2034,15 @@ struct SlicePool {
 impl Default for SlicePool {
     fn default() -> Self {
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
         Self {
             workers: Vec::new(),
             next: 0,
             waves: 0,
             ready_rx: Some(ready_rx),
             ready_tx,
+            done_rx,
+            done_tx,
             shutdown: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
@@ -1984,20 +2074,50 @@ impl SlicePool {
 
     /// Spawn workers until the pool has `count` of them. The caller bounds
     /// `count` by the configured wave width.
+    #[cfg(test)]
     fn ensure(&mut self, count: usize) {
         while self.workers.len() < count {
             let index = self.workers.len();
-            self.workers.push(SliceWorker::spawn(index));
+            self.workers
+                .push(SliceWorker::spawn(index, self.done_tx.clone()));
         }
     }
 
-    /// Runs one job per worker and returns the completions in job order.
-    /// Waits for every dispatched slice before returning, including when a
-    /// worker panics (the panic is resumed after the rest complete). A slice
-    /// that parks still sends exactly one completion (its `Parked`), so the
-    /// wait covers it too; its CPU and engine arrive later through
-    /// [`Self::drain_ready`].
-    fn dispatch(&mut self, jobs: Vec<WaveJob>) -> Vec<WaveCompletion> {
+    /// Spawn workers until at least `count` of them are not parked on a
+    /// wait. A parked worker is not reading its job channel, so it must not
+    /// count against the wave width: the caller asks for as many runnable
+    /// slices as it wants to dispatch, and parked slices do not shrink that.
+    /// The total stays bounded by [`MAX_PARALLEL_SLICES`]; if that many
+    /// workers are parked, the surplus jobs still come back unstarted.
+    fn ensure_free(&mut self, count: usize) {
+        let count = count.min(MAX_PARALLEL_SLICES);
+        loop {
+            let free = self
+                .workers
+                .iter()
+                .filter(|worker| !worker.parked.load(std::sync::atomic::Ordering::Relaxed))
+                .count();
+            if free >= count || self.workers.len() >= MAX_PARALLEL_SLICES {
+                break;
+            }
+            let index = self.workers.len();
+            self.workers
+                .push(SliceWorker::spawn(index, self.done_tx.clone()));
+        }
+    }
+
+    /// Runs one job per free worker, handing each completion to `settle` the
+    /// moment it arrives (arrival order), and returns the jobs no free worker
+    /// could start. Waits for every started slice before returning, including
+    /// when a worker panics: the panic payload is held until the rest
+    /// complete, then resumed. A slice that parks still sends exactly one
+    /// completion (its `Parked`), so the wait covers it too; its CPU and
+    /// engine arrive later through [`Self::drain_ready`].
+    fn dispatch_with(
+        &mut self,
+        jobs: Vec<WaveJob>,
+        mut settle: impl FnMut(WaveCompletion),
+    ) -> Vec<WaveJob> {
         assert!(
             jobs.len() <= self.workers.len(),
             "wave wider than the worker pool"
@@ -2010,9 +2130,9 @@ impl SlicePool {
         // Only workers that are not parked on a wait can take a job: a
         // parked worker is blocked in `park_blocked_slice`, not reading its
         // job channel. With fewer free workers than jobs, the surplus jobs
-        // are handed back unstarted (`Skipped`) so the scheduler can restore
-        // their threads and run them serially instead of waiting forever on
-        // a worker that will not read them.
+        // are handed back unstarted so the scheduler can restore their
+        // threads and run them serially instead of waiting forever on a
+        // worker that will not read them.
         let free: Vec<usize> = (0..len)
             .map(|offset| (start + offset) % len)
             .filter(|&index| {
@@ -2022,12 +2142,13 @@ impl SlicePool {
             })
             .take(jobs.len())
             .collect();
+        let mut jobs = jobs.into_iter();
         if free.is_empty() {
-            return jobs.into_iter().map(WaveCompletion::Skipped).collect();
+            return jobs.collect();
         }
         self.waves += 1;
-        let mut jobs = jobs.into_iter();
-        let mut pending = Vec::with_capacity(free.len());
+        let started = free.len();
+        let mut last = start;
         for index in free {
             let job = jobs.next().expect("job for a free worker");
             self.workers[index]
@@ -2036,30 +2157,33 @@ impl SlicePool {
                 .expect("wave worker")
                 .send(TokenBound(job))
                 .expect("wave worker");
-            pending.push(index);
+            last = index;
         }
-        self.next = (pending.last().copied().unwrap_or(start) + 1) % len;
-        let mut done: Vec<WaveCompletion> =
-            jobs.map(WaveCompletion::Skipped).collect();
+        self.next = (last + 1) % len;
+        let skipped: Vec<WaveJob> = jobs.collect();
         let mut panicked: Option<Box<dyn std::any::Any + Send>> = None;
-        for index in pending {
-            match self.workers[index].done.recv() {
-                Ok(result) => done.push(result.into_inner()),
-                Err(_) => {
-                    // The worker left without a completion: join it to get
-                    // the panic payload, and keep draining the other jobs.
-                    match self.workers[index].handle.take() {
-                        Some(handle) => match handle.join() {
-                            Ok(()) => {
-                                panic!("wave worker {index} exited without a completion")
-                            }
-                            Err(payload) => {
-                                if panicked.is_none() {
-                                    panicked = Some(payload);
-                                }
-                            }
-                        },
-                        None => panic!("wave worker {index} exited without a completion"),
+        for _ in 0..started {
+            let TokenBound(completion) = self
+                .done_rx
+                .recv()
+                .expect("wave worker completion while the pool lives");
+            match completion {
+                WaveCompletion::Panicked(payload) => {
+                    if panicked.is_none() {
+                        panicked = Some(payload);
+                    }
+                }
+                completion => {
+                    // A panic in the settle work must not end the memory
+                    // borrow while sibling slices still run: hold it, finish
+                    // the wave, then resume it.
+                    if let Err(payload) =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            settle(completion)
+                        }))
+                        && panicked.is_none()
+                    {
+                        panicked = Some(payload);
                     }
                 }
             }
@@ -2067,6 +2191,15 @@ impl SlicePool {
         if let Some(payload) = panicked {
             std::panic::resume_unwind(payload);
         }
+        skipped
+    }
+
+    /// Collecting form of [`Self::dispatch_with`] for the pool tests.
+    #[cfg(test)]
+    fn dispatch(&mut self, jobs: Vec<WaveJob>) -> Vec<WaveCompletion> {
+        let mut done = Vec::new();
+        let skipped = self.dispatch_with(jobs, |completion| done.push(completion));
+        done.extend(skipped.into_iter().map(WaveCompletion::Skipped));
         done
     }
 
@@ -3172,7 +3305,7 @@ impl Scheduler {
         {
             return stopped;
         }
-        let stop = self.run_thread(engine, memory, id, main_id, limit, report);
+        let stop = self.run_thread(engine, memory, id, main_id, limit, report, false);
         self.apply_stop(
             id,
             main_id,
@@ -6963,7 +7096,7 @@ impl Scheduler {
                     table.wait_is_object(id)
                 };
                 let generation_before = self.state.hooks.wake_generation();
-                let stop = self.run_thread(engine, memory, id, main_id, 1, report);
+                let stop = self.run_thread(engine, memory, id, main_id, 1, report, true);
                 match stop {
                     Stop::Outcome(outcome) => return Some(outcome),
                     Stop::Blocked => {
@@ -7306,10 +7439,15 @@ impl Scheduler {
         main_id: u32,
         limit: usize,
         report: &mut ScheduleReport,
+        retry: bool,
     ) -> Stop {
         let Ok(mut cpu) = self.take_thread(memory, engine.imports(), id) else {
             return Stop::Ended;
         };
+        // Diagnostic only (`XENORA_GUEST_RIP_HIST=1`): attribute the busy core
+        // to guest RIPs instead of host scheduler frames, with RDI beside each
+        // RIP so a spin's lock address is visible. Off by default.
+        note_guest_rip_sample(cpu.rip, cpu.get(crate::cpu::Register::Rdi));
         // Hybrid (`XENORA_THREADS=host`): the slice runs on a persistent
         // host worker while this thread waits for it. Guest semantics are
         // unchanged - exactly one thread touches the engine, memory and
@@ -7367,7 +7505,16 @@ impl Scheduler {
                 .expect("thread engines")
                 .insert(id, thread_engine);
         }
-        self.finish_thread(engine.imports(), memory, id, main_id, cpu, result, report)
+        self.finish_thread(
+            engine.imports(),
+            memory,
+            id,
+            main_id,
+            cpu,
+            result,
+            report,
+            retry,
+        )
     }
 
     /// Take one guest thread's CPU out of the table for a slice and run the
@@ -7459,6 +7606,211 @@ impl Scheduler {
         log_park_held_locks(memory, id, cpu, &locks);
     }
 
+    /// Fast settle for a synthetic one-instruction wake retry that reached
+    /// neither a notification, an exit nor a thread return: put the CPU back
+    /// and classify the stop exactly as the full path does, while skipping
+    /// the fixed post-slice work a single recheck cannot have changed (an
+    /// empty Bink writeback queue, wait-site and park-holding-lock
+    /// diagnostics, CIX counters). A pending switch flag is left set for the
+    /// next full slice's note, and every wait registration is untouched.
+    /// Returns the CPU back when the full path must run: queued Bink spans,
+    /// tracing enabled, a notification or exit, or any reason other than a
+    /// re-park or a completed instruction.
+    fn finish_retry(
+        &self,
+        id: u32,
+        main_id: u32,
+        cpu: CpuState,
+        result: &ExecutionResult,
+        report: &mut ScheduleReport,
+    ) -> Result<Stop, CpuState> {
+        // Only the two shapes a 1-instruction retry produces: it re-parks,
+        // or it completes the instruction and hits the slice limit. Every
+        // other reason keeps the full path (notifications, exits, yields
+        // with their switch-flag side effect, faults).
+        let stop = match result.exit_reason {
+            ExitReason::GuestBlocked => Stop::Blocked,
+            ExitReason::StepLimitExceeded => Stop::Preempted { front: false },
+            _ => return Err(cpu),
+        };
+        if id != main_id && cpu.rip == THREAD_RETURN {
+            return Err(cpu);
+        }
+        // Queued spans still apply, through the full drain.
+        if crate::cpu::bink_writeback_pending() {
+            return Err(cpu);
+        }
+        // The CIX counters take their lock before the thread table in the
+        // full path; keep that order by leaving trace runs on the full path.
+        if self.cix_trace {
+            return Err(cpu);
+        }
+        let mut table = self.state.threads.lock().expect("guest thread table");
+        let Some(thread) = table.threads.get_mut(&id) else {
+            return Err(cpu);
+        };
+        if thread.notification.is_some() || thread.exit.is_some() {
+            return Err(cpu);
+        }
+        // Same charging as the full path: the stopping dispatch is not in
+        // `instructions_executed`.
+        let stopped = matches!(
+            result.exit_reason,
+            ExitReason::GuestYield
+                | ExitReason::GuestBlocked
+                | ExitReason::GuestThreadExited
+                | ExitReason::CallbackReturned
+                | ExitReason::PersistentCacheRejected
+        );
+        if id == main_id {
+            report.main = cpu.clone();
+        }
+        thread.cpu = Some(cpu);
+        report.instructions += result.instructions_executed + usize::from(stopped);
+        Ok(stop)
+    }
+
+    /// Incremental wave fold: settle one completed slice while the wave's
+    /// other slices still hold shared references into `memory`.
+    ///
+    /// It performs exactly the post-slice work that needs no exclusive
+    /// memory view: the Bink writeback drain (a read-only span apply), signal
+    /// sampling, the optional wait-site and park diagnostics, instruction
+    /// accounting, and the thread-table hand-back with the ready/blocked
+    /// transition. A completion whose post-slice work needs the exclusive
+    /// view (a pending TLS notification, a thread exit, or a worker return)
+    /// returns `None` before any side effect, and the serial `finish_thread`
+    /// folds it once the wave is quiescent.
+    fn finish_thread_shared(
+        &self,
+        memory: &GuestMemory,
+        id: u32,
+        main_id: u32,
+        cpu: &CpuState,
+        result: &ExecutionResult,
+        report: &mut ScheduleReport,
+    ) -> Option<Stop> {
+        // Diagnostic scans below read guest memory directly; they belong to
+        // the exclusive fold after the wave.
+        if result.exit_reason == ExitReason::GuestBlocked
+            && (self.cx_wait_trace || park_lock_trace_enabled())
+        {
+            return None;
+        }
+        // The Bink writeback drain reads guest memory too: with spans queued,
+        // let the exclusive fold apply them once the wave is quiescent.
+        if crate::cpu::bink_writeback_pending() {
+            return None;
+        }
+        // Decide before any side effect: deferring after accounting would
+        // charge the slice twice.
+        {
+            let table = self.state.threads.lock().expect("guest thread table");
+            if let Some(thread) = table.threads.get(&id)
+                && (thread.notification.is_some()
+                    || thread.exit.is_some()
+                    || (id != main_id && cpu.rip == THREAD_RETURN))
+            {
+                return None;
+            }
+        }
+        let bumped = crate::cpu::drain_bink_writeback_spans(&self.state.graphics, memory);
+        if !bumped.is_empty() {
+            static BINK_DRAIN_LOGGED: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(0);
+            let n = BINK_DRAIN_LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if n < 8 {
+                eprintln!(
+                    "[bink-writeback-drain] bumped_handles={} thread={id} (drain #{})",
+                    bumped.len(),
+                    n + 1
+                );
+            }
+        }
+        self.note_signal_if_requested();
+        if self.cx_wait_trace && result.exit_reason == ExitReason::GuestBlocked {
+            let rsp = cpu.get(Register::Rsp);
+            let caller = memory.read_u64(rsp).ok();
+            let rcx = cpu.get(Register::Rcx);
+            let key = (id, cpu.rip, caller.unwrap_or(0), rcx);
+            let mut sites = self.cx_wait_sites.lock().expect("CX sites");
+            if sites.len() < 256 && sites.insert(key) {
+                let stack: Vec<Option<u64>> = (0..48u64)
+                    .map(|i| rsp.checked_add(i * 8).and_then(|p| memory.read_u64(p).ok()))
+                    .collect();
+                eprintln!(
+                    "[phoenix-cx-wait] id={id} main={} teb={:#x} service={:#x} caller={:#x} rsp={rsp:#x} rcx={rcx:#x} rdx={:#x} r8={:#x} r9={:#x} qpc={} stack={stack:x?}",
+                    id == main_id,
+                    cpu.gs_base,
+                    cpu.rip,
+                    caller.unwrap_or(0),
+                    cpu.get(Register::Rdx),
+                    cpu.get(Register::R8),
+                    cpu.get(Register::R9),
+                    self.state.clock.performance_count()
+                );
+            }
+        }
+        // Same charging as `finish_thread`: the stopping dispatch is not in
+        // `instructions_executed`.
+        let stopped = matches!(
+            result.exit_reason,
+            ExitReason::GuestYield
+                | ExitReason::GuestBlocked
+                | ExitReason::GuestThreadExited
+                | ExitReason::CallbackReturned
+                | ExitReason::PersistentCacheRejected
+        );
+        let consumed = result.instructions_executed + usize::from(stopped);
+        report.instructions += consumed;
+        if self.cix_trace {
+            let mut steps = self.cix_steps.lock().expect("CIX counters");
+            let count = steps.entry(id).or_default();
+            *count = count.saturating_add(consumed);
+        }
+        if park_lock_trace_enabled() && matches!(result.exit_reason, ExitReason::GuestBlocked) {
+            self.note_park_holding_lock(memory, id, cpu);
+        }
+        let rip = cpu.rip;
+        if id == main_id {
+            report.main = cpu.clone();
+        }
+        {
+            let mut table = self.state.threads.lock().expect("guest thread table");
+            let Some(thread) = table.threads.get_mut(&id) else {
+                return Some(Stop::Ended);
+            };
+            // A running sibling may have ended this thread or queued a
+            // notification since the peek above: give the slice back to the
+            // exclusive fold instead of charging it here.
+            if thread.notification.is_some() || thread.exit.is_some() {
+                drop(table);
+                report.instructions -= consumed;
+                if self.cix_trace {
+                    let mut steps = self.cix_steps.lock().expect("CIX counters");
+                    if let Some(count) = steps.get_mut(&id) {
+                        *count = count.saturating_sub(consumed);
+                    }
+                }
+                return None;
+            }
+            thread.cpu = Some(cpu.clone());
+        }
+        Some(match result.exit_reason {
+            ExitReason::StepLimitExceeded => Stop::Preempted { front: false },
+            ExitReason::GuestYield => Stop::Preempted {
+                front: !self.state.hooks.take_switch(),
+            },
+            ExitReason::GuestBlocked => Stop::Blocked,
+            ExitReason::Halt if id == main_id => Stop::Outcome(Outcome::Halted),
+            reason => Stop::Outcome(Outcome::Fault {
+                thread: id,
+                reason,
+                rip,
+            }),
+        })
+    }
+
     /// Fold one finished guest slice back into the thread table and map it to
     /// a [`Stop`]: TLS notification sequencing, thread exit and FLS cleanup,
     /// the slice's instruction accounting, and the final exit-reason class.
@@ -7472,7 +7824,14 @@ impl Scheduler {
         mut cpu: CpuState,
         result: ExecutionResult,
         report: &mut ScheduleReport,
+        retry: bool,
     ) -> Stop {
+        if retry {
+            match self.finish_retry(id, main_id, cpu, &result, report) {
+                Ok(stop) => return stop,
+                Err(returned_cpu) => cpu = returned_cpu,
+            }
+        }
         let catalog = imports.map(|registry| registry.module_catalog.clone());
         let modules = catalog.as_ref().and_then(|catalog| catalog.get());
         // Apply any Bink writeback plane spans the return watch queued
@@ -7734,13 +8093,27 @@ impl Scheduler {
     ///
     /// The first thread is the one `turn` picked; the rest are the following
     /// ready picks, capped by [`parallel_width`] (`XENORA_CONCURRENT_SLICES`,
-    /// default two, bounded by the host's cores). Every slice must be a
-    /// non-main thread with a CPU, no pending TLS notification and no attach
-    /// cutoff, because the pre/post slice work runs on this thread between
-    /// waits while the slices themselves run on the pool's persistent host
-    /// workers over the shared per-region memory handle. Returns `None`
-    /// (putting the extra picks back) when fewer than two slices qualify, so
-    /// the caller runs the ordinary single slice.
+    /// default two, bounded by the host's cores). The main guest thread is a
+    /// slice like any other: it is taken from the same queue, runs on a
+    /// sibling engine over the shared arenas and caches, and is folded back
+    /// through the same accounting, so a spinner cannot hold the wave while
+    /// the lock owner it waits for is left out. Every slice must have a CPU
+    /// and is pre-checked for pending TLS attach work, because starting two
+    /// notifications at once is refused by the module catalog. Slices run over
+    /// the shared per-region memory handle: service callouts that need the
+    /// exclusive view take the executor's Exclusive window, which quiesces the
+    /// other slices at block boundaries, so main's service ordering is the
+    /// same as any other slice's. Returns `None` (putting the extra picks
+    /// back) when fewer than two slices qualify, so the caller runs the
+    /// ordinary single slice.
+    ///
+    /// Completions are settled incrementally, in arrival order: each slice's
+    /// accounting and requeue happen as it finishes, while the remaining
+    /// slices keep running. Engines and memory are still reused only after
+    /// the whole wave completes (quiescence stays exact): a completion whose
+    /// post-slice work needs the exclusive memory view (a TLS notification, a
+    /// thread exit or a thread return) is held and folded by the serial path
+    /// once every slice is done.
     ///
     /// The counted-store scope (`with_guest_write_epochs`) is skipped for
     /// these slices: it hands the slice `&mut GuestMemory`, which overlapping
@@ -7762,7 +8135,7 @@ impl Scheduler {
         generation_before: u64,
         report: &mut ScheduleReport,
     ) -> Option<Turn> {
-        if !self.concurrent || first == main_id {
+        if !self.concurrent {
             return None;
         }
         let width = parallel_width();
@@ -7790,12 +8163,6 @@ impl Scheduler {
             let Some(pick) = self.next_ready(report.turns, memory, report) else {
                 break;
             };
-            if pick.id == main_id {
-                // The main thread keeps the caller's engine; hand it back to
-                // the serial path.
-                self.put_back_pick(pick.id, pick.credit);
-                break;
-            }
             let quantum = adaptive_quantum(self.quantum, pick.credit, pick.uncontended);
             let reserved: usize = slices.iter().map(|slice| slice.limit).sum();
             let remaining = budget.saturating_sub(report.instructions.saturating_add(reserved));
@@ -7919,13 +8286,21 @@ impl Scheduler {
         self.parallel_slices
             .fetch_add(jobs.len(), std::sync::atomic::Ordering::Relaxed);
         let memory_view = memory as *const GuestMemory as usize;
-        let (results, parked, skipped): (
-            Vec<WaveDone>,
-            Vec<(u32, ExecutionResult)>,
-            Vec<WaveJob>,
-        ) = {
+        // Engines of settled slices: returned to the map only after the whole
+        // wave is quiescent, never while a sibling slice still runs.
+        let mut engines_back: Vec<(u32, DbtEngine)> = Vec::new();
+        // Completions whose post-slice work needs the exclusive memory view:
+        // folded by the serial path once the wave is quiescent.
+        let mut deferred: Vec<WaveTicket> = Vec::new();
+        let mut parked_any = false;
+        let mut settled_any = false;
+        let mut wave_turn = Turn::Continue;
+        {
             let mut pool = self.wave_pool.lock().expect("wave pool");
-            pool.ensure(jobs.len().min(width));
+            // A parked worker is not reading its job channel, so it does not
+            // count against the wave width: grow the pool until this wave's
+            // slices have free workers (bounded by MAX_PARALLEL_SLICES).
+            pool.ensure_free(jobs.len());
             let preemptive = self.preemptive_waits;
             let jobs: Vec<WaveJob> = jobs
                 .into_iter()
@@ -7942,62 +8317,92 @@ impl Scheduler {
                     preemptive,
                 })
                 .collect();
-            let mut done = Vec::new();
-            let mut parked = Vec::new();
-            let mut skipped = Vec::new();
-            for completion in pool.dispatch(jobs) {
-                match completion {
-                    WaveCompletion::Done(done_slice) => done.push(done_slice),
-                    WaveCompletion::Parked { id, result } => parked.push((id, result)),
-                    WaveCompletion::Skipped(job) => skipped.push(job),
+            let skipped = pool.dispatch_with(jobs, |completion| match completion {
+                WaveCompletion::Done(done_slice) => {
+                    let WaveDone {
+                        id,
+                        cpu,
+                        engine,
+                        result,
+                        quantum,
+                    } = done_slice;
+                    let slice_before = report.instructions;
+                    match self.finish_thread_shared(&*memory, id, main_id, &cpu, &result, report) {
+                        Some(stop) => {
+                            settled_any = true;
+                            engines_back.push((id, engine));
+                            let stopped = self.apply_stop(
+                                id,
+                                main_id,
+                                stop,
+                                quantum,
+                                slice_before,
+                                start_rip,
+                                generation_before,
+                                report,
+                            );
+                            if matches!(wave_turn, Turn::Continue) {
+                                wave_turn = stopped;
+                            }
+                        }
+                        None => deferred.push(WaveTicket {
+                            id,
+                            cpu,
+                            engine,
+                            result,
+                            quantum,
+                        }),
+                    }
                 }
-            }
-            (done, parked, skipped)
-        };
-        let mut finished = Vec::with_capacity(results.len());
-        {
-            let mut engines = self.thread_engines.lock().expect("thread engines");
-            for done_slice in results {
-                engines.insert(done_slice.id, done_slice.engine);
-                finished.push((
-                    done_slice.id,
-                    done_slice.cpu,
-                    done_slice.result,
-                    done_slice.quantum,
-                ));
-            }
-            // Jobs no worker could start: put their threads (CPU, engine and
-            // queue place) back exactly as `next_ready` took them, front in
-            // their original order, so the serial path or the next wave runs
-            // them.
-            for job in skipped.into_iter().rev() {
-                engines.insert(job.id, job.engine);
-                let mut table = self.state.threads.lock().expect("guest thread table");
-                if let Some(thread) = table.threads.get_mut(&job.id) {
-                    thread.cpu = Some(job.cpu);
-                    table.queue.push_front(job.id);
+                WaveCompletion::Parked { id, result } => {
+                    parked_any = true;
+                    // A parked slice consumed its turn at the wait; the
+                    // worker keeps its CPU and engine until the wait's
+                    // release wakes it (`drain_host_parked_ready`).
+                    self.apply_host_parked(id, result, generation_before, report);
+                }
+                WaveCompletion::Skipped(_) | WaveCompletion::Panicked(_) => {
+                    unreachable!("the pool settles only started slices")
+                }
+            });
+            {
+                let mut engines = self.thread_engines.lock().expect("thread engines");
+                for (id, engine) in engines_back.drain(..) {
+                    engines.insert(id, engine);
+                }
+                // Jobs no worker could start: put their threads (CPU, engine
+                // and queue place) back exactly as `next_ready` took them,
+                // front in their original order, so the serial path or the
+                // next wave runs them.
+                for job in skipped.into_iter().rev() {
+                    engines.insert(job.id, job.engine);
+                    let mut table = self.state.threads.lock().expect("guest thread table");
+                    if let Some(thread) = table.threads.get_mut(&job.id) {
+                        thread.cpu = Some(job.cpu);
+                        table.queue.push_front(job.id);
+                    }
                 }
             }
         }
         // Nothing ran and nothing parked: hand the turn back to the serial
         // path with the first pick restored.
-        if finished.is_empty() && parked.is_empty() {
+        if !settled_any && !parked_any && deferred.is_empty() {
             return None;
         }
         let imports = imports.as_deref();
-        let mut wave_turn = Turn::Continue;
-        for (id, result) in parked {
-            // A parked slice consumed its turn at the wait; the worker keeps
-            // its CPU and engine until the wait's release wakes it
-            // (`drain_host_parked_ready`).
-            self.apply_host_parked(id, result, generation_before, report);
-        }
-        for (id, cpu, result, quantum) in finished {
-            // Each slice's accounting starts where the previous one ended:
-            // a slice's leftover credit is computed from its own
-            // instructions, never from the whole wave's.
+        for WaveTicket {
+            id,
+            cpu,
+            engine,
+            result,
+            quantum,
+        } in deferred
+        {
+            // The exclusive post-slice work runs now that every slice of the
+            // wave has completed: a notification or exit callback may run
+            // guest code and must not race a sibling slice.
             let slice_before = report.instructions;
-            let stop = self.finish_thread(imports, memory, id, main_id, cpu, result, report);
+            let stop = self.finish_thread(imports, memory, id, main_id, cpu, result, report, false);
             let stopped = self.apply_stop(
                 id,
                 main_id,
@@ -8011,6 +8416,10 @@ impl Scheduler {
             if matches!(wave_turn, Turn::Continue) {
                 wave_turn = stopped;
             }
+            self.thread_engines
+                .lock()
+                .expect("thread engines")
+                .insert(id, engine);
         }
         Some(wave_turn)
     }
@@ -8524,6 +8933,74 @@ pub(crate) fn park_rescue_target(
         crate::services::threads::ParkRescueWait::InitOnce(once) => {
             crate::services::init_once_owner(state, once)
         }
+    }
+}
+
+/// `XENORA_GUEST_RIP_HIST=1`: sample the picked guest thread's RIP into a
+/// bounded histogram and report the top entries periodically. Diagnostic
+/// only; it answers "which guest code is the busy core in" when the host
+/// stack shows only scheduler frames. Latched once, off by default.
+fn guest_rip_histogram_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED
+        .get_or_init(|| std::env::var_os("XENORA_GUEST_RIP_HIST").is_some_and(|value| value == "1"))
+}
+
+/// One pick in [`GUEST_RIP_SAMPLE_EVERY`] is sampled; a report every
+/// [`GUEST_RIP_REPORT_SAMPLES`] samples keeps the line rate bounded.
+const GUEST_RIP_SAMPLE_EVERY: u64 = 64;
+const GUEST_RIP_REPORT_SAMPLES: u64 = 2000;
+/// Cap on distinct RIPs kept, so a wild jump table cannot grow the map.
+const GUEST_RIP_HIST_ENTRIES: usize = 4096;
+
+/// Merge one sampled (RIP, RDI) pair into `hist`, capped at `cap` distinct
+/// entries. Pure so the counting and the cap are testable without a
+/// scheduler.
+fn merge_rip_sample(
+    hist: &mut std::collections::BTreeMap<(u64, u64), u64>,
+    rip: u64,
+    rdi: u64,
+    cap: usize,
+) {
+    let key = (rip, rdi);
+    if let Some(count) = hist.get_mut(&key) {
+        *count = count.saturating_add(1);
+    } else if hist.len() < cap {
+        hist.insert(key, 1);
+    }
+}
+
+/// Record one guest RIP sample (with RDI, the lock address of a spin) and
+/// print the top entries every [`GUEST_RIP_REPORT_SAMPLES`] samples. The map
+/// is bounded and the lock is taken once per sampled pick, never per guest
+/// instruction.
+fn note_guest_rip_sample(rip: u64, rdi: u64) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Mutex, OnceLock};
+    if !guest_rip_histogram_enabled() {
+        return;
+    }
+    static SAMPLES: AtomicU64 = AtomicU64::new(0);
+    static HIST: OnceLock<Mutex<std::collections::BTreeMap<(u64, u64), u64>>> = OnceLock::new();
+    let n = SAMPLES.fetch_add(1, Ordering::Relaxed);
+    if n % GUEST_RIP_SAMPLE_EVERY != 0 {
+        return;
+    }
+    let mut hist = HIST
+        .get_or_init(|| Mutex::new(std::collections::BTreeMap::new()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    merge_rip_sample(&mut hist, rip, rdi, GUEST_RIP_HIST_ENTRIES);
+    let sampled = n / GUEST_RIP_SAMPLE_EVERY + 1;
+    if sampled % GUEST_RIP_REPORT_SAMPLES == 0 {
+        let mut top: Vec<((u64, u64), u64)> = hist.iter().map(|(&key, &count)| (key, count)).collect();
+        top.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        top.truncate(16);
+        eprintln!(
+            "[guest-rip-hist] sampled={sampled} distinct={} top={:?}",
+            hist.len(),
+            top
+        );
     }
 }
 
@@ -9335,6 +9812,32 @@ mod park_lock_tests {
         // Owned by another thread.
         write_qword(&mut memory, LOCK, (0x4242u64 << 32) | 1);
         assert!(park_held_locks(&memory, &cpu).is_empty());
+    }
+
+    #[test]
+    fn only_image_resident_candidates_are_probed() {
+        let (mut memory, mut cpu) = setup();
+        write_qword(&mut memory, LOCK, (TID << 32) | 1);
+        write_dword(&mut memory, LOCK + 0x10, 5);
+        cpu.set(Register::R13, LOCK);
+        // The held lock lies outside the image: it cannot be the title's
+        // global lock, so the prefilter drops it before any lock-word read.
+        memory.main_image = Some(crate::memory::MainImage {
+            base: LOCK + 0x1000,
+            size: 0x1000,
+            entry_point: 0,
+        });
+        assert!(park_held_locks(&memory, &cpu).is_empty());
+        // The same held lock inside the image is reported.
+        memory.main_image = Some(crate::memory::MainImage {
+            base: LOCK,
+            size: 0x1000,
+            entry_point: 0,
+        });
+        let locks = park_held_locks(&memory, &cpu);
+        assert_eq!(locks.len(), 1, "{locks:?}");
+        assert_eq!(locks[0].lock, LOCK);
+        assert_eq!(locks[0].source, "reg:r13");
     }
 }
 
@@ -11829,6 +12332,173 @@ mod guest_frame_rate_tests {
 }
 
 #[cfg(test)]
+mod shared_finish_tests {
+    use super::{Outcome, RunState, ScheduleReport, Scheduler, Stop};
+    use crate::cpu::{CpuState, ExecutionResult, ExitReason};
+    use crate::memory::GuestMemory;
+    use crate::services::{MockClock, ServicesState};
+    use std::sync::Arc;
+
+    /// Observable state after one fold: the classified stop, the thread's run
+    /// state, its saved CPU, the charged instructions and the ready queue.
+    #[derive(Debug, PartialEq, Eq)]
+    struct Settled {
+        stop: &'static str,
+        run: RunState,
+        cpu: Option<CpuState>,
+        instructions: usize,
+        queue: Vec<u32>,
+    }
+
+    fn stop_tag(stop: &Stop) -> &'static str {
+        match stop {
+            Stop::Notification => "notification",
+            Stop::Blocked => "blocked",
+            Stop::Ended => "ended",
+            Stop::Preempted { front: true } => "preempted-front",
+            Stop::Preempted { front: false } => "preempted",
+            Stop::Outcome(_) => "outcome",
+        }
+    }
+
+    fn setup() -> (Arc<ServicesState>, Scheduler, GuestMemory, u32) {
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let memory = GuestMemory::new();
+        let mut main = CpuState::new(0x1000, 0x2000);
+        main.gs_base = 0x3000;
+        let main_id = state.attach_scheduler(&main, &memory).unwrap();
+        let scheduler = Scheduler::new(Arc::clone(&state), 1);
+        (state, scheduler, memory, main_id)
+    }
+
+    fn take(state: &ServicesState, id: u32) -> CpuState {
+        state
+            .threads
+            .lock()
+            .unwrap()
+            .threads
+            .get_mut(&id)
+            .unwrap()
+            .cpu
+            .take()
+            .unwrap()
+    }
+
+    fn result(cpu: &CpuState, exit_reason: ExitReason) -> ExecutionResult {
+        ExecutionResult {
+            instructions_executed: 1,
+            final_state: cpu.clone(),
+            exit_reason,
+        }
+    }
+
+    fn snapshot(state: &ServicesState, id: u32, report: &ScheduleReport, stop: &Stop) -> Settled {
+        let table = state.threads.lock().unwrap();
+        let thread = &table.threads[&id];
+        Settled {
+            stop: stop_tag(stop),
+            run: thread.run,
+            cpu: thread.cpu.clone(),
+            instructions: report.instructions,
+            queue: table.queue.iter().copied().collect(),
+        }
+    }
+
+    fn report() -> ScheduleReport {
+        ScheduleReport {
+            outcome: Outcome::BudgetExhausted,
+            instructions: 0,
+            turns: 0,
+            peak_threads: 0,
+            main: CpuState::new(0x1000, 0x2000),
+        }
+    }
+
+    /// The incremental fold must leave exactly the state the serial fold does
+    /// for every completion shape it settles itself.
+    #[test]
+    fn shared_wave_fold_matches_the_full_path() {
+        for reason in [
+            ExitReason::StepLimitExceeded,
+            ExitReason::GuestBlocked,
+            ExitReason::GuestYield,
+        ] {
+            let (state, scheduler, mut memory, id) = setup();
+            let mut shared_report = report();
+            let cpu = take(&state, id);
+            if reason == ExitReason::GuestYield {
+                state.hooks.yield_turn();
+            }
+            let stop = scheduler
+                .finish_thread_shared(
+                    &memory,
+                    id,
+                    id,
+                    &cpu,
+                    &result(&cpu, reason),
+                    &mut shared_report,
+                )
+                .expect("a simple completion must settle in the shared fold");
+            let shared = snapshot(&state, id, &shared_report, &stop);
+
+            let cpu = take(&state, id);
+            let mut full_report = report();
+            if reason == ExitReason::GuestYield {
+                state.hooks.yield_turn();
+            }
+            let full_result = result(&cpu, reason);
+            let stop = scheduler.finish_thread(
+                None,
+                &mut memory,
+                id,
+                id,
+                cpu,
+                full_result,
+                &mut full_report,
+                false,
+            );
+            let full = snapshot(&state, id, &full_report, &stop);
+            assert_eq!(shared, full, "exit reason {reason:?}");
+        }
+    }
+
+    /// A completion that needs the exclusive view is handed back untouched:
+    /// no accounting, no table change, so the serial fold charges it once.
+    #[test]
+    fn shared_wave_fold_defers_an_exit() {
+        let (state, scheduler, memory, id) = setup();
+        state
+            .threads
+            .lock()
+            .unwrap()
+            .threads
+            .get_mut(&id)
+            .unwrap()
+            .exit = Some(7);
+        let cpu = take(&state, id);
+        let mut report = report();
+        assert!(
+            scheduler
+                .finish_thread_shared(
+                    &memory,
+                    id,
+                    id,
+                    &cpu,
+                    &result(&cpu, ExitReason::StepLimitExceeded),
+                    &mut report,
+                )
+                .is_none(),
+            "an exit needs the exclusive fold"
+        );
+        assert_eq!(report.instructions, 0, "a deferred slice was charged");
+        assert!(
+            state.threads.lock().unwrap().threads[&id].cpu.is_none(),
+            "a deferred slice put its CPU back"
+        );
+    }
+}
+
+#[cfg(test)]
 mod wave_pool_tests {
     use super::{SlicePool, WaveCompletion, WaveDone, WaveJob};
     use crate::cpu::{CpuState, ExitReason};
@@ -11841,24 +12511,27 @@ mod wave_pool_tests {
     /// the same raw-memory contract `run_parallel_wave` uses (the caller keeps
     /// `memory` alive across the dispatch).
     fn jobs(memory: &GuestMemory) -> Vec<WaveJob> {
-        let address = memory as *const GuestMemory as usize;
+        (0..2).map(|id| job(memory, id, 0x1000, 1)).collect()
+    }
+
+    /// One slice of `limit` instructions starting at `rip`, over the raw
+    /// memory contract (the caller keeps `memory` alive across the dispatch).
+    fn job(memory: &GuestMemory, id: u32, rip: u64, limit: usize) -> WaveJob {
         let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
         let (ready, _ready_rx) = std::sync::mpsc::channel();
         let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        (0..2)
-            .map(|id| WaveJob {
-                id,
-                cpu: CpuState::new(0x1000, 0x2000),
-                engine: DbtEngine::new(1024 * 1024).unwrap(),
-                quantum: 1,
-                limit: 1,
-                memory: address,
-                state: Arc::clone(&state),
-                shutdown: Arc::clone(&shutdown),
-                ready: ready.clone(),
-                preemptive: false,
-            })
-            .collect()
+        WaveJob {
+            id,
+            cpu: CpuState::new(rip, 0x2000),
+            engine: DbtEngine::new(1024 * 1024).unwrap(),
+            quantum: limit,
+            limit,
+            memory: memory as *const GuestMemory as usize,
+            state,
+            shutdown,
+            ready,
+            preemptive: false,
+        }
     }
 
     /// Every slice of these waves must complete normally: preemption is off,
@@ -11873,6 +12546,9 @@ mod wave_pool_tests {
                 }
                 WaveCompletion::Skipped(job) => {
                     panic!("slice {} was skipped with a free worker", job.id)
+                }
+                WaveCompletion::Panicked(_) => {
+                    panic!("slice panicked on a hlt fixture")
                 }
             })
             .collect()
@@ -11920,5 +12596,168 @@ mod wave_pool_tests {
             "the worker count grew after the first wave"
         );
         assert_eq!(pool.waves(), 2);
+    }
+
+    /// The wave hands each slice to `settle` the moment it arrives, not after
+    /// every slice finished: the two one-instruction slices settle while the
+    /// long loop is still running, so the loop's id is last in the order.
+    #[test]
+    fn completions_settle_in_arrival_order() {
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x1000, 0x3000, MemoryPermissions::READ_WRITE_EXECUTE)
+            .unwrap();
+        // mov eax, 500000; dec eax; jnz -4; hlt: about a million instructions.
+        let mut long = vec![0xB8];
+        long.extend_from_slice(&500_000u32.to_le_bytes());
+        long.extend_from_slice(&[0xFF, 0xC8, 0x75, 0xFC, 0xF4]);
+        memory.write_bytes(0x1000, &long).unwrap();
+        memory.write_bytes(0x2000, &[0xF4]).unwrap(); // hlt
+        memory.write_bytes(0x3000, &[0xF4]).unwrap(); // hlt
+        let mut pool = SlicePool::default();
+        pool.ensure(3);
+        let mut order = Vec::new();
+        let skipped = pool.dispatch_with(
+            vec![
+                job(&memory, 0, 0x1000, 2_000_000),
+                job(&memory, 1, 0x2000, 1),
+                job(&memory, 2, 0x3000, 1),
+            ],
+            |completion| {
+                let WaveCompletion::Done(done) = completion else {
+                    panic!("hlt fixtures never park")
+                };
+                order.push(done.id);
+            },
+        );
+        assert!(skipped.is_empty());
+        assert_eq!(order.len(), 3);
+        assert_eq!(
+            order.last(),
+            Some(&0),
+            "the long slice settled before the short ones finished: {order:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod retry_finish_tests {
+    use super::{Outcome, RunState, ScheduleReport, Scheduler, Stop};
+    use crate::cpu::{CpuState, ExecutionResult, ExitReason};
+    use crate::memory::GuestMemory;
+    use crate::services::{MockClock, ServicesState};
+    use std::sync::Arc;
+
+    fn stop_tag(stop: &Stop) -> &'static str {
+        match stop {
+            Stop::Notification => "notification",
+            Stop::Blocked => "blocked",
+            Stop::Ended => "ended",
+            Stop::Preempted { front: true } => "preempted-front",
+            Stop::Preempted { front: false } => "preempted",
+            Stop::Outcome(_) => "outcome",
+        }
+    }
+
+    /// Settle one parked slice through the full (`retry == false`) or slim
+    /// (`retry == true`) finish path and return the observable thread state:
+    /// stop tag, `RunState`, saved CPU, the table's deadline view (the
+    /// registration the scheduler reads) and the charged instructions.
+    fn settle(
+        retry: bool,
+        exit_reason: ExitReason,
+    ) -> (&'static str, RunState, Option<CpuState>, Option<u64>, usize) {
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let mut memory = GuestMemory::new();
+        let mut main = CpuState::new(0x1000, 0x2000);
+        main.gs_base = 0x3000;
+        let main_id = state.attach_scheduler(&main, &memory).unwrap();
+        let mut scheduler = Scheduler::new(Arc::clone(&state), 1);
+        // Pinned off so the slim path is taken regardless of the host's
+        // diagnostic environment; both flags only change skipped work.
+        scheduler.cix_trace = false;
+        scheduler.cx_wait_trace = false;
+        // A parked thread whose CPU is out of the table, as `wake` has it
+        // when dispatching the one-instruction retry.
+        let cpu = {
+            let mut table = state.threads.lock().unwrap();
+            let thread = table.threads.get_mut(&main_id).unwrap();
+            thread.run = RunState::Blocked(7);
+            thread.cpu.take().unwrap()
+        };
+        let result = ExecutionResult {
+            instructions_executed: 1,
+            final_state: cpu.clone(),
+            exit_reason,
+        };
+        let mut report = ScheduleReport {
+            outcome: Outcome::BudgetExhausted,
+            instructions: 0,
+            turns: 0,
+            peak_threads: 0,
+            main: cpu.clone(),
+        };
+        let stop = scheduler.finish_thread(
+            None,
+            &mut memory,
+            main_id,
+            main_id,
+            cpu,
+            result,
+            &mut report,
+            retry,
+        );
+        let table = state.threads.lock().unwrap();
+        let thread = &table.threads[&main_id];
+        (
+            stop_tag(&stop),
+            thread.run,
+            thread.cpu.clone(),
+            table.next_deadline(),
+            report.instructions,
+        )
+    }
+
+    #[test]
+    fn slim_retry_leaves_the_same_thread_state_as_the_full_path() {
+        // Re-park: the retry shape the slim path is for.
+        let full = settle(false, ExitReason::GuestBlocked);
+        let slim = settle(true, ExitReason::GuestBlocked);
+        assert_eq!(full, slim);
+        assert_eq!(full.0, "blocked");
+        assert!(matches!(full.1, RunState::Blocked(7)));
+        // Completed instruction: the other shape a 1-instruction retry
+        // produces, also settled identically.
+        let full = settle(false, ExitReason::StepLimitExceeded);
+        let slim = settle(true, ExitReason::StepLimitExceeded);
+        assert_eq!(full, slim);
+        assert_eq!(full.0, "preempted");
+    }
+}
+
+#[cfg(test)]
+mod guest_rip_hist_tests {
+    use super::merge_rip_sample;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn samples_count_repeated_pairs_and_the_cap_bounds_distinct_ones() {
+        let mut hist = BTreeMap::new();
+        // The same RIP with a different RDI is a different pair: the lock
+        // address is part of the sample identity.
+        merge_rip_sample(&mut hist, 0x1000, 0xaa, 3);
+        merge_rip_sample(&mut hist, 0x1000, 0xaa, 3);
+        merge_rip_sample(&mut hist, 0x1000, 0xbb, 3);
+        merge_rip_sample(&mut hist, 0x2000, 0xaa, 3);
+        assert_eq!(hist.get(&(0x1000, 0xaa)), Some(&2));
+        assert_eq!(hist.get(&(0x1000, 0xbb)), Some(&1));
+        assert_eq!(hist.get(&(0x2000, 0xaa)), Some(&1));
+        assert_eq!(hist.len(), 3);
+        // A new pair at the cap is dropped, but an existing one still counts.
+        merge_rip_sample(&mut hist, 0x3000, 0xaa, 3);
+        assert_eq!(hist.len(), 3);
+        assert_eq!(hist.get(&(0x3000, 0xaa)), None);
+        merge_rip_sample(&mut hist, 0x1000, 0xaa, 3);
+        assert_eq!(hist.get(&(0x1000, 0xaa)), Some(&3));
     }
 }

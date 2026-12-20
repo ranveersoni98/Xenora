@@ -8,8 +8,8 @@
 #![cfg(all(target_arch = "aarch64", target_os = "macos"))]
 
 use xenora_metal::{
-    MetalBufferStream, NativeCompute, PreparedColorAttachment, PreparedPipelineDesc,
-    PreparedRenderTargetFormat,
+    MetalBufferStream, NativeCompute, PreparedBatchDraw, PreparedColorAttachment,
+    PreparedPipelineDesc, PreparedRenderPipeline, PreparedRenderTargetFormat,
 };
 
 const MRT_MSL: &str = r#"
@@ -426,5 +426,178 @@ fn wave64_sparse_mrt_preserves_lane_order_and_packed_halves() {
         assert_eq!(full[i], [f32::from_bits(values[i]); 4]);
         let v = if i % 2 == 0 { 1.0 } else { 2.0 };
         assert_eq!(half[i], [0.0, v, 0.0, v]);
+    }
+}
+
+/// Build one batch draw for a stripe of the target.
+fn stripe_draw<'a>(
+    pipeline: &'a PreparedRenderPipeline,
+    vertex: &'a [MetalBufferStream<'a>],
+    constants: &'a [MetalBufferStream<'a>],
+    attachments: &'a [PreparedColorAttachment<'a>],
+) -> PreparedBatchDraw<'a> {
+    PreparedBatchDraw {
+        prepared: pipeline,
+        vertex_buffers: vertex,
+        constants,
+        indices: None,
+        vertex_count: 6,
+        instance_count: 1,
+        extent: [8, 8],
+        attachments,
+        textures: &[],
+        samplers: &[],
+        depth: None,
+        stencil: None,
+        blend_color: [0.0; 4],
+        order_sensitive: true,
+    }
+}
+
+/// Serial draw batching: consecutive same-pass draws into one retained target
+/// share one command buffer, one render encoder, one commit and one wait, and
+/// the resulting pixels equal the per-draw path's.
+#[test]
+fn serial_batch_uses_one_command_buffer_and_wait_per_pass() {
+    const MSL: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+struct VsOut {
+    float4 position [[position]];
+    float4 color;
+};
+
+vertex VsOut vs(const device float4 *positions [[buffer(0)]],
+                const device float4 *color [[buffer(1)]],
+                uint vid [[vertex_id]]) {
+    VsOut out;
+    out.position = positions[vid];
+    out.color = color[0];
+    return out;
+}
+
+fragment float4 fs(VsOut in [[stage_in]]) {
+    return in.color;
+}
+"#;
+    let Ok(gpu) = NativeCompute::new() else {
+        eprintln!("skipping serial batch test: no Metal device");
+        return;
+    };
+    let pipeline = gpu
+        .prepare_render_pipeline(&PreparedPipelineDesc::single_rgba8(
+            MSL.to_string(),
+            "vs",
+            "fs",
+        ))
+        .expect("prepare stripe pipeline");
+    // Two 8x8 single-sample RGBA8 placement targets: batch and per-draw.
+    let batch_target = gpu
+        .phoenix_v370_place_typed(8, 8, 1, false, 8 * 8 * 4, None, 28, 1)
+        .expect("batch target");
+    let serial_target = gpu
+        .phoenix_v370_place_typed(8, 8, 1, false, 8 * 8 * 4, None, 28, 1)
+        .expect("serial target");
+    let batch_attachments = [PreparedColorAttachment {
+        clear: [0; 4],
+        initial: None,
+        retained: Some(batch_target.checked_color_target().unwrap()),
+    }];
+
+    // Four vertical two-pixel stripes, one draw each, covering the target.
+    let colors: [[f32; 4]; 4] = [
+        [1.0, 0.0, 0.0, 1.0],
+        [0.0, 1.0, 0.0, 1.0],
+        [0.0, 0.0, 1.0, 1.0],
+        [1.0, 1.0, 0.0, 1.0],
+    ];
+    let mut positions: Vec<Vec<u8>> = Vec::new();
+    let mut color_bytes: Vec<Vec<u8>> = Vec::new();
+    for (stripe, color) in colors.iter().enumerate() {
+        let x0 = -1.0 + 0.5 * stripe as f32;
+        let x1 = x0 + 0.5;
+        let quad = [
+            [x0, -1.0, 0.0, 1.0],
+            [x0, 1.0, 0.0, 1.0],
+            [x1, -1.0, 0.0, 1.0],
+            [x1, -1.0, 0.0, 1.0],
+            [x0, 1.0, 0.0, 1.0],
+            [x1, 1.0, 0.0, 1.0],
+        ];
+        positions.push(
+            quad.iter()
+                .flat_map(|vertex| vertex.iter().flat_map(|value| value.to_le_bytes()))
+                .collect(),
+        );
+        color_bytes.push(color.iter().flat_map(|value| value.to_le_bytes()).collect());
+    }
+    let vertex_streams: Vec<[MetalBufferStream<'_>; 1]> = positions
+        .iter()
+        .map(|bytes| [MetalBufferStream { slot: 0, bytes }])
+        .collect();
+    let constant_streams: Vec<[MetalBufferStream<'_>; 1]> = color_bytes
+        .iter()
+        .map(|bytes| [MetalBufferStream { slot: 1, bytes }])
+        .collect();
+
+    let draws: Vec<PreparedBatchDraw<'_>> = (0..4)
+        .map(|i| {
+            stripe_draw(
+                &pipeline,
+                &vertex_streams[i],
+                &constant_streams[i],
+                &batch_attachments,
+            )
+        })
+        .collect();
+    let before = gpu.prepared_batch_encode_stats();
+    gpu.render_prepared_batch(&draws).expect("batched draws");
+    let after = gpu.prepared_batch_encode_stats();
+    // One same-pass group: exactly one command buffer, one commit, one wait.
+    assert_eq!(
+        (after.0 - before.0, after.1 - before.1, after.2 - before.2),
+        (1, 1, 1),
+        "four same-pass draws must encode as one command buffer and one wait"
+    );
+
+    // Per-draw reference through the synchronous single-draw path.
+    let serial_texture = serial_target.checked_color_target().unwrap();
+    for i in 0..4 {
+        gpu.render_with_prepared_pipeline_into_texture(
+            &pipeline,
+            &vertex_streams[i],
+            &constant_streams[i],
+            None,
+            6,
+            1,
+            [8, 8],
+            None,
+            serial_texture,
+        )
+        .expect("serial draw");
+    }
+
+    let batched = gpu.phoenix_v370_read_color(&batch_target).unwrap();
+    let serial = gpu.phoenix_v370_read_color(&serial_target).unwrap();
+    assert_eq!(batched, serial, "batching must not change pixels");
+    // And the stripes landed where the geometry says they should.
+    let expected_color = |x: usize| -> [u8; 4] {
+        match x / 2 {
+            0 => [255, 0, 0, 255],
+            1 => [0, 255, 0, 255],
+            2 => [0, 0, 255, 255],
+            _ => [255, 255, 0, 255],
+        }
+    };
+    for y in 0..8 {
+        for x in 0..8 {
+            let at = (y * 8 + x) * 4;
+            assert_eq!(
+                &batched[at..at + 4],
+                &expected_color(x),
+                "stripe pixel ({x},{y})"
+            );
+        }
     }
 }

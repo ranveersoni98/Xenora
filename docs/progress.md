@@ -1548,6 +1548,28 @@ of a Xenora wake bug. The job-graph node that never returns remains the
 primary blocker, and the next run should carry the preemptive/alertable
 changes plus a post-park thread-state dump rather than another broad trace.
 
+### The boot spin is a MONITORX/MWAITX lock loop (2026-12-20)
+
+Evidence class L (live RIP histogram on the PE, plus static decode). With
+`XENORA_GUEST_RIP_HIST=1` the sampled guest RIPs collapse to two addresses:
+the title spin loop at RVA `0x4fb0c27` (~55% of samples across 14.6M) and the
+service trampoline `0x7f0002fd0` (`IMPORT_TRAMPOLINE_BASE_VA + 765 * 16`,
+~44%). The loop is a MONITORX/MWAITX spinlock: `monitorx` on the lock word in
+RDI, load and compare against `-1`, `mwaitx` with ECX=2/EAX=0, then retry.
+The wait trace shows the mapping-lock acquire/release balanced (30,155 vs
+30,159) and 160k futex-manager wait iterations on shared slot semaphores, so
+the spin is waiting on a word its owner never releases, not leaking a lock.
+
+`MWAITX` used to lower without any host hint (only `PAUSE` emitted ARM64
+YIELD). It now emits YIELD like PAUSE, but the histogram is unchanged
+(8.03M of 14.63M at the same RIP after the change): the hint is not the
+problem. The real fix in progress is to lower MONITORX/MWAITX faithfully -
+record the monitored address per thread, park on it through the shared-safe
+word-watch path until the word is written or the timeout fires - so the
+spinner stops burning the core and the owner can run. A parked spinner
+still does not unblock a deadlocked owner, so the owner's wait remains the
+next target if the park does not release it.
+
 ## Remaining work
 
 The proposed 32-byte Xbox descriptor heap layout remains unverified (evidence

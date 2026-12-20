@@ -1815,11 +1815,12 @@ fn pause_spin_loop_slice_breaks_after_minimum_work() {
 }
 
 #[test]
-fn pause_lowers_to_arm_yield_while_mwaitx_does_not() {
-    // PAUSE is the host spin-loop hint: its native block carries
-    // ARM64 YIELD (HINT #1, 0xD503203F) and still ends the slice.
-    // MWAITX keeps only the `wait_hint` slice break, with no yield
-    // word — its block must not contain the hint.
+fn pause_and_mwaitx_lower_to_arm_yield() {
+    // PAUSE and MWAITX are the host spin-loop hints: each native block
+    // carries ARM64 YIELD (HINT #1, 0xD503203F) and still ends the
+    // slice. The title's spinlocks use MONITORX/MWAITX, and a monitor
+    // wait that never yields would keep the core from the lock owner
+    // under the cooperative scheduler.
     fn cached_words(engine: &DbtEngine) -> Vec<u32> {
         let cached = engine.block_cache.get(&ENTRY).expect("pause/mwaitx block");
         // SAFETY: the cached block is live and `native_bytes` long;
@@ -1849,8 +1850,8 @@ fn pause_lowers_to_arm_yield_while_mwaitx_does_not() {
     assert_eq!(cpu.rip, ENTRY + 4);
     assert_eq!(engine.metrics.interpreter_fallbacks, 0);
     assert!(
-        !cached_words(&engine).contains(&ARM64_YIELD),
-        "mwaitx block must not emit ARM64 yield"
+        cached_words(&engine).contains(&ARM64_YIELD),
+        "mwaitx block must emit ARM64 yield"
     );
 }
 

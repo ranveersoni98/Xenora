@@ -945,10 +945,10 @@ fn shared_semantics_epoch_effect(cpu: &CpuState, insn: &Insn) -> SharedEpochEffe
         return Stop;
     }
     // Pause/Mwaitx/Monitorx are lowered natively today (Pause and Mwaitx
-    // end the block and set `wait_hint`; Monitorx is a NOP, exactly as in
-    // the shared semantics), so they do not reach this helper. Classify
-    // them Stop anyway: if one ever fell back here it must stop the chain
-    // (and `execute_helper` sets `wait_hint` for Pause/Mwaitx) rather than
+    // end the block and set `wait_hint`; Monitorx arms the per-thread
+    // monitor), so they do not reach this helper. Classify them Stop anyway:
+    // if one ever fell back here it must stop the chain (and
+    // `execute_helper` sets `wait_hint` for Pause/Mwaitx) rather than
     // preserve the epoch into a tight translated spin.
     if matches!(insn.op, Op::Pause | Op::Mwaitx | Op::Monitorx) {
         return Stop;
@@ -1479,6 +1479,105 @@ extern "C" fn read_u32_helper(ctx: *mut BlockContext, addr: u64) -> u64 {
     }
 }
 
+/// AMD `MONITORX`: arm this guest thread's monitor with the 32-bit word at
+/// `address` (RAX at the instruction). ECX/EDX carry extensions and hints no
+/// current part defines, so they are ignored like any hint. The word goes
+/// through the same shared-safe memory handle as every other helper load.
+extern "C" fn monitorx_helper(ctx: *mut BlockContext, cpu: *mut CpuState, address: u64) {
+    unsafe {
+        if (*ctx).exit_reason.is_some() {
+            return;
+        }
+        let read = with_helper_memory(
+            ctx,
+            |mem| mem.guest_read_u32(address),
+            |mem| mem.read_u32(address),
+        );
+        // A monitor is a hint: an unreadable address leaves it unarmed
+        // instead of faulting the guest.
+        if let Ok(value) = read {
+            (*cpu).arm_monitor(address, value);
+        }
+    }
+}
+
+/// Longest single park a `MWAITX` waiter takes, whatever its hint timeout.
+/// Xenora's guest TSC is a synthetic counter with no modelled frequency, so a
+/// TSC timeout cannot be converted to wall time; a short bounded park keeps
+/// the thread off the CPU and re-checks the word afterwards, and `MWAITX` may
+/// return spuriously by contract. A store to the word ends the park earlier.
+const MONITOR_PARK_BACKSTOP: std::time::Duration = std::time::Duration::from_millis(1);
+
+/// The park bound for one `MWAITX` from its ECX extensions and EBX timer value.
+/// ECX[1] enables the timer and EBX is its maximum in TSC clocks; with the
+/// timer disabled, or EBX zero (which the APM defines as no timer exit even
+/// when ECX[1] is set), there is no guest deadline and only the safety backstop
+/// bounds the park. A nonzero EBX is an upper bound in nanoseconds (see the
+/// helper) and is capped by the same backstop.
+fn monitor_park_timeout(ecx: u32, ebx: u32) -> std::time::Duration {
+    if ecx & 2 != 0 && ebx != 0 {
+        std::time::Duration::from_nanos(u64::from(ebx)).min(MONITOR_PARK_BACKSTOP)
+    } else {
+        MONITOR_PARK_BACKSTOP
+    }
+}
+
+/// AMD `MWAITX`: when the monitor armed by `MONITORX` still names an unchanged
+/// word, park the calling guest slice on that word. Only a shared slice may
+/// block (it runs beside other guest slices, so the writer can progress); an
+/// exclusive slice holds the execution token and only takes the yield hint.
+/// The monitor is consumed either way: it is one-shot.
+extern "C" fn mwaitx_helper(ctx: *mut BlockContext, cpu: *mut CpuState) {
+    unsafe {
+        // Same slice break as before: the hint ends the block at the
+        // dispatcher, whether or not the park actually slept.
+        (*ctx).wait_hint = 1;
+        let Some((address, expected)) = (*cpu).take_monitor() else {
+            return;
+        };
+        // AMD APM Vol. 3, MWAITX: EAX holds C-state/sub-state hints (ignored:
+        // hints may be ignored), ECX[0] lets an interrupt break the wait with
+        // IF=0, ECX[1] enables the EBX timer, ECX[31:2] are reserved, and EBX
+        // is the maximum wait in TSC clocks. With ECX[1]=1 and EBX=0 the timer
+        // is not an exit condition, exactly as with ECX[1]=0.
+        let ecx = (*cpu).gpr[Register::Rcx as usize] as u32;
+        let ebx = (*cpu).gpr[Register::Rbx as usize] as u32;
+        if (*ctx).shared == 0 || !crate::host_threads::monitor_park_enabled() {
+            return;
+        }
+        let current = with_helper_memory(
+            ctx,
+            |mem| mem.guest_read_u32(address),
+            |mem| mem.read_u32(address),
+        );
+        let Ok(current) = current else {
+            return;
+        };
+        if current != expected {
+            return;
+        }
+        // Only a dense, writable, 4-byte-aligned guest word has a stable host
+        // address Mach ULW can wait on; anything else keeps the yield hint.
+        if address % 4 != 0 {
+            return;
+        }
+        let memory = &*(*ctx).memory_ptr;
+        let Some((host, guest_base, _)) = memory.dense_write_span(address, 4) else {
+            return;
+        };
+        let Ok(offset) = usize::try_from(address - guest_base) else {
+            return;
+        };
+        let host = host.wrapping_add(offset) as usize;
+        // A TSC timeout is an upper bound in nanoseconds: with no modelled
+        // TSC frequency, a real TSC at 1 GHz or faster expires no later than
+        // that, and an early return from MWAITX is architecturally allowed.
+        let timeout = monitor_park_timeout(ecx, ebx);
+        let _ = crate::host_threads::park_on_monitor(address, host, expected, Some(timeout));
+    }
+}
+
+
 extern "C" fn write_u8_helper(ctx: *mut BlockContext, addr: u64, val: u64) {
     unsafe {
         note_guest_memory_call(ctx);
@@ -1832,27 +1931,20 @@ extern "C" fn fast_load_probe(ctx: *mut BlockContext, address: u64, size: u64) -
 }
 
 /// Host base pointer and guest span of the single dense region that wholly
-/// contains `[address, address + size)` and is proven writable for it: the
-/// writable analogue of [`GuestMemory::dense_read_span`], built from the
-/// primitives this module may use. `dense_read_span` supplies the one dense
-/// non-guard region containing the span (and its backing pointer);
-/// `can_write` then re-walks the resolver for exactly that span, whose
-/// first piece is that same region, so a successful check proves the
-/// pointer returned is the backing a checked write would land on. A
-/// write-only dense region fails the read half and returns `None` here:
-/// the caller then takes the checked fallback, which writes it correctly,
-/// just without caching an inline proof. Sparse, guard, straddling and
-/// read-only spans likewise return `None`.
+/// contains `[address, address + size)` and is proven readable and writable
+/// for it: [`GuestMemory::dense_write_span`] resolves that region once,
+/// where the previous `dense_read_span` + `can_write` pair resolved it
+/// twice. A write-only dense region still returns `None` here: the caller
+/// then takes the checked fallback, which writes it correctly, just without
+/// caching an inline proof. Sparse, guard, straddling and read-only spans
+/// likewise return `None`.
 fn dense_write_span(
     memory: &GuestMemory,
     address: u64,
     size: u64,
 ) -> Option<(*const u8, u64, u64)> {
-    let (host_base, guest_base, guest_end) = memory.dense_read_span(address, size)?;
-    let size = usize::try_from(size).ok()?;
-    memory
-        .can_write(address, size)
-        .then_some((host_base, guest_base, guest_end))
+    let (host, guest_base, guest_end) = memory.dense_write_span(address, size)?;
+    Some((host.cast_const(), guest_base, guest_end))
 }
 
 /// Checked scalar load through [`SharedMemory`] for the concurrent executor:
@@ -2843,5 +2935,31 @@ mod fast_load_probe_tests {
         // The exclusive probe still caches, so the gate is what changed.
         assert_eq!(fast_load_probe(&mut ctx, 0x2000, 4), 0x4433_2211);
         assert_ne!(ctx.fast_epoch, 0);
+    }
+}
+
+#[cfg(test)]
+mod monitor_park_tests {
+    use super::{MONITOR_PARK_BACKSTOP, monitor_park_timeout};
+    use std::time::Duration;
+
+    /// AMD APM Vol. 3, MWAITX: ECX[1] enables the EBX timer; a zero EBX with
+    /// ECX[1] set is the same as no timer, so neither case invents a guest
+    /// deadline - only the safety backstop bounds the park.
+    #[test]
+    fn a_zero_or_disabled_timer_invents_no_guest_timeout() {
+        assert_eq!(monitor_park_timeout(0, 1_000), MONITOR_PARK_BACKSTOP);
+        assert_eq!(monitor_park_timeout(2, 0), MONITOR_PARK_BACKSTOP);
+        assert_eq!(monitor_park_timeout(0, 0), MONITOR_PARK_BACKSTOP);
+    }
+
+    /// An enabled nonzero timer is an upper bound in nanoseconds, capped by
+    /// the backstop so one park stays bounded.
+    #[test]
+    fn an_enabled_timer_bounds_the_park() {
+        assert_eq!(monitor_park_timeout(2, 500), Duration::from_nanos(500));
+        assert_eq!(monitor_park_timeout(2, u32::MAX), MONITOR_PARK_BACKSTOP);
+        // ECX[0] (interrupt break) does not change the bound.
+        assert_eq!(monitor_park_timeout(3, 500), Duration::from_nanos(500));
     }
 }

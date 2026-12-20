@@ -9,6 +9,10 @@
 //! original x86-64 Windows C program, bound through a real import table and
 //! executed as translated guest code.
 //!
+//! The two tests here set the same latched mode and serialize on `SERIAL`, so
+//! the second one observes the first one's latch, never a half-set
+//! environment.
+//!
 //! What this verifies: with per-guest-thread DBT engines over one shared
 //! code arena, link arena and block cache, the guest results and thread
 //! count match the cooperative run, the pool dispatched worker threads onto
@@ -26,6 +30,9 @@ use xenora_loader::pe::ParsedPe;
 use xenora_loader::scheduler::{DEFAULT_QUANTUM, Outcome, ScheduleReport, Scheduler};
 use xenora_loader::services::{MockClock, ServicesState, register_standard_services};
 
+/// Serializes the two tests: both latch the same concurrent mode.
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 const BASE: u64 = 0x1_4000_0000;
 const TEXT_RVA: u32 = 0x1000;
 const TEXT_RAW: usize = 0x200;
@@ -42,6 +49,9 @@ const BUDGET: usize = 20_000_000;
 const WAVE_SCANS: u64 = 4000;
 /// Workers `main_wave` starts (matches `WAVE_WORKERS` in wave.c).
 const WAVE_WORKERS: u64 = 10;
+/// Workers `main_wave_self` starts (matches `WAVE_SELF_WORKERS` in wave.c);
+/// main scans as the tenth participant.
+const WAVE_SELF_WORKERS: u64 = 9;
 /// Host services of the test programs: advance the clock by RCX milliseconds,
 /// and try to run a second scheduler.
 const ADVANCE: u64 = 0x6_0000;
@@ -314,20 +324,12 @@ fn collatz_steps(mut value: u64) -> u64 {
 
 #[test]
 fn concurrent_mode_runs_worker_threads_on_their_own_engines() {
+    let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
     // Width of one parallel wave. Four by default so the test proves more
     // than the original pair; `XENORA_TEST_WAVE_WIDTH=10` runs the same test
     // on every core of a ten-core host.
-    let width: u64 = std::env::var("XENORA_TEST_WAVE_WIDTH")
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(4);
-    // SAFETY: this binary holds exactly this one test, so no other thread
-    // reads or writes the environment while it runs.
-    unsafe {
-        std::env::set_var("XENORA_THREADS", "concurrent");
-        std::env::set_var("XENORA_CONCURRENT_PAIR", "1");
-        std::env::set_var("XENORA_CONCURRENT_SLICES", width.to_string());
-    }
+    let width = wave_width();
+    latch_concurrent_environment(width);
     let run = run_with("main_independent", DEFAULT_QUANTUM, BUDGET).halted();
     // Same guest results as the cooperative run in `runtime_threads.rs`:
     // per-thread engines must not change what the guest observes.
@@ -338,11 +340,13 @@ fn concurrent_mode_runs_worker_threads_on_their_own_engines() {
     // `peak_threads` is sampled by the wake pass only; hybrid parking can
     // complete waits without that pass, so it is not asserted here (the
     // cooperative run in `runtime_threads.rs` covers the report).
-    // The main thread keeps the caller's engine; the two workers get their
-    // own engines over the shared arenas and caches.
-    assert_eq!(
-        run.minted, 2,
-        "each worker guest thread must be dispatched onto its own DBT engine"
+    // Each worker guest thread is dispatched onto its own DBT engine over
+    // the shared arenas and caches; the main thread takes one too when it
+    // joins a wave, so the count is two or three.
+    assert!(
+        (2..=3).contains(&run.minted),
+        "worker guest threads must have their own DBT engines, minted {}",
+        run.minted
     );
     // The scheduler dispatched at least one pair of slices at once.
     assert!(
@@ -392,4 +396,68 @@ fn concurrent_mode_runs_worker_threads_on_their_own_engines() {
         );
     }
     assert_eq!(wave.out(6), 0, "main_wave did not wait on every worker");
+}
+
+/// Latch the concurrent executor for this binary. The two tests hold
+/// `SERIAL` and set the same values, so the process-wide latch happens once.
+fn latch_concurrent_environment(width: u64) {
+    static LATCH: std::sync::Once = std::sync::Once::new();
+    LATCH.call_once(|| {
+        // SAFETY: the tests in this binary hold `SERIAL`, so no other test
+        // thread reads or writes the environment while this runs.
+        unsafe {
+            std::env::set_var("XENORA_THREADS", "concurrent");
+            std::env::set_var("XENORA_CONCURRENT_PAIR", "1");
+            std::env::set_var("XENORA_CONCURRENT_SLICES", width.to_string());
+        }
+    });
+}
+
+/// Requested wave width for this binary (`XENORA_TEST_WAVE_WIDTH`).
+fn wave_width() -> u64 {
+    std::env::var("XENORA_TEST_WAVE_WIDTH")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(4)
+}
+
+/// The main guest thread is an executing wave slice too.
+///
+/// `main_wave_self` starts nine workers, releases them together, then scans
+/// the same ten counters as index 9 before joining them. With a wave as wide
+/// as the ten scanners, ten simultaneous executions can only happen if main
+/// itself was admitted (there are just nine worker threads); every one of the
+/// ten counters must still read exactly `WAVE_SCANS`, so overlap loses and
+/// duplicates no guest store.
+#[test]
+fn main_thread_runs_as_a_wave_slice() {
+    let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    let width = wave_width();
+    latch_concurrent_environment(width);
+    let run = run_with("main_wave_self", DEFAULT_QUANTUM, BUDGET).halted();
+    let host = std::thread::available_parallelism().map_or(1, |n| n.get()) as u64;
+    let scanners = WAVE_SELF_WORKERS + 1;
+    let expected = scanners.min(width).min(host);
+    assert!(
+        run.out(7) >= expected,
+        "main-in-wave witness saw {} simultaneous threads, wanted {expected} (width {width}, host {host})",
+        run.out(7)
+    );
+    if width >= scanners && host >= scanners {
+        // Only nine workers exist, so ten active scanners include main.
+        assert!(
+            run.out(7) >= scanners,
+            "ten scanners on nine workers: main was never admitted into the wave (saw {})",
+            run.out(7)
+        );
+    }
+    for index in 0..scanners {
+        assert_eq!(
+            run.slot(index),
+            WAVE_SCANS,
+            "scanner {index} counter diverged under overlap"
+        );
+    }
+    assert_eq!(run.out(6), 0, "main_wave_self did not wait on every worker");
+    assert!(run.waves >= 2, "only {} wave(s) dispatched", run.waves);
 }

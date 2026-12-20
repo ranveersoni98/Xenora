@@ -255,6 +255,135 @@ pub(crate) fn note_guest_store(address: u64, len: u64) {
     if let Some(watch) = WordWatch::global() {
         watch.on_store(address, len);
     }
+    note_monitor_store(address, len);
+}
+
+/// Slots in the lock-free MONITORX/MWAITX park registry. A waiter that finds
+/// none still waits on the word with its timeout, it just has no store-side
+/// wake; the bounded park re-checks afterwards.
+const MONITOR_PARK_SLOTS: usize = 8;
+
+/// One guest word a MONITORX/MWAITX waiter is parked on. Registration is
+/// lock-free and allocation-free (the hot spin path must not allocate or take
+/// a global lock): a waiter claims a slot with a CAS, publishes its fields,
+/// then sets its bit in [`MONITOR_PARK_MASK`]. A guest store scans only the
+/// published bits and wakes the OS wait when the word left its expected value.
+struct MonitorParkSlot {
+    address: AtomicU64,
+    host: AtomicUsize,
+    expected: AtomicU32,
+    /// 0 free, 1 claimed, 2 published.
+    state: AtomicU32,
+}
+
+impl MonitorParkSlot {
+    const NEW: Self = Self {
+        address: AtomicU64::new(0),
+        host: AtomicUsize::new(0),
+        expected: AtomicU32::new(0),
+        state: AtomicU32::new(0),
+    };
+}
+
+static MONITOR_PARKS: [MonitorParkSlot; MONITOR_PARK_SLOTS] =
+    [const { MonitorParkSlot::NEW }; MONITOR_PARK_SLOTS];
+static MONITOR_PARK_MASK: AtomicU32 = AtomicU32::new(0);
+
+/// One claimed monitor slot, released on drop.
+struct MonitorParkGuard {
+    index: usize,
+}
+
+impl Drop for MonitorParkGuard {
+    fn drop(&mut self) {
+        MONITOR_PARK_MASK.fetch_and(!(1 << self.index), Ordering::AcqRel);
+        MONITOR_PARKS[self.index].state.store(0, Ordering::Release);
+    }
+}
+
+fn reserve_monitor_park(address: u64, host: usize, expected: u32) -> Option<MonitorParkGuard> {
+    for (index, slot) in MONITOR_PARKS.iter().enumerate() {
+        if slot
+            .state
+            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            continue;
+        }
+        slot.address.store(address, Ordering::Relaxed);
+        slot.host.store(host, Ordering::Relaxed);
+        slot.expected.store(expected, Ordering::Relaxed);
+        slot.state.store(2, Ordering::Release);
+        MONITOR_PARK_MASK.fetch_or(1 << index, Ordering::Release);
+        return Some(MonitorParkGuard { index });
+    }
+    None
+}
+
+/// Wake monitor waiters whose word a guest store of `len` bytes at `address`
+/// touched. One relaxed mask load while nobody is parked.
+fn note_monitor_store(address: u64, len: u64) {
+    let mut mask = MONITOR_PARK_MASK.load(Ordering::Acquire);
+    if mask == 0 {
+        return;
+    }
+    let end = address.saturating_add(len.max(1));
+    while mask != 0 {
+        let index = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        let slot = &MONITOR_PARKS[index];
+        if slot.state.load(Ordering::Acquire) != 2 {
+            continue;
+        }
+        let watched = slot.address.load(Ordering::Relaxed);
+        if address >= watched.saturating_add(4) || watched >= end {
+            continue;
+        }
+        let expected = slot.expected.load(Ordering::Relaxed);
+        let host = slot.host.load(Ordering::Relaxed);
+        // SAFETY: a published slot was filled by a waiter that holds a live,
+        // aligned 4-byte guest word at `host`; the waiter clears the mask
+        // before releasing the slot, so a slot seen here is alive (or was and
+        // is being reused, in which case the address check above only admits a
+        // wake for the same word, which is at worst spurious).
+        let word = unsafe { &*(host as *const AtomicU32) };
+        if word.load(Ordering::Acquire) != expected {
+            // SAFETY: same live aligned word.
+            unsafe { os_sync_wake_by_address_all(host as *mut u8, 4, 0) };
+        }
+    }
+}
+
+/// Park on the 4-byte guest word at `address` (host address `host`) while it
+/// still reads `expected`, waking when a guest store touches it or `timeout`
+/// passes. Registers before waiting, so a store between the caller's monitor
+/// read and this call is seen by the kernel's compare (no lost wake).
+/// Returns whether the word changed. When every slot is busy the wait still
+/// happens, just without the store-side wake.
+/// `XENORA_MONITOR_PARK=1`, latched once: whether MWAITX may actually park on
+/// the monitored word. Off by default: the first live paired run with the park
+/// on stalled earlier than every run without it (markers never left 108), so
+/// the park stays opt-in until a run shows it helps.
+pub(crate) fn monitor_park_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("XENORA_MONITOR_PARK").is_some_and(|value| value == "1")
+    })
+}
+
+pub(crate) fn park_on_monitor(
+    address: u64,
+    host: usize,
+    expected: u32,
+    timeout: Option<Duration>,
+) -> bool {
+    // SAFETY: the caller passes the host address of an aligned, live 4-byte
+    // guest word inside a dense region.
+    let word = unsafe { &*(host as *const AtomicU32) };
+    let guard = reserve_monitor_park(address, host, expected);
+    let changed = wait_on_u32(word, expected, timeout);
+    drop(guard);
+    changed
 }
 
 /// Whether any waiter is registered on the word registry. Locked RMW
@@ -263,7 +392,8 @@ pub(crate) fn note_guest_store(address: u64, len: u64) {
 /// reaches [`note_guest_store`]) instead of an inline CAS that would write
 /// the word invisibly to the registry. One relaxed load when disabled.
 pub(crate) fn word_watch_active() -> bool {
-    WordWatch::global().is_some_and(|watch| watch.active.load(Ordering::Relaxed) != 0)
+    MONITOR_PARK_MASK.load(Ordering::Relaxed) != 0
+        || WordWatch::global().is_some_and(|watch| watch.active.load(Ordering::Relaxed) != 0)
 }
 
 /// The single execution token: only its holder runs guest code.
@@ -693,6 +823,96 @@ mod tests {
         let start = std::time::Instant::now();
         assert!(!wait_on_u32(&word, 0, Some(Duration::from_millis(30))));
         assert!(start.elapsed() >= Duration::from_millis(20));
+    }
+
+    /// CPU time this thread has used: Mach `THREAD_BASIC_INFO` user+system
+    /// time. Reading the current thread's own accounting keeps the check
+    /// independent of every other test running in this process.
+    #[cfg(target_os = "macos")]
+    fn thread_cpu_time() -> Duration {
+        #[repr(C)]
+        #[derive(Default)]
+        struct TimeValue {
+            seconds: i32,
+            microseconds: i32,
+        }
+        #[repr(C)]
+        #[derive(Default)]
+        struct ThreadBasicInfo {
+            user_time: TimeValue,
+            system_time: TimeValue,
+            cpu_usage: i32,
+            policy: i32,
+            run_state: i32,
+            flags: i32,
+            suspend_count: i32,
+            sleep_time: i32,
+        }
+        // SAFETY: `pthread_mach_thread_np` names this thread's Mach port
+        // (no new send right, so nothing to deallocate), and `thread_info`
+        // fills at most the ten integers of THREAD_BASIC_INFO.
+        unsafe {
+            let thread = libc::pthread_mach_thread_np(libc::pthread_self());
+            let mut info = ThreadBasicInfo::default();
+            let mut count =
+                (std::mem::size_of::<ThreadBasicInfo>() / std::mem::size_of::<i32>()) as u32;
+            let status = libc::thread_info(
+                thread,
+                libc::THREAD_BASIC_INFO as u32,
+                (&mut info as *mut ThreadBasicInfo).cast(),
+                &mut count,
+            );
+            assert_eq!(status, 0, "thread_info failed");
+            Duration::from_secs(
+                u64::from(info.user_time.seconds as u32)
+                    + u64::from(info.system_time.seconds as u32),
+            ) + Duration::from_micros(
+                u64::from(info.user_time.microseconds as u32)
+                    + u64::from(info.system_time.microseconds as u32),
+            )
+        }
+    }
+
+    /// A parked MONITORX/MWAITX waiter sleeps in `os_sync_wait_on_address`
+    /// instead of spinning: while parked it must consume almost no CPU, and a
+    /// registered guest store to its word must wake it before the timeout.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn parked_monitor_waiter_consumes_no_cpu_and_wakes_on_store() {
+        let word = Arc::new(AtomicU32::new(0));
+        let host = word.as_ptr() as usize;
+        let waiter = std::thread::spawn(move || {
+            let before = thread_cpu_time();
+            let changed = park_on_monitor(0x8000, host, 0, Some(Duration::from_millis(300)));
+            (changed, thread_cpu_time() - before)
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        word.store(1, Ordering::SeqCst);
+        note_guest_store(0x8000, 4);
+        let (changed, cpu) = waiter.join().unwrap();
+        assert!(changed, "the registered store did not wake the waiter");
+        assert!(
+            cpu < Duration::from_millis(50),
+            "parked waiter burned {cpu:?} of CPU"
+        );
+    }
+
+    /// The write lands between MONITORX's read of the word and MWAITX's park:
+    /// the park compares the word under the kernel's lock, so it returns at
+    /// once instead of sleeping until the timeout.
+    #[test]
+    fn monitor_park_after_a_store_is_not_a_lost_wake() {
+        let word = AtomicU32::new(0);
+        let host = word.as_ptr() as usize;
+        word.store(9, Ordering::SeqCst);
+        let start = std::time::Instant::now();
+        assert!(park_on_monitor(
+            0x9000,
+            host,
+            0,
+            Some(Duration::from_secs(5))
+        ));
+        assert!(start.elapsed() < Duration::from_secs(1));
     }
 
     #[test]

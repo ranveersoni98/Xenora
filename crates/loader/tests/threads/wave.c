@@ -20,6 +20,9 @@ typedef u32 (*START)(void *);
 #define IMPORT __declspec(dllimport)
 IMPORT HANDLE CreateThread(void *, u64, START, void *, u32, u32 *);
 IMPORT u32 WaitForMultipleObjects(u32, const HANDLE *, int, u32);
+IMPORT u32 WaitForSingleObject(HANDLE, u32);
+IMPORT HANDLE CreateEventA(void *, int, int, const char *);
+IMPORT int SetEvent(HANDLE);
 IMPORT int CloseHandle(HANDLE);
 
 #define INFINITE 0xFFFFFFFFu
@@ -31,6 +34,7 @@ struct wave_shared {
     volatile u64 out[8];
     volatile u64 slots[16];
     HANDLE handles[WAVE_WORKERS];
+    HANDLE start;
 };
 #define S ((struct wave_shared *)0x50000)
 
@@ -83,4 +87,26 @@ void main_wave(void) {
     for (u64 i = 0; i < WAVE_WORKERS; i++) S->handles[i] = CreateThread(0, 0, worker, THREAD(i), 0, 0);
     S->out[6] = WaitForMultipleObjects(WAVE_WORKERS, S->handles, 1, INFINITE);
     for (u64 i = 0; i < WAVE_WORKERS; i++) CloseHandle(S->handles[i]);
+}
+
+// The main guest thread is an executing slice too: it starts nine workers,
+// releases them together, then scans the same counters as index 9 before it
+// joins them. Only a scheduler that admits main into the wave can have ten
+// scanners running at once, and every one of the ten counters must still read
+// exactly WAVE_SCANS.
+#define WAVE_SELF_WORKERS 9
+
+static u32 waits_then_worker(void *parameter) {
+    WaitForSingleObject(S->start, INFINITE);
+    return worker(parameter);
+}
+
+void main_wave_self(void) {
+    S->start = CreateEventA(0, 1, 0, 0);
+    for (u64 i = 0; i < WAVE_SELF_WORKERS; i++)
+        S->handles[i] = CreateThread(0, 0, waits_then_worker, THREAD(i), 0, 0);
+    SetEvent(S->start);
+    worker(THREAD(WAVE_SELF_WORKERS));
+    S->out[6] = WaitForMultipleObjects(WAVE_SELF_WORKERS, S->handles, 1, INFINITE);
+    for (u64 i = 0; i < WAVE_SELF_WORKERS; i++) CloseHandle(S->handles[i]);
 }

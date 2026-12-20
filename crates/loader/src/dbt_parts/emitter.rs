@@ -3158,19 +3158,11 @@ impl Emitter<'_> {
                     self.store_reg(insn.reg, insn.size, X9);
                 }
             }
-            Op::Pause | Op::Mwaitx => {
-                // PAUSE is a host spin-loop hint: emit ARM64 YIELD
-                // (HINT #1) before ending the block. The block exit
-                // already forces the next spin iteration to re-read
-                // guest memory through the dispatcher, so only the host
-                // hint was missing; MWAITX gets no yield word (its
-                // `wait_hint` slice break is the cooperative substitute
-                // for a monitor wait). In exact-budget runs, which
-                // ignore `wait_hint`, this is the only deprioritisation
-                // a tight PAUSE spin ever reaches.
-                if insn.op == Op::Pause {
-                    self.asm.emit(ARM64_YIELD);
-                }
+            Op::Pause => {
+                // PAUSE is a host spin-loop hint: emit ARM64 YIELD (HINT #1)
+                // before ending the block, and set the wait-hint word so a
+                // scheduled slice gives up its turn at the block boundary.
+                self.asm.emit(ARM64_YIELD);
                 self.asm.load_imm_64(X9, insn.next_rip());
                 self.asm.str_uoff_64(X9, X19, RIP_OFFSET);
                 self.asm.load_imm_64(X9, 1);
@@ -3179,6 +3171,30 @@ impl Emitter<'_> {
                     X20,
                     std::mem::offset_of!(BlockContext, wait_hint) as u32,
                 );
+            }
+            Op::Mwaitx => {
+                // MWAITX is the monitor wait: a shared slice parks on the
+                // monitored word inside the helper (bounded, woken by the
+                // word's store), while an exclusive slice keeps the YIELD
+                // hint. Either way the helper sets `wait_hint`, so the
+                // scheduled slice ends at the block boundary.
+                self.asm.emit(ARM64_YIELD);
+                self.asm.mov_reg_64(X1, X19);
+                self.call_helper(mwaitx_helper as *const () as u64);
+                self.asm.load_imm_64(X9, insn.next_rip());
+                self.asm.str_uoff_64(X9, X19, RIP_OFFSET);
+            }
+            Op::Monitorx => {
+                // Record the monitored address (RAX, or EAX with a 32-bit
+                // address size) and the word read there in the guest
+                // thread's non-architectural monitor state.
+                self.asm.mov_reg_64(X1, X19);
+                self.asm
+                    .ldr_uoff_64(X2, X19, reg_offset(Register::Rax as u8));
+                if insn.addr32 {
+                    self.asm.mov_reg_32(X2, X2);
+                }
+                self.call_helper(monitorx_helper as *const () as u64);
             }
             Op::Rdpid => {
                 let Some(RmOperand::Reg(dst)) = insn.rm else {
@@ -3199,7 +3215,6 @@ impl Emitter<'_> {
             }
             Op::Extrq | Op::Insertq => self.sse4a_field(insn),
             Op::Nop
-            | Op::Monitorx
             | Op::Prefetchnta
             | Op::Prefetcht0
             | Op::Prefetcht1

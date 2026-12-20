@@ -32,9 +32,9 @@ pub use compute::{
     GuestBuffer, GuestBufferView, IndexBuffer, IndexedDraw, IndexedPass, MetalBufferStream,
     MetalComputeBufferLayout, MetalError, MetalRenderFence, MetalResourceStage,
     MetalSamplerBinding, MetalTextureBinding, NativeCompute, PhoenixV366DepthDraw,
-    PreparedBlendAttachment, PreparedColorAttachment, PreparedComputeBindings, PreparedDepthFormat,
-    PreparedPipelineDesc, PreparedRenderPipeline, PreparedRenderTargetFormat, RetainedDrawQueue,
-    RunProfile, Submission, SubmissionGate, wait_and_check_command,
+    PreparedBatchDraw, PreparedBlendAttachment, PreparedColorAttachment, PreparedComputeBindings,
+    PreparedDepthFormat, PreparedPipelineDesc, PreparedRenderPipeline, PreparedRenderTargetFormat,
+    RetainedDrawQueue, RunProfile, Submission, SubmissionGate, wait_and_check_command,
 };
 
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]

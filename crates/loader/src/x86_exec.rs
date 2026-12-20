@@ -1032,8 +1032,32 @@ pub fn execute(
             next = read_mem(memory, sp, 8)?;
             cpu.gpr[RSP] = sp.wrapping_add(8).wrapping_add(insn.imm);
         }
-        // MONITORX does not arm a host monitor. MWAITX can return spuriously.
-        Op::Nop | Op::Monitorx | Op::Mwaitx | Op::Pause => {}
+        // MONITORX arms this guest thread's monitor with the word at rAX
+        // (AMD APM Vol. 3, MONITORX: the address is RAX, or EAX with a
+        // 32-bit address size). ECX/EDX carry extensions and hints that no
+        // current part defines, so they are ignored like any other hint.
+        // MWAITX consumes the monitor (one-shot) and may return
+        // immediately; the parking decision belongs to the native helper,
+        // because only it knows whether this slice may block. The
+        // interpreter path is always an exclusive slice, so it never parks:
+        // the scheduler's wait-hint break (see `Interpreter::step`) is its
+        // bound.
+        Op::Monitorx => {
+            let address = if insn.addr32 {
+                u64::from(cpu.gpr[RAX] as u32)
+            } else {
+                cpu.gpr[RAX]
+            };
+            // A monitor is a hint: an unreadable address leaves it unarmed
+            // instead of faulting the guest.
+            if let Ok(value) = read_mem(memory, address, 4) {
+                cpu.arm_monitor(address, value as u32);
+            }
+        }
+        Op::Mwaitx => {
+            let _ = cpu.take_monitor();
+        }
+        Op::Nop | Op::Pause => {}
         Op::Rdpru => {
             let count = rdpru_count(cpu.gpr[RCX] as u32);
             cpu.gpr[RAX] = u64::from(count as u32);

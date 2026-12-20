@@ -37,7 +37,7 @@ impl GraphicsContext {
     ) -> Result<GraphicsHandle, GraphicsError> {
         use xenora_texture::{ElementLayout, SwizzleMode, TiledSurfaceDesc, TiledSurfaceLayout};
         let elem = match format {
-            TextureFormat::R8Unorm => 1,
+            TextureFormat::R8Unorm | TextureFormat::A8Unorm => 1,
             TextureFormat::Rgba8Unorm => 4,
             _ => return Err(GraphicsError::Unsupported("standard texture format")),
         };
@@ -131,7 +131,10 @@ impl GraphicsContext {
         linear_surface: bool,
         dest: CpuDescriptorHandle,
     ) -> Result<(), GraphicsError> {
-        if !matches!(format, TextureFormat::R8Unorm | TextureFormat::Rgba8Unorm) {
+        if !matches!(
+            format,
+            TextureFormat::R8Unorm | TextureFormat::A8Unorm | TextureFormat::Rgba8Unorm
+        ) {
             return Err(GraphicsError::InvalidDescriptor);
         }
         self.reap_address_r8_resources();
@@ -257,7 +260,7 @@ impl GraphicsContext {
         format: TextureFormat,
     ) -> Result<GraphicsHandle, GraphicsError> {
         let element_bytes = match format {
-            TextureFormat::R8Unorm => 1,
+            TextureFormat::R8Unorm | TextureFormat::A8Unorm => 1,
             TextureFormat::Rgba8Unorm => 4,
             _ => return Err(GraphicsError::InvalidDescriptor),
         };
@@ -366,7 +369,7 @@ impl GraphicsContext {
         format: TextureFormat,
     ) -> Result<GraphicsHandle, GraphicsError> {
         let element_bytes: usize = match format {
-            TextureFormat::R8Unorm => 1,
+            TextureFormat::R8Unorm | TextureFormat::A8Unorm => 1,
             TextureFormat::Rgba8Unorm => 4,
             _ => return Err(GraphicsError::InvalidDescriptor),
         };
@@ -1306,7 +1309,10 @@ impl GraphicsContext {
                     compute_hash,
                 );
             }
-            if !matches!(format, TextureFormat::Rgba8Unorm | TextureFormat::R8Unorm) {
+            if !matches!(
+                format,
+                TextureFormat::Rgba8Unorm | TextureFormat::R8Unorm | TextureFormat::A8Unorm
+            ) {
                 return Err(GraphicsError::Unsupported(
                     "unverified tiled subresource layout",
                 ));
@@ -1316,7 +1322,7 @@ impl GraphicsContext {
                     width: width as usize,
                     height: height as usize,
                     element: xenora_texture::ElementLayout::from_bytes(
-                        if format == TextureFormat::R8Unorm {
+                        if matches!(format, TextureFormat::R8Unorm | TextureFormat::A8Unorm) {
                             1
                         } else {
                             4
@@ -1534,8 +1540,8 @@ impl GraphicsContext {
         let sampler_req = root_signature
             .sampler
             .ok_or(GraphicsError::InvalidDescriptor)?;
-        let srv = self.resolve_table(bindings, srv_req, bindings.srv_heap)?;
-        let sampler = self.resolve_table(bindings, sampler_req, bindings.sampler_heap)?;
+        let srv = self.resolve_binding(bindings, srv_req, bindings.srv_heap)?;
+        let sampler = self.resolve_binding(bindings, sampler_req, bindings.sampler_heap)?;
         let Descriptor::Sampler(mut sampler) = sampler else {
             return Err(GraphicsError::InvalidDescriptor);
         };
@@ -1692,25 +1698,53 @@ impl GraphicsContext {
                     if bindings.table_revisions[param_idx] != Some(heap.revision) {
                         return Err(GraphicsError::InvalidDescriptor);
                     }
-                    let Some((_, base_index)) = Self::decode_descriptor_handle(base.0, true) else {
+                    // The base may be a pooled shared-index handle, so decode
+                    // it through the live heap ranges like every other bind.
+                    let Some((table_heap, base_index)) = self.decode_gpu_descriptor_handle(base.0)
+                    else {
                         continue;
                     };
-                    if let Some(Descriptor::Cbv {
-                        resource,
-                        offset,
-                        size: cbv_size,
-                    }) = heap.slots.get(base_index)
-                    {
-                        let res = self
-                            .resources
-                            .get(&resource)
-                            .ok_or(GraphicsError::InvalidResourceHandle)?;
-                        if (cbv_size as usize) < need || res.device != device {
-                            return Err(GraphicsError::InvalidDescriptor);
+                    if table_heap.id != heap_id {
+                        continue;
+                    }
+                    // Resolve each CBV range at its own start offset, exactly
+                    // as the table layout declares it (APPEND included).
+                    let mut cursor = 0u32;
+                    for range in ranges {
+                        let start = if range.offset == DESCRIPTOR_RANGE_OFFSET_APPEND {
+                            cursor
+                        } else {
+                            range.offset
+                        };
+                        cursor = start
+                            .checked_add(range.count)
+                            .ok_or(GraphicsError::InvalidDescriptor)?;
+                        if range.kind != 2 {
+                            continue;
                         }
-                        let mut bytes = vec![0u8; need];
-                        Self::read_resource(res, memory, offset as usize, &mut bytes)?;
-                        resolved = Some(bytes);
+                        let Some(slot) = base_index.checked_add(start) else {
+                            continue;
+                        };
+                        if let Some(Descriptor::Cbv {
+                            resource,
+                            offset,
+                            size: cbv_size,
+                        }) = heap.slots.get(slot as usize)
+                        {
+                            let res = self
+                                .resources
+                                .get(&resource)
+                                .ok_or(GraphicsError::InvalidResourceHandle)?;
+                            if (cbv_size as usize) < need || res.device != device {
+                                return Err(GraphicsError::InvalidDescriptor);
+                            }
+                            let mut bytes = vec![0u8; need];
+                            Self::read_resource(res, memory, offset as usize, &mut bytes)?;
+                            resolved = Some(bytes);
+                            break;
+                        }
+                    }
+                    if resolved.is_some() {
                         break;
                     }
                 }
@@ -1804,7 +1838,7 @@ impl GraphicsContext {
         target: Option<GraphicsHandle>,
     ) -> Result<(), GraphicsError> {
         let srv_req = signature.srv.ok_or(GraphicsError::InvalidDescriptor)?;
-        let srv = self.resolve_table(bindings, srv_req, bindings.srv_heap)?;
+        let srv = self.resolve_binding(bindings, srv_req, bindings.srv_heap)?;
         // A null view owns no resource, but its declared dimension and format
         // still have to match the executing sample contract. Descriptor
         // creation accepts every documented dimension; shader binding does not.
@@ -1962,8 +1996,8 @@ impl GraphicsContext {
         let sampler_req = root_signature
             .sampler
             .ok_or(GraphicsError::InvalidDescriptor)?;
-        let srv = self.resolve_table(bindings, srv_req, bindings.srv_heap)?;
-        let sampler = self.resolve_table(bindings, sampler_req, bindings.sampler_heap)?;
+        let srv = self.resolve_binding(bindings, srv_req, bindings.srv_heap)?;
+        let sampler = self.resolve_binding(bindings, sampler_req, bindings.sampler_heap)?;
         let Descriptor::Sampler(mut sampler) = sampler else {
             return Err(GraphicsError::InvalidDescriptor);
         };
@@ -2121,19 +2155,78 @@ impl GraphicsContext {
         Ok(())
     }
 
-    /// The descriptor that the table binding for the current shader input
-    /// names in the bound heap.
-    fn resolve_table(
+    /// The descriptor or static sampler that the binding for the current
+    /// shader input names, whatever its root-signature origin.
+    fn resolve_binding(
         &self,
         bindings: &TableBindings,
-        required: RequiredTableBinding,
+        required: RequiredBinding,
         bound_heap: Option<u32>,
     ) -> Result<Descriptor, GraphicsError> {
-        let base = bindings.tables[required.parameter].ok_or(GraphicsError::InvalidDescriptor)?;
+        let (parameter, descriptor_offset) = match required {
+            RequiredBinding::Table {
+                parameter,
+                descriptor_offset,
+            } => (parameter, descriptor_offset),
+            RequiredBinding::StaticSampler { index } => {
+                let (_, layout) = bindings
+                    .root_signature
+                    .as_ref()
+                    .ok_or(GraphicsError::InvalidDescriptor)?;
+                let record = layout
+                    .model
+                    .static_samplers
+                    .get(index)
+                    .ok_or(GraphicsError::InvalidDescriptor)?;
+                return Ok(Descriptor::Sampler(phoenix_v46_static_sampler(record)?));
+            }
+            RequiredBinding::RootDescriptor { parameter } => {
+                // CBV/SRV/UAV root descriptors carry a GPU virtual address,
+                // not a descriptor. A sampler has no root-descriptor form.
+                let address = *bindings
+                    .root_srvs
+                    .get(&parameter)
+                    .ok_or(GraphicsError::InvalidDescriptor)?;
+                let (_, layout) = bindings
+                    .root_signature
+                    .as_ref()
+                    .ok_or(GraphicsError::InvalidDescriptor)?;
+                let (resource, offset) = self.translate_gpu_address(layout.device, address, 4)?;
+                if offset != 0 {
+                    return Err(GraphicsError::Unsupported(
+                        "root SRV texture with a nonzero resource offset",
+                    ));
+                }
+                let res = self
+                    .resources
+                    .get(&resource)
+                    .ok_or(GraphicsError::InvalidResourceHandle)?;
+                if res.device != layout.device || res.desc.dimension != ResourceDimension::Texture2D
+                {
+                    return Err(GraphicsError::Unsupported(
+                        "root SRV is not a texture of the bound device",
+                    ));
+                }
+                let format = res
+                    .texture_format
+                    .or(if res.desc.format_rgba8 {
+                        Some(TextureFormat::Rgba8Unorm)
+                    } else {
+                        None
+                    })
+                    .ok_or(GraphicsError::Unsupported("root SRV texture format"))?;
+                return Ok(Descriptor::Srv {
+                    resource,
+                    format,
+                    level: 0,
+                });
+            }
+        };
+        let base = bindings.tables[parameter].ok_or(GraphicsError::InvalidDescriptor)?;
         let recorded_revision =
-            bindings.table_revisions[required.parameter].ok_or(GraphicsError::InvalidDescriptor)?;
+            bindings.table_revisions[parameter].ok_or(GraphicsError::InvalidDescriptor)?;
         let handle = base
-            .offset(required.descriptor_offset)
+            .offset(descriptor_offset)
             .ok_or(GraphicsError::InvalidDescriptor)?;
         let (heap_handle, index) = self
             .decode_gpu_descriptor_handle(handle.0)
@@ -3310,11 +3403,11 @@ mod proven_guest_backing_tests {
                 parameters: Vec::new(),
                 static_samplers: Vec::new(),
             },
-            srv: Some(RequiredTableBinding {
+            srv: Some(RequiredBinding::Table {
                 parameter: 0,
                 descriptor_offset: 0,
             }),
-            sampler: Some(RequiredTableBinding {
+            sampler: Some(RequiredBinding::Table {
                 parameter: 1,
                 descriptor_offset: 0,
             }),

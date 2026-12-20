@@ -309,6 +309,90 @@ fn status_left_pending(f: &Factory, status: u64, index: usize) -> bool {
     }
 }
 
+/// Bounded always-on stall snapshot, taken once per poll episode at
+/// the moment the entry first becomes due for the poll breaker
+/// (`XENORA_DS_POLL_RELEASE_MS` of continuous pending polls). Trace
+/// lines already cover this transition, but a title run normally has
+/// tracing off, which is exactly when a silent stall needs a witness:
+/// one `[DS-POLL-STUCK]` summary plus at most
+/// `MAX_REPORTED_POLL_LANES` `[DS-POLL-LANE]` lines, each naming the
+/// marker's position in its lane (`marker_pos`, copies/markers
+/// queued ahead of it) and the lane's outstanding state. Together
+/// they distinguish the three stall shapes without guessing: no lane
+/// holds the marker (the title polls an entry nobody enqueued),
+/// the marker is held behind queued commands, or the marker lane is
+/// empty/deferred. The caller takes the episode's `stuck_reported`
+/// flag first, so a spin-polling guest cannot flood the log; the scans
+/// are the same O(lanes)/O(commands) work the release path already
+/// does at this transition.
+fn report_stuck_poll(
+    f: &Factory,
+    status: u64,
+    index: usize,
+    polls: u64,
+    pending: Duration,
+    marker_queues: usize,
+    due_queues: usize,
+) {
+    eprintln!(
+        "[DS-POLL-STUCK] status={status:#x} index={index} polls={polls} pending_ms={} \
+         marker_queues={marker_queues} due_queues={due_queues} \
+         staged={} budget={} deferred_lanes={} held_clocks={}",
+        pending.as_millis(),
+        f.storage_batch.staging_staged(),
+        f.storage_batch.staging_budget(),
+        f.storage_batch.deferred_queues().len(),
+        f.storage_batch.held_pages.len(),
+    );
+    const MAX_REPORTED_POLL_LANES: usize = 8;
+    let mut shown = 0;
+    for (queue, lane) in &f.storage_batch.queues {
+        let Some(position) = lane.commands.iter().position(|command| {
+            matches!(command, Command::Marker(array, entry) if *array == status && *entry == index)
+        }) else {
+            continue;
+        };
+        if shown == MAX_REPORTED_POLL_LANES {
+            eprintln!("[DS-POLL-LANE] further marker lanes omitted (bounded report)");
+            break;
+        }
+        let mut copies_before = 0;
+        let mut markers_before = 0;
+        for command in lane.commands.iter().take(position) {
+            match command {
+                Command::Copy(_) => copies_before += 1,
+                Command::Marker(..) => markers_before += 1,
+                _ => {}
+            }
+        }
+        let copies = lane
+            .commands
+            .iter()
+            .filter(|command| matches!(command, Command::Copy(_)))
+            .count();
+        let markers = lane
+            .commands
+            .iter()
+            .filter(|command| matches!(command, Command::Marker(..)))
+            .count();
+        let held = lane
+            .commands
+            .iter()
+            .filter(|command| matches!(command, Command::Copy(t) if t.is_held_page()))
+            .count();
+        eprintln!(
+            "[DS-POLL-LANE] queue={queue:#x} closed={} queued={} copies={copies} markers={markers} \
+             held={held} marker_pos={position} copies_before={copies_before} \
+             markers_before={markers_before} bytes={} first_failure={:#x}",
+            lane.closed,
+            lane.commands.len(),
+            lane.bytes,
+            lane.first_failure,
+        );
+        shown += 1;
+    }
+}
+
 /// Whether the `(status, index)` marker on `queue` actually left
 /// `PENDING` on that lane: the entry was published and this lane no
 /// longer holds the marker (a deferred drain puts it back). Only
@@ -578,6 +662,21 @@ pub(super) fn register(
                         } else {
                             Vec::new()
                         };
+                        // First due poll of the episode: one bounded,
+                        // always-on snapshot before any release runs,
+                        // with tracing off or on. Later due polls retry
+                        // the same state and stay silent.
+                        if widen_all && f.storage_batch.note_status_stuck_report(a.rcx, index) {
+                            report_stuck_poll(
+                                &f,
+                                a.rcx,
+                                index,
+                                polls,
+                                pending_for,
+                                marker_queues.len(),
+                                due_queues.len(),
+                            );
+                        }
                         // Wait-target discriminator: a guest polling
                         // PENDING forever is otherwise invisible (the
                         // breaker below logs only when a marker queue
@@ -778,13 +877,20 @@ pub(super) fn register(
         reg.register_with_status(PRIVATE,name,ServiceStatus::Partial,move|a,_,m|{
                 let mut f=shared.lock().expect("storage factory");
                 if matches!(slot, 3..=6 | 12) {
-                    // Submit (slot 6) always refreshes the watchdog
-                    // capture; enqueue-shaped calls coalesce against
-                    // the mapping fingerprint/age bound (see
-                    // `capture_watchdog_memory`) so a burst of
+                    // Submit (slot 6) refreshes the watchdog capture only
+                    // when it can release held page reads or retry a
+                    // deferred lane: a plain Submit has nothing the
+                    // watchdog could replay, so it must not pay a full
+                    // address-space deep clone. Enqueue-shaped calls
+                    // coalesce against the mapping fingerprint/age bound
+                    // (see `capture_watchdog_memory`) so a burst of
                     // thousands of enqueues pays one deep clone per
                     // batch, not one per copy.
-                    capture_watchdog_memory(m, slot == 6);
+                    let forced =
+                        slot == 6 && f.storage_batch.needs_watchdog_capture(a.rcx);
+                    if slot != 6 || forced {
+                        capture_watchdog_memory(m, forced);
+                    }
                 }
                 if matches!(slot, 11 | 13) {
                     // Timed release: held page reads whose hold has
@@ -1682,6 +1788,49 @@ fn ds_status_poll_without_a_queued_marker_stays_pending() {
     assert_eq!(f.storage_batch.queues[&3].commands.len(), 1);
 }
 
+/// A due poll of an entry nobody enqueued stays pending (the widen path
+/// can drain other lanes but cannot invent a marker), and the always-on
+/// `[DS-POLL-STUCK]` snapshot runs at most once for that episode: the
+/// `stuck_reported` flag is set by the first due poll and refused after.
+#[cfg(test)]
+#[test]
+fn ds_due_poll_without_marker_stays_pending_and_reports_once() {
+    let (reg, shared, _service, mut m) = ds_poll_fixture();
+    assert_eq!(
+        ds_poll_invoke(&reg, &mut m, "StatusIsComplete", 2, 1),
+        Ok(0)
+    );
+    shared
+        .lock()
+        .unwrap()
+        .storage_batch
+        .status_polls
+        .get_mut(&(2, 1))
+        .unwrap()
+        .since = Instant::now() - Duration::from_secs(3);
+    // First due poll: the snapshot is taken and the entry stays pending.
+    assert_eq!(
+        ds_poll_invoke(&reg, &mut m, "StatusIsComplete", 2, 1),
+        Ok(0)
+    );
+    {
+        let mut f = shared.lock().unwrap();
+        assert!(f.storage_batch.status_polls[&(2, 1)].stuck_reported);
+        assert_eq!(f.storage_batch.statuses[&2].values[1], PENDING);
+        // The same episode never reports a second snapshot.
+        assert!(!f.storage_batch.note_status_stuck_report(2, 1));
+    }
+    // Still pending on the next due poll.
+    assert_eq!(
+        ds_poll_invoke(&reg, &mut m, "StatusIsComplete", 2, 1),
+        Ok(0)
+    );
+    assert_eq!(
+        shared.lock().unwrap().storage_batch.statuses[&2].values[1],
+        PENDING
+    );
+}
+
 /// The full-queue gate auto-drains held unsubmitted work before
 /// accepting the command that would overflow, and the incoming command
 /// is preserved behind the drained prefix — never lost. Enqueueing a
@@ -2547,6 +2696,53 @@ fn ds_watchdog_capture_coalesces_only_young_unchanged_captures() {
         false
     ));
     assert!(WATCHDOG_CAPTURE_MAX_AGE < Duration::from_secs(2));
+}
+
+/// A Submit with no held page reads and no deferred lane has nothing the
+/// watchdog could replay, so it must not deep-clone the address space.
+/// The slot mutex is held across the Submit: a capture attempt would block
+/// on it rather than complete, which the timeout reports as a failure. The
+/// guard is released before joining so a regressed capture can finish.
+#[cfg(test)]
+#[test]
+fn ds_plain_submit_does_not_capture_watchdog_memory() {
+    let mut slot = watchdog_memory_slot()
+        .lock()
+        .expect("watchdog memory slot");
+    slot.memory = None;
+    slot.captured_at = None;
+    let (done, finished) = std::sync::mpsc::channel();
+    let submitter = std::thread::spawn(move || {
+        let (reg, _shared, _service, mut m) = ds_poll_fixture();
+        let result = ds_poll_invoke(&reg, &mut m, "QueueSubmit", 3, 0);
+        let _ = done.send(());
+        result
+    });
+    if finished.recv_timeout(Duration::from_secs(5)).is_err() {
+        drop(slot);
+        let _ = submitter.join();
+        panic!("Submit blocked on the watchdog slot: a plain Submit attempted a capture");
+    }
+    assert!(
+        slot.memory.is_none(),
+        "plain Submit deep-cloned guest memory"
+    );
+    drop(slot);
+    assert_eq!(submitter.join().unwrap(), Ok(0));
+}
+
+/// Submit only needs a fresh capture for work the watchdog could replay:
+/// deferred lanes (and held page reads, exercised by the held-batch suite).
+#[cfg(test)]
+#[test]
+fn ds_needs_watchdog_capture_tracks_deferred_lanes() {
+    let mut f = Factory::default();
+    assert!(!f.storage_batch.needs_watchdog_capture(3));
+    f.storage_batch.note_deferred_requeue(3, true);
+    assert!(f.storage_batch.needs_watchdog_capture(3));
+    assert!(!f.storage_batch.needs_watchdog_capture(4));
+    f.storage_batch.note_deferred_requeue(3, false);
+    assert!(!f.storage_batch.needs_watchdog_capture(3));
 }
 
 /// The mapping fingerprint is stable for one address space and

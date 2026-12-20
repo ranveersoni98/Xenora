@@ -234,6 +234,8 @@ fn pixel_format(format: Format) -> MTLPixelFormat {
         Format::Rgba8Unorm => MTLPixelFormat::RGBA8Unorm,
         Format::Bgra8Unorm => MTLPixelFormat::BGRA8Unorm,
         Format::Rgba16Float => MTLPixelFormat::RGBA16Float,
+        // Metal has no A8 pixel format; the alpha byte is stored in R8.
+        Format::A8Unorm => MTLPixelFormat::R8Unorm,
         Format::D32Float => MTLPixelFormat::Depth32Float,
         // Apple GPUs have no 24-bit depth format.
         Format::D24UnormS8Uint => MTLPixelFormat::Depth32Float_Stencil8,

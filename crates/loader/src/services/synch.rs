@@ -1554,45 +1554,34 @@ fn resume_address_wait(
         return Some(Ok(1));
     }
     if wait.woken {
-        // Woken but the word looks unchanged: re-read it under the thread
-        // table before clearing the flag. A WakeByAddress for this address
-        // takes the same lock, so a change published before that wake can
-        // never be dismissed as spurious here; only a genuinely spurious
-        // wake is cleared and re-blocked (as Windows re-checks the value).
+        // A wake always returns the waiter to the guest, even when the word
+        // still holds the compared value: the caller re-checks and re-waits.
+        // Clearing the flag and re-blocking here silently consumed the wake
+        // (the Wine trace of the title's wait manager shows thousands of
+        // RtlWaitOnAddress returns, each followed by a fresh wait), and a
+        // setter landing between the re-read and the re-park lost its signal.
+        // A woken waiter still honors a bounded wait's deadline: `wake_address`
+        // never marks an expired waiter, so a set flag proves the wake was
+        // issued before the deadline even when this retry runs after it.
+        // The pending entry is consumed so the guest's next WaitOnAddress
+        // starts a fresh registration.
         let mut table = state.threads.lock().expect("guest thread table");
-        let mut latest = [0; 8];
-        if let Err(error) = memory.read_bytes(wait.address, &mut latest[..width]) {
-            return Some(Err(fault(error)));
-        }
-        if latest[..width] != wait.compare[..width] {
-            table.waits.remove(&teb);
-            drop(table);
-            if futex_trace_wanted(FUTEX_TRACE_VALUE_CHANGED, wait.address) {
-                eprintln!(
-                    "[futex-trace] value-changed teb={teb:#x} addr={:#x} width={width} compare={:#x} current={:#x} woken={} gen={}",
-                    wait.address,
-                    futex_word(&wait.compare, width),
-                    futex_word(&latest, width),
-                    wait.woken,
-                    state.hooks.wake_generation()
-                );
-            }
-            return Some(Ok(1));
-        }
-        if let Some(Pending::Address(pending)) = table.waits.get_mut(&teb) {
-            pending.woken = false;
-        }
+        table.waits.remove(&teb);
         drop(table);
         if futex_trace_wanted(FUTEX_TRACE_WOKEN_UNCHANGED, wait.address) {
             eprintln!(
-                "[futex-trace] woken-unchanged-reblock teb={teb:#x} addr={:#x} width={width} value={:#x} gen={}",
+                "[futex-trace] woken-unchanged-return teb={teb:#x} addr={:#x} width={width} value={:#x} gen={}",
                 wait.address,
-                futex_word(&latest, width),
+                futex_word(&current, width),
                 state.hooks.wake_generation()
             );
         }
-        return Some(Err(ExitReason::GuestBlocked));
+        return Some(Ok(1));
     }
+    // Bounded waits expire on the injected clock: a waiter that was neither
+    // woken nor observed a changed word by its deadline reports the timeout
+    // to the guest, which re-checks and may re-wait (the title polls with
+    // 13 ms and 5 s bounds far more often than it is woken).
     if wait
         .deadline
         .is_none_or(|deadline| state.clock.performance_count() < deadline)
@@ -1824,21 +1813,23 @@ pub(super) fn init_once_execute_once(
     if value != 0 && value != INIT_ONCE_PENDING {
         return unsupported();
     }
-    if !handed_over {
-        if synch.init_once_pending.len() >= MAX_PENDING_INIT_ONCE {
-            return unsupported();
-        }
-        memory.write_u64(once, INIT_ONCE_PENDING).map_err(fault)?;
-        synch.init_once_pending.insert(once, teb);
-    } else {
-        synch.init_once_handoff.remove(&once);
-        clear_init_once_park(state, teb, once);
+    if !handed_over && synch.init_once_pending.len() >= MAX_PENDING_INIT_ONCE {
+        return unsupported();
     }
     memory.fetch_instruction_byte(initializer).map_err(fault)?;
     if context != 0 {
         memory.check_write(context, 8).map_err(fault)?;
     }
     memory.write_u64(scratch, 0).map_err(fault)?;
+    // Publish only after every preflight succeeded: a faulting initializer or
+    // context address must leave the cell untouched and nothing pending.
+    if !handed_over {
+        memory.write_u64(once, INIT_ONCE_PENDING).map_err(fault)?;
+        synch.init_once_pending.insert(once, teb);
+    } else {
+        synch.init_once_handoff.remove(&once);
+        clear_init_once_park(state, teb, once);
+    }
     Ok(CallbackStart::Call {
         task: Box::new(InitOnceExecution {
             state: Arc::clone(state),
@@ -2355,6 +2346,45 @@ mod phoenix_xvii_batch02_synch_tests {
                 0,
                 0x10010
             ),
+            Ok(CallbackStart::Call { .. })
+        ));
+        assert_eq!(memory.read_u64(0x10000), Ok(INIT_ONCE_PENDING));
+    }
+
+    #[test]
+    fn phoenix_xvii_batch02_init_once_scratch_fault_does_not_publish_pending() {
+        // The last preflight step is the scratch zeroing write. A fault
+        // there must leave the cell and the pending map as untouched as
+        // an initializer or context fault: a published pending entry
+        // whose owner never ran the initializer would strand every
+        // waiter on the cell.
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x10000, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory
+            .map_region_with_data(0x20000, 1, MemoryPermissions::READ_EXECUTE, &[0xc3])
+            .unwrap();
+        assert!(
+            init_once_execute_once(
+                &state,
+                &mut memory,
+                1,
+                0x40000, // unmapped scratch
+                0x10000,
+                0x20000,
+                0,
+                0
+            )
+            .is_err()
+        );
+        assert_eq!(memory.read_u64(0x10000), Ok(0));
+        assert!(state.synch.lock().unwrap().init_once_pending.is_empty());
+        // The cell stays usable: the same call with a mapped scratch
+        // publishes the pending state and starts the initializer.
+        assert!(matches!(
+            init_once_execute_once(&state, &mut memory, 1, 0x10008, 0x10000, 0x20000, 0, 0),
             Ok(CallbackStart::Call { .. })
         ));
         assert_eq!(memory.read_u64(0x10000), Ok(INIT_ONCE_PENDING));
@@ -3580,9 +3610,9 @@ mod concurrent_sync_tests {
     }
 
     /// Address-wait reservations: one wake reserves one waiter, a wake with
-    /// an unchanged word re-parks and clears its flag, a changed word
-    /// completes the wait, and an expired timeout completes with
-    /// `ERROR_TIMEOUT`.
+    /// an unchanged word returns to the guest (which re-checks and re-waits),
+    /// a changed word completes the wait, and an expired timeout completes
+    /// with `ERROR_TIMEOUT`.
     #[test]
     fn address_wait_wake_reservations_and_timeout() {
         let (state, mut memory, main, worker, clock) = attached_two_thread_state();
@@ -3598,13 +3628,21 @@ mod concurrent_sync_tests {
         // One wake reserves only the oldest waiter.
         wake_by_address(&state, WORD, false);
         assert_eq!(woken_waiters(&state, WORD), vec![(1, true), (2, false)]);
-        // Unchanged word: the wake was spurious, so it re-parks and clears
-        // its reservation (Windows re-checks the value on wake).
+        // Unchanged word: the wake still returns the waiter to the guest,
+        // which re-checks. Windows never re-blocks inside WaitOnAddress, so
+        // the reservation is consumed here instead of being cleared and
+        // parked over.
+        assert_eq!(
+            wait_on_address(&state, &mut memory, main, WORD, COMPARE, 8, u32::MAX),
+            Ok(true)
+        );
+        assert_eq!(woken_waiters(&state, WORD), vec![(2, false)]);
+        // The guest's re-check re-waits: a fresh park with the same compare.
         assert_eq!(
             wait_on_address(&state, &mut memory, main, WORD, COMPARE, 8, u32::MAX),
             Err(ExitReason::GuestBlocked)
         );
-        assert_eq!(woken_waiters(&state, WORD), vec![(1, false), (2, false)]);
+        assert_eq!(woken_waiters(&state, WORD), vec![(2, false), (3, false)]);
         // A timeout waiter: unregistered TEB, deadline advanced past.
         assert_eq!(
             wait_on_address(&state, &mut memory, 3, WORD, COMPARE, 8, 10),
@@ -3619,13 +3657,79 @@ mod concurrent_sync_tests {
         // Wake-all plus a changed word completes both remaining waits.
         memory.write_u64(WORD, 1).unwrap();
         wake_by_address(&state, WORD, true);
-        assert_eq!(woken_waiters(&state, WORD), vec![(1, true), (2, true)]);
+        assert_eq!(woken_waiters(&state, WORD), vec![(2, true), (3, true)]);
         for teb in [main, worker] {
             assert_eq!(
                 wait_on_address(&state, &mut memory, teb, WORD, COMPARE, 8, u32::MAX),
                 Ok(true)
             );
         }
+        assert!(state.threads.lock().unwrap().waits.is_empty());
+        state.detach_scheduler(&mut memory, None);
+    }
+
+    /// The setter-lands-between-check-and-repark window: after a wake and
+    /// before the waiter's re-check, the setter stores a new word. The woken
+    /// waiter must return to the guest (not re-block) and the guest's fresh
+    /// wait with the old compare must observe the store immediately.
+    #[test]
+    fn address_wait_wake_returns_before_the_setter_rechecks() {
+        let (state, mut memory, main, _worker, _) = attached_two_thread_state();
+        memory.write_u64(WORD, 0).unwrap();
+        memory.write_u64(COMPARE, 0).unwrap();
+        assert_eq!(
+            wait_on_address(&state, &mut memory, main, WORD, COMPARE, 8, u32::MAX),
+            Err(ExitReason::GuestBlocked)
+        );
+        wake_by_address(&state, WORD, false);
+        // The setter lands after the wake, before the waiter resumes.
+        memory.write_u64(WORD, 1).unwrap();
+        // The wake returns the waiter to the guest instead of re-blocking...
+        assert_eq!(
+            wait_on_address(&state, &mut memory, main, WORD, COMPARE, 8, u32::MAX),
+            Ok(true)
+        );
+        // ...and the guest's re-check with the stale compare does not park:
+        // the stored value already differs.
+        assert_eq!(
+            wait_on_address(&state, &mut memory, main, WORD, COMPARE, 8, u32::MAX),
+            Ok(true)
+        );
+        assert!(state.threads.lock().unwrap().waits.is_empty());
+        state.detach_scheduler(&mut memory, None);
+    }
+
+    /// A bounded address wait expires at its deadline on the injected clock,
+    /// while a wake issued before the deadline is still honored when the
+    /// retry runs after it (`wake_address` never marks an expired waiter).
+    #[test]
+    fn address_wait_expires_at_deadline_but_keeps_a_pre_deadline_wake() {
+        let (state, mut memory, main, worker, clock) = attached_two_thread_state();
+        memory.write_u64(WORD, 0).unwrap();
+        memory.write_u64(COMPARE, 0).unwrap();
+        // Worker parks first (ticket 1), main second (ticket 2).
+        assert_eq!(
+            wait_on_address(&state, &mut memory, worker, WORD, COMPARE, 8, 10),
+            Err(ExitReason::GuestBlocked)
+        );
+        assert_eq!(
+            wait_on_address(&state, &mut memory, main, WORD, COMPARE, 8, 10),
+            Err(ExitReason::GuestBlocked)
+        );
+        // The single wake goes to the oldest waiter, before either deadline.
+        wake_by_address(&state, WORD, false);
+        // Both deadlines pass before either retry runs.
+        clock.advance(1_000_000_000);
+        assert_eq!(
+            wait_on_address(&state, &mut memory, worker, WORD, COMPARE, 8, 10),
+            Ok(true),
+            "a wake issued before the deadline must not be turned into a timeout"
+        );
+        assert_eq!(
+            wait_on_address(&state, &mut memory, main, WORD, COMPARE, 8, 10),
+            Ok(false)
+        );
+        assert_eq!(state.last_error(main), ERROR_TIMEOUT);
         assert!(state.threads.lock().unwrap().waits.is_empty());
         state.detach_scheduler(&mut memory, None);
     }

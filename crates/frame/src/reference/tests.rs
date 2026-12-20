@@ -824,6 +824,42 @@ fn instances_read_their_records_and_count_from_zero() {
 }
 
 #[test]
+fn a8_clear_and_read_keep_one_alpha_byte_per_texel() {
+    let mut backend = SoftwareBackend::new();
+    backend
+        .create_texture(
+            TARGET,
+            TextureDesc {
+                width: 2,
+                height: 1,
+                mip_levels: 1,
+                format: Format::A8Unorm,
+                render_target: true,
+                depth_stencil: false,
+            },
+        )
+        .expect("target");
+    let ops = [
+        Op::ClearColor {
+            id: TARGET,
+            // Only alpha is stored; RGB must not leak into the byte.
+            color: [1.0, 0.5, 0.0, 0.25],
+        },
+        Op::ReadTexture {
+            id: TARGET,
+            level: 0,
+        },
+    ];
+    let mut submission = backend.submit(&ops).expect("submit");
+    let mut results = submission
+        .wait(Duration::ZERO)
+        .expect("wait")
+        .expect("complete");
+    let readback = results.pop().expect("one readback");
+    // 0.25 unorm8 is 64, one byte per texel.
+    assert_eq!((*readback).as_ref(), &[64, 64]);
+}
+
 fn a_depth_only_pass_shadows_the_next_pass() {
     let size = 8;
     let mut backend = SoftwareBackend::new();

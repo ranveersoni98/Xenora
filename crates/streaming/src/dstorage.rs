@@ -22,6 +22,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -50,6 +51,14 @@ const MAX_REQUEST_NAME_BYTES: usize = 256;
 const MAX_WORKER_OUTPUT_BYTES: usize = MAX_STORAGE_PENDING_OUTPUT_BYTES + MAX_STORAGE_WORKERS;
 
 static NEXT_STORAGE_QUEUE_ID: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    /// Per-thread source buffer for compressed file requests. Each storage
+    /// worker (and the inline caller) keeps one warm allocation across jobs
+    /// instead of zero-filling a fresh `Vec` per read; the positioned read
+    /// overwrites exactly the requested prefix.
+    static FILE_READ_BUFFER: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
 
 /// Compression applied to one independent request payload.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -1533,25 +1542,38 @@ impl StorageFactory {
                 }
             };
         }
-        let owned;
-        let encoded: &[u8] = match &request.source {
+        match &request.source {
             RequestSource::File { file, offset } => {
                 // Re-advise immediately before the read: pages primed at
                 // submit may have aged out while the request waited.
                 // Purely advisory; errors ignored, `pread` unchanged.
                 file.file.advise_range(*offset, request.source_len as u64);
-                owned = file
-                    .file
-                    .read_range(*offset, request.source_len)
-                    .map_err(StorageFailure::Read)?;
-                &owned
+                // The encoded bytes only have to outlive the decode, so a
+                // worker's warm read buffer serves every job it runs.
+                FILE_READ_BUFFER.with(|buffer| {
+                    let mut buffer = buffer.borrow_mut();
+                    let encoded = file
+                        .file
+                        .read_range_into(*offset, request.source_len, &mut buffer)
+                        .map_err(StorageFailure::Read)?;
+                    Self::decode_compressed(request, encoded)
+                })
             }
             RequestSource::Memory { bytes, offset } => {
-                memory_range(bytes, *offset, request.source_len)?
+                let encoded = memory_range(bytes, *offset, request.source_len)?;
+                Self::decode_compressed(request, encoded)
             }
-        };
+        }
+    }
+
+    /// Decode one compressed payload. `encoded` may borrow a caller's
+    /// reusable read buffer; the decoded result is always owned.
+    fn decode_compressed(
+        request: &StorageRequest,
+        encoded: &[u8],
+    ) -> Result<Vec<u8>, StorageFailure> {
         match request.compression {
-            Compression::None => unreachable!("uncompressed requests return above"),
+            Compression::None => unreachable!("uncompressed requests return before this"),
             Compression::Zlib | Compression::Deflate => {
                 let mut output = allocate(request.uncompressed_size + 1)?;
                 if !decode::inflate(
@@ -1916,6 +1938,46 @@ mod tests {
             ))
             .is_none()
         );
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn compressed_file_reads_reuse_one_thread_buffer() {
+        let dir = std::env::temp_dir().join(format!("xenora-ds-readbuf-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("source.bin");
+        std::fs::write(&path, ZLIB_SOURCE).unwrap();
+        let factory = StorageFactory::new();
+        let file = factory
+            .open_file(std::fs::File::open(&path).unwrap())
+            .unwrap();
+        let request = StorageRequest::file(
+            file,
+            0,
+            ZLIB_SOURCE.len(),
+            Compression::Zlib,
+            ZLIB_DECODED_LEN,
+        );
+        let cache = SharedDecodeCache::new(0);
+        assert_eq!(
+            StorageFactory::execute_request(&request, &cache).unwrap(),
+            zlib_payload()
+        );
+        let (warmed, warmed_capacity) = FILE_READ_BUFFER.with(|buffer| {
+            let buffer = buffer.borrow();
+            (buffer.as_ptr(), buffer.capacity())
+        });
+        assert!(warmed_capacity >= ZLIB_SOURCE.len());
+        assert_eq!(
+            StorageFactory::execute_request(&request, &cache).unwrap(),
+            zlib_payload()
+        );
+        FILE_READ_BUFFER.with(|buffer| {
+            let buffer = buffer.borrow();
+            assert_eq!(buffer.as_ptr(), warmed, "the second read reallocated");
+            assert_eq!(buffer.capacity(), warmed_capacity);
+        });
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(dir).unwrap();
     }

@@ -14,7 +14,7 @@
 
 ## Memory
 
-Each thread slot at `0x6_0000_0000 + n * 0x100_0000` holds a guard page, the stack, a guard page and the TEB. Stacks reserve 256 KiB by default, whatever the PE header asks. A nonzero size without `STACK_SIZE_PARAM_IS_A_RESERVATION` is an initial commitment and keeps at least that reservation; with the flag it is the reservation, rounded up to 64 KiB and at most 8 MiB. At most 64 threads live at once, the main thread included, and all thread memory together is bounded by 64 MiB. The guest cannot free it, and a slot the guest has mapped something into is skipped.
+Each thread slot at `0x6_0000_0000 + n * 0x100_0000` holds a guard page, the stack, a guard page and the TEB. Stacks reserve 256 KiB by default, whatever the PE header asks. A nonzero size without `STACK_SIZE_PARAM_IS_A_RESERVATION` is an initial commitment and keeps at least that reservation; with the flag it is the reservation, rounded up to 64 KiB and at most 8 MiB. At most 128 threads live at once, the main thread included, and all thread memory together is bounded by 64 MiB. The guest cannot free it, and a slot the guest has mapped something into is skipped.
 
 Ending a thread releases its memory and slot and drops its last error, TLS and FLS values, callback frames and pending wait. A 4-byte `errno` cell per used slot stays mapped and is zeroed for the next thread. Critical sections, SRW locks and one-time initializations it held stay held by nobody, so a thread that reuses its TEB address does not inherit them. A run keeps the main thread's state, so one that stopped on its budget can continue if no other thread was alive; a wait or sleep it was in continues with the same objects and deadline when the run starts from the reported main thread context, and is dropped otherwise. Thread IDs are never reused.
 
@@ -25,7 +25,7 @@ Ending a thread releases its memory and slot and drops its last error, TLS and F
 Critical sections, SRW locks, condition variables and one-time initialization block only the calling thread:
 
 - Blocked threads are retried oldest first when a lock is released, before the thread that released it continues. A thread whose condition-variable sleep ends queues for the lock behind the threads already waiting.
-- A reader waits behind a writer that was waiting first, unless that writer is suspended. The try forms ignore that order.
+- A reader waits behind a writer that was waiting first, unless that writer is suspended. The try forms ignore that order, but they never barge ahead of a thread already parked on the lock (Windows' slim-lock word carries a waiters bit).
 - A condition-variable sleep releases its lock and returns only with the lock held again. Its timeout covers the sleep, not the wait for the lock. A sleep whose timeout has passed takes no wake-up.
 - A thread that waits for another thread's one-time initialization becomes the initializer if that one fails.
 - A lock held by an ended thread, a slim lock acquired again by its holder, and an initialization abandoned by an ended thread are never released. Waiting for them is reported as a deadlock once nothing else can run.
@@ -46,11 +46,11 @@ Manual GDK task queues deliver termination in queue order. `XTaskQueueTerminate`
 
 `GetCurrentThreadStackLimits` reads the bounds from the calling thread's TEB. Affinity has one group whose mask is every processor the guest is shown; setting that mask succeeds, a processor or group that does not exist fails with `ERROR_INVALID_PARAMETER`, and a narrower mask fails with `ERROR_NOT_SUPPORTED`. `TerminateProcess` and `GetExitCodeProcess` (in `services/process.rs`) accept only the current-process pseudo-handle and fail with `ERROR_INVALID_HANDLE` for any other; `TerminateProcess` ends the guest as `ExitProcess` does and never touches a host process. `tests/compat_fixtures/process_lifecycle.c` exercises them (`crates/loader/tests/process_lifecycle.rs`).
 
-All are partial. Without an attached scheduler `CreateThread` fails with `ERROR_NOT_SUPPORTED` and waits behave as before.
+All are partial. Without an attached scheduler `CreateThread` still creates a real thread object, queued for the next attach (a DLL load-time spawn), but it never runs and waits on it fail with `ERROR_NOT_SUPPORTED`; other waits behave as before.
 
 ## Not supported
 
-- `LockCount` does not show how many threads wait, and spin counts have no effect. A condition-variable sleep in a section entered more than once stops the guest.
+- `LockCount` does not show how many threads wait, and spin counts have no effect.
 - Asynchronous one-time initialization and `WaitOnAddress`.
 - `WSAPoll` still delays every guest thread. Scheduler-backed `XTaskQueueDispatch` blocks only its calling guest thread; its timeout and callbacks delayed while the scheduler is attached use the scheduler clock.
 - The budget bounds guest instructions and service calls, not host time: with nothing else to run, a long timeout sleeps the host thread for all of it.

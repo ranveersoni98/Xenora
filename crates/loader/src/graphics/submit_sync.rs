@@ -1630,7 +1630,7 @@ impl GraphicsContext {
 
     /// Decode a root-table base in either handle space a guest can hold,
     /// returning the heap id, slot index and the canonical GPU-space handle
-    /// draw-time resolution (`resolve_table`) expects.
+    /// draw-time resolution (`resolve_binding`) expects.
     ///
     /// Xenora's minted GPU handles carry `GPU_DESCRIPTOR_SPACE` over
     /// `heap_id << 32`, but a console heap created at a guest address
@@ -3714,6 +3714,7 @@ impl GraphicsContext {
                     | TextureFormat::R16Snorm
                     | TextureFormat::R16Sint => lw as usize * 2,
                     TextureFormat::R8Unorm
+                    | TextureFormat::A8Unorm
                     | TextureFormat::R8Uint
                     | TextureFormat::R8Snorm
                     | TextureFormat::R8Sint => lw as usize,
@@ -3726,6 +3727,7 @@ impl GraphicsContext {
                     TextureFormat::Rgba8Unorm
                     | TextureFormat::R32Uint
                     | TextureFormat::R8Unorm
+                    | TextureFormat::A8Unorm
                     | TextureFormat::R8Uint
                     | TextureFormat::Rgba16Float
                     | TextureFormat::Rg16Float
@@ -3796,7 +3798,12 @@ impl GraphicsContext {
                     .ok_or(GraphicsError::InvalidResourceHandle)?;
                 if let Some(&swizzle) = self.swizzle_modes.get(dst) {
                     if *dst_mip != 0
-                        || !matches!(format, TextureFormat::Rgba8Unorm | TextureFormat::R8Unorm)
+                        || !matches!(
+                            format,
+                            TextureFormat::Rgba8Unorm
+                                | TextureFormat::R8Unorm
+                                | TextureFormat::A8Unorm
+                        )
                         || dst_res.desc.mip_levels != 1
                         || dst_res.desc.depth_or_array_size != 1
                         || dst_res.guest_backing_addr.is_some()
@@ -3808,7 +3815,10 @@ impl GraphicsContext {
                         xenora_texture::TiledSurfaceDesc {
                             width: lw as usize,
                             height: lh as usize,
-                            element: if format == TextureFormat::R8Unorm {
+                            element: if matches!(
+                                format,
+                                TextureFormat::R8Unorm | TextureFormat::A8Unorm
+                            ) {
                                 xenora_texture::ElementLayout::from_bytes(1)
                                     .map_err(|_| GraphicsError::InvalidDescriptor)?
                             } else {
@@ -3914,9 +3924,8 @@ impl GraphicsContext {
                     .get(root_signature)
                     .ok_or(GraphicsError::InvalidDescriptor)?
                     .clone();
-                if !layout.model.static_samplers.is_empty() {
-                    return Err(GraphicsError::Unsupported("static sampler execution"));
-                }
+                // Static sampler records were validated at creation and stay in
+                // the model; a draw that never references one is unaffected.
                 if layout.device != ctx.device {
                     return Err(GraphicsError::Unsupported(
                         "root signature belongs to another device",
@@ -5863,9 +5872,9 @@ mod root_binding_tests {
         let mut dst_bindings = bindings_for(&g, dst);
         g.remirror_bound_descriptor_tables(&mut dst_bindings, &memory);
         let resolved_before = g
-            .resolve_table(
+            .resolve_binding(
                 &dst_bindings,
-                RequiredTableBinding {
+                RequiredBinding::Table {
                     parameter: 0,
                     descriptor_offset: 0,
                 },
@@ -5884,9 +5893,9 @@ mod root_binding_tests {
         // Next draw resolution re-mirrors and picks the copy up.
         g.remirror_bound_descriptor_tables(&mut dst_bindings, &memory);
         let resolved_after = g
-            .resolve_table(
+            .resolve_binding(
                 &dst_bindings,
-                RequiredTableBinding {
+                RequiredBinding::Table {
                     parameter: 0,
                     descriptor_offset: 0,
                 },
@@ -5992,9 +6001,9 @@ mod root_binding_tests {
         );
         assert_eq!(g.descriptor_heap_guest_epoch(dst), epoch_after_learn);
         let resolved = g
-            .resolve_table(
+            .resolve_binding(
                 &dst_bindings,
-                RequiredTableBinding {
+                RequiredBinding::Table {
                     parameter: 0,
                     descriptor_offset: 0,
                 },
@@ -6018,9 +6027,9 @@ mod root_binding_tests {
         g.remirror_bound_descriptor_tables(&mut src_bindings, &memory);
         g.remirror_bound_descriptor_tables(&mut dst_bindings, &memory);
         let resolved = g
-            .resolve_table(
+            .resolve_binding(
                 &dst_bindings,
-                RequiredTableBinding {
+                RequiredBinding::Table {
                     parameter: 0,
                     descriptor_offset: 0,
                 },
@@ -6103,9 +6112,9 @@ mod root_binding_tests {
         bindings.tables[0] = Some(g.gpu_descriptor_handle_for_heap_start(heap).unwrap());
         bindings.table_revisions[0] = Some(g.descriptor_heap_revision(heap).unwrap());
         let resolve = |g: &GraphicsContext, bindings: &TableBindings, offset: u32| {
-            g.resolve_table(
+            g.resolve_binding(
                 bindings,
-                RequiredTableBinding {
+                RequiredBinding::Table {
                     parameter: 0,
                     descriptor_offset: offset,
                 },
@@ -6214,9 +6223,9 @@ mod root_binding_tests {
         let mut dst_bindings = bindings_for(&g, dst);
         g.remirror_bound_descriptor_tables(&mut dst_bindings, &memory);
         let resolved = g
-            .resolve_table(
+            .resolve_binding(
                 &dst_bindings,
-                RequiredTableBinding {
+                RequiredBinding::Table {
                     parameter: 0,
                     descriptor_offset: 0,
                 },
@@ -6289,9 +6298,9 @@ mod root_binding_tests {
             bindings
         };
         let resolve_dst = |g: &GraphicsContext, bindings: &TableBindings| {
-            g.resolve_table(
+            g.resolve_binding(
                 bindings,
-                RequiredTableBinding {
+                RequiredBinding::Table {
                     parameter: 0,
                     descriptor_offset: 0,
                 },

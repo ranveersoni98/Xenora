@@ -1959,6 +1959,30 @@ fn drain_lane_scoped(
             );
         }
     }
+    // Always-on slow-drain witness (bounded: one line per drain, only
+    // past the threshold): a drain that ran long says whether it made
+    // progress (completed/failed counts) or ended deferred, which the
+    // trace-gated `[DS-DRAIN]` line below cannot say when tracing is
+    // off. The elapsed clock is shared with that line.
+    let elapsed = start.elapsed();
+    if elapsed >= Duration::from_secs(1) {
+        eprintln!(
+            "[DS-SLOW-DRAIN] queue={p:#x} elapsed_ms={} completed={} failed={} cancelled={} \
+             fence_signaled={} fence_failed={} output_bytes={} replay_copies={replay_copies} \
+             staging_deferred={staging_deferred} publish_deferred={publish_deferred} \
+             lane_held={} lane_unsubmitted={} lane_running={}",
+            elapsed.as_millis(),
+            stats.completed,
+            stats.failed,
+            stats.cancelled,
+            stats.fence_signaled,
+            stats.fence_failed,
+            stats.output_bytes,
+            counts.held,
+            counts.unsubmitted,
+            counts.running,
+        );
+    }
     if std::env::var_os("XENORA_DS_REQUEST_TRACE").is_some()
         && stats.completed + stats.failed + stats.cancelled != 0
     {
@@ -1981,7 +2005,7 @@ fn drain_lane_scoped(
             stats.io.input_growths,
             stats.io.read_time.as_nanos(),
             stats.io.decode_time.as_nanos(),
-            start.elapsed().as_nanos(),
+            elapsed.as_nanos(),
             counts.held,
             counts.unsubmitted,
             counts.running,
@@ -2026,6 +2050,15 @@ fn drain_lane_scoped(
     // held-batch watchdog retries flagged lanes on its 1 s tick so a
     // guest parked on the deferred fence/event/marker completes
     // without making another DS call. An abort clears the flag.
+    if !abort && (staging_deferred || publish_deferred) && !ds_drain_on_watchdog() {
+        // The replay reads page lists from the watchdog snapshot, so a
+        // deferral must leave a capture newer than the guest's submit-time
+        // page-list writes. Submit itself captures up front only when it
+        // already has held/deferred work; this covers the plain batch that
+        // defers mid-drain. The watchdog drainer already owns a snapshot and
+        // must not clone again on every retry tick.
+        capture_watchdog_memory(m, true);
+    }
     f.storage_batch
         .note_deferred_requeue(p, !abort && (staging_deferred || publish_deferred));
     // Preserve failures across submits until a status marker consumes them.

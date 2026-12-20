@@ -261,6 +261,11 @@ pub(crate) fn attachment_blend(b: &PublicBlend, index: usize) -> Option<[u8; 8]>
     if b.alpha_to_coverage || t.logic_op_enable || t.write_mask & !15 != 0 {
         return None;
     }
+    // D3D12 dual-source factors (SRC1_COLOR 11, INV_SRC1_COLOR 12,
+    // SRC1_ALPHA 13, INV_SRC1_ALPHA 14) are refused with every other
+    // out-of-range value. The fragment ABI has one colour output per
+    // target and `xenora-metal`'s blend model has no Source1 factor, so a
+    // dual-source draw has no representable pipeline here.
     if t.blend_enable
         && (![
             t.src_blend,

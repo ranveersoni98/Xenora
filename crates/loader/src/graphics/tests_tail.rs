@@ -1789,11 +1789,13 @@ mod phoenix_cxcvii_root_signature_tests {
     use super::*;
 
     /// The root signature the runtime observed after the 128-byte CBV:
-    /// a root SRV descriptor at t0 space 3 and two root constants at b500
-    /// space 0, with both SM 6.6 direct heap-indexing flags enabled.
+    /// a root SRV descriptor at t0 space 3, two root constants at b500
+    /// space 0, and a pixel-visible static sampler at s0, with both SM 6.6
+    /// direct heap-indexing flags enabled. The static sampler is the s0
+    /// source the observed signature lacks a root parameter for.
     fn observed_mixed_model() -> Rts0RootSignature {
         Rts0RootSignature {
-            static_samplers: vec![],
+            static_samplers: vec![[0, 3, 3, 3, 0, 1, 8, 0, 0, 0, 0, 0, 5]],
             version: 2,
             flags: D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
                 | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED,
@@ -1862,36 +1864,55 @@ mod phoenix_cxcvii_root_signature_tests {
             .unwrap();
         let stored = g.root_signatures.get(&handle).unwrap();
         assert_eq!(stored.model, model);
+        // A CBV at register zero is not t0, and no sampler is declared.
         assert!(stored.srv.is_none() && stored.sampler.is_none());
-        let mut bad = model.clone();
-        if let Binding::Table(ranges) = &mut bad.parameters[0].binding {
+        // Register space is metadata, not a flag-lifetime switch: the same
+        // flagged ranges in space 0 are admitted and preserved verbatim.
+        let mut moved = model.clone();
+        if let Binding::Table(ranges) = &mut moved.parameters[0].binding {
             ranges[0].space = 0;
         }
-        assert!(g.create_com_root_signature_model(device, bad).is_err());
-        let mut bad = model;
-        if let Binding::Table(ranges) = &mut bad.parameters[0].binding {
-            ranges[0].flags = 2;
+        let moved_handle = g
+            .create_com_root_signature_model(device, moved.clone())
+            .unwrap();
+        assert_eq!(g.root_signatures.get(&moved_handle).unwrap().model, moved);
+        // Malformed flags stay codec refusals: an unknown bit, and any flag
+        // on a version-1 signature.
+        let mut unknown = model.clone();
+        if let Binding::Table(ranges) = &mut unknown.parameters[0].binding {
+            ranges[0].flags = 0x10;
         }
-        assert!(g.create_com_root_signature_model(device, bad).is_err());
+        assert!(g.create_com_root_signature_model(device, unknown).is_err());
+        let mut v1 = model;
+        v1.version = 1;
+        assert!(g.create_com_root_signature_model(device, v1).is_err());
     }
 
     #[test]
-    fn phoenix_cxcvii_observed_mixed_signature_creation() {
+    fn phoenix_cxcvii_observed_mixed_signature_executes() {
         let mut g = GraphicsContext::new();
         let device = g.create_device().unwrap();
 
         let handle = g
             .create_com_root_signature_model(device, observed_mixed_model())
             .unwrap();
-        let stored = g.root_signatures.get(&handle).unwrap();
-        assert_eq!(stored.model, observed_mixed_model());
+        let signature = g.root_signatures.get(&handle).unwrap().clone();
+        assert_eq!(signature.model, observed_mixed_model());
 
-        // The observed signature resolves no pixel texture pair.
-        assert!(stored.srv.is_none() && stored.sampler.is_none());
+        // t0 resolves from the root SRV descriptor and s0 from the static
+        // sampler record: the binding origin does not decide resolution.
+        assert_eq!(
+            signature.srv,
+            Some(RequiredBinding::RootDescriptor { parameter: 0 })
+        );
+        assert_eq!(
+            signature.sampler,
+            Some(RequiredBinding::StaticSampler { index: 0 })
+        );
 
         // The high root-constant register stays a register identity, not a
         // host allocation: the stored model keeps it verbatim.
-        match &stored.model.parameters[1].binding {
+        match &signature.model.parameters[1].binding {
             Binding::Constants {
                 register,
                 space,
@@ -1899,6 +1920,250 @@ mod phoenix_cxcvii_root_signature_tests {
             } => assert_eq!((*register, *space, *count), (500, 0, 2)),
             _ => panic!("parameter 1 changed binding kind"),
         }
+
+        // A 64x1 RGBA8 texture behind the root SRV GPU address; texel i has
+        // red channel i so each sampled index is identifiable. It lives in
+        // guest memory, like the title's textures, and the same address is
+        // mapped for root-SRV translation.
+        const TEXTURE_VA: u64 = 0x10_0000;
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(
+                TEXTURE_VA,
+                4096,
+                crate::memory::MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        let ramp: Vec<u8> = (0..64u8).flat_map(|i| [i, 0, 0, 255]).collect();
+        memory.write_bytes(TEXTURE_VA, &ramp).unwrap();
+        let texture = g
+            .create_committed_resource(
+                device,
+                ResourceDesc {
+                    dimension: ResourceDimension::Texture2D,
+                    width: 64,
+                    height: 1,
+                    depth_or_array_size: 1,
+                    mip_levels: 1,
+                    format_rgba8: true,
+                },
+                ResourceStates::COMMON,
+                Some(TEXTURE_VA),
+            )
+            .unwrap();
+        g.reserve_gpu_address(device, TEXTURE_VA, 256).unwrap();
+        g.map_gpu_address(device, TEXTURE_VA, 256, texture, 0)
+            .unwrap();
+
+        // One textured triangle (position float4 + uv float4 per vertex,
+        // stride 32) covering a 4x1 viewport; u runs 0..1 across it.
+        let vertices = g
+            .create_committed_resource(
+                device,
+                ResourceDesc {
+                    dimension: ResourceDimension::Buffer,
+                    width: 96,
+                    height: 1,
+                    depth_or_array_size: 1,
+                    mip_levels: 1,
+                    format_rgba8: false,
+                },
+                ResourceStates::COMMON,
+                None,
+            )
+            .unwrap();
+        let positions: [[f32; 4]; 3] = [
+            [-1.0, 1.0, 0.5, 1.0],
+            [3.0, 1.0, 0.5, 1.0],
+            [-1.0, -3.0, 0.5, 1.0],
+        ];
+        let texcoords: [[f32; 4]; 3] = [
+            [0.0, 0.5, 0.0, 0.0],
+            [1.0, 0.5, 0.0, 0.0],
+            [0.0, 0.5, 0.0, 0.0],
+        ];
+        {
+            let data = &mut g.resources.get_mut(&vertices).unwrap().data;
+            for (slot, (position, texcoord)) in positions.iter().zip(&texcoords).enumerate() {
+                for (word, value) in position.iter().chain(texcoord.iter()).enumerate() {
+                    let at = slot * 32 + word * 4;
+                    data[at..at + 4].copy_from_slice(&value.to_le_bytes());
+                }
+            }
+        }
+
+        let mut bindings = TableBindings::default();
+        bindings.root_signature = Some((handle, signature.clone()));
+        bindings.root_srvs.insert(0, TEXTURE_VA);
+        bindings
+            .root_constants
+            .insert(1, vec![0x3f80_0000, 0x4000_0000]);
+
+        // The ABI a pixel shader translation produces for a sample through
+        // t0/s0 plus one 8-byte constant buffer.
+        let abi = xenora_shader::GraphicsAbi {
+            texture_bindings: vec![xenora_shader::TextureBinding {
+                resource: 0,
+                sampler: 8,
+                texture: 0,
+                sampler_index: 0,
+            }],
+            constant_buffers: vec![xenora_shader::ConstantBuffer { slot: 0, size: 8 }],
+            ..Default::default()
+        };
+        let sampled = g
+            .resolve_explicit_abi_sampled(&memory, &bindings, &abi)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (sampled.0, sampled.1, sampled.2),
+            (TextureFormat::Rgba8Unorm, 64, 1)
+        );
+        assert_eq!(sampled.5.filter, SamplerDesc::point_clamp().filter);
+        let constants = g
+            .resolve_explicit_abi_constants(&memory, &bindings, device, &abi.constant_buffers)
+            .unwrap();
+        assert_eq!(constants.len(), 1);
+        assert_eq!(
+            constants[0].bytes,
+            [0x3f80_0000u32.to_le_bytes(), 0x4000_0000u32.to_le_bytes()].concat()
+        );
+
+        // Software reference: the same root bindings rasterize and sample.
+        g.validate_sampled_texture_binding(&bindings, &signature, device, None)
+            .unwrap();
+        let (pixels, coverage) = g
+            .textured_draw_with_pipeline(
+                &memory,
+                &bindings,
+                &signature,
+                (Some(vertices), 0, 32),
+                [0, 1, 2],
+                ((4, 1), [9, 9, 9, 9]),
+                (None, GraphicsBackendId::SoftwareReference),
+                None,
+            )
+            .unwrap();
+        assert_eq!(coverage, vec![true; 4]);
+        // Barycentric u at pixel centres (x+0.5)/8 over the 64-wide strip:
+        // texel indexes 4, 12, 20 and 28.
+        assert_eq!(
+            pixels,
+            vec![
+                4, 0, 0, 255, //
+                12, 0, 0, 255, //
+                20, 0, 0, 255, //
+                28, 0, 0, 255,
+            ]
+        );
+    }
+
+    #[test]
+    fn phoenix_cxcvii_unused_static_sampler_does_not_fail_binding() {
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        // A pixel-visible static sampler at s5: it is preserved and validated,
+        // but it is not the s0 source, so the observed root SRV has no pair.
+        let mut model = observed_mixed_model();
+        model.static_samplers = vec![[0, 3, 3, 3, 0, 1, 8, 0, 0, 0, 5, 0, 5]];
+        let handle = g.create_com_root_signature_model(device, model).unwrap();
+        let alloc = g
+            .create_command_allocator(device, CommandListType::Direct)
+            .unwrap();
+        let list = g
+            .create_command_list(device, alloc, CommandListType::Direct)
+            .unwrap();
+        // Binding the signature used to be refused outright for any static
+        // sampler, even though this draw path never reads s5.
+        g.cmd_set_graphics_root_signature(list, handle).unwrap();
+        g.close_command_list(list).unwrap();
+        let queue = g
+            .create_command_queue(device, CommandListType::Direct)
+            .unwrap();
+        let outcome = g
+            .execute_command_list(queue, list, &GuestMemory::new())
+            .unwrap();
+        assert_eq!(outcome.draw_count, 0);
+    }
+
+    #[test]
+    fn phoenix_cxcvii_static_sampler_identity_includes_register_space() {
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        let srv = Rts0Parameter {
+            visibility: 5,
+            binding: Binding::Table(vec![Rts0Range {
+                kind: 0,
+                count: 1,
+                register: 0,
+                space: 0,
+                flags: 0,
+                offset: 0,
+            }]),
+        };
+        // A pixel-visible static sampler at s0 in space 1 is not the space-0
+        // sampler a draw reads; the table sampler at s0 space 0 is.
+        let model = Rts0RootSignature {
+            static_samplers: vec![[0, 3, 3, 3, 0, 1, 8, 0, 0, 0, 0, 1, 5]],
+            version: 2,
+            flags: 0,
+            parameters: vec![
+                srv.clone(),
+                Rts0Parameter {
+                    visibility: 5,
+                    binding: Binding::Table(vec![Rts0Range {
+                        kind: 3,
+                        count: 1,
+                        register: 0,
+                        space: 0,
+                        flags: 0,
+                        offset: 0,
+                    }]),
+                },
+            ],
+        };
+        let signature = RootSignature::from_model(device, model).unwrap();
+        assert!(matches!(
+            signature.sampler,
+            Some(RequiredBinding::Table { .. })
+        ));
+
+        // Alone, the space-1 static sampler does not satisfy the space-0 s0
+        // pair the translated draw requires.
+        let model = Rts0RootSignature {
+            static_samplers: vec![[0, 3, 3, 3, 0, 1, 8, 0, 0, 0, 0, 1, 5]],
+            version: 2,
+            flags: 0,
+            parameters: vec![srv.clone()],
+        };
+        assert!(RootSignature::from_model(device, model).is_err());
+
+        // The space-0 static sampler is the s0 source and is confirmed
+        // through the Metal static-sampler identity authority.
+        let model = Rts0RootSignature {
+            static_samplers: vec![[0, 3, 3, 3, 0, 1, 8, 0, 0, 0, 0, 0, 5]],
+            version: 2,
+            flags: 0,
+            parameters: vec![srv],
+        };
+        let signature = RootSignature::from_model(device, model).unwrap();
+        assert_eq!(
+            signature.sampler,
+            Some(RequiredBinding::StaticSampler { index: 0 })
+        );
+    }
+
+    #[test]
+    fn phoenix_cxcvii_malformed_static_sampler_still_rejected() {
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        let mut model = observed_mixed_model();
+        // Address mode 0 is outside the public 1..=5 field.
+        model.static_samplers[0][1] = 0;
+        assert!(matches!(
+            g.create_com_root_signature_model(device, model),
+            Err(GraphicsError::Unsupported("invalid root signature layout")),
+        ));
     }
 
     #[test]
@@ -4655,6 +4920,237 @@ mod phoenix_v44_rect_e2e_tests {
         assert_eq!(outcome.draw_count, 1);
         assert_expanded(&fx.captured, [slots[2], slots[1], slots[0]]);
     }
+
+    /// The account-picker UI shape: a texture and static sampler, root
+    /// constants backing a vertex-stage CBV, and a table CBV for the pixel
+    /// stage. The numeric entry used to refuse any ABI carrying these
+    /// before planning. A pre-seeded plan cache entry lets the test reach
+    /// the explicit create without shader bytes; the stub compiler and
+    /// renderer stand in for Metal, so this proves admission and binding
+    /// registration, not a compiled or drawn frame.
+    #[test]
+    fn v44_numeric_admits_picker_texture_constant_buffer_and_static_sampler() {
+        use xenora_shader::{ConstantBuffer, ScalarConstant, TextureBinding};
+
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        g.set_phoenix_v44_backend(
+            |_vs, _ps, _va, _pa, _color, _depth, _blend| {
+                Ok(CompiledRdna2Pipeline {
+                    msl: Arc::from(""),
+                    uses_textures: true,
+                    prepared: Some(Arc::new(0x44u32)),
+                    prepared_desc: None,
+                })
+            },
+            |draw| Ok(vec![9u8; draw.viewport.0 * draw.viewport.1 * 4]),
+        );
+
+        // t0 table, a pixel-visible static sampler at s0, and two
+        // root-constant blocks (vertex CBV at b0, pixel CBV at b2).
+        let root = g
+            .create_com_root_signature_model(
+                device,
+                Rts0RootSignature {
+                    static_samplers: vec![[0, 3, 3, 3, 0, 1, 8, 0, 0, 0, 0, 0, 5]],
+                    version: 2,
+                    flags: 0,
+                    parameters: vec![
+                        Rts0Parameter {
+                            visibility: 5,
+                            binding: Binding::Table(vec![Rts0Range {
+                                kind: 0,
+                                count: 1,
+                                register: 0,
+                                space: 0,
+                                flags: 0,
+                                offset: 0,
+                            }]),
+                        },
+                        Rts0Parameter {
+                            visibility: 0,
+                            binding: Binding::Constants {
+                                register: 0,
+                                space: 0,
+                                count: 2,
+                            },
+                        },
+                        Rts0Parameter {
+                            visibility: 5,
+                            binding: Binding::Constants {
+                                register: 2,
+                                space: 0,
+                                count: 2,
+                            },
+                        },
+                    ],
+                },
+            )
+            .unwrap();
+
+        let stream = PipelineStreamBuilder::new()
+            .subobject(
+                SubobjectKind::Blend,
+                &blend_disabled_payload(&[0xf, 0, 0, 0, 0, 0, 0, 0]),
+            )
+            .subobject(SubobjectKind::SampleMask, &u32::MAX.to_le_bytes())
+            .subobject(SubobjectKind::Rasterizer, &rasterizer_payload(3, 1, true))
+            .subobject(SubobjectKind::SampleDesc, &sample_desc_payload(1, 0))
+            .subobject(SubobjectKind::InputLayout, &input_layout_payload(0, 0))
+            .subobject(
+                SubobjectKind::PrimitiveTopology,
+                &PrimitiveTopology::Triangle.raw().to_le_bytes(),
+            )
+            .subobject(
+                SubobjectKind::RenderTargetFormats,
+                &render_target_formats_payload(&[28]),
+            )
+            .subobject(SubobjectKind::DepthStencilFormat, &0u32.to_le_bytes())
+            .build();
+        let parsed = PipelineStream::parse(&stream).unwrap();
+        let element = InputElement {
+            semantic_index: 0,
+            format: 2,
+            slot: 0,
+            offset: 0,
+            classification: 0,
+            step_rate: 0,
+        };
+        let mut spec = PipelineSpec::derive(&parsed, ShaderStage::Vertex, 0, &[element]).unwrap();
+        spec.abi.constant_buffers = vec![
+            ConstantBuffer { slot: 1, size: 8 },
+            ConstantBuffer { slot: 2, size: 8 },
+        ];
+        spec.abi.scalar_constants = vec![ScalarConstant {
+            sgpr: 0,
+            slot: 1,
+            word: 0,
+        }];
+        spec.abi.texture_bindings = vec![TextureBinding {
+            resource: 0,
+            sampler: 8,
+            texture: 0,
+            sampler_index: 0,
+        }];
+
+        let v = GraphicsAbi {
+            vertex_buffers: spec.abi.vertex_buffers.clone(),
+            vertex_attributes: spec.abi.vertex_attributes.clone(),
+            constant_buffers: vec![ConstantBuffer { slot: 1, size: 8 }],
+            scalar_constants: vec![ScalarConstant {
+                sgpr: 0,
+                slot: 1,
+                word: 0,
+            }],
+            ..GraphicsAbi::default()
+        };
+        let p = GraphicsAbi {
+            constant_buffers: vec![ConstantBuffer { slot: 2, size: 8 }],
+            texture_bindings: spec.abi.texture_bindings.clone(),
+            ..GraphicsAbi::default()
+        };
+        let bindings = vec![
+            PhoenixV44Binding {
+                metal: 1,
+                bytes: 8,
+                visibility: 1,
+                source: PhoenixV44Source::Constants {
+                    parameter: 1,
+                    register: 0,
+                    space: 0,
+                    first: 0,
+                },
+            },
+            PhoenixV44Binding {
+                metal: 2,
+                bytes: 8,
+                visibility: 5,
+                source: PhoenixV44Source::Constants {
+                    parameter: 2,
+                    register: 2,
+                    space: 0,
+                    first: 0,
+                },
+            },
+        ];
+        let textures = vec![PhoenixV44Texture {
+            texture: 0,
+            sampler: 8,
+            visibility: 5,
+            source: PhoenixV44Source::TableSrv {
+                parameter: 0,
+                register: 0,
+                space: 0,
+                offset: 0,
+                kind: 0,
+                dimension: 3,
+            },
+            sampler_source: PhoenixV46SamplerSource::Static {
+                index: 0,
+                register: 0,
+                space: 0,
+            },
+        }];
+        let record = |slot: &'static str| crate::cci::NativeRecordCensus {
+            slot,
+            code_offset: 0x1234,
+            code_size: 0x100,
+            wave32: false,
+            root_count: 0,
+            resource_count: 0,
+            roots: Vec::new(),
+            used: Vec::new(),
+            vgprs: 16,
+        };
+        let (vs, ps) = (record("VS"), record("PS"));
+
+        // Seed the planning cache with the shape a successful plan would
+        // produce, so the test isolates the entry gate and the explicit
+        // binding checks from shader translation.
+        let key = phoenix_v44_plan_cache_key(
+            &[],
+            &[],
+            &vs,
+            &ps,
+            &g.root_signatures[&root],
+            &spec.abi,
+        );
+        phoenix_v44_plan_cache_put(
+            key,
+            PhoenixV44CachedPlan {
+                vertex: Vec::new(),
+                pixel: Vec::new(),
+                vertex_abi: v,
+                pixel_abi: p,
+                bindings,
+                textures,
+            },
+        );
+
+        let pipeline = g
+            .phoenix_v44_create_numeric(
+                device,
+                &[],
+                &[],
+                &vs,
+                &ps,
+                root,
+                &spec,
+                [8, 0],
+                [0; 7],
+            )
+            .unwrap();
+        let plan = g.rdna2_pipelines[&pipeline]
+            .phoenix_v44
+            .as_ref()
+            .unwrap();
+        assert_eq!(plan.bindings.len(), 2);
+        assert_eq!(plan.textures.len(), 1);
+        assert!(matches!(
+            plan.textures[0].sampler_source,
+            PhoenixV46SamplerSource::Static { index: 0, .. }
+        ));
+    }
 }
 
 #[cfg(test)]
@@ -5079,5 +5575,270 @@ fn commoncrypto_sha256_matches_the_rustcrypto_backend() {
         let data: Vec<u8> = (0..len).map(|i| (i * 37 + 11) as u8).collect();
         let expected: [u8; 32] = sha2::Sha256::digest(&data).into();
         assert_eq!(present_frame_sha256(&data), expected, "len={len}");
+    }
+}
+
+#[cfg(test)]
+mod phoenix_range_sources_tests {
+    use super::*;
+
+    /// Public textured-path model: an SRV table at t0 (optionally carrying
+    /// more ranges and flags) plus a sampler table at s0.
+    fn textured_model(extra: Vec<Rts0Range>, srv_flags: u32) -> Rts0RootSignature {
+        let mut srv_ranges = vec![Rts0Range {
+            kind: 0,
+            count: 1,
+            register: 0,
+            space: 0,
+            flags: srv_flags,
+            offset: DESCRIPTOR_RANGE_OFFSET_APPEND,
+        }];
+        srv_ranges.extend(extra);
+        Rts0RootSignature {
+            static_samplers: vec![],
+            version: 2,
+            flags: 0,
+            parameters: vec![
+                Rts0Parameter {
+                    visibility: 5,
+                    binding: Binding::Table(srv_ranges),
+                },
+                Rts0Parameter {
+                    visibility: 5,
+                    binding: Binding::Table(vec![Rts0Range {
+                        kind: 3,
+                        count: 1,
+                        register: 0,
+                        space: 0,
+                        flags: 0,
+                        offset: DESCRIPTOR_RANGE_OFFSET_APPEND,
+                    }]),
+                },
+            ],
+        }
+    }
+
+    /// The public textured path used to refuse CBV/UAV table ranges outright
+    /// (`CBV descriptor range` / `UAV descriptor range`).
+    #[test]
+    fn public_textured_path_keeps_cbv_and_uav_table_ranges() {
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        let model = textured_model(
+            vec![
+                Rts0Range {
+                    kind: 2,
+                    count: 1,
+                    register: 0,
+                    space: 2,
+                    flags: 0,
+                    offset: DESCRIPTOR_RANGE_OFFSET_APPEND,
+                },
+                Rts0Range {
+                    kind: 1,
+                    count: 1,
+                    register: 0,
+                    space: 1,
+                    flags: 0,
+                    offset: DESCRIPTOR_RANGE_OFFSET_APPEND,
+                },
+            ],
+            0,
+        );
+        let payload = model.encode_rts0().unwrap();
+        let handle = g.create_root_signature_rts0(device, &payload).unwrap();
+        let stored = g.root_signatures.get(&handle).unwrap();
+        assert_eq!(stored.model, model);
+        assert!(matches!(
+            stored.srv,
+            Some(RequiredBinding::Table { parameter: 0, .. })
+        ));
+    }
+
+    /// A codec-valid range flag other than the one COM volatile shape used to
+    /// be refused on the public path. Resolution reads the live descriptor and
+    /// checks the recorded heap revision, which is conservative for every
+    /// admitted lifetime flag.
+    #[test]
+    fn public_textured_path_keeps_validated_range_flags() {
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        let model = textured_model(vec![], 2); // DATA_VOLATILE
+        let payload = model.encode_rts0().unwrap();
+        let handle = g.create_root_signature_rts0(device, &payload).unwrap();
+        let stored = g.root_signatures.get(&handle).unwrap();
+        match &stored.model.parameters[0].binding {
+            Binding::Table(ranges) => assert_eq!(ranges[0].flags, 2),
+            _ => panic!("parameter 0 changed binding kind"),
+        }
+        assert!(matches!(
+            stored.srv,
+            Some(RequiredBinding::Table { parameter: 0, .. })
+        ));
+    }
+
+    /// Malformed flag combinations stay codec refusals: an unknown bit, two
+    /// data lifetimes at once, and any flag on a version-1 signature.
+    #[test]
+    fn malformed_range_flags_remain_refused() {
+        for flags in [0x10, 0x6] {
+            let model = textured_model(vec![], flags);
+            assert!(
+                model.validate().is_err(),
+                "flags {flags:#x} must be refused"
+            );
+        }
+        let mut v1 = textured_model(vec![], 0);
+        v1.version = 1;
+        if let Binding::Table(ranges) = &mut v1.parameters[0].binding {
+            ranges[0].flags = 1;
+        }
+        assert!(v1.validate().is_err());
+    }
+
+    /// `RootSignatureDesc` carries only a static-sampler count, never the
+    /// record array, so the non-RTS0 path must refuse it by name instead of
+    /// dropping the samplers.
+    #[test]
+    fn desc_static_sampler_count_is_refused_with_the_record_reason() {
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        let table = |range_type| RootParameter::DescriptorTable {
+            ranges: vec![DescriptorRange {
+                range_type,
+                num_descriptors: 1,
+                base_shader_register: 0,
+                register_space: 0,
+                offset_in_descriptors_from_table_start: 0,
+            }],
+            visibility: ShaderVisibility::Pixel,
+        };
+        let desc = RootSignatureDesc {
+            parameters: vec![
+                table(DescriptorRangeType::Srv),
+                table(DescriptorRangeType::Sampler),
+            ],
+            static_sampler_count: 1,
+        };
+        assert!(matches!(
+            g.create_root_signature(device, &desc),
+            Err(GraphicsError::Unsupported(
+                "static samplers require the RTS0 record path"
+            ))
+        ));
+    }
+
+    /// A CBV range admitted by the public path is consumable: its table
+    /// descriptor resolves a constant-buffer stream.
+    #[test]
+    fn public_cbv_table_range_resolves_a_constant_buffer() {
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        let heap = g.create_descriptor_heap(device, 0, 4, true).unwrap();
+        let constants = g
+            .create_committed_resource(
+                device,
+                ResourceDesc {
+                    dimension: ResourceDimension::Buffer,
+                    width: 256,
+                    height: 1,
+                    depth_or_array_size: 1,
+                    mip_levels: 1,
+                    format_rgba8: false,
+                },
+                ResourceStates::COMMON,
+                None,
+            )
+            .unwrap();
+        g.resources.get_mut(&constants).unwrap().data[..8]
+            .copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        // The CBV sits in slot 1, after the t0 SRV range: resolution must
+        // honour the range's APPEND offset, not read the table base. The
+        // public CBV contract is a 256-byte-aligned view of at least 256
+        // bytes; the shader reads the first 8.
+        g.create_constant_buffer_view(
+            constants,
+            &ConstantBufferViewDesc {
+                offset_bytes: 0,
+                size_bytes: 256,
+            },
+            g.cpu_descriptor_handle_for_heap_start(heap)
+                .unwrap()
+                .offset(1)
+                .unwrap(),
+        )
+        .unwrap();
+
+        let model = textured_model(
+            vec![Rts0Range {
+                kind: 2,
+                count: 1,
+                register: 0,
+                space: 0,
+                flags: 0,
+                offset: DESCRIPTOR_RANGE_OFFSET_APPEND,
+            }],
+            0,
+        );
+        let handle = g
+            .create_root_signature_rts0(device, &model.encode_rts0().unwrap())
+            .unwrap();
+        let signature = g.root_signatures.get(&handle).unwrap().clone();
+        let mut bindings = TableBindings::default();
+        bindings.root_signature = Some((handle, signature));
+        bindings.srv_heap = Some(heap.id);
+        bindings.tables[0] = Some(g.gpu_descriptor_handle_for_heap_start(heap).unwrap());
+        bindings.table_revisions[0] = Some(g.descriptor_heap_revision(heap).unwrap());
+        let streams = g
+            .resolve_explicit_abi_constants(
+                &GuestMemory::new(),
+                &bindings,
+                device,
+                &[xenora_shader::ConstantBuffer { slot: 0, size: 8 }],
+            )
+            .unwrap();
+        assert_eq!(streams.len(), 1);
+        assert_eq!(streams[0].slot, 0);
+        assert_eq!(streams[0].bytes, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+    }
+
+    /// A flagged table range still resolves its t0/s0 descriptors at bind.
+    #[test]
+    fn public_flagged_table_range_binds_its_descriptors() {
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        let srv_heap = g.create_descriptor_heap(device, 0, 1, true).unwrap();
+        let sampler_heap = g.create_descriptor_heap(device, 1, 1, true).unwrap();
+        g.create_null_shader_resource_view(
+            SrvDimension::Texture2D,
+            28,
+            g.cpu_descriptor_handle_for_heap_start(srv_heap).unwrap(),
+        )
+        .unwrap();
+        g.create_sampler(
+            &SamplerDesc::point_clamp(),
+            g.cpu_descriptor_handle_for_heap_start(sampler_heap)
+                .unwrap(),
+        )
+        .unwrap();
+
+        let model = textured_model(vec![], 2); // DATA_VOLATILE
+        let handle = g
+            .create_root_signature_rts0(device, &model.encode_rts0().unwrap())
+            .unwrap();
+        let signature = g.root_signatures.get(&handle).unwrap().clone();
+        let mut bindings = TableBindings::default();
+        bindings.root_signature = Some((handle, signature.clone()));
+        bindings.srv_heap = Some(srv_heap.id);
+        bindings.sampler_heap = Some(sampler_heap.id);
+        bindings.tables[0] = Some(g.gpu_descriptor_handle_for_heap_start(srv_heap).unwrap());
+        bindings.tables[1] = Some(
+            g.gpu_descriptor_handle_for_heap_start(sampler_heap)
+                .unwrap(),
+        );
+        bindings.table_revisions[0] = Some(g.descriptor_heap_revision(srv_heap).unwrap());
+        bindings.table_revisions[1] = Some(g.descriptor_heap_revision(sampler_heap).unwrap());
+        g.validate_sampled_texture_binding(&bindings, &signature, device, None)
+            .unwrap();
     }
 }

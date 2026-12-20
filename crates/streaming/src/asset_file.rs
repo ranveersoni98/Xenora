@@ -103,14 +103,34 @@ impl AssetFile {
 
     /// Read the exact requested bytes without altering the file's seek position.
     pub fn read_range(&self, offset: u64, len: usize) -> Result<Vec<u8>, AssetReadError> {
-        self.validate_range(offset, len)?;
         let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(len)
-            .map_err(|_| AssetReadError::Allocation)?;
-        bytes.resize(len, 0);
+        self.read_range_into(offset, len, &mut bytes)?;
+        Ok(bytes)
+    }
+
+    /// Read the exact requested bytes into `buffer`, reusing its allocation.
+    ///
+    /// The buffer grows (and is zero-filled only for the new bytes) on first
+    /// use or when a larger request arrives. A warm buffer holding at least
+    /// `len` initialized bytes is overwritten in place by the positioned read,
+    /// so steady-state reads pay neither an allocation nor a memset. Returns
+    /// the `len`-byte prefix the read filled.
+    pub fn read_range_into<'a>(
+        &self,
+        offset: u64,
+        len: usize,
+        buffer: &'a mut Vec<u8>,
+    ) -> Result<&'a [u8], AssetReadError> {
+        self.validate_range(offset, len)?;
+        if buffer.len() < len {
+            buffer
+                .try_reserve_exact(len - buffer.len())
+                .map_err(|_| AssetReadError::Allocation)?;
+            buffer.resize(len, 0);
+        }
+        let bytes = &mut buffer[..len];
         self.file
-            .read_exact_at(&mut bytes, offset)
+            .read_exact_at(bytes, offset)
             .map_err(|error| AssetReadError::Io(error.kind()))?;
         Ok(bytes)
     }

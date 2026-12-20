@@ -4166,7 +4166,7 @@ fn slot86_compile_with_graphics_inner(
     let mut g = graphics
         .lock()
         .map_err(|_| GraphicsError::Unsupported("graphics lock poisoned"))?;
-    if numeric.len() == 2 && numeric.iter().any(|p| !p.record.wave32) {
+    let result = if numeric.len() == 2 && numeric.iter().any(|p| !p.record.wave32) {
         if !std::env::var_os("XENORA_PHOENIX_V36_GRAPHICS").is_some_and(|v| v == "1")
             || numeric.iter().any(|p| p.record.wave32)
         {
@@ -4211,7 +4211,23 @@ fn slot86_compile_with_graphics_inner(
             &snapshot.pixel_code,
             &snapshot.spec.abi,
         )
+    };
+    // SLOT86_PREPARE_ON_WORKER: build the prepared state here, on the prewarm
+    // worker and under the graphics lock this compile already holds, so the
+    // first draw consumes it instead of paying the Metal pipeline build on the
+    // draw thread. Fail-open: a prepare error leaves the handle exactly as
+    // uncompiled as before -- the draw path re-prepares from the same stored
+    // descriptor and reports the error there.
+    if let Ok(handle) = &result
+        && let Err(error) = g.prepare_rdna2_pipeline(*handle)
+        && std::env::var_os("XENORA_SLOT86_TRACE").is_some()
+    {
+        eprintln!(
+            "[SLOT86-PREWARM] pipeline={:#x} prepare on worker failed: {error:?}; draw will retry",
+            handle.to_u64()
+        );
     }
+    result
 }
 
 fn slot86_note_retry_failure(key: Slot86DeferredRetryKey, at: Instant) {
@@ -7671,6 +7687,19 @@ mod pso_tests {
         // handle.
         let compiles = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let compiles_probe = Arc::clone(&compiles);
+        // The prepare backend stands in for the runner's Metal prepare: it
+        // must run on the prewarm worker (once) and its result must be parked
+        // with the handle so the first draw consumes it.
+        let prepares = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let prepares_probe = Arc::clone(&prepares);
+        state
+            .graphics
+            .lock()
+            .unwrap()
+            .set_pipeline_prepare_backend(move |_descriptor| {
+                prepares_probe.fetch_add(1, Ordering::SeqCst);
+                Ok(Arc::new(7u32) as Arc<dyn std::any::Any + Send + Sync>)
+            });
         state
             .graphics
             .lock()
@@ -7687,11 +7716,16 @@ mod pso_tests {
                     .map_err(|error: CompileError| {
                         GraphicsError::BackendError(error.to_string())
                     })?;
+                    let descriptor = xenora_metal::PreparedPipelineDesc::single_rgba8(
+                        Arc::clone(&compiled.msl),
+                        "vs_main",
+                        "ps_main",
+                    );
                     Ok(CompiledRdna2Pipeline {
                         uses_textures: false,
-                        msl: compiled.msl.into(),
+                        msl: compiled.msl,
                         prepared: None,
-                        prepared_desc: None,
+                        prepared_desc: Some(descriptor),
                     })
                 },
                 |_| Err(GraphicsError::Unsupported("test renderer")),
@@ -7763,6 +7797,28 @@ mod pso_tests {
             assert!(entry.prewarmed.is_some(), "worker parked its handle");
             assert!(entry.last_failure.is_none());
         }
+        assert_eq!(
+            prepares.load(Ordering::SeqCst),
+            1,
+            "the worker prepared the pipeline once"
+        );
+        let parked = {
+            let key = slot86_deferred_retry_key(&objects, deferred);
+            let retries = SLOT86_DEFERRED_RETRIES.lock().unwrap();
+            retries
+                .get(&key)
+                .expect("retry entry recorded")
+                .prewarmed
+                .expect("worker parked its handle")
+        };
+        assert!(
+            state
+                .graphics
+                .lock()
+                .unwrap()
+                .rdna2_pipeline_prepared_is_some(parked),
+            "the prepared state is parked beside the handle for the first draw"
+        );
 
         // The first bind promotes the parked handle in place and does
         // not compile again on the guest thread.
@@ -7778,6 +7834,11 @@ mod pso_tests {
             0
         );
         assert_eq!(compiles.load(Ordering::SeqCst), 1, "no bind-time recompile");
+        assert_eq!(
+            prepares.load(Ordering::SeqCst),
+            1,
+            "no bind-time re-prepare after the worker parked one"
+        );
         {
             let objects = objects.lock().unwrap();
             let object = objects.0.get(&deferred).expect("the pipeline object");

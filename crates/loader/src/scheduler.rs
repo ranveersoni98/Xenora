@@ -310,6 +310,13 @@ pub struct Scheduler {
     // thread), due deadlines (generation gate only), and host-side
     // probe-ready waits bypass the bound — see `wake`.
     wake_last_dispatch_turn: Mutex<std::collections::BTreeMap<u32, usize>>,
+    // Bounded spurious rechecks for futex-manager waiters
+    // (`XENORA_FUTEX_RECHECK=1`), keyed by `(thread id, blocked
+    // sequence)` so a fresh park starts a fresh episode: see
+    // `futex_recheck_due`. Empty while the switch is off.
+    futex_rechecks: Mutex<std::collections::BTreeMap<(u32, u64), FutexRecheck>>,
+    // Opt-in switch for the recheck above, latched once in `new`.
+    futex_recheck_enabled: bool,
     // Wake-gate cache (see `WakeGateCache` / `wake_pass_due`): lets
     // `turn` skip the full `wake` pass on turns where no candidate
     // could dispatch anyway, instead of rebuilding the blocked list
@@ -357,7 +364,10 @@ pub struct Scheduler {
     // while another thread was blocked — the releaser/signalers most
     // likely to release the next lock or complete the work waiters need.
     // It is a one-turn credit consumed by the next `next_ready` pick.
-    releaser_boost: Mutex<Option<u32>>,
+    // Encoded as 0 = none, otherwise `id + 1` (an atomic replaces the leaf
+    // mutex: the credit is a hint only the scheduler thread produces and
+    // consumes, and SeqCst keeps the mutex's ordering).
+    releaser_boost: std::sync::atomic::AtomicU64,
     // Last thread actually picked via the releaser tier. A releaser
     // credit identical to this id is dropped at the next pick: without
     // the no-repeat rule, a thread that signals on most slices (cheap
@@ -372,7 +382,7 @@ pub struct Scheduler {
     // that merely won the releaser tier once earlier. The
     // transitive-holder tier is intentionally NOT capped here — its
     // repeat-pick semantics prevent a known InitOnce cycle class.
-    last_releaser_pick: Mutex<Option<u32>>,
+    last_releaser_pick: std::sync::atomic::AtomicU64,
     // Transitive-tier consecutive-pick streak and its env-gated cap
     // (`XENORA_TRANSITIVE_CAP`, 0 = unlimited/default). When capped,
     // after N consecutive picks via the transitive tier the next pick
@@ -381,7 +391,7 @@ pub struct Scheduler {
     // builder thread never gets a slice before main submits an empty
     // guest graph and parks. Default off: the tier's repeat semantics
     // prevent a known InitOnce cycle class (see `next_ready`).
-    transitive_streak: Mutex<u32>,
+    transitive_streak: std::sync::atomic::AtomicU32,
     transitive_cap: u32,
     // Ready-aging guard (`XENORA_READY_AGING_K`, default
     // [`DEFAULT_READY_AGING_K`], `"0"` disables; see
@@ -404,7 +414,7 @@ pub struct Scheduler {
     // the woken waiter stays at the queue front, so the FIFO pick
     // is normally that recheck itself. The streak lock is only
     // taken when K > 0.
-    aging_streak: Mutex<u32>,
+    aging_streak: std::sync::atomic::AtomicU32,
     aging_k: u32,
     // `XENORA_SETTLE_PARK` latched at construction (default on): the
     // settle-before-idle pump checks it per iteration, where an
@@ -461,6 +471,17 @@ pub struct Scheduler {
     parallel_slices: std::sync::atomic::AtomicUsize,
     /// Latched `XENORA_THREADS=concurrent` for this scheduler.
     concurrent: bool,
+    /// Latched `XENORA_PREEMPTIVE_WAITS=1` (concurrent executor only): a
+    /// blocked wave slice's host worker parks on its wait's real primitive
+    /// (`host_threads::WaitPark`) instead of returning to the scheduler for
+    /// a turn-based retry.
+    preemptive_waits: bool,
+    /// Guest threads whose CPU and engine are held by a parked wave worker
+    /// (see `preemptive_waits`). The wake pass must not retry them: their
+    /// CPU is not in the thread table, so `take_thread` would report Ended.
+    host_parked: Mutex<std::collections::BTreeSet<u32>>,
+    /// Slices that parked a host worker (diagnostic).
+    host_parked_slices: std::sync::atomic::AtomicUsize,
     /// Per-thread engines minted so far (diagnostic: proves the concurrent
     /// path actually dispatched a thread onto its own engine).
     thread_engines_minted: std::sync::atomic::AtomicUsize,
@@ -1337,6 +1358,18 @@ fn parallel_width() -> usize {
     })
 }
 
+/// Whether the opt-in recording-owner priority is on
+/// (`XENORA_RECORDING_OWNER_BOOST=1`), latched once. This is read on
+/// every scheduling pick, and `getenv` walks the whole environment
+/// under its lock: with the title's several hundred variables that
+/// lookup was the dominant cost inside `next_ready` (sampled live on
+/// the PE, 2026-12-20: 395 of 465 samples under `getenv`).
+fn recording_owner_boost_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED
+        .get_or_init(|| std::env::var_os("XENORA_RECORDING_OWNER_BOOST").is_some_and(|v| v == "1"))
+}
+
 /// One guest lock a parking thread still owns, found by [`park_held_locks`]:
 /// the lock address, its recursion depth and where the address was seen
 /// (`reg:r13` or `stack+0x18`).
@@ -1463,6 +1496,30 @@ fn park_held_locks(memory: &GuestMemory, cpu: &CpuState) -> Vec<ParkHeldLock> {
         }
     }
     held.into_values().take(8).collect()
+}
+
+/// Log once per (thread, lock) the guest locks a parking thread still owns
+/// (see [`park_held_locks`]): the lock address, its recursion depth and the
+/// register or stack slot the address was found in. Shared by the
+/// cooperative park path and the host-park worker so both report the same
+/// `[park-holding-lock]` shape from one scan.
+fn log_park_held_locks(memory: &GuestMemory, id: u32, cpu: &CpuState, locks: &[ParkHeldLock]) {
+    if locks.is_empty() {
+        return;
+    }
+    static LOGGED: std::sync::LazyLock<Mutex<std::collections::BTreeSet<(u32, u64)>>> =
+        std::sync::LazyLock::new(|| Mutex::new(std::collections::BTreeSet::new()));
+    let tid = memory.read_u64(cpu.gs_base.wrapping_add(0x48)).unwrap_or(0) as u32;
+    let mut logged = LOGGED.lock().unwrap_or_else(|e| e.into_inner());
+    for lock in locks {
+        if !logged.insert((id, lock.lock)) {
+            continue;
+        }
+        eprintln!(
+            "[park-holding-lock] id={id} teb={:#x} tid={tid:#x} lock={:#x} depth={} source={} rip={:#x}",
+            cpu.gs_base, lock.lock, lock.depth, lock.source, cpu.rip
+        );
+    }
 }
 
 /// Thread id cached in the title's TLS block for `teb`, when readable.
@@ -1675,6 +1732,24 @@ struct WaveJob {
     quantum: usize,
     limit: usize,
     memory: usize,
+    /// Service state for the release-driven host park: a blocked slice
+    /// re-probes its wait from the worker, which needs the thread table.
+    state: Arc<ServicesState>,
+    /// Shutdown latch: the pool sets it when the scheduler drops, waking
+    /// parked slices so their workers can be joined.
+    shutdown: Arc<std::sync::atomic::AtomicBool>,
+    /// Completion channel for slices that parked and later woke.
+    ready: std::sync::mpsc::Sender<ParkedReady>,
+    /// `XENORA_PREEMPTIVE_WAITS=1`: park a blocked slice's host worker
+    /// instead of returning it to the scheduler for a retry.
+    preemptive: bool,
+}
+
+/// A guest slice's CPU and engine, sent back after a parked slice woke.
+struct ParkedReady {
+    id: u32,
+    cpu: CpuState,
+    engine: DbtEngine,
 }
 
 /// One completed guest slice, returned with its engine and CPU so the
@@ -1687,42 +1762,128 @@ struct WaveDone {
     quantum: usize,
 }
 
+/// How one dispatched slice finished: normally (CPU and engine returned) or
+/// parked on its wait (CPU and engine stay with the worker until
+/// [`ParkedReady`]).
+enum WaveCompletion {
+    Done(WaveDone),
+    Parked {
+        id: u32,
+        result: ExecutionResult,
+    },
+    /// No free worker was available: the job never started and is returned
+    /// so the scheduler can put its thread back and run it serially.
+    Skipped(WaveJob),
+}
+
 /// One persistent host worker of a [`SlicePool`]: a job channel, a completion
 /// channel and the thread running slices one at a time.
 struct SliceWorker {
     jobs: Option<std::sync::mpsc::Sender<TokenBound<WaveJob>>>,
-    done: std::sync::mpsc::Receiver<TokenBound<WaveDone>>,
+    done: std::sync::mpsc::Receiver<TokenBound<WaveCompletion>>,
     handle: Option<std::thread::JoinHandle<()>>,
     thread: std::thread::ThreadId,
+    /// Set while this worker's slice is parked on a wait: the pool must not
+    /// hand it another job (it is not reading its job channel).
+    parked: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl SliceWorker {
     fn spawn(index: usize) -> Self {
         let (jobs, job_rx) = std::sync::mpsc::channel::<TokenBound<WaveJob>>();
-        let (done_tx, done) = std::sync::mpsc::channel::<TokenBound<WaveDone>>();
+        let (done_tx, done) = std::sync::mpsc::channel::<TokenBound<WaveCompletion>>();
+        let parked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_parked = std::sync::Arc::clone(&parked);
         let handle = std::thread::Builder::new()
             .name(format!("xenora-wave-{index}"))
             .spawn(move || {
                 while let Ok(TokenBound(job)) = job_rx.recv() {
                     let mut cpu = job.cpu;
                     let mut engine = job.engine;
-                    // SAFETY: the scheduler holds the exclusive borrow of the
-                    // memory for the whole wave and waits for this completion
-                    // before touching it again (see `SlicePool`); the erased
-                    // reference never outlives the job.
-                    let memory = unsafe { &*(job.memory as *const GuestMemory) };
-                    let result = engine.run_slice(
-                        &mut cpu,
-                        crate::dbt::GuestAccess::shared(memory),
-                        job.limit,
-                    );
-                    let done = TokenBound(WaveDone {
+                    // The shared-memory reference ends with this block: a
+                    // parked worker below must hold no reference into the
+                    // scheduler's `&mut GuestMemory` borrow, which the
+                    // scheduler takes back as soon as `dispatch` returns.
+                    let result = {
+                        // SAFETY: the scheduler holds the exclusive borrow of
+                        // the memory for the whole wave and waits for this
+                        // completion before touching it again (see
+                        // [`SlicePool`]); the erased reference never outlives
+                        // the job.
+                        let memory = unsafe { &*(job.memory as *const GuestMemory) };
+                        engine.run_slice(
+                            &mut cpu,
+                            crate::dbt::GuestAccess::shared(memory),
+                            job.limit,
+                        )
+                    };
+                    if job.preemptive
+                        && result.exit_reason == ExitReason::GuestBlocked
+                        && job
+                            .state
+                            .threads
+                            .lock()
+                            .expect("guest thread table")
+                            .wait_is_host_parkable(job.id)
+                    {
+                        // Any guest lock this slice still owns when it parks:
+                        // the owner rescue in `park_blocked_slice` uses it
+                        // after the park backstop. The memory borrow is still
+                        // valid here - the Parked completion below hands it
+                        // back to the scheduler - and the reference is
+                        // dropped before this worker blocks.
+                        let held_lock = {
+                            let memory = unsafe { &*(job.memory as *const GuestMemory) };
+                            let locks = park_held_locks(memory, &cpu);
+                            if park_lock_trace_enabled() {
+                                log_park_held_locks(memory, job.id, &cpu, &locks);
+                            }
+                            locks.first().map(|lock| lock.lock)
+                        };
+                        // Hand the completion back first so the scheduler's
+                        // wave returns and it can keep running other guest
+                        // threads. This worker then blocks on the wait's real
+                        // host primitive; the release path advances
+                        // `WaitPark`'s generation and wakes it.
+                        // Mark the worker busy *before* handing the
+                        // completion back: the scheduler may dispatch the
+                        // next wave as soon as it receives it, and must not
+                        // queue a job on a worker that is about to park.
+                        worker_parked.store(true, std::sync::atomic::Ordering::SeqCst);
+                        let parked = TokenBound(WaveCompletion::Parked {
+                            id: job.id,
+                            result,
+                        });
+                        if done_tx.send(parked).is_err() {
+                            break;
+                        }
+                        park_blocked_slice(&job.state, job.id, &job.shutdown, held_lock);
+                        worker_parked.store(false, std::sync::atomic::Ordering::SeqCst);
+                        // Wake (or shutdown): give the CPU and engine back.
+                        // The scheduler may have ended the thread meanwhile;
+                        // it drops them then.
+                        if job.ready.send(ParkedReady {
+                            id: job.id,
+                            cpu,
+                            engine,
+                        }).is_err() {
+                            break;
+                        }
+                        // The scheduler may be parked in `idle` (no ready
+                        // guest thread) when the backstop timeout wakes this
+                        // worker without a release-side bump: wake it so the
+                        // restored thread is drained now, not at the next
+                        // unrelated deadline.
+                        job.state.hooks.bump_wake_generation();
+                        continue;
+                    }
+                    let done = TokenBound(WaveCompletion::Done(WaveDone {
                         id: job.id,
                         cpu,
                         engine,
                         result,
                         quantum: job.quantum,
-                    });
+                    }));
                     if done_tx.send(done).is_err() {
                         break;
                     }
@@ -1735,6 +1896,7 @@ impl SliceWorker {
             done,
             handle: Some(handle),
             thread,
+            parked,
         }
     }
 }
@@ -1763,16 +1925,47 @@ impl Drop for SliceWorker {
 /// GuestMemory` for the whole dispatch, sends at most one job per worker,
 /// and receives every completion (or joins a panicked worker) before
 /// returning that borrow; a worker drops the reconstructed reference at the
-/// end of its job. On a worker panic, `dispatch` waits out the remaining
-/// jobs and resumes the first panic, so unwinding never ends the borrow
-/// while a slice is still running.
-#[derive(Default)]
+/// end of its job. A slice that parks sends its completion before blocking,
+/// holds no memory reference while parked, and returns its CPU and engine
+/// through `ready_rx` later. On a worker panic, `dispatch` waits out the
+/// remaining jobs and resumes the first panic, so unwinding never ends the
+/// borrow while a slice is still running.
 struct SlicePool {
     workers: Vec<SliceWorker>,
     /// Round-robin start for the next wave, so jobs rotate across workers.
     next: usize,
     /// Waves dispatched so far (diagnostic).
     waves: usize,
+    /// CPU/engine of parked slices that woke, drained by the scheduler.
+    ready_rx: Option<std::sync::mpsc::Receiver<ParkedReady>>,
+    ready_tx: std::sync::mpsc::Sender<ParkedReady>,
+    /// Set when the pool drops: parked workers wake and leave instead of
+    /// blocking the join.
+    shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Default for SlicePool {
+    fn default() -> Self {
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        Self {
+            workers: Vec::new(),
+            next: 0,
+            waves: 0,
+            ready_rx: Some(ready_rx),
+            ready_tx,
+            shutdown: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+}
+
+impl Drop for SlicePool {
+    fn drop(&mut self) {
+        // Wake every parked slice before the workers are joined: a worker
+        // blocked in `park_blocked_slice` would otherwise never leave.
+        self.shutdown
+            .store(true, std::sync::atomic::Ordering::Release);
+        crate::host_threads::notify_wait_park();
+    }
 }
 
 impl SlicePool {
@@ -1800,8 +1993,11 @@ impl SlicePool {
 
     /// Runs one job per worker and returns the completions in job order.
     /// Waits for every dispatched slice before returning, including when a
-    /// worker panics (the panic is resumed after the rest complete).
-    fn dispatch(&mut self, jobs: Vec<WaveJob>) -> Vec<WaveDone> {
+    /// worker panics (the panic is resumed after the rest complete). A slice
+    /// that parks still sends exactly one completion (its `Parked`), so the
+    /// wait covers it too; its CPU and engine arrive later through
+    /// [`Self::drain_ready`].
+    fn dispatch(&mut self, jobs: Vec<WaveJob>) -> Vec<WaveCompletion> {
         assert!(
             jobs.len() <= self.workers.len(),
             "wave wider than the worker pool"
@@ -1809,12 +2005,31 @@ impl SlicePool {
         if jobs.is_empty() {
             return Vec::new();
         }
-        self.waves += 1;
         let len = self.workers.len();
         let start = self.next;
-        let mut pending = Vec::with_capacity(jobs.len());
-        for (offset, job) in jobs.into_iter().enumerate() {
-            let index = (start + offset) % len;
+        // Only workers that are not parked on a wait can take a job: a
+        // parked worker is blocked in `park_blocked_slice`, not reading its
+        // job channel. With fewer free workers than jobs, the surplus jobs
+        // are handed back unstarted (`Skipped`) so the scheduler can restore
+        // their threads and run them serially instead of waiting forever on
+        // a worker that will not read them.
+        let free: Vec<usize> = (0..len)
+            .map(|offset| (start + offset) % len)
+            .filter(|&index| {
+                !self.workers[index]
+                    .parked
+                    .load(std::sync::atomic::Ordering::Relaxed)
+            })
+            .take(jobs.len())
+            .collect();
+        if free.is_empty() {
+            return jobs.into_iter().map(WaveCompletion::Skipped).collect();
+        }
+        self.waves += 1;
+        let mut jobs = jobs.into_iter();
+        let mut pending = Vec::with_capacity(free.len());
+        for index in free {
+            let job = jobs.next().expect("job for a free worker");
             self.workers[index]
                 .jobs
                 .as_ref()
@@ -1823,8 +2038,9 @@ impl SlicePool {
                 .expect("wave worker");
             pending.push(index);
         }
-        self.next = (start + pending.len()) % len;
-        let mut done = Vec::with_capacity(pending.len());
+        self.next = (pending.last().copied().unwrap_or(start) + 1) % len;
+        let mut done: Vec<WaveCompletion> =
+            jobs.map(WaveCompletion::Skipped).collect();
         let mut panicked: Option<Box<dyn std::any::Any + Send>> = None;
         for index in pending {
             match self.workers[index].done.recv() {
@@ -1852,6 +2068,14 @@ impl SlicePool {
             std::panic::resume_unwind(payload);
         }
         done
+    }
+
+    /// CPU and engine of parked slices that have woken since the last drain.
+    fn drain_ready(&mut self) -> Vec<ParkedReady> {
+        self.ready_rx
+            .as_ref()
+            .map(|ready| ready.try_iter().collect())
+            .unwrap_or_default()
     }
 }
 
@@ -2402,6 +2626,9 @@ impl Scheduler {
             interpreter_exit: Mutex::new(None),
             wake_last_tried: Mutex::new(std::collections::BTreeMap::new()),
             wake_last_dispatch_turn: Mutex::new(std::collections::BTreeMap::new()),
+            futex_rechecks: Mutex::new(std::collections::BTreeMap::new()),
+            futex_recheck_enabled: std::env::var("XENORA_FUTEX_RECHECK").ok().as_deref()
+                == Some("1"),
             wake_gate_cache: Mutex::new(WakeGateCache::default()),
             wake_pass_runs: std::sync::atomic::AtomicUsize::new(0),
             last_wake_pass_turn: std::sync::atomic::AtomicUsize::new(0),
@@ -2409,14 +2636,14 @@ impl Scheduler {
             sleep_coalesce_park: Mutex::new(std::collections::BTreeMap::new()),
             front_yield_streak: Mutex::new(std::collections::BTreeMap::new()),
             spin_tracks: Mutex::new(std::collections::BTreeMap::new()),
-            releaser_boost: Mutex::new(None),
-            last_releaser_pick: Mutex::new(None),
-            transitive_streak: Mutex::new(0),
+            releaser_boost: std::sync::atomic::AtomicU64::new(0),
+            last_releaser_pick: std::sync::atomic::AtomicU64::new(0),
+            transitive_streak: std::sync::atomic::AtomicU32::new(0),
             transitive_cap: std::env::var("XENORA_TRANSITIVE_CAP")
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(0),
-            aging_streak: Mutex::new(0),
+            aging_streak: std::sync::atomic::AtomicU32::new(0),
             aging_k: aging_k_from(std::env::var("XENORA_READY_AGING_K").ok().as_deref()),
             settle_park_enabled: std::env::var_os("XENORA_SETTLE_PARK").is_none_or(|v| v != "0"),
             tier_pick_counters: TierPickCounters::default(),
@@ -2428,6 +2655,12 @@ impl Scheduler {
             wave_pool: Mutex::new(SlicePool::default()),
             thread_engines: Mutex::new(std::collections::BTreeMap::new()),
             concurrent,
+            // Opt-in, concurrent executor only: the park path needs the wave
+            // pool (a blocked slice's worker stays parked while other
+            // workers run). Default off keeps the cooperative retry model.
+            preemptive_waits: concurrent && crate::host_threads::preemptive_waits_enabled(),
+            host_parked: Mutex::new(std::collections::BTreeSet::new()),
+            host_parked_slices: std::sync::atomic::AtomicUsize::new(0),
             parallel_slices: std::sync::atomic::AtomicUsize::new(0),
             thread_engines_minted: std::sync::atomic::AtomicUsize::new(0),
             stall_breaker_enabled: stall_breaker_enabled_from(
@@ -2469,6 +2702,14 @@ impl Scheduler {
     /// scheduler turn that overlapped at least two slices).
     pub fn parallel_waves(&self) -> usize {
         self.wave_pool.lock().expect("wave pool").waves()
+    }
+
+    /// Guest slices whose host worker parked on a wait instead of returning
+    /// to the scheduler (diagnostic for `XENORA_PREEMPTIVE_WAITS=1`; zero
+    /// when the switch is off or no slice blocked).
+    pub fn host_parked_slices(&self) -> usize {
+        self.host_parked_slices
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Run `main` and every thread it creates. Only one scheduler may be
@@ -2562,14 +2803,17 @@ impl Scheduler {
             .expect("front yield streaks")
             .clear();
         self.spin_tracks.lock().expect("spin sampler").clear();
-        *self.last_releaser_pick.lock().expect("releaser pick") = None;
-        *self.transitive_streak.lock().expect("transitive streak") = 0;
+        self.last_releaser_pick
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        self.transitive_streak
+            .store(0, std::sync::atomic::Ordering::SeqCst);
         self.tier_pick_counters.reset();
         self.blocked_since_turn
             .lock()
             .expect("blocked-since turns")
             .clear();
-        *self.releaser_boost.lock().expect("releaser boost") = None;
+        self.releaser_boost
+            .store(0, std::sync::atomic::Ordering::SeqCst);
         self.latch_stall.lock().expect("latch stall").reset();
         self.deadlock_cycle.lock().expect("deadlock cycle").reset();
         self.bump_wake_generation();
@@ -2610,7 +2854,14 @@ impl Scheduler {
                     cix_last = std::time::Instant::now();
                 }
             }
-            let turn_started = watchdog_va.is_some().then(std::time::Instant::now);
+            // Only the turn a feed can consume is timed: the feed above runs
+            // when `report.turns & 63 == 0`, and the turn before it started
+            // with `turns & 63` equal to 0 (no pick: same count) or 63 (one
+            // pick: count incremented). Every other turn skips both clock
+            // reads; the duration handed to `feed_watchdog` is unchanged.
+            let turn_feeds_next = matches!(report.turns & 63, 0 | 63);
+            let turn_started =
+                (watchdog_va.is_some() && turn_feeds_next).then(std::time::Instant::now);
             match self.turn(engine, memory, main_id, budget, &mut report) {
                 Turn::Continue => {}
                 Turn::Stop(outcome) => {
@@ -2656,6 +2907,10 @@ impl Scheduler {
         report: &mut ScheduleReport,
     ) -> Turn {
         let _signpost = SchedulerSignpost::begin(self.cix_trace, c"scheduler_turn");
+        // Slices whose parked host worker woke since the last turn: their
+        // guest threads go back to the front of the ready queue before any
+        // pump or wake pass looks at the blocked set.
+        self.drain_host_parked_ready();
         // Thread notifications run on their own thread, but retain exclusive
         // scheduler turns until the module catalog can accept transitions.
         let notifying = engine
@@ -2684,14 +2939,17 @@ impl Scheduler {
         // their own fresh post-pump probes, unchanged.
         let pump_interval_due = report.turns % GRAPHICS_PUMP_TURN_INTERVAL == 0;
         let pumps_nothing_ready = !notifying && !pump_interval_due && !self.has_ready();
+        // One clock read for this turn: the two deadline probes below and
+        // the wake-gate deadline all compare against the same instant.
+        let now = self.state.clock.performance_count();
         let serialized_pump_due = !notifying
             && turn_pump_due(
                 report.turns,
                 pumps_nothing_ready,
                 !pump_interval_due
                     && !pumps_nothing_ready
-                    && crate::services::gdk_queue::serialized_deadline(&self.state)
-                        .is_some_and(|deadline| deadline <= self.state.clock.performance_count()),
+                    && crate::services::gdk_queue::serialized_deadline(&self.state, now)
+                        .is_some_and(|deadline| deadline <= now),
             );
         let legacy_pump_due = !notifying
             && turn_pump_due(
@@ -2699,8 +2957,8 @@ impl Scheduler {
                 pumps_nothing_ready,
                 !pump_interval_due
                     && !pumps_nothing_ready
-                    && crate::services::threadpool::legacy_deadline(&self.state)
-                        .is_some_and(|deadline| deadline <= self.state.clock.performance_count()),
+                    && crate::services::threadpool::legacy_deadline(&self.state, now)
+                        .is_some_and(|deadline| deadline <= now),
             );
         if serialized_pump_due
             && let Err(reason) = crate::services::gdk_queue::pump_serialized_callback(
@@ -2727,7 +2985,7 @@ impl Scheduler {
         }
         if !notifying
             && !self.all_ended()
-            && let Err(reason) = self.state.schedule_audio_pump(memory)
+            && let Err(reason) = self.state.schedule_audio_pump(memory, now)
         {
             return Turn::Stop(Outcome::Fault {
                 thread: main_id,
@@ -2778,7 +3036,7 @@ impl Scheduler {
         // passes (nothing ready) always run the full pass unchanged.
         if !notifying {
             let forced = !self.has_ready();
-            if self.wake_pass_due(report.turns, forced) {
+            if self.wake_pass_due(report.turns, forced, now) {
                 self.wake_pass_runs
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 if let Some(outcome) = self.wake(engine, memory, main_id, budget, report, forced) {
@@ -2970,14 +3228,22 @@ impl Scheduler {
                 self.clear_spin(id);
                 self.note_blocked_since(id, report.turns);
                 self.note_wake_dispatched(id, report.turns);
+                let mut parked = None;
                 let next_deadline = {
                     let mut table = self.state.threads.lock().expect("guest thread table");
                     let sequence = table.ticket();
                     if let Some(thread) = table.threads.get_mut(&id) {
                         thread.run = RunState::Blocked(sequence);
+                        parked = Some((sequence, thread.teb));
                     }
                     table.next_deadline()
                 };
+                // Seed the bounded futex-manager recheck for this park
+                // episode (opt-in). After the table lock drops: the
+                // recheck map stays a leaf lock.
+                if let (true, Some((sequence, teb))) = (self.futex_recheck_enabled, parked) {
+                    self.note_futex_park(id, sequence, teb, report.turns);
+                }
                 // Wake-gate cache: record the new waiter (and fold in
                 // the earliest deadline now pending) so the gate's
                 // probe/deadline legs see this park without a full
@@ -3063,6 +3329,112 @@ impl Scheduler {
                     }
                 }
                 Turn::Continue
+            }
+        }
+    }
+
+    /// Fold a slice whose host worker parked on its wait
+    /// (`XENORA_PREEMPTIVE_WAITS=1`) into scheduler state: account the
+    /// instructions, park the guest thread, and remember that its CPU and
+    /// engine stay with the worker until [`Self::drain_host_parked_ready`].
+    fn apply_host_parked(
+        &self,
+        id: u32,
+        result: ExecutionResult,
+        generation_before: u64,
+        report: &mut ScheduleReport,
+    ) {
+        debug_assert_eq!(result.exit_reason, ExitReason::GuestBlocked);
+        self.host_parked_slices
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.host_parked
+            .lock()
+            .expect("host parked")
+            .insert(id);
+        // Same charging as `finish_thread`: the stopping dispatch is not in
+        // `instructions_executed`.
+        let stopped = matches!(
+            result.exit_reason,
+            ExitReason::GuestYield
+                | ExitReason::GuestBlocked
+                | ExitReason::GuestThreadExited
+                | ExitReason::CallbackReturned
+                | ExitReason::PersistentCacheRejected
+        );
+        report.instructions += result.instructions_executed + usize::from(stopped);
+        if self.cix_trace {
+            let mut steps = self.cix_steps.lock().expect("CIX counters");
+            let count = steps.entry(id).or_default();
+            *count = count.saturating_add(result.instructions_executed + usize::from(stopped));
+        }
+        self.clear_front_yield_streak(id);
+        self.clear_spin(id);
+        self.note_blocked_since(id, report.turns);
+        self.note_wake_dispatched(id, report.turns);
+        let next_deadline = {
+            let mut table = self.state.threads.lock().expect("guest thread table");
+            let sequence = table.ticket();
+            if let Some(thread) = table.threads.get_mut(&id) {
+                thread.run = RunState::Blocked(sequence);
+            }
+            table.next_deadline()
+        };
+        {
+            let mut cache = self.wake_gate_cache.lock().expect("wake gate cache");
+            cache.probe_mask |= 1u32 << (id % WAKE_PROBE_STAGGER_TURNS as u32);
+            cache.next_deadline = match (cache.next_deadline, next_deadline) {
+                (Some(current), Some(new)) => Some(current.min(new)),
+                (current, new) => current.or(new),
+            };
+        }
+        self.note_wake_tried(id, generation_before);
+    }
+
+    /// Put guest threads whose parked host worker woke back on the ready
+    /// queue at the front, with their CPU and engine restored. A thread the
+    /// scheduler ended while its worker was parked is left gone and its
+    /// saved state dropped.
+    fn drain_host_parked_ready(&self) {
+        if !self.preemptive_waits {
+            return;
+        }
+        let ready: Vec<ParkedReady> = {
+            let mut pool = self.wave_pool.lock().expect("wave pool");
+            pool.drain_ready()
+        };
+        if ready.is_empty() {
+            return;
+        }
+        let mut front: Vec<u32> = Vec::new();
+        {
+            // Same lock order as the wave path: engines, then the thread
+            // table. The parked set is a leaf taken inside both.
+            let mut engines = self.thread_engines.lock().expect("thread engines");
+            let mut table = self.state.threads.lock().expect("guest thread table");
+            let mut parked = self.host_parked.lock().expect("host parked");
+            for ParkedReady { id, cpu, engine } in ready {
+                parked.remove(&id);
+                let Some(thread) = table.threads.get_mut(&id) else {
+                    continue;
+                };
+                engines.insert(id, engine);
+                if thread.cpu.is_none() {
+                    thread.cpu = Some(cpu);
+                }
+                if matches!(thread.run, RunState::Blocked(_)) {
+                    thread.run = RunState::Ready;
+                    table.queue.push_front(id);
+                    front.push(id);
+                }
+            }
+        }
+        if !front.is_empty() {
+            let mut recorded = self
+                .wake_front_inserted
+                .lock()
+                .expect("wake front-inserted");
+            for id in front {
+                front_inserted_push(&mut recorded, id);
             }
         }
     }
@@ -4091,8 +4463,33 @@ impl Scheduler {
                         .or(Some(0x1578acb20))
                 })
                 .and_then(|flag| memory.read_u32(flag).ok());
+            // Preemptive-wait engagement (only under the switch, so the
+            // default heartbeat line is unchanged): how many slices parked,
+            // which guest threads are parked right now, and which futex words
+            // have a ULW helper armed. Bounded like the rest of the line.
+            let preempt = if self.preemptive_waits {
+                format!(
+                    " host_parked={} parked_ids={:?} word_armed={:?}",
+                    self.host_parked_slices
+                        .load(std::sync::atomic::Ordering::Relaxed),
+                    self.host_parked
+                        .lock()
+                        .expect("host parked")
+                        .iter()
+                        .copied()
+                        .collect::<Vec<u32>>(),
+                    self.word_armed
+                        .lock()
+                        .expect("word armed")
+                        .iter()
+                        .copied()
+                        .collect::<Vec<u32>>(),
+                )
+            } else {
+                String::new()
+            };
             eprintln!(
-                "[phoenix-cix] heartbeat={value} quit_byte={quit} jobs_outstanding={jobs} jobs_word={jobs_word} jobs_flag={jobs_flag} splash_open={splash_open} splash_ptr={splash_ptr} boot_mgr_ptr={boot_mgr_ptr} boot_flow={boot_flow} boot_mgr_words=[{boot_mgr_words}] streaming_starved={streaming_starved} stream_used={stream_used} stream_budget={stream_budget} stream_peak={stream_peak} latch_watch={latch_watch:x?} latch_global={latch_global_watch:x?} graph_outstanding={graph_outstanding:x?} graph_latch48={graph_latch48:x?} ring_count={ring_count:x?} ring_head_vtable={ring_head_vtable:x?} guest_words=[{guest_words}] graph_owner_dump={graph_owner_dump_str} pool_dump={pool_dump_str} engagement={engagement_str} picker_ring={picker_ring:x?}",
+                "[phoenix-cix] heartbeat={value} quit_byte={quit} jobs_outstanding={jobs} jobs_word={jobs_word} jobs_flag={jobs_flag} splash_open={splash_open} splash_ptr={splash_ptr} boot_mgr_ptr={boot_mgr_ptr} boot_flow={boot_flow} boot_mgr_words=[{boot_mgr_words}] streaming_starved={streaming_starved} stream_used={stream_used} stream_budget={stream_budget} stream_peak={stream_peak} latch_watch={latch_watch:x?} latch_global={latch_global_watch:x?} graph_outstanding={graph_outstanding:x?} graph_latch48={graph_latch48:x?} ring_count={ring_count:x?} ring_head_vtable={ring_head_vtable:x?} guest_words=[{guest_words}] graph_owner_dump={graph_owner_dump_str} pool_dump={pool_dump_str} engagement={engagement_str} picker_ring={picker_ring:x?}{preempt}",
                 graph_owner_dump_str = graph_owner_dump.as_deref().unwrap_or("none"),
                 pool_dump_str = pool_dump.as_deref().unwrap_or("none"),
             );
@@ -4360,6 +4757,24 @@ impl Scheduler {
                                 }
                             }
                         }
+                    }
+                    // Opt-in rescue (`XENORA_WAIT_MGR_RESCUE=1`, default
+                    // off): pending work with every slot parked on an
+                    // unsignalled event is the lost-signal shape the dump
+                    // describes. Re-deliver one wake per class per snapshot
+                    // by signalling a parked slot's event; the worker set is
+                    // never grown because the array's capacity is the
+                    // guest's allocation. Off by default, so the dump stays
+                    // read-only unless the switch is set.
+                    static WAIT_MGR_RESCUE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                    if *WAIT_MGR_RESCUE.get_or_init(|| {
+                        std::env::var_os("XENORA_WAIT_MGR_RESCUE").is_some_and(|v| v == "1")
+                    }) && let Some(slot) = crate::services::threads::rescue_wait_manager_class(
+                        &self.state,
+                        memory,
+                        entry,
+                    ) {
+                        let _ = write!(out, " rescue=slot{slot}");
                     }
                 }
                 eprintln!("[wait-mgr] base={base:#x}{out}");
@@ -4779,6 +5194,35 @@ impl Scheduler {
             .insert(id, turns);
     }
 
+    /// Remember a new park episode for the bounded futex-manager recheck
+    /// (`XENORA_FUTEX_RECHECK=1`). Insert-if-absent keeps the episode's
+    /// first turn across wake retries; a fresh park has a fresh blocked
+    /// sequence and therefore a fresh entry.
+    fn note_futex_park(&self, id: u32, sequence: u64, teb: u64, turns: usize) {
+        self.futex_rechecks
+            .lock()
+            .expect("futex rechecks")
+            .entry((id, sequence))
+            .or_insert(FutexRecheck {
+                teb,
+                futex: None,
+                last_turn: turns,
+                forced: 0,
+            });
+    }
+
+    /// Write back one episode's classification or dispatched-recheck count.
+    fn store_futex_recheck(&self, id: u32, sequence: u64, state: FutexRecheck) {
+        if let Some(entry) = self
+            .futex_rechecks
+            .lock()
+            .expect("futex rechecks")
+            .get_mut(&(id, sequence))
+        {
+            *entry = state;
+        }
+    }
+
     /// Whether `id` is currently suspended (re-checked at dispatch
     /// time in `wake`: a suspension can land earlier in the same pass,
     /// after `blocked` collected the candidates). A thread that has
@@ -5190,14 +5634,19 @@ impl Scheduler {
     }
 
     /// Snapshot of the parked threads blocked for more than
-    /// [`BLOCKED_BOOST_TURNS`] turns (see `long_blocked_subset`):
+    /// [`BLOCKED_BOOST_TURNS`] turns (see `long_blocked_into`):
     /// the only entries the transitive-holder walk can resolve a
-    /// head for, taken under one lock acquisition per pick. Empty
-    /// when nobody is long-blocked — the common case the boost
-    /// tiers gate on.
-    fn long_blocked_snapshot(&self, turns: usize) -> std::collections::BTreeMap<u32, usize> {
+    /// head for, taken under one lock acquisition per pick and into a
+    /// recycled buffer. Empty when nobody is long-blocked — the common
+    /// case the boost tiers gate on, which also skips the scan.
+    fn long_blocked_snapshot(&self, turns: usize) -> LongBlockedSnapshot {
+        let mut buffer =
+            LONG_BLOCKED_BUFFER.with(|buffer| std::mem::take(&mut *buffer.borrow_mut()));
         let parked = self.blocked_since_turn.lock().expect("blocked-since turns");
-        long_blocked_subset(&parked, turns)
+        if !parked.is_empty() {
+            long_blocked_into(&parked, turns, &mut buffer);
+        }
+        LongBlockedSnapshot(buffer)
     }
 
     /// Record `id` as the most recent releaser/signalers, but only while
@@ -5206,8 +5655,46 @@ impl Scheduler {
     /// the most recent signaler is boosted, for one turn.
     fn note_releaser_if_waiters(&self, id: u32) {
         if self.any_blocked() {
-            *self.releaser_boost.lock().expect("releaser boost") = Some(id);
+            self.set_releaser_boost(Some(id));
         }
+    }
+
+    /// Set the one-turn releaser credit (atomic encoding: 0 = none,
+    /// otherwise `id + 1`, so every `u32` id is representable).
+    fn set_releaser_boost(&self, id: Option<u32>) {
+        self.releaser_boost.store(
+            id.map_or(0, |id| u64::from(id) + 1),
+            std::sync::atomic::Ordering::SeqCst,
+        );
+    }
+
+    /// Consume the one-turn releaser credit.
+    fn take_releaser_boost(&self) -> Option<u32> {
+        match self
+            .releaser_boost
+            .swap(0, std::sync::atomic::Ordering::SeqCst)
+        {
+            0 => None,
+            encoded => Some((encoded - 1) as u32),
+        }
+    }
+
+    /// Last thread picked via the releaser tier (same encoding).
+    fn last_releaser_pick(&self) -> Option<u32> {
+        match self
+            .last_releaser_pick
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            0 => None,
+            encoded => Some((encoded - 1) as u32),
+        }
+    }
+
+    fn set_last_releaser_pick(&self, id: Option<u32>) {
+        self.last_releaser_pick.store(
+            id.map_or(0, |id| u64::from(id) + 1),
+            std::sync::atomic::Ordering::SeqCst,
+        );
     }
 
     /// Record blocked threads whose waits a pump signal completed, so
@@ -5352,7 +5839,7 @@ impl Scheduler {
     fn transitive_holder(
         &self,
         memory: &GuestMemory,
-        parked_long: &std::collections::BTreeMap<u32, usize>,
+        parked_long: &[(u32, usize)],
         turns: usize,
     ) -> Option<u32> {
         let edges = self.transitive_edges(memory, parked_long);
@@ -5377,10 +5864,10 @@ impl Scheduler {
     fn transitive_edges(
         &self,
         memory: &GuestMemory,
-        parked_long: &std::collections::BTreeMap<u32, usize>,
+        parked_long: &[(u32, usize)],
     ) -> std::collections::BTreeMap<u32, DeadlockEdge> {
         let generation = self.state.hooks.wake_generation();
-        let seeds: Vec<u32> = parked_long.keys().copied().collect();
+        let seeds: Vec<u32> = parked_long.iter().map(|&(id, _)| id).collect();
         // Blocked signature snapshot (one table lock, no probes):
         // every Blocked thread's (id, ticket, suspend).
         let blocked_signature: Vec<(u32, u64, u32)> = {
@@ -5546,7 +6033,7 @@ impl Scheduler {
         memory: &GuestMemory,
         report: &mut ScheduleReport,
     ) -> Option<ReadyPick> {
-        let releaser = self.releaser_boost.lock().expect("releaser boost").take();
+        let releaser = self.take_releaser_boost();
         // One parked-map snapshot per pick feeds both the
         // long-blocked gate and the transitive walk (previously a
         // lock+scan for the gate plus a second lock+scan+full-map
@@ -5581,30 +6068,33 @@ impl Scheduler {
         // transitive-tier picks so a resident head cannot monopolize
         // picks indefinitely while a ready builder thread waits.
         let transitive = if self.transitive_cap > 0
-            && *self.transitive_streak.lock().expect("transitive streak") >= self.transitive_cap
+            && self
+                .transitive_streak
+                .load(std::sync::atomic::Ordering::SeqCst)
+                >= self.transitive_cap
         {
-            *self.transitive_streak.lock().expect("transitive streak") = 0;
+            self.transitive_streak
+                .store(0, std::sync::atomic::Ordering::SeqCst);
             None
         } else {
             transitive_raw
         };
-        let last_releaser = *self.last_releaser_pick.lock().expect("releaser pick");
+        let last_releaser = self.last_releaser_pick();
         let releaser_eff = effective_releaser_credit(transitive, releaser, last_releaser);
         let effective = transitive.or(releaser_eff);
         // Opt-in recording-owner priority: while a command list is open,
         // prefer the thread that owns it, so the list closes promptly
         // instead of holding the submitter indefinitely. Taken before the
         // thread-table lock (graphics is always locked before threads).
-        let owner_teb =
-            if std::env::var_os("XENORA_RECORDING_OWNER_BOOST").is_some_and(|v| v == "1") {
-                self.state
-                    .graphics
-                    .lock()
-                    .ok()
-                    .and_then(|graphics| graphics.recording_owner_teb())
-            } else {
-                None
-            };
+        let owner_teb = if recording_owner_boost_enabled() {
+            self.state
+                .graphics
+                .lock()
+                .ok()
+                .and_then(|graphics| graphics.recording_owner_teb())
+        } else {
+            None
+        };
         let mut table = self.state.threads.lock().expect("guest thread table");
         // Peak live guest threads: sampled on every pick, not only inside a
         // wake pass (which the wake gate may skip), so a run whose workers
@@ -5633,7 +6123,7 @@ impl Scheduler {
         // FIFO head runs regardless of tier re-minting.
         let force_fifo = self.aging_k > 0
             && aging_force_fifo(
-                *self.aging_streak.lock().expect("aging streak"),
+                self.aging_streak.load(std::sync::atomic::Ordering::SeqCst),
                 self.aging_k,
             );
         let effective_pick = if force_fifo {
@@ -5663,19 +6153,25 @@ impl Scheduler {
         } else {
             tier_pick_for(id, &front_woken, transitive, releaser_eff)
         };
-        *self.last_releaser_pick.lock().expect("releaser pick") =
-            last_releaser_after_pick(last_releaser, tier, id);
+        self.set_last_releaser_pick(last_releaser_after_pick(last_releaser, tier, id));
         if self.transitive_cap > 0 {
-            let mut streak = self.transitive_streak.lock().expect("transitive streak");
-            if transitive == Some(id) {
-                *streak = streak.saturating_add(1);
+            let streak = self
+                .transitive_streak
+                .load(std::sync::atomic::Ordering::SeqCst);
+            let next = if transitive == Some(id) {
+                streak.saturating_add(1)
             } else {
-                *streak = 0;
-            }
+                0
+            };
+            self.transitive_streak
+                .store(next, std::sync::atomic::Ordering::SeqCst);
         }
         if self.aging_k > 0 {
-            let mut streak = self.aging_streak.lock().expect("aging streak");
-            *streak = aging_streak_next(*streak, tier == TierPick::Fifo);
+            let streak = self.aging_streak.load(std::sync::atomic::Ordering::SeqCst);
+            self.aging_streak.store(
+                aging_streak_next(streak, tier == TierPick::Fifo),
+                std::sync::atomic::Ordering::SeqCst,
+            );
         }
         // Trace-gated tier counting: the counters' only reader is the
         // milestone line in `cix_snapshot`, which runs only under
@@ -6068,7 +6564,7 @@ impl Scheduler {
     /// `probe_wait_ready` inside the pass the generation move opens).
     /// Signal and deadline semantics are otherwise untouched: the
     /// pass that runs is the existing one, unchanged.
-    fn wake_pass_due(&self, turns: usize, forced: bool) -> bool {
+    fn wake_pass_due(&self, turns: usize, forced: bool, now: u64) -> bool {
         if forced || (self.stall_breaker_enabled && turns % 256 == 0) {
             return true;
         }
@@ -6082,7 +6578,6 @@ impl Scheduler {
             return true;
         }
         let generation = self.state.hooks.wake_generation();
-        let now = self.state.clock.performance_count();
         let cache = self.wake_gate_cache.lock().expect("wake gate cache");
         let open = wake_gate_open(
             cache.generation,
@@ -6177,6 +6672,22 @@ impl Scheduler {
         }
         loop {
             let (candidates, deadline_due) = self.blocked(report);
+            // A thread parked on a host worker must not be retried here: its
+            // CPU is held by that worker, so `take_thread` would report it
+            // ended. The worker's wake puts it back on the ready queue.
+            let candidates: Vec<(u64, u32)> = if self.preemptive_waits {
+                let parked = self.host_parked.lock().expect("host parked");
+                if parked.is_empty() {
+                    candidates
+                } else {
+                    candidates
+                        .into_iter()
+                        .filter(|(_, id)| !parked.contains(id))
+                        .collect()
+                }
+            } else {
+                candidates
+            };
             // One lock for the retain and the per-candidate last-tried
             // snapshot, replacing the retain lock plus one lock per
             // candidate: a candidate's entry can only change when that
@@ -6194,6 +6705,12 @@ impl Scheduler {
             let mut spilled_tried: Vec<Option<u64>> = Vec::new();
             let mut inline_dispatch = [None; INLINE_TRIED];
             let mut spilled_dispatch: Vec<Option<usize>> = Vec::new();
+            // Bounded futex-manager recheck snapshot (opt-in): the first
+            // `FUTEX_RECHECK_INLINE` candidates are enough because the
+            // candidates are oldest-first and the recheck is a safety
+            // valve, not a dispatch path. No allocation on this leg.
+            let mut inline_recheck: [Option<FutexRecheck>; FUTEX_RECHECK_INLINE] =
+                [None; FUTEX_RECHECK_INLINE];
             // With no blocked candidates both retain locks are skipped
             // outright (the common case while everything runs): stale
             // entries simply survive until the next non-empty pass
@@ -6239,6 +6756,26 @@ impl Scheduler {
                         }
                     }
                 }
+                if self.futex_recheck_enabled {
+                    // Keyed by `(id, blocked sequence)`: retaining exactly
+                    // the live candidates drops every episode that made
+                    // progress (the sequence is new on the next park). The
+                    // predicate is quadratic over a map that only holds
+                    // classified futex waiters, avoiding another per-pass
+                    // allocation.
+                    let mut rechecks = self.futex_rechecks.lock().expect("futex rechecks");
+                    rechecks.retain(|&(id, sequence), _| {
+                        candidates
+                            .iter()
+                            .any(|&(queued, queued_id)| queued_id == id && queued == sequence)
+                    });
+                    for (index, &(sequence, id)) in candidates.iter().enumerate() {
+                        if index >= FUTEX_RECHECK_INLINE {
+                            break;
+                        }
+                        inline_recheck[index] = rechecks.get(&(id, sequence)).copied();
+                    }
+                }
             }
             let mut ended = false;
             // Wake-completed waiters front-inserted this pass (see the
@@ -6246,7 +6783,7 @@ impl Scheduler {
             // same-pass completions keep oldest-waiter-first order at
             // the front of the ready queue.
             let mut front_inserted = 0usize;
-            for (index, &(_, id)) in candidates.iter().enumerate() {
+            for (index, &(sequence, id)) in candidates.iter().enumerate() {
                 if report.instructions >= budget {
                     return None;
                 }
@@ -6330,6 +6867,35 @@ impl Scheduler {
                     signal_recorded_front.contains(&id),
                 );
                 let rate_limited = wake_retry_rate_limited(last_dispatch, report.turns);
+                // Bounded futex-manager recheck (opt-in): classify the
+                // waiter's stack once, then hand it a spurious post-wait
+                // re-CAS every `FUTEX_RECHECK_MIN_TURNS` turns, capped per
+                // park episode. The wait resumes as satisfied without
+                // consuming a semaphore count (`note_word_woken`), so the
+                // guest loop re-CASes its lock word and re-parks when it is
+                // still held. A park that makes progress gets a new blocked
+                // sequence, and the next pass's retain drops the old entry.
+                let mut recheck = if index < FUTEX_RECHECK_INLINE {
+                    inline_recheck[index]
+                } else {
+                    None
+                };
+                if let Some(state) = recheck.as_mut()
+                    && state.futex.is_none()
+                    && report.turns.saturating_sub(state.last_turn) >= FUTEX_RECHECK_MIN_TURNS
+                {
+                    let futex = {
+                        let table = self.state.threads.lock().expect("guest thread table");
+                        table.wait_stack_references_futex_manager_wait(memory, id)
+                    };
+                    futex_recheck_classified(state, report.turns, futex);
+                    self.store_futex_recheck(id, sequence, *state);
+                    if !futex {
+                        recheck = None;
+                    }
+                }
+                let futex_recheck = recheck
+                    .is_some_and(|state| futex_recheck_due(state, report.turns, rate_limited));
                 // Generalized probe-confirmed bypass: a rate-limited
                 // candidate whose actual pending wait probes ready is
                 // dispatched this pass whether or not the wake
@@ -6354,7 +6920,9 @@ impl Scheduler {
                     !forced && !probe_ready && rate_limited && self.probe_wait_ready(memory, id);
                 let probe_confirmed = wake_probe_ready_confirmed(rate_limited, probed_ready);
                 let probe_ready = probe_ready || probe_confirmed;
-                if !wake_candidate_eligible(forced, generation_due, deadline_due, probe_ready) {
+                if !wake_candidate_eligible(forced, generation_due, deadline_due, probe_ready)
+                    && !futex_recheck
+                {
                     continue;
                 }
                 // Retained as `wake_may_dispatch`'s generation-due leg:
@@ -6366,7 +6934,7 @@ impl Scheduler {
                 if !wake_may_dispatch(
                     self.thread_suspended(id),
                     forced,
-                    probe_ready,
+                    probe_ready || futex_recheck,
                     generation_due,
                     confirmed_ready,
                     rate_limited,
@@ -6374,11 +6942,23 @@ impl Scheduler {
                     continue;
                 }
                 self.note_wake_dispatched(id, report.turns);
+                if futex_recheck && let Some(state) = recheck {
+                    // Hand the waiter its post-wait recheck through the
+                    // existing word-wake resume path: the wait reports
+                    // success without taking a semaphore token, and the
+                    // guest re-CASes. Bounded by `FUTEX_RECHECK_MAX`.
+                    self.state.note_word_woken(state.teb);
+                    let mut dispatched = state;
+                    futex_recheck_dispatched(&mut dispatched, report.turns);
+                    self.store_futex_recheck(id, sequence, dispatched);
+                }
                 // Object waits consume their state inside the service, so
                 // the waiter has no lock word to recheck: it can queue at
                 // the back and let the releaser finish its turn. Guest-lock
                 // waits (section, SRW, condition) keep the front insertion.
-                let object_wait = {
+                // A futex recheck is a guest-lock shape by construction: it
+                // must run its re-CAS before the holder re-acquires.
+                let object_wait = !futex_recheck && {
                     let table = self.state.threads.lock().expect("guest thread table");
                     table.wait_is_object(id)
                 };
@@ -6398,6 +6978,27 @@ impl Scheduler {
                         // latest retry.
                         self.note_blocked_since(id, report.turns);
                         self.note_wake_tried(id, generation_before);
+                        // Mapping-lock/futex-manager waiters: the guest's
+                        // LeaveCS positive-word branch deliberately leaves the
+                        // semaphore unposted and relies on the waiter's
+                        // recheck on another core. Arm a Mach ULW watch on the
+                        // futex word so the guest's own release store wakes
+                        // this waiter for that recheck (the same word-wake the
+                        // stall breaker uses, now on the release path instead
+                        // of a fabricated token).
+                        if self.preemptive_waits {
+                            let futex_wait = {
+                                let table = self
+                                    .state
+                                    .threads
+                                    .lock()
+                                    .expect("guest thread table");
+                                table.wait_stack_references_futex_manager_wait(memory, id)
+                            };
+                            if futex_wait {
+                                self.arm_word_wake(memory, id);
+                            }
+                        }
                     }
                     Stop::Ended => {
                         self.clear_spin(id);
@@ -6596,36 +7197,92 @@ impl Scheduler {
         }
         let thread_deadline = table.next_deadline();
         drop(table);
+        // One clock read for the deadline probes and the park below. It is
+        // taken after the (possibly contended) thread-table lock and before
+        // the leaf service locks, so it is at most their scan time early:
+        // `remaining` can only err toward a longer sleep by that amount, and
+        // every wake site still bumps the generation to end the park early.
+        let now = self.state.clock.performance_count();
         // A blocked guest can be woken by an audio callback, even if its own
         // wait has no deadline. The audio clock uses the same injected clock.
+        // Same evaluation order as the former chain (thread, audio, gdk,
+        // threadpool); the bindings let the diagnostic name the earliest
+        // source without changing which value wins the `min`.
+        let audio_deadline = self.state.audio_deadline(now);
+        let gdk_deadline = crate::services::gdk_queue::serialized_deadline(&self.state, now);
+        let threadpool_deadline = crate::services::threadpool::legacy_deadline(&self.state, now);
+        trace_idle_deadline(
+            &[
+                ("thread", thread_deadline),
+                ("audio", audio_deadline),
+                ("gdk", gdk_deadline),
+                ("threadpool", threadpool_deadline),
+            ],
+            now,
+        );
         if let Some(deadline) = thread_deadline
             .into_iter()
-            .chain(self.state.audio_deadline())
-            .chain(crate::services::gdk_queue::serialized_deadline(&self.state))
-            .chain(crate::services::threadpool::legacy_deadline(&self.state))
+            .chain(audio_deadline)
+            .chain(gdk_deadline)
+            .chain(threadpool_deadline)
             .min()
         {
-            let now = self.state.clock.performance_count();
             let remaining = deadline.saturating_sub(now);
+            // Coalesce sub-floor parks: entering the kernel for a few
+            // microseconds costs more than the wait saves. The floor can
+            // only make the backstop deadline later, by less than
+            // `MIN_PARK_TICKS`: every wake site still bumps the generation
+            // and ends the park early, and an already-due deadline does not
+            // sleep at all.
+            let park_ticks = if remaining == 0 {
+                0
+            } else {
+                remaining.max(MIN_PARK_TICKS)
+            };
             // Hybrid (`XENORA_THREADS=host`): wait on the generation-counted
             // parker, so any guest signal returns the idle loop at once
             // instead of after the full sleep. The deadline stays the same
-            // upper bound (100-ns ticks), and the wake generation is still
-            // bumped after either wait, as before.
+            // upper bound (100-ns ticks).
+            if park_ticks > 0 {
+                match self.state.hooks.parker() {
+                    Some(parker) => {
+                        let generation = self.state.hooks.wake_generation();
+                        parker.park_for(
+                            generation,
+                            Some(std::time::Duration::from_nanos(
+                                park_ticks.saturating_mul(100),
+                            )),
+                        );
+                    }
+                    None => self.state.clock.sleep(park_ticks),
+                }
+            }
+            // No generation bump on a plain timeout: time passing is
+            // already visible through the cached deadline (`wake_pass_due`)
+            // and the pump probes, while a bump wakes every parked worker
+            // even though no wait state changed. A real signal bumps the
+            // generation at its own site.
+            return Turn::Continue;
+        }
+        // A parked host worker is not a deadlock: it is blocked on a wait a
+        // release can still satisfy. Wait on the wake generation (the parker
+        // is attached in concurrent mode) instead of declaring deadlock, and
+        // let the next turn drain whatever it woke. The timeout is a
+        // backstop; the release path is the wake.
+        if self.preemptive_waits && !self.host_parked.lock().expect("host parked").is_empty() {
             match self.state.hooks.parker() {
                 Some(parker) => {
                     let generation = self.state.hooks.wake_generation();
-                    parker.park_for(
+                    parker.park_for(generation, Some(std::time::Duration::from_millis(10)));
+                }
+                None => {
+                    let generation = crate::host_threads::wait_park_generation();
+                    crate::host_threads::park_wait(
                         generation,
-                        Some(std::time::Duration::from_nanos(
-                            remaining.saturating_mul(100),
-                        )),
+                        Some(std::time::Duration::from_millis(10)),
                     );
                 }
-                None => self.state.clock.sleep(remaining),
             }
-            // Time passing alone can complete timed waits on the next pass.
-            self.bump_wake_generation();
             return Turn::Continue;
         }
         let table = self.state.threads.lock().expect("guest thread table");
@@ -6799,22 +7456,7 @@ impl Scheduler {
     /// depth and the register or stack slot the address was found in.
     fn note_park_holding_lock(&self, memory: &GuestMemory, id: u32, cpu: &CpuState) {
         let locks = park_held_locks(memory, cpu);
-        if locks.is_empty() {
-            return;
-        }
-        static LOGGED: std::sync::LazyLock<Mutex<std::collections::BTreeSet<(u32, u64)>>> =
-            std::sync::LazyLock::new(|| Mutex::new(std::collections::BTreeSet::new()));
-        let tid = memory.read_u64(cpu.gs_base.wrapping_add(0x48)).unwrap_or(0) as u32;
-        let mut logged = LOGGED.lock().unwrap_or_else(|e| e.into_inner());
-        for lock in locks {
-            if !logged.insert((id, lock.lock)) {
-                continue;
-            }
-            eprintln!(
-                "[park-holding-lock] id={id} teb={:#x} tid={tid:#x} lock={:#x} depth={} source={} rip={:#x}",
-                cpu.gs_base, lock.lock, lock.depth, lock.source, cpu.rip
-            );
-        }
+        log_park_held_locks(memory, id, cpu, &locks);
     }
 
     /// Fold one finished guest slice back into the thread table and map it to
@@ -7277,9 +7919,14 @@ impl Scheduler {
         self.parallel_slices
             .fetch_add(jobs.len(), std::sync::atomic::Ordering::Relaxed);
         let memory_view = memory as *const GuestMemory as usize;
-        let results: Vec<(u32, CpuState, DbtEngine, ExecutionResult, usize)> = {
+        let (results, parked, skipped): (
+            Vec<WaveDone>,
+            Vec<(u32, ExecutionResult)>,
+            Vec<WaveJob>,
+        ) = {
             let mut pool = self.wave_pool.lock().expect("wave pool");
             pool.ensure(jobs.len().min(width));
+            let preemptive = self.preemptive_waits;
             let jobs: Vec<WaveJob> = jobs
                 .into_iter()
                 .map(|(id, cpu, engine, quantum, limit)| WaveJob {
@@ -7289,23 +7936,62 @@ impl Scheduler {
                     quantum,
                     limit,
                     memory: memory_view,
+                    state: Arc::clone(&self.state),
+                    shutdown: Arc::clone(&pool.shutdown),
+                    ready: pool.ready_tx.clone(),
+                    preemptive,
                 })
                 .collect();
-            pool.dispatch(jobs)
-                .into_iter()
-                .map(|done| (done.id, done.cpu, done.engine, done.result, done.quantum))
-                .collect()
+            let mut done = Vec::new();
+            let mut parked = Vec::new();
+            let mut skipped = Vec::new();
+            for completion in pool.dispatch(jobs) {
+                match completion {
+                    WaveCompletion::Done(done_slice) => done.push(done_slice),
+                    WaveCompletion::Parked { id, result } => parked.push((id, result)),
+                    WaveCompletion::Skipped(job) => skipped.push(job),
+                }
+            }
+            (done, parked, skipped)
         };
         let mut finished = Vec::with_capacity(results.len());
         {
             let mut engines = self.thread_engines.lock().expect("thread engines");
-            for (id, cpu, engine, result, quantum) in results {
-                engines.insert(id, engine);
-                finished.push((id, cpu, result, quantum));
+            for done_slice in results {
+                engines.insert(done_slice.id, done_slice.engine);
+                finished.push((
+                    done_slice.id,
+                    done_slice.cpu,
+                    done_slice.result,
+                    done_slice.quantum,
+                ));
             }
+            // Jobs no worker could start: put their threads (CPU, engine and
+            // queue place) back exactly as `next_ready` took them, front in
+            // their original order, so the serial path or the next wave runs
+            // them.
+            for job in skipped.into_iter().rev() {
+                engines.insert(job.id, job.engine);
+                let mut table = self.state.threads.lock().expect("guest thread table");
+                if let Some(thread) = table.threads.get_mut(&job.id) {
+                    thread.cpu = Some(job.cpu);
+                    table.queue.push_front(job.id);
+                }
+            }
+        }
+        // Nothing ran and nothing parked: hand the turn back to the serial
+        // path with the first pick restored.
+        if finished.is_empty() && parked.is_empty() {
+            return None;
         }
         let imports = imports.as_deref();
         let mut wave_turn = Turn::Continue;
+        for (id, result) in parked {
+            // A parked slice consumed its turn at the wait; the worker keeps
+            // its CPU and engine until the wait's release wakes it
+            // (`drain_host_parked_ready`).
+            self.apply_host_parked(id, result, generation_before, report);
+        }
         for (id, cpu, result, quantum) in finished {
             // Each slice's accounting starts where the previous one ended:
             // a slice's leftover credit is computed from its own
@@ -7441,6 +8127,60 @@ fn wake_retry_due(last_tried: Option<u64>, generation: u64, forced: bool) -> boo
 /// `wake`). Matches the probe stagger so a satisfiable wait is still
 /// retried within the same bounded window.
 const WAKE_RETRY_MIN_TURNS: usize = WAKE_PROBE_STAGGER_TURNS;
+
+/// Bounded spurious rechecks for futex-manager waiters
+/// (`XENORA_FUTEX_RECHECK=1`): one recheck per `FUTEX_RECHECK_MIN_TURNS`
+/// turns of one park episode, at most `FUTEX_RECHECK_MAX` per episode.
+/// The guest's futex loop re-CASes its lock word after every wake and
+/// re-parks if it is still held, so a spurious wake costs one failed CAS
+/// and a re-park; it never consumes a semaphore token. This is the
+/// cooperative-scheduler substitute for the cross-core recheck the
+/// guest's positive-word LeaveCS path relies on. `FUTEX_RECHECK_INLINE`
+/// bounds the per-pass snapshot to the oldest candidates without an
+/// allocation.
+const FUTEX_RECHECK_MIN_TURNS: usize = 64;
+const FUTEX_RECHECK_MAX: u16 = 8;
+const FUTEX_RECHECK_INLINE: usize = 32;
+
+/// One park episode's bounded futex-manager recheck state, keyed by
+/// `(thread id, blocked sequence)`: a fresh park gets a fresh sequence,
+/// so progress resets the episode by construction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FutexRecheck {
+    /// The parked thread's TEB, for the word-wake resume mark.
+    teb: u64,
+    /// `None` until the stack is scanned; `Some(false)` is not the futex
+    /// manager wait loop and is never rechecked.
+    futex: Option<bool>,
+    /// Turn of the park or of the last dispatched recheck.
+    last_turn: usize,
+    /// Rechecks dispatched in this episode.
+    forced: u16,
+}
+
+/// Whether a futex-manager waiter is due for one bounded spurious
+/// recheck. `rate_limited` is the wake-retry throttle, so a recheck
+/// never dispatches more than once per `WAKE_RETRY_MIN_TURNS`.
+fn futex_recheck_due(state: FutexRecheck, turns: usize, rate_limited: bool) -> bool {
+    state.futex == Some(true)
+        && state.forced < FUTEX_RECHECK_MAX
+        && !rate_limited
+        // Saturating: a turn counter that reset below the park turn reads
+        // as zero age, never as a wrapped huge one.
+        && turns.saturating_sub(state.last_turn) >= FUTEX_RECHECK_MIN_TURNS
+}
+
+/// Record that the waiter's stack was classified at `turns`.
+fn futex_recheck_classified(state: &mut FutexRecheck, turns: usize, futex: bool) {
+    state.futex = Some(futex);
+    state.last_turn = turns;
+}
+
+/// Record one dispatched recheck.
+fn futex_recheck_dispatched(state: &mut FutexRecheck, turns: usize) {
+    state.last_turn = turns;
+    state.forced += 1;
+}
 
 /// Minimum guest-clock separation between a finite `Sleep` park and
 /// its scheduler re-dispatch while another thread is ready, in the
@@ -7642,6 +8382,149 @@ fn wake_probe_ready(
     event_ready: bool,
 ) -> bool {
     !forced && !generation_due && (event_ready || (!deadline_due && probe_turn && staggered_ready))
+}
+
+/// Backstop of a release-driven host park (`XENORA_PREEMPTIVE_WAITS=1`):
+/// after this long with the wait still not ready, the owner rescue below
+/// gets one chance before the slice parks again.
+const HOST_PARK_BACKSTOP: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Block a wave worker whose guest slice just parked on a wait
+/// (`XENORA_PREEMPTIVE_WAITS=1`) until the wait's readiness probe reports
+/// it can run again, or the pool shuts down.
+///
+/// The probe is non-consuming (`ThreadTable::wait_probe_snapshot`) and uses
+/// `try_lock` on every waitable, so it never blocks behind the guest thread
+/// that will satisfy the wait. Parking is generation-based: the generation
+/// is sampled before the probe, so a release landing between probe and park
+/// is observed by the park instead of lost. The timeout is only a backstop
+/// for a wake site that forgot to bump the generation; the normal wake is
+/// `SchedulerHooks::signal`/`bump_wake_generation` calling
+/// `notify_wait_park`.
+///
+/// `held_lock` is the guest lock this slice still owned when it parked
+/// (the `[park-holding-lock]` detection, taken by the worker while it can
+/// still read guest memory). After one backstop with the wait still not
+/// ready, the owner rescue dispatches the lock owner once for a recheck
+/// instead of re-parking it forever: a parked owner holding a lock blocks
+/// every other thread that needs it, and a lost wake otherwise keeps both
+/// sides parked.
+fn park_blocked_slice(
+    state: &ServicesState,
+    id: u32,
+    shutdown: &std::sync::atomic::AtomicBool,
+    held_lock: Option<u64>,
+) {
+    park_blocked_slice_with_backstop(state, id, shutdown, held_lock, HOST_PARK_BACKSTOP);
+}
+
+/// [`park_blocked_slice`] with an injectable backstop, so the rescue can be
+/// tested without waiting a real second.
+pub(crate) fn park_blocked_slice_with_backstop(
+    state: &ServicesState,
+    id: u32,
+    shutdown: &std::sync::atomic::AtomicBool,
+    held_lock: Option<u64>,
+    backstop: std::time::Duration,
+) {
+    let started = std::time::Instant::now();
+    let mut generation = crate::host_threads::wait_park_generation();
+    loop {
+        if shutdown.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        let now = state.clock.performance_count();
+        let (probe, rescued) = {
+            let mut table = state.threads.lock().expect("guest thread table");
+            let Some(thread) = table.threads.get(&id) else {
+                return;
+            };
+            if !matches!(thread.run, RunState::Blocked(_)) {
+                return;
+            }
+            // A rescue requested by another parked slice's backstop: wake
+            // this slice for its recheck instead of trusting a park that
+            // was already sampled as tried at this wake generation.
+            (
+                table.wait_probe_snapshot(id, now),
+                table.take_park_rescue(id),
+            )
+        };
+        if rescued {
+            return;
+        }
+        // Same readiness resolution as `Scheduler::probe_wait_ready`: the
+        // snapshot names the waitable, and the owner check decides whether
+        // the retry could acquire it now.
+        let ready = match probe {
+            crate::services::threads::WaitProbe::Ready => true,
+            crate::services::threads::WaitProbe::Section { lock, teb } => {
+                crate::services::section_owner_is_free(state, lock, teb)
+            }
+            crate::services::threads::WaitProbe::Srw {
+                lock,
+                teb,
+                mode,
+                ticket,
+            } => crate::services::srw_can_acquire(state, lock, teb, mode, ticket),
+            crate::services::threads::WaitProbe::InitOnce { once } => {
+                crate::services::init_once_owner(state, once).is_none()
+            }
+            crate::services::threads::WaitProbe::Condition { deadline, .. } => {
+                deadline.is_some_and(|deadline| now >= deadline)
+            }
+            // Address waits need guest memory to probe; a parked slice has
+            // none. Wake and let the scheduler's retry read it.
+            crate::services::threads::WaitProbe::Address { .. } => true,
+            // Object waits still pending, or an opaque NotReady.
+            crate::services::threads::WaitProbe::NotReady => false,
+        };
+        if ready {
+            return;
+        }
+        generation = crate::host_threads::park_wait(generation, Some(backstop));
+        // Owner rescue, once per backstop: the slice itself parked owning a
+        // guest lock, or it waits behind a lock owner the existing probes can
+        // name. Dispatching the owner for a recheck is what lets it run its
+        // release instead of both sides parking forever.
+        if started.elapsed() >= backstop
+            && let Some(target) = park_rescue_target(state, id, held_lock)
+        {
+            if target == id {
+                return;
+            }
+            let mut table = state.threads.lock().expect("guest thread table");
+            table.request_park_rescue(target);
+        }
+    }
+}
+
+/// What a parked slice's backstop dispatches for a recheck: the slice
+/// itself when it parked owning a guest lock (its `held_lock`), or the owner
+/// of the lock it waits behind when the existing probe accessors can name
+/// that owner - the same edges the deadlock-cycle alarm builds from
+/// `WaitProbe::Section`/`Condition`/`InitOnce`. `None` keeps the slice
+/// parked.
+pub(crate) fn park_rescue_target(
+    state: &ServicesState,
+    id: u32,
+    held_lock: Option<u64>,
+) -> Option<u32> {
+    if held_lock.is_some() {
+        return Some(id);
+    }
+    let wait = {
+        let table = state.threads.lock().expect("guest thread table");
+        table.park_rescue_wait(id)?
+    };
+    match wait {
+        crate::services::threads::ParkRescueWait::Section(lock) => {
+            crate::services::section_owner_thread(state, lock)
+        }
+        crate::services::threads::ParkRescueWait::InitOnce(once) => {
+            crate::services::init_once_owner(state, once)
+        }
+    }
 }
 
 /// Head slot index of the diagnostic ring watch (see `cix_snapshot`):
@@ -7857,27 +8740,104 @@ fn any_long_blocked_in(parked: &std::collections::BTreeMap<u32, usize>, turns: u
         .any(|&parked_turn| blocked_exceeds_boost(parked_turn, turns))
 }
 
-/// The long-blocked subset of `parked` at `turns`: exactly the
-/// entries passing `blocked_exceeds_boost`, in the map's id order.
-/// `transitive_holder_head` skips every other entry through that
-/// same predicate, so walking the subset resolves the identical
-/// head (smallest long-blocked waiter first) as walking the full
-/// map — the subset only spares the per-pick full-map clone. Empty
-/// when nobody is long-blocked, which is also the
-/// `any_long_blocked_in` gate. Pure so the subset semantics are
-/// testable without a scheduler.
-fn long_blocked_subset(
+/// Smallest park in `idle` (100-ns ticks): 100 µs. Below this the kernel
+/// round trip costs more than the wait, so a short remainder is rounded up
+/// to it. The park is a backstop (wake sites bump the generation), so the
+/// resulting lateness of a deadline is bounded by this floor.
+const MIN_PARK_TICKS: u64 = 1_000;
+
+/// `XENORA_IDLE_DEADLINE_TRACE=1`: name the earliest deadline source when
+/// it is within 5 ms of `now`, so a live run can tell a title's short poll
+/// (Sleep(1), audio pump) from one stuck source re-arming the same instant.
+/// Bounded to 256 lines per process, off by default.
+fn trace_idle_deadline(sources: &[(&str, Option<u64>)], now: u64) {
+    const TICKS_PER_MILLI: u64 = 10_000;
+    const WINDOW_TICKS: u64 = 5 * TICKS_PER_MILLI;
+    const MAX_LINES: usize = 256;
+    static LINES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ENABLED.get_or_init(|| {
+        std::env::var_os("XENORA_IDLE_DEADLINE_TRACE").is_some_and(|value| value == "1")
+    }) {
+        return;
+    }
+    let Some((source, deadline)) = sources
+        .iter()
+        .filter_map(|&(source, deadline)| deadline.map(|deadline| (source, deadline)))
+        .min_by_key(|&(_, deadline)| deadline)
+    else {
+        return;
+    };
+    let remaining = deadline.saturating_sub(now);
+    if remaining > WINDOW_TICKS {
+        return;
+    }
+    if LINES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= MAX_LINES {
+        return;
+    }
+    eprintln!(
+        "[idle-deadline] source={source} remaining_us={} now={now}",
+        remaining / 10
+    );
+}
+
+thread_local! {
+    /// Recycled buffer for the per-pick long-blocked snapshot: while any
+    /// waiter stays past the boost threshold the snapshot is rebuilt on
+    /// every pick, so its allocation is returned here instead of being
+    /// freed and re-allocated each time.
+    static LONG_BLOCKED_BUFFER: std::cell::RefCell<Vec<(u32, usize)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// One pick's long-blocked snapshot, in the id order of the map it is
+/// filtered from. The allocation goes back to the thread-local buffer on
+/// drop, on every return path.
+struct LongBlockedSnapshot(Vec<(u32, usize)>);
+
+impl std::ops::Deref for LongBlockedSnapshot {
+    type Target = [(u32, usize)];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Drop for LongBlockedSnapshot {
+    fn drop(&mut self) {
+        LONG_BLOCKED_BUFFER.with(|buffer| {
+            if let Ok(mut buffer) = buffer.try_borrow_mut()
+                && buffer.is_empty()
+            {
+                buffer.append(&mut self.0);
+            }
+        });
+    }
+}
+
+/// The long-blocked subset of `parked` at `turns`, written into `out` in
+/// id order: exactly the entries passing `blocked_exceeds_boost`.
+/// `transitive_holder_head` skips every other entry through that same
+/// predicate, so walking the subset resolves the identical head
+/// (smallest long-blocked waiter first) as walking the full map. `out`
+/// is empty when nobody is long-blocked, which is also the
+/// `any_long_blocked_in` gate. Pure so the subset semantics are testable
+/// without a scheduler, and the caller reuses `out`'s allocation.
+fn long_blocked_into(
     parked: &std::collections::BTreeMap<u32, usize>,
     turns: usize,
-) -> std::collections::BTreeMap<u32, usize> {
+    out: &mut Vec<(u32, usize)>,
+) {
+    out.clear();
     if !any_long_blocked_in(parked, turns) {
-        return std::collections::BTreeMap::new();
+        return;
     }
-    parked
-        .iter()
-        .filter(|(_, parked_turn)| blocked_exceeds_boost(**parked_turn, turns))
-        .map(|(&id, &parked_turn)| (id, parked_turn))
-        .collect()
+    out.extend(
+        parked
+            .iter()
+            .filter(|(_, parked_turn)| blocked_exceeds_boost(**parked_turn, turns))
+            .map(|(&id, &parked_turn)| (id, parked_turn)),
+    );
 }
 
 /// Whether a wait-probe snapshot can contribute a waits-for edge in
@@ -7955,10 +8915,10 @@ fn waits_for_chain_head(
 /// turns out cyclic (no head).
 fn transitive_holder_head(
     edges: &std::collections::BTreeMap<u32, DeadlockEdge>,
-    parked: &std::collections::BTreeMap<u32, usize>,
+    parked: &[(u32, usize)],
     turns: usize,
 ) -> Option<u32> {
-    parked.iter().find_map(|(&waiter, &parked_turn)| {
+    parked.iter().find_map(|&(waiter, parked_turn)| {
         blocked_exceeds_boost(parked_turn, turns)
             .then(|| waits_for_chain_head(edges, waiter))
             .flatten()
@@ -8375,6 +9335,84 @@ mod park_lock_tests {
         // Owned by another thread.
         write_qword(&mut memory, LOCK, (0x4242u64 << 32) | 1);
         assert!(park_held_locks(&memory, &cpu).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod park_rescue_tests {
+    use super::park_blocked_slice_with_backstop;
+    use crate::cpu::CpuState;
+    use crate::memory::GuestMemory;
+    use crate::services::{MockClock, ServicesState};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    /// One attached guest thread parked in a wait: the thread table entry the
+    /// park loop probes, with no pending wait (an opaque not-ready probe).
+    fn parked_state() -> (Arc<ServicesState>, u32) {
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let memory = GuestMemory::default();
+        let main = CpuState {
+            gs_base: 0x7000,
+            ..CpuState::default()
+        };
+        let id = state.attach_scheduler(&main, &memory).unwrap();
+        {
+            let mut table = state.threads.lock().unwrap();
+            table.threads.get_mut(&id).unwrap().run =
+                crate::services::threads::RunState::Blocked(1);
+        }
+        (state, id)
+    }
+
+    #[test]
+    fn parked_owner_is_dispatched_after_the_backstop() {
+        let (state, id) = parked_state();
+        let shutdown = std::sync::atomic::AtomicBool::new(false);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let parked_state = Arc::clone(&state);
+        let worker = std::thread::spawn(move || {
+            park_blocked_slice_with_backstop(
+                &parked_state,
+                id,
+                &shutdown,
+                Some(0x1234_5678),
+                Duration::from_millis(20),
+            );
+            sender.send(()).unwrap();
+        });
+        receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the parked owner was never dispatched for its recheck");
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn parked_slice_without_a_named_owner_keeps_parking() {
+        let (state, id) = parked_state();
+        let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let parked_state = Arc::clone(&state);
+        let parked_shutdown = Arc::clone(&shutdown);
+        let worker = std::thread::spawn(move || {
+            park_blocked_slice_with_backstop(
+                &parked_state,
+                id,
+                &parked_shutdown,
+                None,
+                Duration::from_millis(10),
+            );
+            sender.send(()).unwrap();
+        });
+        // Several backstops pass: nothing named an owner, so the slice stays
+        // parked instead of being dispatched on age alone.
+        assert!(receiver.recv_timeout(Duration::from_millis(150)).is_err());
+        shutdown.store(true, std::sync::atomic::Ordering::Release);
+        crate::host_threads::notify_wait_park();
+        receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("shutdown never woke the parked slice");
+        worker.join().unwrap();
     }
 }
 
@@ -9468,12 +10506,101 @@ mod boot_state_tests {
 }
 
 #[cfg(test)]
+mod futex_recheck_tests {
+    use super::{
+        FUTEX_RECHECK_MAX, FUTEX_RECHECK_MIN_TURNS, FutexRecheck, futex_recheck_classified,
+        futex_recheck_dispatched, futex_recheck_due,
+    };
+
+    fn parked(teb: u64, turn: usize, futex: Option<bool>) -> FutexRecheck {
+        FutexRecheck {
+            teb,
+            futex,
+            last_turn: turn,
+            forced: 0,
+        }
+    }
+
+    #[test]
+    fn recheck_is_classified_bounded_and_capped() {
+        // Unclassified and non-futex waiters are never rechecked.
+        let mut state = parked(0xE000, 100, None);
+        assert!(!futex_recheck_due(state, 164, false));
+        futex_recheck_classified(&mut state, 164, false);
+        assert!(!futex_recheck_due(state, 10_000, false));
+        // A futex waiter waits the full interval; the rate limit wins.
+        let mut state = parked(0xE000, 164, Some(true));
+        assert!(!futex_recheck_due(state, 227, false));
+        assert!(futex_recheck_due(state, 228, false));
+        assert!(!futex_recheck_due(state, 228, true));
+        // Exactly FUTEX_RECHECK_MAX dispatches, then never again.
+        for i in 0..FUTEX_RECHECK_MAX {
+            let turn = 228 + usize::from(i) * FUTEX_RECHECK_MIN_TURNS;
+            assert!(futex_recheck_due(state, turn, false), "recheck {i}");
+            futex_recheck_dispatched(&mut state, turn);
+        }
+        assert_eq!(state.forced, FUTEX_RECHECK_MAX);
+        assert!(!futex_recheck_due(state, usize::MAX / 2, false));
+    }
+
+    /// Two-thread futex model of the guest's packed lock word. The holder
+    /// frees the word at `release_turn` on the positive-word path, which
+    /// deliberately posts no semaphore token. The waiter can only run its
+    /// post-wait re-CAS through the bounded recheck, and must acquire on
+    /// the first recheck after the release.
+    #[test]
+    fn two_thread_futex_acquires_within_the_bounded_rechecks_after_a_no_post_release() {
+        let mut waiter = parked(0xE000, 10, Some(true));
+        let mut owner: Option<u32> = Some(1);
+        let release_turn = 130;
+        let mut acquired = None;
+        for turn in 1..=1024 {
+            if turn == release_turn {
+                owner = None; // positive-word release: no semaphore post
+            }
+            if futex_recheck_due(waiter, turn, false) {
+                if owner.is_none() {
+                    acquired = Some(turn);
+                    break;
+                }
+                futex_recheck_dispatched(&mut waiter, turn);
+            }
+        }
+        // Parked at 10: rechecks at 74 (still held) and 138 (acquired).
+        assert_eq!(acquired, Some(138));
+        assert_eq!(waiter.forced, 1);
+    }
+
+    /// The holder parks before release. It is a lock holder, not a
+    /// futex-manager waiter, so classification gives it no recheck at all;
+    /// the waiter behind it is the only thread that earns bounded
+    /// rechecks, and a new park sequence would start it over.
+    #[test]
+    fn parked_holder_is_not_rechecked_but_its_futex_waiter_is() {
+        let mut holder = parked(0xE100, 0, None);
+        futex_recheck_classified(&mut holder, 64, false);
+        assert!(!futex_recheck_due(holder, 10_000, false));
+        let mut waiter = parked(0xE000, 5, Some(true));
+        let mut rechecks = 0;
+        for turn in 1..=200 {
+            if futex_recheck_due(waiter, turn, false) {
+                rechecks += 1;
+                futex_recheck_dispatched(&mut waiter, turn);
+            }
+        }
+        // Parked at 5: due at 69, 133 and 197 -> three rechecks in 200 turns.
+        assert_eq!(rechecks, 3);
+        assert_eq!(waiter.forced, 3);
+    }
+}
+
+#[cfg(test)]
 mod holder_boost_tests {
     use super::{
         BLOCKED_BOOST_TURNS, DEFAULT_READY_AGING_K, TierPick, aging_force_fifo, aging_k_from,
         aging_streak_next, any_long_blocked_in, blocked_exceeds_boost, blocked_turns,
         effective_releaser_credit, front_yield_rotates, front_yield_streak_next,
-        last_releaser_after_pick, long_blocked_subset, pick_ready, tier_pick_for,
+        last_releaser_after_pick, long_blocked_into, pick_ready, tier_pick_for,
         two_runnable_queued,
     };
     use std::collections::{BTreeMap, VecDeque};
@@ -9540,20 +10667,23 @@ mod holder_boost_tests {
         // in id order — so the head over the subset equals the head
         // over the full parked map at every turn count.
         let parked = BTreeMap::from([(3, 600_usize), (5, 500), (7, 400), (9, 650)]);
+        let mut out = Vec::new();
         // Turn 656: ages 56/156/256/6 — nobody past 256 (7 waited
         // exactly 256).
-        assert!(long_blocked_subset(&parked, 656).is_empty());
+        long_blocked_into(&parked, 656, &mut out);
+        assert!(out.is_empty());
         // Turn 657: only thread 7 (257 turns) qualifies.
-        assert_eq!(
-            long_blocked_subset(&parked, 657),
-            BTreeMap::from([(7, 400)])
-        );
+        long_blocked_into(&parked, 657, &mut out);
+        assert_eq!(out, vec![(7, 400)]);
         // Turn 1000: ages 400/500/600/350 — all four qualify, so
         // the subset is the full map, id order retained.
-        assert_eq!(long_blocked_subset(&parked, 1000), parked);
+        long_blocked_into(&parked, 1000, &mut out);
+        assert_eq!(out, vec![(3, 600), (5, 500), (7, 400), (9, 650)]);
         // Turn-counter reset (turns behind every park turn): empty.
-        assert!(long_blocked_subset(&parked, 10).is_empty());
-        assert!(long_blocked_subset(&BTreeMap::new(), 10_000).is_empty());
+        long_blocked_into(&parked, 10, &mut out);
+        assert!(out.is_empty());
+        long_blocked_into(&BTreeMap::new(), 10_000, &mut out);
+        assert!(out.is_empty());
     }
 
     #[test]
@@ -9628,7 +10758,7 @@ mod holder_boost_tests {
     }
 
     #[test]
-    fn releaser_no_repeat_rearms_after_any_non_releaser_pick() {
+    fn releaser_no_repeat_rearms_only_after_another_threads_pick() {
         // Mirror of `next_ready`'s releaser composition at the pure
         // level: effective credit (`effective_releaser_credit`), pick
         // (`pick_ready`), tier classification (`tier_pick_for`), and
@@ -9674,9 +10804,10 @@ mod holder_boost_tests {
             (holder, TierPick::Releaser)
         );
         assert_eq!(last, Some(holder));
-        // A front-woken pick of the holder is a non-releaser tier pick:
-        // it clears the record too (the holder ran, but not via the
-        // releaser boost), so a following credit is honored.
+        // A front-woken pick of the holder is a non-releaser tier pick of
+        // the same thread: it keeps the record (the holder just ran, so
+        // re-honoring its credit next would let it alternate picks with
+        // itself and starve the queue), and a following credit is dropped.
         assert_eq!(
             pick(
                 &mut last,
@@ -9686,6 +10817,13 @@ mod holder_boost_tests {
                 Some(holder)
             ),
             (holder, TierPick::FrontWoken)
+        );
+        assert_eq!(last, Some(holder));
+        assert_eq!(effective_releaser_credit(None, Some(holder), last), None);
+        // Only a pick of another thread re-arms the boost.
+        assert_eq!(
+            pick(&mut last, &queue(&[spinner, holder]), &[], None, None),
+            (spinner, TierPick::Fifo)
         );
         assert_eq!(last, None);
         assert_eq!(
@@ -10397,7 +11535,7 @@ mod deadlock_cycle_tests {
         let initializer = 2;
         let contender = 3;
         let edges = BTreeMap::from([(contender, init_once_edge(initializer, 0x9000))]);
-        let parked = BTreeMap::from([(contender, 0_usize)]);
+        let parked = vec![(contender, 0_usize)];
         let turns = 300;
         assert_eq!(
             transitive_holder_head(&edges, &parked, turns),
@@ -10446,7 +11584,7 @@ mod deadlock_cycle_tests {
         for probe in &non_edged {
             assert!(!probe_has_edge(probe), "probe={probe:?}");
         }
-        let parked = BTreeMap::from([(1, 0_usize), (2, 0_usize)]);
+        let parked = vec![(1, 0_usize), (2, 0_usize)];
         assert_eq!(
             transitive_holder_head(&BTreeMap::new(), &parked, 300),
             None,
@@ -10530,7 +11668,7 @@ mod deadlock_cycle_tests {
         // edge) resolves head 3 for the boost and no cycle for the
         // alarm, however long the wait persists.
         let edges = BTreeMap::from([(1, edge(2, 0x1000)), (2, edge(3, 0x2000))]);
-        let parked = BTreeMap::from([(1, 0_usize), (2, 10_usize)]);
+        let parked = vec![(1, 0_usize), (2, 10_usize)];
         assert_eq!(find_waits_for_cycle(&edges), None);
         assert_eq!(waits_for_chain_head(&edges, 1), Some(3));
         assert_eq!(waits_for_chain_head(&edges, 2), Some(3));
@@ -10538,7 +11676,7 @@ mod deadlock_cycle_tests {
         assert_eq!(waits_for_chain_head(&edges, 3), None);
         assert_eq!(transitive_holder_head(&edges, &parked, 300), Some(3));
         // A waiter with no edge at all resolves no head.
-        let bare = BTreeMap::from([(9, 0_usize)]);
+        let bare = vec![(9, 0_usize)];
         assert_eq!(transitive_holder_head(&edges, &bare, 300), None);
     }
 }
@@ -10692,16 +11830,21 @@ mod guest_frame_rate_tests {
 
 #[cfg(test)]
 mod wave_pool_tests {
-    use super::{SlicePool, WaveJob};
+    use super::{SlicePool, WaveCompletion, WaveDone, WaveJob};
     use crate::cpu::{CpuState, ExitReason};
     use crate::dbt::DbtEngine;
     use crate::memory::{GuestMemory, MemoryPermissions};
+    use crate::services::{MockClock, ServicesState};
+    use std::sync::Arc;
 
     /// Two one-instruction slices over a `hlt` at `0x1000`, addressed through
     /// the same raw-memory contract `run_parallel_wave` uses (the caller keeps
     /// `memory` alive across the dispatch).
     fn jobs(memory: &GuestMemory) -> Vec<WaveJob> {
         let address = memory as *const GuestMemory as usize;
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let (ready, _ready_rx) = std::sync::mpsc::channel();
+        let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
         (0..2)
             .map(|id| WaveJob {
                 id,
@@ -10710,6 +11853,27 @@ mod wave_pool_tests {
                 quantum: 1,
                 limit: 1,
                 memory: address,
+                state: Arc::clone(&state),
+                shutdown: Arc::clone(&shutdown),
+                ready: ready.clone(),
+                preemptive: false,
+            })
+            .collect()
+    }
+
+    /// Every slice of these waves must complete normally: preemption is off,
+    /// so a `Parked` completion would be a bug.
+    fn completed(completions: Vec<WaveCompletion>) -> Vec<WaveDone> {
+        completions
+            .into_iter()
+            .map(|completion| match completion {
+                WaveCompletion::Done(done) => done,
+                WaveCompletion::Parked { id, .. } => {
+                    panic!("slice {id} parked with preemptive waits off")
+                }
+                WaveCompletion::Skipped(job) => {
+                    panic!("slice {} was skipped with a free worker", job.id)
+                }
             })
             .collect()
     }
@@ -10724,7 +11888,7 @@ mod wave_pool_tests {
         let mut pool = SlicePool::default();
         pool.ensure(2);
         let ids = pool.thread_ids();
-        let first = pool.dispatch(jobs(&memory));
+        let first = completed(pool.dispatch(jobs(&memory)));
         assert_eq!(first.len(), 2);
         assert!(
             first
@@ -10743,7 +11907,7 @@ mod wave_pool_tests {
         );
         assert_eq!(pool.worker_count(), 2);
 
-        let second = pool.dispatch(jobs(&memory));
+        let second = completed(pool.dispatch(jobs(&memory)));
         assert_eq!(second.len(), 2);
         assert_eq!(
             pool.thread_ids(),

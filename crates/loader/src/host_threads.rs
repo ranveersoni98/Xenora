@@ -14,7 +14,7 @@
 //! before its park is remembered in the generation word, so the park
 //! returns immediately instead of sleeping forever.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -462,6 +462,122 @@ impl HostParker {
     }
 }
 
+/// Process-wide park for blocked guest waits ("preemptive waits",
+/// `XENORA_PREEMPTIVE_WAITS=1`).
+///
+/// A host slice that has parked a guest wait blocks here until a wake site
+/// advances the generation. The generation is an atomic that every wake site
+/// increments before it re-checks waiters, so the classic lost-wake window is
+/// closed: a waiter snapshots the generation *before* probing guest state,
+/// and a wake landing between that probe and the park changes the generation
+/// the park is waiting for, so it returns immediately instead of sleeping.
+/// The mutex is taken only to wait and to notify an actual waiter; a wake
+/// with no parked waiter costs one atomic increment.
+pub(crate) struct WaitPark {
+    generation: AtomicU64,
+    waiters: AtomicUsize,
+    changed: Mutex<()>,
+    condvar: Condvar,
+}
+
+impl Default for WaitPark {
+    fn default() -> Self {
+        Self {
+            generation: AtomicU64::new(0),
+            waiters: AtomicUsize::new(0),
+            changed: Mutex::new(()),
+            condvar: Condvar::new(),
+        }
+    }
+}
+
+impl WaitPark {
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    /// Advance the generation and release every parked waiter. The bump is
+    /// unconditional (a wake before the waiter registers must still be
+    /// visible to it); only the condvar notification is gated on waiters.
+    pub(crate) fn notify(&self) {
+        self.generation.fetch_add(1, Ordering::Release);
+        if self.waiters.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        let _guard = self.changed.lock().expect("wait park");
+        self.condvar.notify_all();
+    }
+
+    /// Block until the generation differs from `expected` or `timeout`
+    /// elapses; returns the generation observed. A wake that happened before
+    /// the call is observed at once (generation already differs).
+    pub(crate) fn park(&self, expected: u64, timeout: Option<Duration>) -> u64 {
+        // Register before reading the generation: a notifier that bumps
+        // between the read below and the wait must see a waiter and take the
+        // mutex, which the wait releases atomically.
+        self.waiters.fetch_add(1, Ordering::AcqRel);
+        let mut guard = self.changed.lock().expect("wait park");
+        let mut current = self.generation.load(Ordering::Acquire);
+        while current == expected {
+            match timeout {
+                Some(timeout) => {
+                    let (next, result) = self
+                        .condvar
+                        .wait_timeout(guard, timeout)
+                        .expect("wait park");
+                    guard = next;
+                    if result.timed_out() {
+                        // Backstop only: the wake path is the generation, not
+                        // the timeout. Reporting the unchanged generation lets
+                        // the caller re-probe and re-park.
+                        current = self.generation.load(Ordering::Acquire);
+                        break;
+                    }
+                }
+                None => {
+                    guard = self.condvar.wait(guard).expect("wait park");
+                }
+            }
+            current = self.generation.load(Ordering::Acquire);
+        }
+        drop(guard);
+        self.waiters.fetch_sub(1, Ordering::AcqRel);
+        current
+    }
+}
+
+/// The process-wide [`WaitPark`] every parked guest wait shares: a wake site
+/// does not have to know which waiter it completed.
+static WAIT_PARK: WaitPark = WaitPark {
+    generation: AtomicU64::new(0),
+    waiters: AtomicUsize::new(0),
+    changed: Mutex::new(()),
+    condvar: Condvar::new(),
+};
+
+/// `XENORA_PREEMPTIVE_WAITS=1`, latched once: the wake sites check it on every
+/// signal, so the environment is never read again after the first call.
+pub(crate) fn preemptive_waits_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("XENORA_PREEMPTIVE_WAITS").is_some_and(|value| value == "1")
+    })
+}
+
+pub(crate) fn wait_park_generation() -> u64 {
+    WAIT_PARK.generation()
+}
+
+pub(crate) fn notify_wait_park() {
+    if preemptive_waits_enabled() {
+        WAIT_PARK.notify();
+    }
+}
+
+pub(crate) fn park_wait(expected: u64, timeout: Option<Duration>) -> u64 {
+    WAIT_PARK.park(expected, timeout)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -702,6 +818,56 @@ mod tests {
         let seen = parker.generation();
         let start = std::time::Instant::now();
         let now = parker.park(seen, Some(parker.clock_now() + 20_000));
+        assert_eq!(now, seen);
+        assert!(start.elapsed() >= Duration::from_millis(15));
+    }
+
+    /// Lost-wake litmus: the waiter snapshots the generation, checks the
+    /// wait state (still unsignaled), and the setter then signals in the
+    /// window between that check and the park. The park must observe the
+    /// changed generation and return at once, never sleep for the timeout.
+    #[test]
+    fn wait_park_set_between_check_and_park_is_not_lost() {
+        let latch = WaitPark::default();
+        let seen = latch.generation();
+        // Waiter's check: nothing ready at `seen`.
+        // Setter lands after the check, before the park.
+        latch.notify();
+        let start = std::time::Instant::now();
+        let now = latch.park(seen, Some(Duration::from_secs(1)));
+        assert_ne!(now, seen, "the wake must survive the check/park window");
+        assert!(
+            start.elapsed() < Duration::from_millis(50),
+            "a lost wake would have slept for the full timeout"
+        );
+    }
+
+    /// Two-thread handoff: one thread blocks in `park`, the other notifies.
+    #[test]
+    fn wait_park_handoffs_between_two_threads() {
+        let latch = Arc::new(WaitPark::default());
+        let seen = latch.generation();
+        let (parked_tx, parked_rx) = std::sync::mpsc::channel();
+        let waiter = {
+            let latch = Arc::clone(&latch);
+            std::thread::spawn(move || {
+                parked_tx.send(()).unwrap();
+                latch.park(seen, Some(Duration::from_secs(5)))
+            })
+        };
+        parked_rx.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        latch.notify();
+        let woke = waiter.join().unwrap();
+        assert_ne!(woke, seen);
+    }
+
+    #[test]
+    fn wait_park_timeout_reports_the_unchanged_generation() {
+        let latch = WaitPark::default();
+        let seen = latch.generation();
+        let start = std::time::Instant::now();
+        let now = latch.park(seen, Some(Duration::from_millis(20)));
         assert_eq!(now, seen);
         assert!(start.elapsed() >= Duration::from_millis(15));
     }

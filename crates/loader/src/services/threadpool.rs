@@ -1839,8 +1839,11 @@ impl CallbackTask for WaitWait {
 /// The scheduler's idle path sleeps until this deadline so due timers
 /// and expired wait timeouts are delivered by the pump even when every
 /// guest thread is blocked.
-pub(crate) fn legacy_deadline(state: &ServicesState) -> Option<u64> {
-    let now = state.clock.performance_count();
+///
+/// `now` is the caller's clock reading (one per scheduler turn/idle
+/// round). The hint is checked before it is ever needed, so a valid hint
+/// costs no clock read at all.
+pub(crate) fn legacy_deadline(state: &ServicesState, now: u64) -> Option<u64> {
     let mut tp = state.threadpool().lock().expect("threadpool state");
     if tp.deadline_hint_valid {
         // Conservative (never later than the true minimum; see the

@@ -2966,8 +2966,8 @@ run.
 | `create_committed_texture2d` | One level of `R8G8B8A8_UNORM` (28) or `BC1_UNORM` (71), 1–64 texels per side. BC1 sizes must be multiples of four. Rows are linear: 4 bytes per texel, or 8 bytes per 4×4 block. Xbox tiling is not handled. |
 | `create_shader_resource_view` | A `Texture2D` view of mip 0 of a single-level, single-slice 2D texture, in the resource's own format. |
 | `create_sampler` | Point filtering (`MIN_MAG_MIP_POINT`), wrap, mirror, clamp, border or mirror-once addressing on U, V and W, no LOD bias and a minimum LOD of 0. Every other address mode is refused. A border address mode is accepted only with one of the three border colours a native Metal sampler can hold: transparent black (`0, 0, 0, 0`), opaque black (`0, 0, 0, 1`) or opaque white (`1, 1, 1, 1`). Any other colour, including one with a NaN component, is refused. The border colour is ignored when no axis uses border addressing, as in D3D12. |
-| `create_root_signature` | Builds the same validated RTS0-shaped runtime model as the standalone payload path. The current executable shader ABI requires unambiguous pixel-visible SRV `t0` and sampler `s0` bindings in space 0. Tables may contain bounded multi-descriptor SRV or sampler ranges with explicit or `APPEND` offsets, and may include unused tables for other stages. Every range must fit within the 64-descriptor heap bound. Root constants, root descriptors, CBV/UAV ranges, static samplers, root flags and range flags remain unsupported. |
-| `create_root_signature_rts0` | Decodes and structurally revalidates a standalone RTS0 payload, rejecting trailing, gap or overlapping payload bytes. The live runtime enforces the same generalized bounded table contract as `create_root_signature`: unambiguous pixel `t0`/`s0` resolution, multi-descriptor SRV/sampler ranges, explicit/`APPEND` offsets, unused non-pixel tables and the 64-descriptor capacity bound. Root constants, root descriptors, CBV/UAV ranges, static samplers, nonzero root flags and descriptor-range flags fail explicitly. The 64 KiB payload cap, parameter/range bounds, root-cost accounting and lifetime ownership are enforced by the shared codec/runtime path. |
+| `create_root_signature` | Builds a runtime root signature from the host-side description. Only descriptor tables are accepted: pixel-visible SRV `t0` and sampler `s0` must both resolve, tables may contain bounded multi-descriptor SRV or sampler ranges with explicit offsets, and every range must fit within the 64-descriptor heap bound. A nonzero static-sampler count is refused because the description carries no sampler records to validate or bind. Root constants, root descriptors, CBV/UAV table ranges and range flags are refused on this path. |
+| `create_root_signature_rts0` | Decodes and structurally revalidates a standalone RTS0 payload, rejecting trailing, gap or overlapping payload bytes. The live runtime requires unambiguous pixel `t0`/`s0` resolution from a table, root SRV descriptor or validated static sampler, admits multi-descriptor SRV/sampler ranges, CBV/UAV ranges as bound metadata, explicit/`APPEND` offsets, unused non-pixel tables and codec-valid range flags, preserves root constants/root CBVs, and enforces the 64-descriptor capacity bound. Malformed static sampler records, malformed range flags and root flags outside the admitted set fail explicitly. The 64 KiB payload cap, parameter/range bounds, root-cost accounting and lifetime ownership are enforced by the shared codec/runtime path. |
 | `cmd_set_descriptor_heaps` | At most one heap of each type. |
 | `cmd_set_graphics_root_descriptor_table` | The base must be a GPU handle to a slot of the bound heap of the table's type, on the command list's device. The whole declared table, after explicit/`APPEND` range offsets are resolved, must fit in that heap from the base slot. The descriptor selected for register zero must be filled when a draw reads it. Changing the heaps or binding a different root signature clears every table. Setting the same heaps or the same root signature again keeps them. |
 
@@ -3731,7 +3731,13 @@ private ABI documentation, and have not been verified on Xbox hardware:
 - `DllCanUnloadNow` answers `S_OK` only when the reference count is zero and
   no interface object is live.
 
-Only `XThreadingImpl` is served. Its object is a guest COM view whose vtable
+`XThreadingImpl` is the interface described in detail here. The same flag also
+serves the user (with its gamertag and device-association interfaces), storage,
+package, networking, display HDR, accessibility/speech, system, analytics, Game
+UI, GameSave, store, game title/features/invites/events and display
+shell/capture classes through their own interface-slot tables in
+`crates/loader/src/services/gaming_runtime/private_api.rs`; that source is the
+authoritative class list. Its object is a guest COM view whose vtable
 has 31 slots: `QueryInterface`, `AddRef`, `Release`, then the interface
 methods in declaration order. The reference count lives in guest memory and is
 authoritative. `QueryInterface` validates the interface id, `AddRef` and
@@ -3756,8 +3762,39 @@ faults instead of reading a zero-filled argument.
 
 Only `XAsyncBeginAlloc` remains `E_NOTIMPL` because it has no public Microsoft
 documentation or verified signature. No interface version, platform identity,
-account, entitlement, authentication or purchase result is invented. Every other
-class answers `HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED)`.
+account, entitlement, authentication or purchase result is invented. Slots a
+class does not model answer `E_NOTIMPL`; an unknown class answers
+`HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED)`.
+
+The Game UI class serves the profile-card pair (slots 7/8), the player-picker
+triple (slots 11/12/13: async, result count, result), the notification-position
+hint (slot 16: the documented enum is accepted and has no effect because no
+toast notifications exist) and the text-entry triple
+(slots 17-19); text entry completes `E_ABORT` because no host dialog exists.
+The picker reads only what its answer needs from the documented arguments: the
+requesting user and the bounded selectable/preselected XUID lists. It confirms
+the offline user when the title offered that user (or offered no list),
+otherwise the first preselected player the title offered, and selects nobody
+when neither exists; a list over 64 entries or an unknown requesting user is
+refused with `E_INVALIDARG`. The count and result slots answer from the outcome
+remembered for the async block, so they cannot disagree with the request. This
+is a synthetic no-UI answer, not a claim that the title reaches the picker. In
+the reference port's Wine run that reaches the account page, among the user
+interfaces the title queries only the user provider and its gamertag interface
+and calls `XUserAddAsync` with `AddDefaultUserSilently`; it never queries the
+Game UI class. The account picker is the title's own UI, and the Game UI player
+picker is a separate multiplayer surface.
+
+The user class serves the documented add/result, identity, gamertag, state,
+guest, age-group, privilege and change-event calls. `XUserRegisterForChangeEvent`
+stores the title's queue, context and callback and delivers the documented
+`(context, local id, event)` `SignedInAgain` event when a user reaches the title
+through `XUserAddResult` or the Game UI picker; a registration created after
+sign-in is delivered once at registration time, and unregister cancels pending
+invocations. Device-association registration delivers one change record per
+noted device and registration. These are offline synthetic answers for one
+local fixture user; no Microsoft account, Xbox Live identity, token or
+entitlement is invented.
 
 An original PE32+ fixture exercises dynamic discovery of the six names, an
 ordinal alias, initialization, `QueryApiImpl`, task-queue creation, callback

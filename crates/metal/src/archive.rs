@@ -833,7 +833,12 @@ pub(crate) fn library_disk_cache_disabled() -> bool {
 /// hash dependency and `Cargo.toml` is outside this change's scope. Only the
 /// one-shot/update/finalize surface the library cache id needs. Correctness
 /// is pinned by the published test vectors in this module's tests.
-struct Sha256 {
+///
+/// `Clone` copies the chaining state and the current block buffer (all plain
+/// words), never any consumed input, so one pass over a source can seed
+/// several derived digests.
+#[derive(Clone)]
+pub(crate) struct Sha256 {
     state: [u32; 8],
     block: [u8; 64],
     block_len: usize,
@@ -1072,10 +1077,37 @@ pub(crate) fn library_options_cache_eligible(options: &MTLCompileOptions) -> boo
 /// borrowed text in place. Callers gate on
 /// [`library_options_cache_eligible`] first.
 pub(crate) fn library_cache_id(source: &str, options: &MTLCompileOptions) -> LibraryCacheId {
+    library_cache_id_from_hasher(msl_content_hasher(source), options)
+}
+
+/// SHA-256 state with the library-id domain tag, the source length and the
+/// source bytes already fed. `sha2::Sha256` copies its chaining state and
+/// block buffer, never the consumed source, so one pass over the source can
+/// feed both the prepared-pipeline content id ([`msl_content_id`]) and the
+/// library cache id ([`library_cache_id_from_hasher`]).
+pub(crate) fn msl_content_hasher(source: &str) -> Sha256 {
     let mut hasher = Sha256::new();
     hasher.update(b"xenora-metal-library-v1\0");
     hasher.update(&(source.len() as u64).to_le_bytes());
     hasher.update(source.as_bytes());
+    hasher
+}
+
+/// Content id of the MSL alone: the digest of the state
+/// [`msl_content_hasher`] produced, before any compile-option fields.
+pub(crate) fn msl_content_id(hasher: &Sha256) -> [u8; 32] {
+    hasher.clone().finalize().into()
+}
+
+/// Completes a [`msl_content_hasher`] state with the compile-option fields
+/// [`library_cache_id`] digests. Splitting the hasher at the option boundary
+/// keeps the resulting id byte-identical to the former one-shot form (pinned
+/// by `library_cache_id_split_matches_one_shot`), so persisted metallibs are
+/// not invalidated.
+pub(crate) fn library_cache_id_from_hasher(
+    mut hasher: Sha256,
+    options: &MTLCompileOptions,
+) -> LibraryCacheId {
     hasher.update(&options.mathMode().0.to_le_bytes());
     hasher.update(&options.mathFloatingPointFunctions().0.to_le_bytes());
     hasher.update(&(options.languageVersion().0 as u64).to_le_bytes());
@@ -1217,6 +1249,43 @@ where
         self.recency.push_back(key);
         evicted
     }
+}
+
+/// Upper bound on memoized MSL content ids. Each entry retains its source
+/// `Arc`, so an address can never be recycled under a stale id, plus the
+/// hasher state (chaining words and one block buffer, never the source); the
+/// cap matches the hashed-library cache bound.
+const MAX_MSL_CONTENT_IDS: usize = 256;
+
+/// SHA-256 state for one MSL allocation, memoized by allocation identity.
+///
+/// The key is `(data address, length)` and the entry keeps a strong `Arc` to
+/// the source, so a freed allocation can never lend its address to a different
+/// string. A distinct allocation with equal contents recomputes the same state
+/// once and then has its own entry. This is what lets the prepared key, shard
+/// selection, library cache id and pipeline-registry intern share one pass
+/// over the source instead of each hashing the whole text again.
+pub(crate) fn msl_hasher_cached(msl: &std::sync::Arc<str>) -> Sha256 {
+    static IDS: std::sync::OnceLock<
+        std::sync::Mutex<LruCache<(usize, usize), (std::sync::Arc<str>, Sha256)>>,
+    > = std::sync::OnceLock::new();
+    let ids = IDS.get_or_init(|| std::sync::Mutex::new(LruCache::new(MAX_MSL_CONTENT_IDS)));
+    let key = (msl.as_ptr() as usize, msl.len());
+    let mut ids = ids
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((_, hasher)) = ids.get(&key) {
+        return hasher.clone();
+    }
+    let hasher = msl_content_hasher(msl);
+    ids.insert(key, (std::sync::Arc::clone(msl), hasher.clone()));
+    hasher
+}
+
+/// Content id of one MSL allocation, memoized by allocation identity (see
+/// [`msl_hasher_cached`]).
+pub fn msl_content_id_cached(msl: &std::sync::Arc<str>) -> [u8; 32] {
+    msl_content_id(&msl_hasher_cached(msl))
 }
 
 /// The hashed in-memory library cache, scoped by `(device_registry_id,
@@ -2104,6 +2173,16 @@ fn record_completed_save(state: &mut ArchiveState, record: CompletedArchiveSave)
     true
 }
 
+/// Takes the save record the finish-time flush should answer from: a pending
+/// completion the writer has not applied yet takes precedence, else the one
+/// the writer already applied (see [`apply_completed_save_on_writer`]).
+fn take_flushable_save(state: &mut ArchiveState) -> Option<CompletedArchiveSave> {
+    state
+        .completed_save
+        .take()
+        .or_else(|| state.applied_save.take())
+}
+
 /// Clones the shard's live archive object handle (brief lock; callers drop
 /// the clone's lock before any Metal call on it). `None` when the shard is
 /// lazily deferred/detached and has not been materialized yet: callers that
@@ -2396,6 +2475,93 @@ fn apply_completed_periodic_save(inner: &ArchiveInner, state: &mut ArchiveState)
     true
 }
 
+/// One bare, empty `MTLBinaryArchive` object for `device`, or `None` when
+/// Metal refuses to create one.
+fn create_empty_archive_object(
+    device: &ProtocolObject<dyn MTLDevice>,
+) -> Option<Retained<ProtocolObject<dyn MTLBinaryArchive>>> {
+    PipelineBinaryArchive::create_empty(device)
+        .ok()
+        .and_then(|fresh| clone_archive_object(&fresh.inner))
+}
+
+/// Applies a finished save on the writer thread: reopens the just-written
+/// shard without holding any shard lock, then installs the replacement under
+/// it.
+///
+/// This is the load that [`apply_completed_periodic_save`] used to run under
+/// the search guard on a creation thread. The save job records its outcome and
+/// calls this before clearing `save_pending`, so other threads keep coalescing
+/// on the pending save until the fresh object is installed. The record moves to
+/// [`ArchiveState::applied_save`], which the finish-time flush reads; the
+/// autosave poll reads only `completed_save`, so it never reopens a shard this
+/// function already replaced.
+fn apply_completed_save_on_writer(inner: &ArchiveInner) {
+    let record = {
+        let mut state = inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.completed_save.take()
+    };
+    let Some(record) = record else {
+        return;
+    };
+    let saved_len = record.outcome.as_ref().ok().copied();
+    // Reopen (or build the fallback) with no shard lock held.
+    let replacement = match saved_len {
+        Some(saved_len) => match reopen_archive_object(&inner.device, &record.path) {
+            Ok(fresh) => Some((fresh, saved_len)),
+            Err(error) => {
+                eprintln!(
+                    "xenora-metal: reopening just-saved binary archive at {} failed: \
+                     {error}; attaching a fresh empty archive instead",
+                    record.path.display()
+                );
+                create_empty_archive_object(&inner.device).map(|fresh| (fresh, 0))
+            }
+        },
+        None => create_empty_archive_object(&inner.device).map(|fresh| (fresh, 0)),
+    };
+    let mut state = inner
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match replacement {
+        Some((fresh, base_len)) => {
+            fold_stats_for_replacement(&mut state);
+            state.serialized = false;
+            state.base_len = base_len;
+            *inner
+                .archive
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(fresh);
+            *inner
+                .source_path
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                saved_len.is_some().then(|| record.path.clone());
+        }
+        None => {
+            eprintln!(
+                "xenora-metal: creating a fresh binary archive failed too; keeping the \
+                 already-serialized archive attached (periodic saves disabled for this shard)"
+            );
+            state.autosave_failed = true;
+        }
+    }
+    if let Err((operation, detail)) = &record.outcome {
+        eprintln!(
+            "xenora-metal: binary archive periodic save failed at {}: {} \
+             (periodic saves disabled for this shard until reattach)",
+            record.path.display(),
+            MetalError::new(*operation, detail.clone())
+        );
+        state.autosave_failed = true;
+    }
+    state.applied_save = Some(record);
+}
+
 /// Clone of a just-created archive object's handle (self-replacement
 /// fallback path above).
 fn clone_archive_object_from(
@@ -2434,6 +2600,12 @@ struct ArchiveState {
     /// the autosave poll or the finish-time flush in `save_to_path`.
     /// `None` until the writer thread records it.
     completed_save: Option<CompletedArchiveSave>,
+    /// Outcome of a completed save whose reopened replacement the writer
+    /// thread already installed (see `apply_completed_save_on_writer`).
+    /// Kept so the finish-time flush can still answer with the recorded
+    /// outcome after the writer consumed `completed_save`; poll consumers
+    /// (compute autosave) read only `completed_save` and never see it.
+    applied_save: Option<CompletedArchiveSave>,
     /// A lazy (deferred/detached) shard's first materialization failed;
     /// don't retry the Metal open on every build (one log line per
     /// session per shard). Cleared by `detach_loaded_object_keeping_path`.
@@ -3040,6 +3212,7 @@ impl PipelineBinaryArchive {
                         autosave_failed: false,
                         serialized: false,
                         completed_save: None,
+                        applied_save: None,
                         lazy_open_failed: false,
                         base_len,
                         bytes_per_add_estimate: DEFAULT_BYTES_PER_ADD_ESTIMATE,
@@ -3099,6 +3272,7 @@ impl PipelineBinaryArchive {
                     autosave_failed: false,
                     serialized: false,
                     completed_save: None,
+                    applied_save: None,
                     lazy_open_failed: false,
                     base_len,
                     bytes_per_add_estimate: DEFAULT_BYTES_PER_ADD_ESTIMATE,
@@ -3321,7 +3495,7 @@ impl PipelineBinaryArchive {
         self.inner
             .last_periodic_save_enqueue_ms
             .store(now_ms.max(1), Ordering::Relaxed);
-        match self.enqueue_save_to_path(&path) {
+        match self.enqueue_save_to_path_with(&path, true) {
             Ok(_) => false,
             Err(error) => {
                 eprintln!(
@@ -3352,11 +3526,11 @@ impl PipelineBinaryArchive {
     /// archive for that search. Other shards' guards are independent.
     pub(crate) fn lock_for_search(&self) -> PipelineArchiveSearchGuard<'_> {
         let mut state = self.lock_state();
-        // Collect a finished periodic save and reopen this shard before
-        // the search, so the search and any harvest use the fresh,
-        // never-serialized replacement object.
-        apply_completed_periodic_save(&self.inner, &mut state);
-        // Lazy shards materialize here, under the shard lock (singleflight).
+        // A finished periodic render save is installed by the writer thread
+        // (see `apply_completed_save_on_writer`), never here: reopening a
+        // saved shard under this guard would stall a creation thread on a
+        // disk load. Lazy shards materialize here, under the shard lock
+        // (singleflight).
         ensure_archive_object(&self.inner, &mut state);
         PipelineArchiveSearchGuard {
             archive: self,
@@ -3372,9 +3546,8 @@ impl PipelineBinaryArchive {
     /// pipeline creation itself still proceeds from source.
     pub(crate) fn try_lock_for_search(&self) -> Option<PipelineArchiveSearchGuard<'_>> {
         let mut state = self.inner.state.try_lock().ok()?;
-        // Same periodic-save collection as `lock_for_search`: at most one
-        // reopen per interval, under this shard's lock only.
-        apply_completed_periodic_save(&self.inner, &mut state);
+        // Same rule as `lock_for_search`: the writer installs finished saves;
+        // this guard only materializes a deferred shard.
         ensure_archive_object(&self.inner, &mut state);
         Some(PipelineArchiveSearchGuard {
             archive: self,
@@ -3703,7 +3876,29 @@ impl PipelineBinaryArchive {
         &self,
         path: &Path,
     ) -> Result<ArchiveSaveEnqueue, MetalError> {
+        self.enqueue_save_to_path_with(path, false)
+    }
+
+    /// [`Self::enqueue_save_to_path`] with `apply_on_writer`: when true, the
+    /// writer thread installs the reopened replacement itself after the
+    /// serialize (see [`apply_completed_save_on_writer`]) instead of leaving
+    /// the reopen to whichever thread next takes the shard lock. Used by the
+    /// render periodic save, whose reopen used to run under the search guard
+    /// on a creation thread.
+    fn enqueue_save_to_path_with(
+        &self,
+        path: &Path,
+        apply_on_writer: bool,
+    ) -> Result<ArchiveSaveEnqueue, MetalError> {
         validate_save_target(path)?;
+        // A save is already queued/running (or the writer is installing its
+        // replacement): coalesce before looking at the shard state. During
+        // the writer's unlocked reopen the shard is still latched serialized,
+        // so the check below would otherwise report an error for work that
+        // this pending save already covers.
+        if self.save_pending() {
+            return Ok(ArchiveSaveEnqueue::Coalesced);
+        }
         // Best-effort synchronous short-circuits when the shard lock is
         // free: an already-recorded completion covers this request, and
         // an already-serialized object fails here with the same error the
@@ -3743,9 +3938,13 @@ impl PipelineBinaryArchive {
                     },
                 );
             }
+            if apply_on_writer {
+                apply_completed_save_on_writer(&inner);
+            }
             // Clear the pending flag only after the completion record is
-            // stored, so flush waiters that observe the flag clearing (or
-            // the queue key disappearing right after) always find it.
+            // stored (and any writer-side replacement installed), so flush
+            // waiters that observe the flag clearing (or the queue key
+            // disappearing right after) always find it.
             inner.save_pending.store(false, Ordering::Release);
         });
         match shared_save_queue().enqueue(self.inner_key(), job) {
@@ -3782,7 +3981,7 @@ impl PipelineBinaryArchive {
             // complete-the-write semantics.
             let _ = shared_save_queue().wait_for_key(self.inner_key(), None);
         }
-        let record = self.lock_state().completed_save.take()?;
+        let record = take_flushable_save(&mut self.lock_state())?;
         if record.path != path {
             return Some(Err(MetalError::new(
                 "serializeToURL",
@@ -4310,12 +4509,14 @@ mod tests {
         archive_writer_qos_keeping_from, binary_archive_identity_dir, cleanup_archive_dir_inner,
         ensure_not_serialized, fnv1a_64, fold_stats_for_replacement, harvest_admission,
         is_uuid_metallib_name, library_cache_dir_from_save_path, library_cache_id,
-        library_compile_permits, library_compile_permits_for, library_manifest_matches,
-        library_manifest_path, library_metallib_path, library_options_cache_eligible,
-        load_cached_library, miss_build_permits_for, periodic_save_debounce_due,
+        library_cache_id_from_hasher, library_compile_permits, library_compile_permits_for,
+        library_manifest_matches, library_manifest_path, library_metallib_path,
+        library_options_cache_eligible, load_cached_library, miss_build_permits_for,
+        msl_content_hasher, msl_content_id_cached, periodic_save_debounce_due,
         persist_library_metallib, record_completed_save, render_autosave_due, sanitize_device_slug,
         serialized_size_estimate, shard_file_names, shard_index, sorted_library_function_names,
-        stale_temp_pid, updated_bytes_per_add_estimate, validate_attached_archive_count,
+        stale_temp_pid, take_flushable_save, updated_bytes_per_add_estimate,
+        validate_attached_archive_count,
         validate_serialized_archive_len, with_serial_library_compile, write_library_manifest,
     };
 
@@ -4466,6 +4667,7 @@ mod tests {
             autosave_failed: false,
             serialized: false,
             completed_save: None,
+            applied_save: None,
             lazy_open_failed: false,
             base_len: 0,
             bytes_per_add_estimate: DEFAULT_BYTES_PER_ADD_ESTIMATE,
@@ -4656,6 +4858,7 @@ mod tests {
             autosave_failed: false,
             serialized: true,
             completed_save: None,
+            applied_save: None,
             lazy_open_failed: false,
             base_len: 0,
             bytes_per_add_estimate: DEFAULT_BYTES_PER_ADD_ESTIMATE,
@@ -4770,6 +4973,7 @@ mod tests {
             autosave_failed: false,
             serialized: false,
             completed_save: None,
+            applied_save: None,
             lazy_open_failed: false,
             base_len: 0,
             bytes_per_add_estimate: DEFAULT_BYTES_PER_ADD_ESTIMATE,
@@ -4792,6 +4996,41 @@ mod tests {
         let record = state.completed_save.expect("first outcome preserved");
         assert_eq!(record.path, PathBuf::from("shard-00.metallib"));
         assert_eq!(record.outcome, Ok(4096));
+    }
+
+    #[test]
+    fn flushable_save_prefers_pending_then_applied() {
+        // The writer moves its record from `completed_save` to `applied_save`
+        // after installing the reopened replacement. The finish-time flush
+        // must still answer with that outcome, and a not-yet-applied record
+        // keeps precedence.
+        let mut state = ArchiveState {
+            last_search: Instant::now(),
+            stats: BinaryArchiveStats::default(),
+            stats_base: BinaryArchiveStats::default(),
+            autosave_failed: false,
+            serialized: false,
+            completed_save: Some(CompletedArchiveSave {
+                path: PathBuf::from("pending.metallib"),
+                outcome: Ok(11),
+            }),
+            applied_save: Some(CompletedArchiveSave {
+                path: PathBuf::from("applied.metallib"),
+                outcome: Ok(22),
+            }),
+            lazy_open_failed: false,
+            base_len: 0,
+            bytes_per_add_estimate: DEFAULT_BYTES_PER_ADD_ESTIMATE,
+            bytes_per_add_measured: false,
+        };
+        let first = take_flushable_save(&mut state).expect("pending record first");
+        assert_eq!(first.path, PathBuf::from("pending.metallib"));
+        assert_eq!(first.outcome, Ok(11));
+        let second = take_flushable_save(&mut state).expect("applied record second");
+        assert_eq!(second.path, PathBuf::from("applied.metallib"));
+        assert_eq!(second.outcome, Ok(22));
+        assert!(take_flushable_save(&mut state).is_none());
+        assert!(state.completed_save.is_none() && state.applied_save.is_none());
     }
 
     #[test]
@@ -5493,6 +5732,37 @@ mod tests {
             !library_options_cache_eligible(&first),
             "install name makes options hashed-path ineligible"
         );
+    }
+
+    #[test]
+    fn library_cache_id_split_matches_one_shot() {
+        use objc2_metal::{MTLCompileOptions, MTLMathFloatingPointFunctions, MTLMathMode};
+        let options = MTLCompileOptions::new();
+        options.setMathMode(MTLMathMode::Safe);
+        options.setMathFloatingPointFunctions(MTLMathFloatingPointFunctions::Precise);
+        for source in [
+            "",
+            "kernel void a() {}",
+            "fragment float4 ps() { return float4(1); }",
+        ] {
+            assert_eq!(
+                library_cache_id_from_hasher(msl_content_hasher(source), &options),
+                library_cache_id(source, &options),
+                "splitting the hasher at the option boundary is byte-identical"
+            );
+        }
+    }
+
+    #[test]
+    fn msl_content_id_is_content_addressed_and_memoized_by_allocation() {
+        let first: std::sync::Arc<str> = std::sync::Arc::from("kernel void a() {}");
+        let second: std::sync::Arc<str> = std::sync::Arc::from("kernel void a() {}");
+        // Distinct allocations with equal contents agree (content addressing),
+        // and a repeat on the same allocation is served from the memo.
+        assert_eq!(msl_content_id_cached(&first), msl_content_id_cached(&second));
+        assert_eq!(msl_content_id_cached(&first), msl_content_id_cached(&first));
+        let other: std::sync::Arc<str> = std::sync::Arc::from("kernel void b() {}");
+        assert_ne!(msl_content_id_cached(&first), msl_content_id_cached(&other));
     }
 
     #[test]

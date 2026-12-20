@@ -285,11 +285,11 @@ impl Waitable {
     /// take: leaving it set would deliver one `SetEvent` twice (this
     /// waiter and the next poller/waiter). Non-pulse readiness delegates
     /// to [`Self::consume`].
-    pub(super) fn consume_satisfied(&mut self, teb: u64, via_pulse: bool) -> bool {
+    pub(super) fn consume_satisfied(&mut self, teb: u64, via_pulse: bool, parked: bool) -> bool {
         if via_pulse && matches!(self, Self::Event { .. }) {
             return false;
         }
-        self.consume(teb)
+        self.consume_for(teb, parked)
     }
 
     /// Take the signal if it is still present; true if it was an abandoned
@@ -301,6 +301,14 @@ impl Waitable {
     /// is defence in depth for any caller that races a reset between its
     /// check and here.
     pub(super) fn consume(&mut self, teb: u64) -> bool {
+        self.consume_for(teb, true)
+    }
+
+    /// `consume` with the waiter's kind: a parked waiter takes a signal
+    /// already counted for waiters (`pending`) first, while a fresh wait
+    /// takes the stored latch and clears the count (Windows keeps at most
+    /// one stored signal, so a fresh taker leaves none behind).
+    fn consume_for(&mut self, teb: u64, parked: bool) -> bool {
         match self {
             Self::Event {
                 manual_reset,
@@ -309,12 +317,15 @@ impl Waitable {
                 ..
             } => {
                 if !*manual_reset {
-                    // A signal already assigned to a parked waiter goes
-                    // first, leaving a stored latch for the next one.
-                    if *pending > 0 {
+                    if parked && *pending > 0 {
                         *pending -= 1;
-                    } else {
+                    } else if *signaled {
                         *signaled = false;
+                        if !parked {
+                            *pending = 0;
+                        }
+                    } else if *pending > 0 {
+                        *pending -= 1;
                     }
                 }
             }
@@ -749,9 +760,12 @@ fn insert_mutex(
 }
 
 /// `WaitForSingleObject`/`WaitForSingleObjectEx`: park the caller until the
-/// object signals or the timeout elapses, the alertable form bounded out as
-/// the surface documents. A blocked import restarts here through the resume
-/// machinery.
+/// object signals or the timeout elapses. A nonzero `alertable` is refused
+/// with `ERROR_NOT_SUPPORTED`: APCs are not delivered by guest waits (the
+/// only modelled APC queue is the main thread's `SleepEx` queue in
+/// `phoenix_final_services`), so the wait cannot honour its documented
+/// `WAIT_IO_COMPLETION` contract and must not silently block instead. A
+/// blocked import restarts here through the resume machinery.
 pub(super) fn wait_for_single(
     state: &Arc<ServicesState>,
     memory: &mut GuestMemory,
@@ -765,6 +779,10 @@ pub(super) fn wait_for_single(
         trace_handle_transition("wait_single_resumed", handle, teb, "result_ready");
         return result.map(|value| value as u32);
     }
+    if alertable != 0 {
+        return state.fail(teb, ERROR_NOT_SUPPORTED, WAIT_FAILED as u32);
+    }
+    let _ = extended;
     // The trace details are formatted only when a trace filter names
     // this handle: formatting first (the previous shape) allocated a
     // String on every poll, including the settled-off busy-poll path.
@@ -780,10 +798,6 @@ pub(super) fn wait_for_single(
     if handle_trace_wanted(handle) {
         trace_handle_range("wait", handle, teb, &format!("timeout={timeout}"));
     }
-    // Alertable waits use the ordinary object-wait path (queued APCs are
-    // not delivered by them yet; refusing outright would fail the guest
-    // call instead of blocking until signal/timeout).
-    let _ = (extended, alertable);
     run_pending_children_for_wait(state, &[handle], memory);
     if timeout != 0 {
         if let Err(error) = state
@@ -806,7 +820,10 @@ pub(super) fn wait_for_single(
 
 /// `SignalObjectAndWait`: signal one object and park on another atomically.
 /// A blocked import restarts here with only the wait pending, exactly as the
-/// handwritten service resumed it.
+/// handwritten service resumed it. A nonzero `alertable` is refused with
+/// `ERROR_NOT_SUPPORTED` before the signal: APCs are not delivered by guest
+/// waits, and refusing after signaling would leave the first object signaled
+/// by a call that failed.
 pub(super) fn signal_object_and_wait(
     state: &Arc<ServicesState>,
     teb: u64,
@@ -818,12 +835,15 @@ pub(super) fn signal_object_and_wait(
     if let Some(result) = resume_wait(state, teb) {
         return result.map(|value| value as u32);
     }
-    let _ = alertable;
+    if alertable != 0 {
+        return state.fail(teb, ERROR_NOT_SUPPORTED, WAIT_FAILED as u32);
+    }
     signal_and_wait(state, teb, signal, wait, timeout).map(|value| value as u32)
 }
 
 /// `WaitForMultipleObjects`/`WaitForMultipleObjectsEx`: park on up to 64
-/// objects, any or all, the alertable form bounded out.
+/// objects, any or all. A nonzero `alertable` is refused with
+/// `ERROR_NOT_SUPPORTED` after argument validation (see `wait_for_single`).
 // Keep the ABI arguments and entry-point selector explicit in the service bridge.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn wait_for_multiple(
@@ -840,9 +860,12 @@ pub(super) fn wait_for_multiple(
     if let Some(result) = resume_wait(state, teb) {
         return result.map(|value| value as u32);
     }
-    let _ = (extended, alertable);
+    let _ = extended;
     if !(1..=64).contains(&count) || address == 0 {
         return state.fail(teb, ERROR_INVALID_PARAMETER, WAIT_FAILED as u32);
+    }
+    if alertable != 0 {
+        return state.fail(teb, ERROR_NOT_SUPPORTED, WAIT_FAILED as u32);
     }
     let mut handles = [0; 64];
     let handles = &mut handles[..count as usize];
@@ -887,27 +910,6 @@ fn wake_object_waiters(state: &ServicesState) {
     state.hooks.bump_wake_generation();
 }
 
-/// Parked, runnable waiters on `object`: how many signals an auto-reset
-/// event must hand out one by one instead of collapsing into its boolean
-/// latch. Callers hold the object table, so no waiter can park between this
-/// scan and the signal (`wait_for_objects` holds that table across its
-/// check-and-park); the lock order is objects, then threads, then the
-/// waitable, the one `abandon_mutexes` already uses.
-fn parked_waiters(state: &ServicesState, object: &Arc<Mutex<Waitable>>) -> u32 {
-    let table = state.threads.lock().expect("guest thread table");
-    table
-        .waits
-        .iter()
-        .filter(|(teb, pending)| {
-            matches!(pending, Pending::Objects(wait) if wait.objects.iter().any(|parked| Arc::ptr_eq(parked, object)))
-                && table
-                    .threads
-                    .values()
-                    .any(|thread| thread.teb == **teb && thread.suspend == 0)
-        })
-        .count() as u32
-}
-
 fn signal_and_wait(
     state: &ServicesState,
     teb: u64,
@@ -936,12 +938,10 @@ fn signal_and_wait(
     // this signal either lands before its check (seen) or after its park
     // (latched for its resume), never in the window between. Dropping the
     // table lock first (the previous shape) reopened that window here.
-    let waiters = parked_waiters(state, &signal);
     let wake = match signal_waitable(
         &mut signal.lock().expect("guest waitable state"),
         access,
         teb,
-        waiters,
     ) {
         Ok(wake) => wake,
         Err(error) => return state.fail(teb, error, WAIT_FAILED),
@@ -955,12 +955,7 @@ fn signal_and_wait(
     wait_for_resolved_objects(state, teb, &[&wait], &[wait_handle], false, timeout)
 }
 
-fn signal_waitable(
-    object: &mut Waitable,
-    access: u32,
-    teb: u64,
-    waiters: u32,
-) -> Result<bool, u32> {
+fn signal_waitable(object: &mut Waitable, access: u32, teb: u64) -> Result<bool, u32> {
     match object {
         Waitable::Event {
             manual_reset,
@@ -973,17 +968,15 @@ fn signal_waitable(
             }
             if *manual_reset {
                 *signaled = true;
+            } else if *signaled {
+                // A stored signal already covers one waiter; each further set
+                // must release another one instead of collapsing into the
+                // boolean. A fresh wait that takes the stored signal clears
+                // the count again, so at most one signal survives when no
+                // waiter consumes it.
+                *pending += 1;
             } else {
-                // One signal per parked waiter: a burst of SetEvent calls
-                // must not collapse into the single boolean (each set
-                // releases a waiter on Windows even before it runs). Beyond
-                // the waiters, at most one signal is stored.
-                let units = u32::from(*signaled) + *pending;
-                if waiters > units {
-                    *pending += 1;
-                } else {
-                    *signaled = true;
-                }
+                *signaled = true;
             }
             Ok(true)
         }
@@ -1122,11 +1115,12 @@ fn parked_reservations(
             // A suspended waiter cannot take anything (docs/runtime/threads.md:
             // "A wait is not satisfied while its thread is suspended"), so it
             // must not reserve a latch either: the permit stays available to
-            // running threads until the waiter is resumed.
-            table
+            // running threads until the waiter is resumed. A wait with no
+            // thread entry (a restored or synthetic park) is not suspended.
+            !table
                 .threads
                 .values()
-                .any(|thread| thread.teb == waiter && thread.suspend == 0)
+                .any(|thread| thread.teb == waiter && thread.suspend != 0)
                 && waiter != teb
                 && matches!(pending, Pending::Objects(wait) if wait.objects.iter().any(|parked| Arc::ptr_eq(parked, object)))
         });
@@ -1404,13 +1398,14 @@ fn resume_parked_wait_reserved(
         teb,
         reserved,
     );
-    // Hybrid word wake: the parked futex word really changed (a host
-    // helper observed the guest's own release store), so the guest's
-    // post-wake recheck may run. The wait completes without consuming a
-    // semaphore count: the futex manager's protocol is that the woken
-    // thread re-checks its lock word and re-parks if it is still held.
-    // Only single-object waits are eligible; wait-all keeps its latch
-    // semantics.
+    // Hybrid word wake: either a host helper observed the guest's own
+    // release store on the parked futex word, or the scheduler's bounded
+    // futex recheck (XENORA_FUTEX_RECHECK=1) decided the waiter has
+    // waited long enough to re-CAS on its own. The wait completes
+    // without consuming a semaphore count: the futex manager's protocol
+    // is that the woken thread re-checks its lock word and re-parks if it
+    // is still held. Only single-object waits are eligible; wait-all
+    // keeps its latch semantics.
     let word_woken = !pending.all && pending.objects.len() == 1 && state.take_word_woken(teb);
     let result = satisfied.or_else(|| word_woken.then_some(Ok(WAIT_OBJECT_0)));
     // Correlated resume trace (sampled like park, or filtered to one
@@ -1573,7 +1568,7 @@ fn try_satisfy_pulsed(
             reserved_at(position) && consumable_latch_present(&guards[position]);
         let via_pulse = guards[position].pulse_advanced(snapshot(position))
             && (!guards[position].is_ready(teb) || latch_is_preserved);
-        if guards[position].consume_satisfied(teb, via_pulse) {
+        if guards[position].consume_satisfied(teb, via_pulse, pulse_epochs.is_some()) {
             abandoned.get_or_insert(distinct[position].0 as u64);
         }
     }
@@ -2121,14 +2116,6 @@ pub(super) fn set_or_reset_event_typed(
         return state.fail(teb, ERROR_INVALID_HANDLE, 0);
     };
     let event_ptr = Arc::as_ptr(event);
-    // One signal per parked waiter for an auto-reset event (see
-    // `parked_waiters`): sampled under the object table, before the waitable
-    // is locked, so the lock order stays objects, threads, waitable.
-    let waiters = if signaled {
-        parked_waiters(state, event)
-    } else {
-        0
-    };
     let mut event = event.lock().expect("guest waitable state");
     let Waitable::Event {
         manual_reset,
@@ -2145,13 +2132,10 @@ pub(super) fn set_or_reset_event_typed(
     if signaled {
         if *manual_reset {
             *current = true;
+        } else if *current {
+            *pending += 1;
         } else {
-            let units = u32::from(*current) + *pending;
-            if waiters > units {
-                *pending += 1;
-            } else {
-                *current = true;
-            }
+            *current = true;
         }
     } else {
         *current = false;
@@ -2241,7 +2225,6 @@ pub(super) fn signal_event_handle(state: &ServicesState, handle: u64) -> bool {
         return false;
     }
     let event_ptr = Arc::as_ptr(event);
-    let waiters = parked_waiters(state, event);
     let mut event = event.lock().expect("guest waitable state");
     let Waitable::Event {
         manual_reset,
@@ -2254,13 +2237,10 @@ pub(super) fn signal_event_handle(state: &ServicesState, handle: u64) -> bool {
     };
     if *manual_reset {
         *current = true;
+    } else if *current {
+        *pending += 1;
     } else {
-        let units = u32::from(*current) + *pending;
-        if waiters > units {
-            *pending += 1;
-        } else {
-            *current = true;
-        }
+        *current = true;
     }
     // Sampled signal trace: first 200 per kind, then every 10,000th.
     // Host-side landing (graphics fence poll): no guest signaler TEB.
@@ -3342,6 +3322,55 @@ mod tests {
     }
 
     #[test]
+    fn zero_count_positive_word_release_bumps_the_wake_generation() {
+        let (state, mut memory) = test_state();
+        // Count 0: every token is gone, the shape left by the futex
+        // manager's packed acquire consuming the last permit.
+        let semaphore =
+            create_semaphore_typed(&state, &memory, TEST_TEB, 0, 0, 1, 0, true).unwrap();
+        let waitable = waitable_arc(&state, semaphore);
+        let waiter = TEST_TEB + 0x1000;
+        park_wait(&state, waiter, vec![Arc::clone(&waitable)], false);
+        assert!(matches!(
+            resume_wait(&state, waiter),
+            Some(Err(ExitReason::GuestBlocked))
+        ));
+        let before = state.hooks.wake_generation();
+        assert_eq!(
+            release_semaphore_typed(&state, &mut memory, TEST_TEB, semaphore, 1, 0).unwrap(),
+            1
+        );
+        assert!(
+            state.hooks.wake_generation() > before,
+            "a semaphore release must bump the scheduler wake generation"
+        );
+        assert_eq!(resume_wait(&state, waiter), Some(Ok(WAIT_OBJECT_0)));
+    }
+
+    #[test]
+    fn bounded_futex_recheck_resumes_a_parked_wait_without_consuming_a_count() {
+        let (state, memory) = test_state();
+        let semaphore =
+            create_semaphore_typed(&state, &memory, TEST_TEB, 0, 0, 1, 0, true).unwrap();
+        let waitable = waitable_arc(&state, semaphore);
+        let waiter = TEST_TEB + 0x1000;
+        park_wait(&state, waiter, vec![Arc::clone(&waitable)], false);
+        assert!(matches!(
+            resume_wait(&state, waiter),
+            Some(Err(ExitReason::GuestBlocked))
+        ));
+        // The scheduler's bounded recheck marks the TEB exactly like a word
+        // wake: the wait reports success and the guest re-CASes...
+        state.note_word_woken(waiter);
+        assert_eq!(resume_wait(&state, waiter), Some(Ok(WAIT_OBJECT_0)));
+        // ...without taking the semaphore token that was never posted.
+        match &*waitable.lock().unwrap() {
+            Waitable::Semaphore { count, .. } => assert_eq!(*count, 0),
+            _ => panic!("expected a semaphore"),
+        }
+    }
+
+    #[test]
     fn pulse_with_no_waiters_does_not_latch_for_a_later_waiter() {
         let (state, mut memory) = test_state();
         let event = create_event_typed(&state, TEST_TEB, 0, 0, 0, 0).unwrap();
@@ -3826,6 +3855,113 @@ mod tests {
     }
 
     #[test]
+    fn alertable_waits_are_refused_instead_of_silently_blocking() {
+        // APCs are not delivered by guest waits (only the main thread's
+        // SleepEx queue exists), so the alertable forms cannot honour their
+        // WAIT_IO_COMPLETION contract. They must fail explicitly - even for an
+        // already-signaled object - instead of blocking like the
+        // non-alertable form.
+        let (state, mut memory) = test_state();
+        let event = create_event_typed(&state, TEST_TEB, 0, 1, 1, 0).unwrap();
+        assert_eq!(
+            wait_for_single(&state, &mut memory, TEST_TEB, event, 0, 1, true).unwrap(),
+            WAIT_FAILED as u32
+        );
+        assert_eq!(state.last_error(TEST_TEB), ERROR_NOT_SUPPORTED);
+        memory.write_u64(TEST_BASE, event).unwrap();
+        assert_eq!(
+            wait_for_multiple(
+                &state,
+                &mut memory,
+                TEST_TEB,
+                1,
+                TEST_BASE,
+                0,
+                INFINITE,
+                1,
+                true
+            )
+            .unwrap(),
+            WAIT_FAILED as u32
+        );
+        assert_eq!(state.last_error(TEST_TEB), ERROR_NOT_SUPPORTED);
+        // The refusal takes nothing: the manual-reset event stays signaled.
+        assert_eq!(poll(&state, &mut memory, event), WAIT_OBJECT_0);
+    }
+
+    #[test]
+    fn alertable_signal_and_wait_refuses_before_signaling() {
+        let (state, mut memory) = test_state();
+        let signal = create_event_typed(&state, TEST_TEB, 0, 0, 0, 0).unwrap();
+        let wait = create_event_typed(&state, TEST_TEB, 0, 0, 0, 0).unwrap();
+        assert_eq!(
+            signal_object_and_wait(&state, TEST_TEB, signal, wait, 0, 1).unwrap(),
+            WAIT_FAILED as u32
+        );
+        assert_eq!(state.last_error(TEST_TEB), ERROR_NOT_SUPPORTED);
+        // Refused before the signal: the first object is untouched.
+        assert_eq!(poll(&state, &mut memory, signal), WAIT_TIMEOUT);
+    }
+
+    #[test]
+    fn spurious_wake_keeps_the_parked_wait_registered_for_the_next_signal() {
+        // A wake that does not satisfy the wait (a generation bump with no
+        // object change) must leave the pending entry in place: the retry
+        // re-checks and re-parks, and the next real signal resumes the same
+        // waiter instead of the wake being consumed and lost.
+        let (state, _memory) = test_state();
+        let event = create_event_typed(&state, TEST_TEB, 0, 0, 0, 0).unwrap();
+        let waiter = TEST_TEB + 0x1000;
+        park_wait(&state, waiter, vec![waitable_arc(&state, event)], false);
+        state.hooks.bump_wake_generation();
+        assert!(matches!(
+            resume_wait(&state, waiter),
+            Some(Err(ExitReason::GuestBlocked))
+        ));
+        assert_eq!(
+            set_or_reset_event_typed(&state, TEST_TEB, event, true).unwrap(),
+            1
+        );
+        assert_eq!(resume_wait(&state, waiter), Some(Ok(WAIT_OBJECT_0)));
+    }
+
+    #[test]
+    fn timed_parked_wait_expires_at_deadline_and_a_signal_before_it_wins() {
+        let (state, mut memory) = test_state();
+        let event = create_event_typed(&state, TEST_TEB, 0, 0, 0, 0).unwrap();
+        let waitable = waitable_arc(&state, event);
+        let first = TEST_TEB + 0x1000;
+        let second = TEST_TEB + 0x2000;
+        for teb in [first, second] {
+            state.threads.lock().unwrap().waits.insert(
+                teb,
+                Pending::Objects(PendingWait {
+                    objects: vec![Arc::clone(&waitable)],
+                    pulse_epochs: vec![0],
+                    all: false,
+                    deadline: state.deadline(1),
+                }),
+            );
+        }
+        // A signal before the deadline resumes the first waiter early.
+        assert_eq!(
+            set_or_reset_event_typed(&state, TEST_TEB, event, true).unwrap(),
+            1
+        );
+        assert_eq!(resume_wait(&state, first), Some(Ok(WAIT_OBJECT_0)));
+        // Past the deadline the unwoken waiter reports the timeout...
+        state.clock.sleep(10_000);
+        assert_eq!(resume_wait(&state, second), Some(Ok(WAIT_TIMEOUT)));
+        // ...and a signal that lands after it stays latched for the next
+        // wait instead of being consumed by the expired one.
+        assert_eq!(
+            set_or_reset_event_typed(&state, TEST_TEB, event, true).unwrap(),
+            1
+        );
+        assert_eq!(poll(&state, &mut memory, event), WAIT_OBJECT_0);
+    }
+
+    #[test]
     fn parked_waiter_latch_is_not_barged_by_fresh_poll_or_fresh_wait() {
         // The registry-lock shape: a worker parks INFINITE on an
         // auto-reset lock event; the holder releases it with SetEvent;
@@ -3892,6 +4028,54 @@ mod tests {
         assert_eq!(poll(&state, &mut memory, manual), WAIT_OBJECT_0);
         assert_eq!(resume_wait(&state, worker), Some(Ok(WAIT_OBJECT_0)));
         assert_eq!(poll(&state, &mut memory, manual), WAIT_OBJECT_0);
+        state.detach_scheduler(&mut memory, None);
+    }
+
+    #[test]
+    fn auto_reset_set_burst_releases_every_parked_waiter() {
+        // Two SetEvent calls while two waiters are parked: Windows hands each
+        // signal to a waiter directly, so both must be released. A single
+        // boolean collapsed the burst into one and stranded the second waiter
+        // INFINITE (the main_fifo deadlock).
+        let (state, mut memory) = test_state();
+        attach_main(&state, &memory);
+        let event = create_event_typed(&state, TEST_TEB, 0, 0, 0, 0).unwrap();
+        let (first, second) = (TEST_TEB + 0x1000, TEST_TEB + 0x2000);
+        park_wait(&state, first, vec![waitable_arc(&state, event)], false);
+        park_wait(&state, second, vec![waitable_arc(&state, event)], false);
+        assert_eq!(
+            set_or_reset_event_typed(&state, TEST_TEB, event, true).unwrap(),
+            1
+        );
+        assert_eq!(
+            set_or_reset_event_typed(&state, TEST_TEB, event, true).unwrap(),
+            1
+        );
+        assert_eq!(resume_wait(&state, first), Some(Ok(WAIT_OBJECT_0)));
+        assert_eq!(resume_wait(&state, second), Some(Ok(WAIT_OBJECT_0)));
+        assert_eq!(poll(&state, &mut memory, event), WAIT_TIMEOUT);
+        state.detach_scheduler(&mut memory, None);
+    }
+
+    #[test]
+    fn a_fresh_take_clears_the_stored_auto_reset_overflow() {
+        // Two sets with nobody waiting keep one stored latch plus one counted
+        // signal. The first fresh wait takes both (Windows never queues more
+        // than one signal without waiters), so the second times out instead
+        // of taking the overflow spuriously.
+        let (state, mut memory) = test_state();
+        attach_main(&state, &memory);
+        let event = create_event_typed(&state, TEST_TEB, 0, 0, 0, 0).unwrap();
+        assert_eq!(
+            set_or_reset_event_typed(&state, TEST_TEB, event, true).unwrap(),
+            1
+        );
+        assert_eq!(
+            set_or_reset_event_typed(&state, TEST_TEB, event, true).unwrap(),
+            1
+        );
+        assert_eq!(poll(&state, &mut memory, event), WAIT_OBJECT_0);
+        assert_eq!(poll(&state, &mut memory, event), WAIT_TIMEOUT);
         state.detach_scheduler(&mut memory, None);
     }
 
@@ -4240,7 +4424,7 @@ mod tests {
             name: None,
         }));
         let mut guard = waitable.lock().unwrap();
-        assert!(!guard.consume_satisfied(TEST_TEB, false));
+        assert!(!guard.consume_satisfied(TEST_TEB, false, false));
         match &*guard {
             Waitable::Mutex { recursion, .. } => assert_eq!(*recursion, u32::MAX),
             _ => unreachable!(),
@@ -4254,7 +4438,7 @@ mod tests {
             abandoned: false,
             name: None,
         };
-        assert_eq!(signal_waitable(&mut zeroed, 0, TEST_TEB, 0), Ok(true));
+        assert_eq!(signal_waitable(&mut zeroed, 0, TEST_TEB), Ok(true));
         match zeroed {
             Waitable::Mutex {
                 owner, recursion, ..

@@ -560,6 +560,19 @@ impl NativeCompute {
         source: &str,
         options: &MTLCompileOptions,
     ) -> Result<CachedLibrary, MetalError> {
+        self.compile_library_with_content(source, options, None)
+    }
+
+    /// [`Self::compile_library`] with a caller-supplied
+    /// [`msl_content_hasher`](crate::archive::msl_content_hasher) state for
+    /// `source`, so a caller that already hashed the source (the
+    /// prepared-pipeline path) does not hash it again for the library id.
+    fn compile_library_with_content(
+        &self,
+        source: &str,
+        options: &MTLCompileOptions,
+        content_hasher: Option<crate::archive::Sha256>,
+    ) -> Result<CachedLibrary, MetalError> {
         // Two memoization shapes, chosen by option eligibility (see
         // `library_options_cache_eligible` in `archive.rs`):
         //
@@ -582,7 +595,10 @@ impl NativeCompute {
         // lock compiles uncached rather than trusting the map, exactly as
         // before; a poisoned registry likewise bypasses singleflight.
         let hashed_id = crate::archive::library_options_cache_eligible(options)
-            .then(|| crate::archive::library_cache_id(source, options));
+            .then(|| match content_hasher {
+                Some(hasher) => crate::archive::library_cache_id_from_hasher(hasher, options),
+                None => crate::archive::library_cache_id(source, options),
+            });
         let device_registry_id = self.device.registryID();
         if let Some(id) = &hashed_id {
             if let Some(library) =

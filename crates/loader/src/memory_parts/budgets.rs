@@ -1053,10 +1053,10 @@ impl GuestMemory {
 
         {
             let region = &mut self.regions[index];
-            let data = region.data.dense_mut();
-            data.try_reserve_exact(commit.saturating_sub(previous))
+            region
+                .data
+                .resize_dense(commit)
                 .map_err(|_| MemoryError::AllocationFailed)?;
-            data.resize(commit, 0);
         }
         if destination != base {
             // Move the resized region to its new base, keeping the table
@@ -1117,6 +1117,45 @@ mod xmem_budget_tests {
             .find(|region| region.base == base)
             .expect("live region")
             .data
+    }
+
+    #[test]
+    fn dense_resize_keeps_cached_length_exact() {
+        // The cached length must follow the only dense resize site. A stale
+        // cache would end the region early: the new tail would not resolve.
+        let mut memory = GuestMemory::new();
+        let base = memory.map_heap_allocation(PROCESS_HEAP, 0x1000).unwrap();
+        let RegionData::Dense(bytes) = region_data(&memory, base) else {
+            panic!("small heap block is dense");
+        };
+        assert_eq!((bytes.len(), bytes.guard().len()), (0x1000, 0x1000));
+
+        memory.write_u32(base, 0xdead_beef).unwrap();
+        let grown = memory
+            .resize_heap_allocation(PROCESS_HEAP, base, 0x3000, true)
+            .unwrap();
+        assert_eq!(grown, base);
+        let RegionData::Dense(bytes) = region_data(&memory, grown) else {
+            panic!("resized heap block is dense");
+        };
+        assert_eq!((bytes.len(), bytes.guard().len()), (0x3000, 0x3000));
+
+        // The whole grown span resolves through the ordinary lookup.
+        assert_eq!(memory.read_u32(grown + 0x2ffc), Ok(0));
+        memory.write_u32(grown + 0x2ffc, 0x1234_5678).unwrap();
+        assert_eq!(memory.read_u32(grown + 0x2ffc), Ok(0x1234_5678));
+        assert_eq!(memory.read_u32(grown), Ok(0xdead_beef));
+
+        // Shrinking keeps the cache exact too.
+        let shrunk = memory
+            .resize_heap_allocation(PROCESS_HEAP, grown, 0x1000, true)
+            .unwrap();
+        assert_eq!(shrunk, grown);
+        let RegionData::Dense(bytes) = region_data(&memory, shrunk) else {
+            panic!("shrunk heap block is dense");
+        };
+        assert_eq!((bytes.len(), bytes.guard().len()), (0x1000, 0x1000));
+        assert_eq!(memory.read_u32(shrunk), Ok(0xdead_beef));
     }
 
     #[test]

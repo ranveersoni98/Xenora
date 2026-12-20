@@ -240,10 +240,21 @@ fn phoenix_v44_cache_layout(key: &mut Vec<u8>, layout: &RootSignature) {
     for slot in [&layout.srv, &layout.sampler] {
         match slot {
             None => key.push(0),
-            Some(b) => {
+            Some(RequiredBinding::Table {
+                parameter,
+                descriptor_offset,
+            }) => {
                 key.push(1);
-                phoenix_v44_cache_usize(key, b.parameter);
-                phoenix_v44_cache_u32(key, b.descriptor_offset);
+                phoenix_v44_cache_usize(key, *parameter);
+                phoenix_v44_cache_u32(key, *descriptor_offset);
+            }
+            Some(RequiredBinding::RootDescriptor { parameter }) => {
+                key.push(2);
+                phoenix_v44_cache_usize(key, *parameter);
+            }
+            Some(RequiredBinding::StaticSampler { index }) => {
+                key.push(3);
+                phoenix_v44_cache_usize(key, *index);
             }
         }
     }

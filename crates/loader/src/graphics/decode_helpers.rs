@@ -260,6 +260,60 @@ fn stencil_x24_view_reads_top_byte_of_each_packed_texel() {
 
 #[cfg(test)]
 #[test]
+fn a8_unorm_is_named_one_byte_and_samples_as_alpha() {
+    // DXGI 65 is A8_UNORM: one byte per texel, sampled as (0,0,0,a).
+    assert_eq!(TextureFormat::from_dxgi(65), Some(TextureFormat::A8Unorm));
+    assert_eq!(TextureFormat::A8Unorm.level_size(4, 3), 12);
+    let bytes = [0u8, 127, 255];
+    let expected = vec![0, 0, 0, 0, 0, 0, 0, 127, 0, 0, 0, 255];
+    assert_eq!(decode_a8_rgba8(&bytes), expected);
+    assert_eq!(
+        decode_texture(&TextureView {
+            format: TextureFormat::A8Unorm,
+            width: 3,
+            height: 1,
+            bytes: &bytes,
+            content_hash: None,
+        }),
+        Ok(expected)
+    );
+
+    // The ordinary committed texture path admits the format and its
+    // sampled read keeps the A8 identity and 1-byte level size.
+    let mut g = GraphicsContext::new();
+    let device = g.create_device().unwrap();
+    let shadow = [1u8, 2, 3, 4];
+    let handle = g
+        .create_committed_standard_texture2d_format(
+            device,
+            2,
+            2,
+            TextureFormat::A8Unorm,
+            xenora_texture::SwizzleMode::Linear,
+            &shadow,
+        )
+        .unwrap();
+    assert_eq!(g.resources.get(&handle).unwrap().dxgi_format, 65);
+    assert_eq!(
+        g.resources.get(&handle).unwrap().texture_format,
+        Some(TextureFormat::A8Unorm)
+    );
+    let ((format, width, height, sampled), _) = g
+        .read_sampled_texture_level_hashed(
+            handle,
+            &GuestMemory::new(),
+            TextureFormat::A8Unorm,
+            0,
+        )
+        .unwrap();
+    assert_eq!((format, width, height), (TextureFormat::A8Unorm, 2, 2));
+    // The sampled read stays in the texture's own 1-byte A8 layout; the
+    // RGBA8 expansion happens when the texels are decoded for a draw.
+    assert_eq!(sampled, shadow);
+}
+
+#[cfg(test)]
+#[test]
 fn stencil_plane_format_refusals_and_console_120_absence() {
     // Layout table: DXGI 22 -> byte 4 of 8; DXGI 47 -> byte 3 of 4.
     assert_eq!(TextureFormat::stencil_plane_layout(22), Some((4, 8)));
@@ -340,6 +394,15 @@ pub fn decode_stencil_view_rgba8(bytes: &[u8], width: u32, height: u32) -> Vec<u
     }
 }
 
+/// Row-major RGBA8 expansion of tightly packed A8_UNORM bytes. The single
+/// byte of a texel is its alpha, so the sampled value is `(0, 0, 0, a)`.
+/// This is what D3D12 returns for an A8 view, and the expansion the native
+/// sampled upload applies before handing the texels to Metal, which has no
+/// A8 pixel format and stores them in R8 otherwise.
+pub fn decode_a8_rgba8(bytes: &[u8]) -> Vec<u8> {
+    bytes.iter().flat_map(|&a| [0, 0, 0, a]).collect()
+}
+
 /// Row-major RGBA8 texels of a bound texture level.
 fn decode_texture(texture: &TextureView<'_>) -> Result<Vec<u8>, GraphicsError> {
     let (width, height) = (texture.width as usize, texture.height as usize);
@@ -361,6 +424,7 @@ fn decode_texture(texture: &TextureView<'_>) -> Result<Vec<u8>, GraphicsError> {
     match texture.format {
         TextureFormat::Rgba8Unorm => Ok(texture.bytes.to_vec()),
         TextureFormat::R8Unorm => Ok(texture.bytes.iter().flat_map(|&r| [r, 0, 0, 255]).collect()),
+        TextureFormat::A8Unorm => Ok(decode_a8_rgba8(texture.bytes)),
         TextureFormat::Rgba16Float => Ok(decode_rgba16f_rgba8(texture.bytes)),
         // RG16 texels are two-component floats; the RGBA8 software reference
         // does not invent the missing channels here.

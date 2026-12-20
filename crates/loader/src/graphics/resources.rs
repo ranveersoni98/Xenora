@@ -768,6 +768,7 @@ impl GraphicsContext {
             .map(|format| match format {
                 TextureFormat::Rgba8Unorm => DXGI_FORMAT_R8G8B8A8_UNORM,
                 TextureFormat::R8Unorm => 61,
+                TextureFormat::A8Unorm => 65,
                 TextureFormat::R8Uint => 62,
                 TextureFormat::R32Uint => DXGI_FORMAT_R32_UINT,
                 TextureFormat::Bc1Unorm => DXGI_FORMAT_BC1_UNORM,

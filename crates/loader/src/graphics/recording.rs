@@ -1245,6 +1245,7 @@ impl GraphicsContext {
                 dxgi_format: match format {
                     TextureFormat::Rgba8Unorm => DXGI_FORMAT_R8G8B8A8_UNORM,
                     TextureFormat::R8Unorm => 61,
+                    TextureFormat::A8Unorm => 65,
                     TextureFormat::R8Uint => 62,
                     TextureFormat::R32Uint => DXGI_FORMAT_R32_UINT,
                     TextureFormat::Bc1Unorm => DXGI_FORMAT_BC1_UNORM,
@@ -2451,8 +2452,10 @@ impl GraphicsContext {
         Ok((count, stride, data))
     }
     /// Resolve actual recorded direct root CBV/SRV and constants at a command
-    /// boundary. Explicit spans are still required; table/heap roots, UAVs,
-    /// static samplers and nonzero register spaces fail closed. No PSO created.
+    /// boundary. Explicit spans are still required; table/heap roots, UAVs
+    /// and nonzero register spaces fail closed per referenced root. Static
+    /// sampler records are preserved and only matter when a root references
+    /// one. No PSO created.
     pub fn phoenix_v23_recorded_roots(
         &self,
         list: GraphicsHandle,
@@ -2518,8 +2521,8 @@ impl GraphicsContext {
             .root_signatures
             .get(&signature.ok_or("root signature not set")?)
             .ok_or("root signature not live")?;
-        if root.device != cl.device || !root.model.static_samplers.is_empty() {
-            return Err("root signature ownership or static samplers");
+        if root.device != cl.device {
+            return Err("root signature ownership");
         }
         let visibility = match record.slot {
             "VS" => 1,
@@ -3560,10 +3563,12 @@ impl GraphicsContext {
     /// Create a bounded runtime root signature from a standalone RTS0
     /// payload. The payload is decoded and revalidated with the public codec.
     /// The current executable shader ABI still requires pixel-visible `t0`
-    /// and `s0`, but descriptor tables may contain bounded multi-descriptor
-    /// SRV or sampler ranges and additional unused tables. Unsupported root
-    /// constants, root descriptors, CBV/UAV ranges, static samplers and root
-    /// flags fail rather than being ignored.
+    /// and `s0`, but either may come from a descriptor table (bounded
+    /// multi-descriptor SRV or sampler ranges, including unused tables), a
+    /// root SRV descriptor, or a validated static sampler record. Root CBV
+    /// and root 32-bit constants are preserved for constant-buffer
+    /// resolution. Unknown root or range flags still fail rather than being
+    /// ignored.
     pub fn create_root_signature_rts0(
         &mut self,
         device: GraphicsHandle,

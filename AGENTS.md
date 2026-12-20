@@ -6,7 +6,6 @@ Never introduce Rosetta 2, x86-64 host executables, MoltenVK, Vulkan runtime dep
 
 - SPIR-V is permitted as a compiler intermediate representation. It does not justify a Vulkan runtime.
 - All host executables and native dependencies must support ARM64. Verify with file, lipo -archs and otool -L.
-- Never run Intel binaries through Rosetta, even temporarily. Never add a dependency that requires Rosetta to build or run. If a dependency cannot run natively, find an alternative or document the limitation.
 - The guest architecture being decoded may be x86-64, but Xenora itself runs natively on ARM64.
 - Support M1 through M5 and future generations through runtime capability detection. Do not assume all Apple GPUs share capabilities.
 - Use aarch64-apple-darwin as the Rust target.

@@ -1462,6 +1462,92 @@ where the title's global locks live (heap critical sections are out of its
 scope by design). The mapping lock is at image RVA `0x78f5e00`, so a
 reproducing run has an unambiguous target.
 
+### Preemptive host parks and where the boot core goes (2026-12-20)
+
+Evidence class L (live sample plus a real-PE run); no picker reachability is claimed.
+
+The first release-driven host park is implemented behind
+`XENORA_PREEMPTIVE_WAITS=1` (concurrent executor only). A wave worker whose
+guest slice blocks in an object wait hands its completion back and parks on a
+generation-counted host park instead of returning to the scheduler for
+turn-based retries; every wake site bumps the generation before re-checking,
+so a release in the check/park window is observed, and a 1 s backstop re-probes.
+A futex-manager waiter also arms a Mach ULW watch on its futex word, so the
+guest's own release store triggers the recheck rather than a semaphore post the
+title deliberately omits. Section/SRW/condition/init-once shapes are behind a
+second switch, `XENORA_PREEMPTIVE_GUEST_LOCKS=1` (default off): an earlier run
+with section parking hung on an owner cycle and no run has shown it resolved.
+The heartbeat appends `host_parked`/`parked_ids`/`word_armed` only under the
+first switch. Suites: scheduler 102, threads 20, host parks 23, events 41,
+synch 28, concurrent witness 1 (switch off and on at width 2).
+
+The first real-PE run with the switch on (v50) was stopped after 28 minutes:
+0 presents, the guest-progress marker count frozen at 108, about one core of
+CPU used continuously, and no log field proving whether any slice parked. A
+one-shot sample of that run (pid 71204, `artifacts/sample-perf-audit.txt`) shows
+the busy thread was scheduler plumbing, not guest execution: clock reads about
+43% (`mach_absolute_time` and wrappers), `next_ready` about 21% (a BTreeMap
+snapshot clone per pick plus leaf mutexes), idle park/wake about 19%, threadpool
+deadline about 11%, GDK queue deadline about 7%, `ThreadTable::next_deadline`
+about 6%. The `XENORA_RECORDING_OWNER_BOOST` `getenv` that dominated the earlier
+sample is gone (0 `getenv` frames). The boot is latency-bound, not
+compute-bound: the title parks most of its threads on waits, so a wave executor
+has nothing to overlap until the dependency that blocks them is released.
+Next: implement the low-risk scheduler clock/deadline wins, re-sample a run,
+and use the heartbeat park fields to tell whether the preemptive path engaged.
+
+### Wait/lock mechanisms in the reference ports (2026-12-20)
+
+Read-only comparison of the 11 `clones-vi` ports against Xenora's wait
+machinery. Evidence class R (documented reference code), no run claimed.
+
+What the references do that matters here: a guest thread is its own OS
+thread, a blocking wait sleeps only that thread, recursive lock ownership
+lives in guest memory, the lock word carries a WAITERS bit, each address
+wait has a private woken word with handoff, condition-variable waits use a
+sleeper count plus a generation, and multi-object waits broadcast an epoch
+with wait-all give-back. Xenora matches or exceeds the object/CV/
+multi-object semantics (it holds every object lock across check-and-consume,
+so a failed wait-all consumes nothing), but it is behind on the thread
+model: cooperative by default, preemptive host parks opt-in, wave width
+capped, and parked slices still holding slots unless the switch is on.
+
+Ranked next steps from that comparison:
+1. Act on a park that holds a lock, not just log it: on the 1 s backstop,
+   force-dispatch the owner or a cycle member instead of re-probing.
+2. Make release-driven parking the default for guest-lock parks, with an
+   owner-cycle resolution path (section parking previously hung on one).
+3. Do not count parked threads against the wave width.
+4. Owner-aware rescue for section/SRW waits: prioritize the owner the
+   scheduler already identifies, instead of only answering ready/not-ready.
+5. Add long-running lost-wake stress tests (a two-thread futex ping-pong,
+   a four-consumer CV pass, and a bounded-exit handshake that distinguishes
+   a prompt wake from a timeout).
+
+No clone implements keyed events; there is nothing to mine there yet.
+
+### Wait/set ledger: the class-0 backlog is matched, not a proven lost wake (2026-12-20)
+
+Evidence class L (streamed live logs). The per-handle ledger from
+`artifacts/phoenix-wait-v39.log` (cross-checked with v37/v38) shows the
+wait-manager and futex-slot waitables with resumes close to their wait
+counts: the shared `Semaphore(max=32767)` slot array (`0x4c0/0x4c4/0x4c8/
+0x4cc`), the title events (`0x47c`, `0x480`, `0x6bc`), and the bounded
+`0x7c8`/`0xb04` polls (all finite timeouts, no sets) are matched or healthy
+polls. `pending` in the class table is a byte count of 16-byte entries that
+includes in-flight work, so `c0:pending=96` with parked slots is a backlog,
+not proof of a lost signal. The only mid-run cell with zero sets and zero
+resumes is handle `0xa80` on the main TEB (`0x300010000`, `v39:707601`), which
+recurs in v38; a later run with a thread-state dump after the park would prove
+whether it is a real lost wake or a crash tail. Second candidate: `0x470`
+(max=1 semaphore) parked at `v39:1636237` while its sibling `0x474` resumes
+one line later - a cross-wired handoff would explain it.
+
+Consequence: the mapping-lock owner being parked is not by itself evidence
+of a Xenora wake bug. The job-graph node that never returns remains the
+primary blocker, and the next run should carry the preemptive/alertable
+changes plus a post-park thread-state dump rather than another broad trace.
+
 ## Remaining work
 
 The proposed 32-byte Xbox descriptor heap layout remains unverified (evidence

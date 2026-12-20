@@ -17,6 +17,9 @@ pub(crate) fn encode(format: Format, color: [f32; 4]) -> [u8; 8] {
         Format::Bgra8Unorm => {
             out[..4].copy_from_slice(&[color[2], color[1], color[0], color[3]].map(unorm8));
         }
+        // A8 has one channel and it is alpha; writing RGB would store red
+        // in a surface every consumer reads as alpha.
+        Format::A8Unorm => out[0] = unorm8(color[3]),
         _ => out[..4].copy_from_slice(&color.map(unorm8)),
     }
     out
@@ -122,6 +125,11 @@ mod tests {
         assert_eq!(
             encode(Format::Rgba16Float, [1.0, 0.5, -2.0, 0.0]),
             [0x00, 0x3c, 0x00, 0x38, 0x00, 0xc0, 0x00, 0x00]
+        );
+        // A8 writes the alpha channel alone into its one byte.
+        assert_eq!(
+            encode(Format::A8Unorm, [1.0, 0.5, 0.0, 0.25]),
+            [64, 0, 0, 0, 0, 0, 0, 0]
         );
     }
 }

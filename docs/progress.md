@@ -1772,6 +1772,19 @@ never returns, and the pump/gate never run. Meanwhile the seven pipeline
 workers are parked on one semaphore (`count=0/32767`) whose futex is what
 the remaining ready thread spins on. No fix claimed.
 
+The phase-semaphore handoff was then traced (v90: `ReleaseSemaphore`
+thunk `0x154daa220` watched, `XENORA_EVENT_TRACE_HANDLE=0x774`). Main polls
+handle `0x774` with a zero timeout 33,902 times and **never** observes it
+released; the sampled release records cover handles `0x4c0`, `0x4c4`,
+`0x700`, `0x76c` (once), `0x770` and `0x7bc` only. The sync-step
+`0x1423cefe0` ran exactly once (teb `0x613f00000`, the thread that later
+spins in the futex), and handle `0x76c` - the first wait main does - was
+posted once and consumed, after which main moved on to the `0x774` wait
+that never completes. So the stall is not a lost wake on `0x774`: the
+producer of its post (the sync-step, run on the pool thread) simply never
+runs again. No fix claimed; next target is what job should re-enter the
+sync-step and why the pool thread pops no work for it.
+
 ## Remaining work
 
 The proposed 32-byte Xbox descriptor heap layout remains unverified (evidence

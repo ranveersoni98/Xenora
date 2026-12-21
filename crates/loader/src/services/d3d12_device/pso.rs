@@ -627,6 +627,21 @@ fn slot86_pipeline_cache_reuse(
 // releases the COM object.
 const SLOT86_EARLY_MEMO_MAX: usize = 4096;
 const SLOT86_EARLY_MEMO_BYTE_BUDGET: usize = crate::graphics::GRAPHICS_CACHE_LIMIT;
+
+/// Entry cap for the early-outcome memo, overridable so one binary can be
+/// sized against a measured working set (`XENORA_SLOT86_EARLY_MEMO_MAX`).
+/// The byte budget above is the other bound; at roughly 150 charged bytes
+/// per entry it admits well over a million entries, so the entry cap is
+/// what evicts in practice.
+fn slot86_early_memo_max() -> usize {
+    static MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        std::env::var("XENORA_SLOT86_EARLY_MEMO_MAX")
+            .ok()
+            .and_then(|value| value.trim().parse().ok())
+            .unwrap_or(SLOT86_EARLY_MEMO_MAX)
+    })
+}
 /// Input layouts past this many 32-byte elements are never
 /// fingerprinted (and their outcomes never memoized past the layout
 /// stage): the fingerprint re-read must stay far cheaper than the
@@ -694,12 +709,43 @@ fn slot86_early_memo_get(key: &[u8]) -> Option<Slot86EarlyMemoEntry> {
 }
 
 fn slot86_early_memo_put(key: Vec<u8>, entry: Slot86EarlyMemoEntry) {
+    note_slot86_early_key(&key);
     slot86_early_memo_put_capped(
         key,
         entry,
-        SLOT86_EARLY_MEMO_MAX,
+        slot86_early_memo_max(),
         SLOT86_EARLY_MEMO_BYTE_BUDGET,
     );
+}
+
+/// Distinct early-memo keys ever stored (first eight key bytes, bounded),
+/// so a run log can separate a genuinely large pipeline working set from a
+/// retry loop over a small one: with the memo's entry cap below the working
+/// set, both look like misses in the hit counter alone. Diagnostic only.
+static SLOT86_EARLY_UNIQUE_KEYS: Mutex<Option<std::collections::BTreeSet<u64>>> = Mutex::new(None);
+
+fn note_slot86_early_key(key: &[u8]) {
+    const CAP: usize = 262_144;
+    let digest = {
+        let mut eight = [0u8; 8];
+        let take = key.len().min(8);
+        eight[..take].copy_from_slice(&key[..take]);
+        u64::from_le_bytes(eight)
+    };
+    if let Ok(mut keys) = SLOT86_EARLY_UNIQUE_KEYS.lock() {
+        let keys = keys.get_or_insert_with(std::collections::BTreeSet::new);
+        if keys.len() < CAP {
+            keys.insert(digest);
+        }
+    }
+}
+
+fn slot86_early_unique_keys() -> usize {
+    SLOT86_EARLY_UNIQUE_KEYS
+        .lock()
+        .ok()
+        .and_then(|keys| keys.as_ref().map(std::collections::BTreeSet::len))
+        .unwrap_or(0)
 }
 
 fn slot86_early_memo_put_capped(
@@ -2247,7 +2293,7 @@ fn slot86_live_ms(ns: u64) -> u64 {
 
 fn slot86_live_line(snapshot: &Slot86LiveSnapshot) -> String {
     format!(
-        "[SLOT86-LIVE] requests={} compiles={} warm={} (early_memo={} pipeline_cache={} prewarm_promotions={}) compile_ms={} compile_max_ms={} compile_failures={} bind_waits={} bind_wait_ms={} bind_wait_max_ms={} bind_wait_failed={} bind_wait_failed_ms={} wait_allowance_exhausted={} prewarm_landed={} gate_waits={} gate_wait_ms={} gate_hold_ms={} gate_hold_max_ms={} queued={} bind_queued={} priority_queued={} screen_queued={} parked={}",
+        "[SLOT86-LIVE] requests={} compiles={} warm={} (early_memo={} pipeline_cache={} prewarm_promotions={}) compile_ms={} compile_max_ms={} compile_failures={} bind_waits={} bind_wait_ms={} bind_wait_max_ms={} bind_wait_failed={} bind_wait_failed_ms={} wait_allowance_exhausted={} prewarm_landed={} gate_waits={} gate_wait_ms={} gate_hold_ms={} gate_hold_max_ms={} queued={} bind_queued={} priority_queued={} screen_queued={} parked={} unique_early_keys={}",
         snapshot.guest_requests,
         snapshot.compiler_invocations,
         slot86_live_warm_hits(snapshot),
@@ -2273,6 +2319,7 @@ fn slot86_live_line(snapshot: &Slot86LiveSnapshot) -> String {
         snapshot.priority_queued,
         snapshot.screen_queued,
         snapshot.parked,
+        slot86_early_unique_keys(),
     )
 }
 

@@ -1693,6 +1693,58 @@ decide whether the skip-byte branch is taken or the pump call is blocked by
 the preceding calls. No fix yet; the missing fifth packcache registration is
 still the open cause.
 
+### PSO warmup size, shared-memory lowering and overlap attempts (2026-12-21, evidence class L)
+
+Host profile of the busy core (`sample` of the worker process during a
+single-slice run) put ~42% of its samples under
+`Scheduler::run_thread` -> `DbtEngine::run_bounded` -> `execute` and ~37%
+in guest memory resolution (`resolve_stacked` 364, `search_ending_after`
+174, `SharedMemory` read/write 96+76, `RegionData::read` 79, memmove 48
+of 2247 samples). The DBT was lowered to the region-locked `SharedMemory`
+path for every guest load/store because `XENORA_THREADS=concurrent` alone
+set the concurrent latch, even though the cooperative dispatch runs one
+guest slice at a time. `guest_overlap_possible()` (concurrent mode AND
+effective parallel width above one) now gates that lowering and the
+inline CASAL; `concurrent_execution()` still governs executor-wide
+decisions such as shared JIT capacity. Committed as `143945bf7`. Verified
+by the DBT suite (278 passed), the scheduler suite (118 passed), the
+loader lib suite (2606 passed, 3 pre-existing failures) and a
+guest-clock-matched A/B on the title: at the same QPC the fixed build
+executed 1.36x-1.45x more guest instructions (1.37e9 vs 1.01e9 steps at
+qpc 3.0e8; 3.13e9 vs 2.15e9 at qpc 6.0e8).
+
+Real overlap is not a shortcut yet. With `XENORA_CONCURRENT_PAIR=1` the
+guest stops making progress at qpc ~2.2e9 with an empty ready queue (every
+thread blocked, no presents), far behind the single-slice run at the same
+clock. This matches the recorded simultaneous-execution concern rather
+than resolving it.
+
+Pooling COM vtable objects into shared dense arena chunks was tried and
+reverted: it removed the per-object region (fewer table entries, cheaper
+lookups) but made writes past a descriptor heap's CPU handle range
+succeed, breaking the deliberate bounds assertion in
+`phoenix_cxxxi_five_observed_heap_descriptors`. No measured speed win
+justified weakening that fault detection.
+
+The PSO burst is a genuine large warmup, not a retry loop. `[SLOT86-LIVE]`
+(which had no call site on the deferral path until now) at the default
+4096-entry early-memo cap and at a 262,144-entry cap (new
+`XENORA_SLOT86_EARLY_MEMO_MAX` override, plus a `unique_early_keys`
+counter) read requests=47,912, early-memo hits=2,490 and 45,421 distinct
+keys ever stored: 95% of attempts are distinct streams, so memo capacity
+cannot collapse them. Native pipeline compiles stayed at 7; every other
+attempt is recorded as a deferred `DxilPipeline` COM object the guest
+never releases (addresses advance monotonically).
+
+Leaving `XENORA_FORCE_INTRO_SPLASH` unset sends the guest down its own
+skip branch, where it exits at RVA `0x2237178` (an `int3` after
+`test al,al` on `[rsi+0xc]`): the SEH filter returns `EXECUTE_HANDLER`,
+the crash-reporter path runs, and the guest status is `0x80000003` at
+qpc ~0.056e9. Forcing the splash instead keeps the guest alive in the
+splash flow, where the warmup above never ends within a bounded run. The
+packcache-registration chain from the previous section is unchanged and
+still the recorded cause of the never-opened movie.
+
 ## Remaining work
 
 The proposed 32-byte Xbox descriptor heap layout remains unverified (evidence

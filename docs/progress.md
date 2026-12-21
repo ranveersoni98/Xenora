@@ -1634,6 +1634,43 @@ Consequence: stop spending runs on wait-manager rescue. The next useful
 evidence is either a full host-thread executor that lets every owner run, or
 a live owner dump of the recursive lock word.
 
+### Splash to movie to BinkOpen: the first false gate (2026-12-21)
+
+Evidence class L (static decode plus the v73 live log); no fix claimed. The
+game share was unmounted, so this is from the cached PE sections and the log.
+
+- The splash driver `0x14081b270` reads the skip byte `0x14684841e`; v73
+  forced it to zero, so that gate is open. It then calls the pump
+  `0x142237ba0`, which calls gate `0x14293f1e0` at `0x142237bbb` and returns
+  before the callback `0x1421b8940` can run when the gate is false.
+- Gate 1 needs key `0xdf7b0ec5` in the hash table at `[mgr+0x2b0]`. Live
+  traces insert only four keys (`9f62d512`, `aee74b7d`, `a137ced5`,
+  `c1fa30c2`); `df7b0ec5` is never inserted. That is the first measured
+  false condition.
+- The movie side is downstream: per-frame `0x142257700` calls
+  `0x143a1aeb0`, which walks 2368-byte records and only calls
+  `0x143a18620` when two record fields are nonzero under enable byte
+  `0x1491874b1 == 1`. That leads to `BinkOpenWithOptions` (IAT
+  `0x146794210`, index 10 of the Bink2Scarlett descriptor); the EXE does not
+  import a plain `BinkOpen`. The movie state machine requires state 9 (pool
+  init writes 8, a setter writes 9 only when `[movie+560]==1`, and the
+  manager tick requires 9).
+- The job-graph chain is the same one already recorded:
+  `0x8512cc92 <- 0x9384e45e <- 0xb198ec07 <- 0x260f14aa <- 0xb8d56eb`, with
+  `0xb8d56eb` completing but its notification never delivered.
+
+So the chain is: missing packcache registration of `0xdf7b0ec5` -> splash
+pump gate false -> movie callback never runs -> no BinkOpen -> no movie ->
+no picker. The causal link from the splash gate to the movie is inferred, not
+proven, because the movie record flags were not observable in v73.
+
+Next run's bounded watch (existing facility, no code needed):
+`XENORA_WATCH_RIPS=0x14293f1e0,0x1421b8940,0x143a1aeb9,0x143a1af1c,0x143a1af22,0x143a1af27,0x143a18620,0x14442ebe6,0x14442f056,0x145536e00`
+with a raised `XENORA_WATCH_RIP_REGS_MAX`. Absence of `0x1421b8940` confirms
+gate 1; hits at `0x143a1af27` prove the record flags pass; hits at
+`0x14442ebe6` print the movie object, whose `+452`/`+560` bytes identify the
+next gate.
+
 ## Remaining work
 
 The proposed 32-byte Xbox descriptor heap layout remains unverified (evidence

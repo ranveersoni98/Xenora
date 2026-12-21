@@ -1745,6 +1745,19 @@ splash flow, where the warmup above never ends within a bounded run. The
 packcache-registration chain from the previous section is unchanged and
 still the recorded cause of the never-opened movie.
 
+The packcache key discriminator was then attempted (v88): both the file
+addresses and the runtime forms (`+0x10000000`) of the key compare
+`0x144da2685` and the caller `0x1400f23a1` were added to `XENORA_WATCH_RIPS`.
+None of the four ever executed in a bounded forced-splash run, while the
+splash driver `0x15081b270` did run (the force logged clearing the skip
+byte) and the movie per-frame `0x152257e00` ran once, with main ending in a
+10 ms sleep-poll loop. The pump body `0x152237ba0` and gate 1
+`0x15293f1e0` never ran at all, so the hash lookup that would reveal which
+key the fifth registration resolves is unreachable until the driver path
+returns from the splash create/movie call and reaches the pump. The only
+regularly executed watchpoints were `0x1523cb280` and `0x155441be0` (tens
+of thousands of hits). No fix claimed.
+
 ## Remaining work
 
 The proposed 32-byte Xbox descriptor heap layout remains unverified (evidence

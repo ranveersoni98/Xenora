@@ -107,6 +107,8 @@ exact revision and known limitations.
 
 ### Changed
 
+- Pipeline bind waits are bounded by one allowance shared by every recording thread per present window (`XENORA_PSO_BIND_WAIT_MS`, default 100 ms; the window also expires after 1 s so a stalled present counter cannot refuse binds forever). When it is spent the bind returns its documented pending outcome and the guest retries; the compile stays queued and is never fabricated as complete. Verified by the PSO/bind-wait suite (65 passed) including a slow-stub test that fails without the allowance (`waited 2.01 s`), and the dxil/slot86 tests (11 passed, 1 ignored). The title-level effect is inferred, not measured.
+
 - The concurrent executor can admit the main guest thread as a wave slice and settles completions incrementally instead of blocking the scheduler until every slice finishes; parked threads no longer count against the wave width. Verified by the width-10 witness (2 passed, repeated 3x with ten simultaneous guest threads and exact counters), the scheduler suite (113 passed) and a new main-as-slice test. It is not yet a measured win: the first paired run with these changes stopped at 109 boot markers versus 145 for the earlier paired baseline, so it stays under measurement.
 
 - `Scheduler::next_ready` latches the `XENORA_RECORDING_OWNER_BOOST` flag once instead of calling `getenv` on every pick. A live sample of the PE run (2026-12-20) attributed 395 of 465 samples inside `next_ready` to `std::env::getenv` → `__findenv_locked`, because the launch environment carries hundreds of variables and `getenv` walks them under the environment lock. Verified by rustfmt and the holder-boost tests (10 passed); the post-change live sample is the remaining verification.

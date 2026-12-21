@@ -205,6 +205,13 @@ fn phoenix_v46_static_sampler(words: &[u32; 13]) -> Result<SamplerDesc, Graphics
         },
         max_aniso_ratio_log2: words[5].clamp(1, 16).ilog2().min(4),
     };
+    // The Metal static-sampler authority must represent the same record:
+    // it is the conversion the native pipeline's sampler descriptor comes
+    // from and it refuses fields Metal cannot hold (comparison/reduction
+    // filters, a read custom border colour, a nonzero LOD bias).
+    xenora_metal::resources::StaticSamplerDesc::from_words(*words)
+        .and_then(|sampler| sampler.to_texture_sampler_desc())
+        .map_err(|_| GraphicsError::Unsupported("V46 sampler contract"))?;
     phoenix_v46_validate_sampler(&desc)?;
     Ok(desc)
 }
@@ -809,3 +816,19 @@ fn phoenix_v46_texture_plan(
     Ok((abi, plans, origin_slots))
 }
 
+
+#[cfg(test)]
+#[test]
+fn static_sampler_plan_agrees_with_metal_authority() {
+    // The observed RTS0 record: point/clamp, s0 space 0, pixel-visible.
+    let words = [0, 3, 3, 3, 0, 1, 8, 0, 0, 0, 0, 0, 5];
+    let desc = phoenix_v46_static_sampler(&words).unwrap();
+    assert_eq!(desc.filter, 0);
+    assert_eq!((desc.address_u, desc.address_v, desc.address_w), (3, 3, 3));
+    // 0xd5 is the comparison-anisotropic filter: the loader's own field
+    // check alone would admit it (0x55 is a known base), so the Metal
+    // authority is what refuses the unrepresentable reduction type.
+    let mut comparison = words;
+    comparison[0] = 0xd5;
+    assert!(phoenix_v46_static_sampler(&comparison).is_err());
+}

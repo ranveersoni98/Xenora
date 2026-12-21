@@ -1263,6 +1263,15 @@ pub struct GuestMemory {
     /// The filter `SetUnhandledExceptionFilter` stored, or 0 for none. One
     /// filter serves every guest thread of the process.
     pub(crate) unhandled_filter: u64,
+    /// Vectored exception handlers in call order: the first entry runs first.
+    /// One list serves every guest thread of the process, like
+    /// `unhandled_filter`.
+    pub(crate) vectored_handlers: Vec<crate::exceptions::VectoredHandler>,
+    /// The handle the next `AddVectoredExceptionHandler` call hands out.
+    pub(crate) next_vectored_handle: u64,
+    /// Vectored handler calls waiting to return, by TEB and stack slot.
+    pub(crate) vectored_frames:
+        std::collections::BTreeMap<(u64, u64), crate::exceptions::VectoredCall>,
     /// The guest time-stamp counter: the value the next RDTSC/RDTSCP reads. One
     /// counter serves every guest thread of the process. It lives here, not in
     /// `CpuState`, because exception dispatch restores earlier register

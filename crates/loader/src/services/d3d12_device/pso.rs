@@ -1358,11 +1358,19 @@ fn slot86_compile_dedup_key(
             }
             key.extend_from_slice(&v36_root.unwrap().to_u64().to_le_bytes());
             slot86_pso_cache_abi(&mut key, &spec.abi);
-            let v44_explicit = std::env::var_os("XENORA_PHOENIX_V44_EXPLICIT")
-                .is_some_and(|v| v == "1")
-                && !spec.abi.vertex_buffers.is_empty();
-            slot86_pso_cache_bool(&mut key, v44_explicit);
-            if !v44_explicit {
+            // Mirrors the branch in `phoenix_v36_create_graphics_pipeline`:
+            // the opt-in covers vertex-buffer shapes, and an extended ABI
+            // (textures, scalars or constant buffers) is routed to V44
+            // regardless of the opt-in because V36 cannot compile it.
+            let v44_branch = !spec.abi.scalar_constants.is_empty()
+                || !spec.abi.scalar_buffers.is_empty()
+                || !spec.abi.constant_buffers.is_empty()
+                || !spec.abi.texture_bindings.is_empty()
+                || (std::env::var_os("XENORA_PHOENIX_V44_EXPLICIT")
+                    .is_some_and(|v| v == "1")
+                    && !spec.abi.vertex_buffers.is_empty());
+            slot86_pso_cache_bool(&mut key, v44_branch);
+            if !v44_branch {
                 // The generic V36 compiler takes the topology; the
                 // V44 compiler does not (it is only stored in the
                 // entry plan, which a bind-time compile rebuilds).

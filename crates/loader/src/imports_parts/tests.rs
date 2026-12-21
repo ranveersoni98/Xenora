@@ -332,6 +332,7 @@ mod tests {
     fn return_sentinels_are_one_stride_grid_and_off_grid_addresses_are_refused() {
         let registry = ImportRegistry::new();
         let sentinels = [
+            crate::exceptions::VECTORED_RETURN,
             crate::exceptions::EH3_CATCH,
             crate::exceptions::EH3_RETURN,
             crate::services::threads::THREAD_RETURN,
@@ -345,7 +346,7 @@ mod tests {
         for (index, &sentinel) in sentinels.iter().enumerate() {
             assert_eq!(
                 sentinel,
-                crate::exceptions::EH3_CATCH + index as u64 * IMPORT_TRAMPOLINE_STRIDE,
+                crate::exceptions::VECTORED_RETURN + index as u64 * IMPORT_TRAMPOLINE_STRIDE,
                 "sentinel {index} left the stride grid"
             );
             assert!(registry.is_service_trampoline(sentinel), "{sentinel:#x}");
@@ -359,9 +360,11 @@ mod tests {
         assert!(!registry.is_service_trampoline(IMPORT_TRAMPOLINE_BASE_VA));
         // Off-grid words are refused, including one just below the grid and
         // one just inside it.
-        assert!(!registry.is_service_trampoline(
-            crate::exceptions::EH3_CATCH - IMPORT_TRAMPOLINE_STRIDE
-        ));
+        assert!(
+            !registry.is_service_trampoline(
+                crate::exceptions::VECTORED_RETURN - IMPORT_TRAMPOLINE_STRIDE
+            )
+        );
         assert!(!registry.is_service_trampoline(crate::exceptions::EH3_CATCH + 1));
         assert!(!registry.is_service_trampoline(CALLBACK_RETURN - 8));
         assert!(!registry.is_service_trampoline(IMPORT_TRAMPOLINE_BASE_VA + 8));

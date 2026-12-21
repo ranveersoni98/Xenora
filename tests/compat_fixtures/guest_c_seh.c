@@ -30,6 +30,9 @@ __declspec(dllimport) void xenora_note(u64 value);
 struct pointers;
 typedef long (*top_filter)(struct pointers *exception);
 __declspec(dllimport) top_filter SetUnhandledExceptionFilter(top_filter filter);
+typedef long (*vectored_handler)(struct pointers *exception);
+__declspec(dllimport) void *AddVectoredExceptionHandler(u32 first, vectored_handler handler);
+__declspec(dllimport) u32 RemoveVectoredExceptionHandler(void *handle);
 
 /* The documented EXCEPTION_RECORD and EXCEPTION_POINTERS fields. */
 struct record {
@@ -312,6 +315,56 @@ static int except_context(void) {
         xenora_note(98);
     }
     return 1;
+}
+
+/* A vectored handler sees the write fault before any SEH frame, notes its
+ * code, redirects the context to landing(54), and continues execution.
+ * Notes 0xC0000005, 64; exits 54. */
+static long veh_redirect(struct pointers *exception) {
+    xenora_note(exception->record->code);
+    redirect(exception->context, 54);
+    return -1;
+}
+static int veh_continue(void) {
+    AddVectoredExceptionHandler(1, veh_redirect);
+    *(volatile int *)0x1230 = 7;
+    xenora_note(99);
+    return 1;
+}
+
+/* Two declining vectored handlers run in list order (the last registered
+ * with first=1 runs first), then the __except filter. Removing each handler
+ * returns 1. Notes 71, 70, 72, 1, 1; exits 55. */
+static long veh_note70(struct pointers *exception) {
+    (void)exception;
+    xenora_note(70);
+    return 0;
+}
+static long veh_note71(struct pointers *exception) {
+    (void)exception;
+    xenora_note(71);
+    return 0;
+}
+static int veh_search(void) {
+    void *a = AddVectoredExceptionHandler(1, veh_note70);
+    void *b = AddVectoredExceptionHandler(1, veh_note71);
+    __try {
+        RaiseException(0xE0005EAA, 0, 0, 0);
+        xenora_note(99);
+    } __except (xenora_note(72), _exception_code() == 0xE0005EAA) {
+        xenora_note(RemoveVectoredExceptionHandler(b));
+        xenora_note(RemoveVectoredExceptionHandler(a));
+        return 55;
+    }
+    return 0;
+}
+
+/* MS_VC_EXCEPTION (0x406d1388), the thread-naming signal, returns to the
+ * caller when no debugger consumes it. Notes 80; exits 56. */
+static int thread_name(void) {
+    RaiseException(0x406D1388, 0, 0, 0);
+    xenora_note(80);
+    return 56;
 }
 
 /* The unhandled-exception filter raises an exception of its own. Xenora does

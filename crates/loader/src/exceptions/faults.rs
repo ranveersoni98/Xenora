@@ -24,15 +24,17 @@
 //! - `GeneralProtection` and `SimdException` still stop the guest: Xenora's
 //!   reasons do not carry the detail a record needs (which #GP cause, which
 //!   MXCSR flag), and their Windows codes are not on the pages read.
-//! - Faults inside host services, faults with no address, faults in a
-//!   process with no exception directory and faults whose stack has no room
-//!   for the dispatcher still stop the guest as before.
+//! - Registered vectored exception handlers see a mapped fault first, before
+//!   any frame or exception directory. A fault with no exception directory
+//!   that no handler claims keeps its original reason.
+//! - Faults inside host services, faults with no address and faults whose
+//!   stack has no room for the dispatcher still stop the guest as before.
 //! - A fault no frame accepts stops the guest with the original reason, at
 //!   the faulting instruction. The unhandled-exception filter is not called.
 
 use super::{
-    Dispatch, EXCEPTION_CONTEXT_AT, RECORD_AT, RECORD_SIZE, fault, scratch_below, walk,
-    write_context,
+    Dispatch, EXCEPTION_CONTEXT_AT, RECORD_AT, RECORD_SIZE, VectoredFallback, dispatch_vectored,
+    fault, scratch_below, write_context,
 };
 use crate::cpu::{CpuState, ExitReason, Register};
 use crate::memory::{GuestMemory, MemoryError};
@@ -107,7 +109,10 @@ pub(crate) fn dispatch_fault(
     cpu: &mut CpuState,
     memory: &mut GuestMemory,
 ) -> Result<(), ExitReason> {
-    if memory.function_tables.is_empty() {
+    // A process with neither an exception directory nor vectored handlers
+    // keeps the fault exactly as before.
+    let searchable = !memory.function_tables.is_empty();
+    if !searchable && memory.vectored_handlers.is_empty() {
         return Err(reason);
     }
     let Some((code, parameters)) = record_for(reason, fetch, cpu, memory) else {
@@ -132,7 +137,17 @@ pub(crate) fn dispatch_fault(
     }
     let origin = cpu.clone();
     write_context(memory, scratch + EXCEPTION_CONTEXT_AT, &origin)?;
-    walk(Dispatch::search(origin, scratch, fetch), cpu, memory)
+    let fallback = if searchable {
+        VectoredFallback::Search
+    } else {
+        VectoredFallback::Stop(reason)
+    };
+    dispatch_vectored(
+        Dispatch::search(origin, scratch, fetch),
+        fallback,
+        cpu,
+        memory,
+    )
 }
 
 #[cfg(test)]

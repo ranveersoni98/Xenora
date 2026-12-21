@@ -3762,11 +3762,13 @@ impl StaticSamplerDesc {
                 "filter or border colour outside the supported set",
             ));
         }
+        // Bits 7-8 are the D3D12 reduction type: comparison (0x80),
+        // minimum (0x100) or maximum (0x180). All three are unrepresentable
+        // here. The 0x40 bit is the anisotropic marker (D3D12_FILTER_
+        // ANISOTROPIC is 0x55), not a comparison flag, so it is carried
+        // through MaxAnisotropy below instead of being refused.
         if self.filter & 0x180 != 0 {
-            return Err(unsupported("reduction sampler filter"));
-        }
-        if self.filter & 0x40 != 0 {
-            return Err(unsupported("comparison sampler filter"));
+            return Err(unsupported("reduction or comparison sampler filter"));
         }
         let max_anisotropy = if matches!(self.filter & 0x7f, 0x54 | 0x55) {
             self.max_anisotropy.clamp(1, 16)
@@ -4285,10 +4287,40 @@ mod sampler_tests {
     }
 
     #[test]
+    fn sampler_static_anisotropic_and_observed_rts0_record_convert() {
+        // 0x55 is D3D12_FILTER_ANISOTROPIC: the 0x40 bit marks anisotropy,
+        // not comparison, so it converts and carries MaxAnisotropy.
+        let mut words = static_words(0x55);
+        words[5] = 4;
+        let desc = StaticSamplerDesc::from_words(words)
+            .expect("valid anisotropic static sampler")
+            .to_texture_sampler_desc()
+            .expect("anisotropic static sampler is representable");
+        assert_eq!(desc.max_anisotropy, 4);
+
+        // The RTS0 record observed for the title's mixed signature:
+        // point filtering, clamp on every axis, s0 in space 0, visible to
+        // the pixel stage. The V46 sampler plan and this conversion must
+        // agree on the sampler a draw binds.
+        let observed = [0, 3, 3, 3, 0, 1, 8, 0, 0, 0, 0, 0, 5];
+        let metal = StaticSamplerDesc::from_words(observed)
+            .expect("valid observed static sampler")
+            .to_texture_sampler_desc()
+            .expect("observed static sampler is representable");
+        assert_eq!(metal.min_filter, FilterMode::Nearest);
+        assert_eq!(metal.mag_filter, FilterMode::Nearest);
+        assert_eq!(metal.mip_filter, FilterMode::Nearest);
+        assert_eq!(metal.address_u, AddressMode::ClampToEdge);
+        assert_eq!(metal.address_v, AddressMode::ClampToEdge);
+        assert_eq!(metal.max_lod, 0.0);
+    }
+
+    #[test]
     fn sampler_static_conversion_rejects_unrepresentable_fields() {
         let mut cases: Vec<[u32; 13]> = Vec::new();
-        // Comparison anisotropic filter.
-        let mut w = static_words(0x55);
+        // Comparison anisotropic filter (0xd5): reduction type 1 is the
+        // 0x80 bit on top of the anisotropic 0x55 pattern.
+        let mut w = static_words(0xd5);
         w[5] = 4;
         cases.push(w);
         // Minimum-reduction filter.

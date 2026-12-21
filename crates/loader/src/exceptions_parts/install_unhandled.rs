@@ -28,6 +28,9 @@ fn install(
     memory
         .scope_frames
         .retain(|&(t, key), _| t != teb || key >= rsp);
+    memory
+        .vectored_frames
+        .retain(|&(t, key), _| t != teb || key >= rsp);
     let mut retired_catches = Vec::new();
     memory.eh3_frames.retain(|&(t, key), pending| {
         let keep = t != teb || key >= rsp;

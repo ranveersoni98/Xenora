@@ -3139,10 +3139,11 @@ impl Scheduler {
                         .is_some_and(|deadline| deadline <= now),
             );
         if serialized_pump_due
-            && let Err(reason) = crate::services::gdk_queue::pump_serialized_callback(
+            && let Err(reason) = crate::services::gdk_queue::pump_serialized_callback_at(
                 &self.state,
                 report.main.gs_base,
                 memory,
+                now,
             )
         {
             return Turn::Stop(Outcome::Fault {
@@ -3152,8 +3153,12 @@ impl Scheduler {
             });
         }
         if legacy_pump_due
-            && let Err(reason) =
-                crate::services::threadpool::pump_legacy(&self.state, report.main.gs_base, memory)
+            && let Err(reason) = crate::services::threadpool::pump_legacy_at(
+                &self.state,
+                report.main.gs_base,
+                memory,
+                now,
+            )
         {
             return Turn::Stop(Outcome::Fault {
                 thread: main_id,
@@ -3199,7 +3204,7 @@ impl Scheduler {
         // make when they signal anything, so non-signaling turns pay
         // no scan (see `note_signal_completed_waiters`).
         if !notifying && self.state.hooks.wake_generation() != generation_before_pumps {
-            self.note_signal_completed_waiters(memory);
+            self.note_signal_completed_waiters(memory, now);
         }
         // With nothing ready, `wake` must probe every waiter now: it is the
         // last chance before `idle` may sleep or declare deadlock. With a
@@ -3217,7 +3222,9 @@ impl Scheduler {
             if self.wake_pass_due(report.turns, forced, now) {
                 self.wake_pass_runs
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if let Some(outcome) = self.wake(engine, memory, main_id, budget, report, forced) {
+                if let Some(outcome) =
+                    self.wake(engine, memory, main_id, budget, report, forced, now)
+                {
                     return Turn::Stop(outcome);
                 }
             } else {
@@ -3225,7 +3232,7 @@ impl Scheduler {
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
         }
-        let Some(pick) = self.next_ready(report.turns, memory, report) else {
+        let Some(pick) = self.next_ready(report.turns, memory, report, now) else {
             // When not notifying, the graphics pump above and the wake
             // retries have already run this turn without freeing a waiter.
             // A spent budget may have left waiters untried, and must not sleep.
@@ -3243,10 +3250,11 @@ impl Scheduler {
             // sleeping; the step budget bounds retries above.
             if !notifying && !self.all_ended() && self.settle_park_enabled {
                 let generation_before = self.state.hooks.wake_generation();
-                if let Err(reason) = crate::services::gdk_queue::pump_serialized_callback(
+                if let Err(reason) = crate::services::gdk_queue::pump_serialized_callback_at(
                     &self.state,
                     report.main.gs_base,
                     memory,
+                    now,
                 ) {
                     return Turn::Stop(Outcome::Fault {
                         thread: main_id,
@@ -3254,10 +3262,11 @@ impl Scheduler {
                         rip: report.main.rip,
                     });
                 }
-                if let Err(reason) = crate::services::threadpool::pump_legacy(
+                if let Err(reason) = crate::services::threadpool::pump_legacy_at(
                     &self.state,
                     report.main.gs_base,
                     memory,
+                    now,
                 ) {
                     return Turn::Stop(Outcome::Fault {
                         thread: main_id,
@@ -3271,7 +3280,7 @@ impl Scheduler {
                     // the record survives into the next turn's `wake`
                     // (nothing picks before it), so the completed
                     // waiter is dispatched and front-picked there.
-                    self.note_signal_completed_waiters(memory);
+                    self.note_signal_completed_waiters(memory, now);
                 }
                 // Re-probe parked INFINITE object waits after the settle
                 // pumps, before the host sleeps (`idle` below): a pump
@@ -3289,7 +3298,7 @@ impl Scheduler {
                 // re-parks there and is not newly recorded again, so
                 // the loop cannot spin on it). Finite waits are out of
                 // scope here and keep their deadline path untouched.
-                let infinite_object_ready = self.note_infinite_object_waiters();
+                let infinite_object_ready = self.note_infinite_object_waiters(now);
                 if self.state.hooks.wake_generation() != generation_before
                     || self.has_ready()
                     || infinite_object_ready
@@ -3297,7 +3306,7 @@ impl Scheduler {
                     return Turn::Continue;
                 }
             }
-            return self.idle();
+            return self.idle(now);
         };
         report.turns += 1;
         let id = pick.id;
@@ -3346,6 +3355,7 @@ impl Scheduler {
                 start_rip,
                 generation_before,
                 report,
+                now,
             )
         {
             return stopped;
@@ -3845,7 +3855,7 @@ impl Scheduler {
         // builder's own table/synch acquisitions stay sequential. Like
         // the latch-stall alarm it dumps at most once per episode, and
         // only after the cycle persisted across consecutive snapshots.
-        self.observe_deadlock_cycle(memory, phase, false);
+        self.observe_deadlock_cycle(memory, phase, false, now);
         let table = self.state.threads.lock().expect("guest thread table");
         // Prune dead ids from `cix_steps` (RAM2 leak hunt): the dump below
         // only reads steps for live threads, so retaining live ids only —
@@ -5921,7 +5931,7 @@ impl Scheduler {
     /// turn without a new signal; the ready-aging guard (default
     /// on, see `aging_k`) bounds consecutive non-FIFO picks from
     /// any tier regardless.
-    fn note_signal_completed_waiters(&self, memory: &GuestMemory) {
+    fn note_signal_completed_waiters(&self, memory: &GuestMemory, now: u64) {
         let mut blocked: Vec<(u64, u32)> = {
             let table = self.state.threads.lock().expect("guest thread table");
             table
@@ -5941,7 +5951,7 @@ impl Scheduler {
         let completed: Vec<u32> = blocked
             .into_iter()
             .map(|(_, id)| id)
-            .filter(|&id| self.probe_wait_ready(memory, id) || self.event_wait_ready(id))
+            .filter(|&id| self.probe_wait_ready(memory, id, now) || self.event_wait_ready(id, now))
             .collect();
         if completed.is_empty() {
             return;
@@ -5969,7 +5979,7 @@ impl Scheduler {
     /// about to run), and re-looping on it would spin. The probe
     /// consumes nothing; claim/dispatch stays with `wake`'s retry
     /// under its existing lock discipline, never fabricated here.
-    fn note_infinite_object_waiters(&self) -> bool {
+    fn note_infinite_object_waiters(&self, now: u64) -> bool {
         let mut blocked: Vec<(u64, u32)> = {
             let table = self.state.threads.lock().expect("guest thread table");
             table
@@ -5989,7 +5999,7 @@ impl Scheduler {
         let completed: Vec<u32> = blocked
             .into_iter()
             .map(|(_, id)| id)
-            .filter(|&id| self.infinite_object_wait_ready(id))
+            .filter(|&id| self.infinite_object_wait_ready(id, now))
             .collect();
         if completed.is_empty() {
             return false;
@@ -6023,8 +6033,9 @@ impl Scheduler {
         memory: &GuestMemory,
         parked_long: &[(u32, usize)],
         turns: usize,
+        now: u64,
     ) -> Option<u32> {
-        let edges = self.transitive_edges(memory, parked_long);
+        let edges = self.transitive_edges(memory, parked_long, now);
         transitive_holder_head(&edges, parked_long, turns)
     }
 
@@ -6047,6 +6058,7 @@ impl Scheduler {
         &self,
         memory: &GuestMemory,
         parked_long: &[(u32, usize)],
+        now: u64,
     ) -> std::collections::BTreeMap<u32, DeadlockEdge> {
         let generation = self.state.hooks.wake_generation();
         let seeds: Vec<u32> = parked_long.iter().map(|&(id, _)| id).collect();
@@ -6079,7 +6091,6 @@ impl Scheduler {
         // Worklist build over chain-reachable waiters only. `live`
         // is collected lazily on the first resolved edge (the common
         // no-edged-seed case never pays for it).
-        let now = self.state.clock.performance_count();
         let mut edges = std::collections::BTreeMap::new();
         let mut visited: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
         let mut live: Option<std::collections::BTreeSet<u32>> = None;
@@ -6214,6 +6225,7 @@ impl Scheduler {
         turns: usize,
         memory: &GuestMemory,
         report: &mut ScheduleReport,
+        now: u64,
     ) -> Option<ReadyPick> {
         let releaser = self.take_releaser_boost();
         // One parked-map snapshot per pick feeds both the
@@ -6242,7 +6254,7 @@ impl Scheduler {
         // walk makes is wasted (it runs every pick while a stuck thread
         // stays long-blocked, though transitive picks were 0 in live logs).
         let transitive_raw = if long_blocked && self.ready_has_contention() {
-            self.transitive_holder(memory, &parked_long, turns)
+            self.transitive_holder(memory, &parked_long, turns, now)
         } else {
             None
         };
@@ -6437,8 +6449,7 @@ impl Scheduler {
     /// poll-before-block: the retry itself (1 instruction) re-evaluates
     /// the full resume predicate, so a probe false-positive costs one
     /// counted instruction, never a wrong completion.
-    fn probe_wait_ready(&self, memory: &GuestMemory, id: u32) -> bool {
-        let now = self.state.clock.performance_count();
+    fn probe_wait_ready(&self, memory: &GuestMemory, id: u32, now: u64) -> bool {
         let snapshot = {
             let table = self.state.threads.lock().expect("guest thread table");
             table.wait_probe_snapshot(id, now)
@@ -6491,8 +6502,7 @@ impl Scheduler {
     /// waitable lock was contended) reads as not-ready, never as a
     /// conclusive miss: the ordinary staggered probe and the
     /// generation paths still cover the waiter.
-    fn event_wait_ready(&self, id: u32) -> bool {
-        let now = self.state.clock.performance_count();
+    fn event_wait_ready(&self, id: u32, now: u64) -> bool {
         let snapshot = {
             let table = self.state.threads.lock().expect("guest thread table");
             table.event_wait_probe_snapshot(id, now)
@@ -6507,8 +6517,7 @@ impl Scheduler {
     /// event probe above leaves `NotApplicable`. Non-consuming:
     /// readiness is read, never taken, and a contended object lock
     /// reads ready (optimistic) so the authoritative retry decides.
-    fn infinite_object_wait_ready(&self, id: u32) -> bool {
-        let now = self.state.clock.performance_count();
+    fn infinite_object_wait_ready(&self, id: u32, now: u64) -> bool {
         let snapshot = {
             let table = self.state.threads.lock().expect("guest thread table");
             table.infinite_object_wait_probe_snapshot(id, now)
@@ -6551,8 +6560,8 @@ impl Scheduler {
         &self,
         memory: &GuestMemory,
         targets: bool,
+        now: u64,
     ) -> std::collections::BTreeMap<u32, DeadlockEdge> {
-        let now = self.state.clock.performance_count();
         // What each blocked thread waits on, plus the live thread ids
         // an owner candidate must belong to.
         let (live, waits) = {
@@ -6697,9 +6706,9 @@ impl Scheduler {
     /// `[xenora-deadlock-cycle]` line when a cycle episode fires.
     /// Diagnostic only: no lock is taken from any thread and no
     /// scheduling decision reads the result.
-    fn observe_deadlock_cycle(&self, memory: &GuestMemory, phase: &str, immediate: bool) {
+    fn observe_deadlock_cycle(&self, memory: &GuestMemory, phase: &str, immediate: bool, now: u64) {
         // Diagnostic path: target strings are printed, so build them.
-        let edges = self.deadlock_edges(memory, true);
+        let edges = self.deadlock_edges(memory, true, now);
         let summary = self
             .deadlock_cycle
             .lock()
@@ -6815,6 +6824,7 @@ impl Scheduler {
         budget: usize,
         report: &mut ScheduleReport,
         forced: bool,
+        now: u64,
     ) -> Option<Outcome> {
         // Cost-split evidence with `scheduler_turn`/`pump_graphics`:
         // this pass runs only on gate-open turns now (see
@@ -6842,7 +6852,7 @@ impl Scheduler {
         // can never be woken, so observe it now, once per episode,
         // instead of only from the periodic snapshot. Diagnostic only.
         if forced {
-            self.observe_deadlock_cycle(memory, "wake-forced", true);
+            self.observe_deadlock_cycle(memory, "wake-forced", true, now);
         }
         // Stall-breaker: recover lost futex-semaphore releases for
         // waiters parked past the stall bound (see
@@ -6853,7 +6863,7 @@ impl Scheduler {
             self.force_longparked_semaphore_tokens(report.turns, memory);
         }
         loop {
-            let (candidates, deadline_due) = self.blocked(report);
+            let (candidates, deadline_due) = self.blocked(report, now);
             // A thread parked on a host worker must not be retried here: its
             // CPU is held by that worker, so `take_thread` would report it
             // ended. The worker's wake puts it back on the ready queue.
@@ -7026,8 +7036,10 @@ impl Scheduler {
                 // right now) bypasses both the stagger and an unrelated
                 // due deadline; the ordinary probe keeps the stagger
                 // and the deadline gate for every other wait shape.
-                let staggered_ready =
-                    !forced && !generation_due && probe_turn && self.probe_wait_ready(memory, id);
+                let staggered_ready = !forced
+                    && !generation_due
+                    && probe_turn
+                    && self.probe_wait_ready(memory, id, now);
                 // The event probe is unstaggered by design (see
                 // `event_wait_ready`), but bounded per pass (see
                 // `wake_event_probe_due`): post-opening pool-exhaustion
@@ -7036,7 +7048,7 @@ impl Scheduler {
                 let event_ready = !forced
                     && !generation_due
                     && wake_event_probe_due(index, candidates.len(), report.turns)
-                    && self.event_wait_ready(id);
+                    && self.event_wait_ready(id, now);
                 let probe_ready = wake_probe_ready_with_signal(
                     wake_probe_ready(
                         forced,
@@ -7098,8 +7110,10 @@ impl Scheduler {
                 // authoritative (finite waits dispatch here only when
                 // the snapshot itself says ready — object satisfied or
                 // deadline expired — never on age alone from here).
-                let probed_ready =
-                    !forced && !probe_ready && rate_limited && self.probe_wait_ready(memory, id);
+                let probed_ready = !forced
+                    && !probe_ready
+                    && rate_limited
+                    && self.probe_wait_ready(memory, id, now);
                 let probe_confirmed = wake_probe_ready_confirmed(rate_limited, probed_ready);
                 let probe_ready = probe_ready || probe_confirmed;
                 if !wake_candidate_eligible(forced, generation_due, deadline_due, probe_ready)
@@ -7261,7 +7275,7 @@ impl Scheduler {
     /// The `(sequence, id)` pairs are returned as collected and sorted
     /// in place, so `wake` needs no second `Vec<u32>` allocation (and
     /// collect pass) per turn.
-    fn blocked(&self, report: &mut ScheduleReport) -> (Vec<(u64, u32)>, bool) {
+    fn blocked(&self, report: &mut ScheduleReport, now: u64) -> (Vec<(u64, u32)>, bool) {
         // Capture the generation before observing blocked threads.
         // Concurrent notifications must invalidate this snapshot.
         let snapshot_generation = self.state.hooks.wake_generation();
@@ -7273,7 +7287,6 @@ impl Scheduler {
         let (entries, deadline_due, another_ready, next_deadline, all_blocked) = {
             let table = self.state.threads.lock().expect("guest thread table");
             report.peak_threads = report.peak_threads.max(table.threads.len());
-            let now = self.state.clock.performance_count();
             let next_deadline = table.next_deadline();
             let deadline_due = next_deadline.is_some_and(|d| d <= now);
             // Queued-and-runnable, mirroring `has_ready` (and therefore
@@ -7326,7 +7339,6 @@ impl Scheduler {
             self.note_wake_gate_snapshot(all_blocked, next_deadline, snapshot_generation);
             return (blocked, deadline_due);
         }
-        let now = self.state.clock.performance_count();
         let mut parks = self
             .sleep_coalesce_park
             .lock()
@@ -7368,19 +7380,18 @@ impl Scheduler {
     }
 
     /// Nothing can run: advance to the next deadline or stop.
-    fn idle(&self) -> Turn {
+    fn idle(&self, now: u64) -> Turn {
         let table = self.state.threads.lock().expect("guest thread table");
         if table.threads.is_empty() {
             return Turn::Stop(Outcome::AllThreadsExited);
         }
         let thread_deadline = table.next_deadline();
         drop(table);
-        // One clock read for the deadline probes and the park below. It is
-        // taken after the (possibly contended) thread-table lock and before
-        // the leaf service locks, so it is at most their scan time early:
-        // `remaining` can only err toward a longer sleep by that amount, and
-        // every wake site still bumps the generation to end the park early.
-        let now = self.state.clock.performance_count();
+        // The turn's one clock read, taken before the (possibly contended)
+        // thread-table lock above and the leaf service locks below, so it is
+        // at most their scan time early: `remaining` can only err toward a
+        // longer sleep by that amount, and every wake site still bumps the
+        // generation to end the park early.
         // A blocked guest can be woken by an audio callback, even if its own
         // wait has no deadline. The audio clock uses the same injected clock.
         // Same evaluation order as the former chain (thread, audio, gdk,
@@ -8180,6 +8191,7 @@ impl Scheduler {
         start_rip: Option<u64>,
         generation_before: u64,
         report: &mut ScheduleReport,
+        now: u64,
     ) -> Option<Turn> {
         if !self.concurrent {
             return None;
@@ -8211,7 +8223,7 @@ impl Scheduler {
             limit: first_limit,
         }];
         while slices.len() < width {
-            let Some(pick) = self.next_ready(report.turns, memory, report) else {
+            let Some(pick) = self.next_ready(report.turns, memory, report, now) else {
                 break;
             };
             if pick.id == main_id && !main_wave_slice_enabled() {
@@ -12986,5 +12998,130 @@ mod guest_rip_hist_tests {
         assert_eq!(hist.get(&(0x3000, 0xaa, 0xc0)), None);
         merge_rip_sample(&mut hist, 0x1000, 0xaa, 0xc0, 3);
         assert_eq!(hist.get(&(0x1000, 0xaa, 0xc0)), Some(&3));
+    }
+}
+
+#[cfg(test)]
+mod clock_plumbing_tests {
+    use super::{Outcome, ScheduleReport, Scheduler, SliceEngine};
+    use crate::cpu::CpuState;
+    use crate::imports::ImportRegistry;
+    use crate::memory::{GuestMemory, MemoryPermissions};
+    use crate::services::{Clock, MockClock, ServicesState};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// `MockClock` with a read counter: a turn may consume exactly one
+    /// `performance_count`, so any helper that re-reads the clock shows up
+    /// as a read above the turn count.
+    struct CountingClock {
+        inner: MockClock,
+        reads: AtomicUsize,
+    }
+
+    impl CountingClock {
+        fn new() -> Self {
+            Self {
+                inner: MockClock::new(0),
+                reads: AtomicUsize::new(0),
+            }
+        }
+
+        fn reads(&self) -> usize {
+            self.reads.load(Ordering::Relaxed)
+        }
+    }
+
+    impl Clock for CountingClock {
+        fn now_filetime(&self) -> u64 {
+            self.inner.now_filetime()
+        }
+
+        fn performance_count(&self) -> u64 {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            self.inner.performance_count()
+        }
+
+        fn sleep(&self, intervals: u64) {
+            self.inner.sleep(intervals);
+        }
+    }
+
+    fn report() -> ScheduleReport {
+        ScheduleReport {
+            outcome: Outcome::BudgetExhausted,
+            instructions: 0,
+            turns: 0,
+            peak_threads: 0,
+            main: CpuState::new(0x10_0000, 0x20_1000),
+        }
+    }
+
+    /// Run `turns` one-instruction turns of NOPs through the real turn loop.
+    fn run(clock: Arc<dyn Clock>, turns: usize) -> ScheduleReport {
+        let state = Arc::new(ServicesState::new(clock));
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(
+                0x10_0000,
+                0x1000,
+                MemoryPermissions::READ_EXECUTE,
+                &[0x90; 0x1000],
+            )
+            .unwrap();
+        memory
+            .map_region(0x20_0000, 0x2000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let mut main = CpuState::new(0x10_0000, 0x20_1000);
+        main.gs_base = 0x20_0000;
+        let registry = ImportRegistry::new();
+        let exit_latch = std::sync::Mutex::new(None);
+        let mut engine = SliceEngine::Interpreter {
+            registry: &registry,
+            state: &state,
+            exit_latch: &exit_latch,
+        };
+        let scheduler = Scheduler::new(Arc::clone(&state), 1);
+        scheduler
+            .run_with_engine(&mut engine, &mut memory, &main, turns)
+            .unwrap()
+    }
+
+    #[test]
+    fn one_clock_read_per_turn_over_many_turns() {
+        let counted = Arc::new(CountingClock::new());
+        let counted_report = run(Arc::clone(&counted) as Arc<dyn Clock>, 300);
+        assert_eq!(counted_report.turns, 300, "{counted_report:?}");
+        // Exactly the origin read at state construction plus one read for
+        // each turn: any turn helper that re-reads the clock exceeds this.
+        assert_eq!(
+            counted.reads(),
+            1 + counted_report.turns,
+            "clock reads for {} turns",
+            counted_report.turns
+        );
+        // A fixed mock clock hands every deadline decision the same value
+        // whether or not the reads are counted: the run is unchanged.
+        let reference = run(Arc::new(MockClock::new(0)), 300);
+        assert_eq!(counted_report, reference);
+    }
+
+    #[test]
+    fn helpers_consume_the_turn_clock_instead_of_reading() {
+        let clock = Arc::new(CountingClock::new());
+        let state = Arc::new(ServicesState::new(Arc::clone(&clock) as Arc<dyn Clock>));
+        let scheduler = Scheduler::new(state, 1);
+        let memory = GuestMemory::new();
+        let mut report = report();
+        let before = clock.reads();
+        let _ = scheduler.blocked(&mut report, 1234);
+        let _ = scheduler.transitive_edges(&memory, &[], 1234);
+        let _ = scheduler.deadlock_edges(&memory, true, 1234);
+        let _ = scheduler.note_signal_completed_waiters(&memory, 1234);
+        let _ = scheduler.note_infinite_object_waiters(1234);
+        let _ = scheduler.probe_wait_ready(&memory, 1, 1234);
+        let _ = scheduler.event_wait_ready(1, 1234);
+        let _ = scheduler.infinite_object_wait_ready(1, 1234);
+        assert_eq!(clock.reads(), before, "a helper re-read the clock");
     }
 }

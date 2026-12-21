@@ -1920,6 +1920,18 @@ pub(crate) fn pump_legacy(
     parent_teb: u64,
     memory: &mut GuestMemory,
 ) -> Result<(), ExitReason> {
+    let now = state.clock.performance_count();
+    pump_legacy_at(state, parent_teb, memory, now)
+}
+
+/// [`pump_legacy`] at a caller-supplied clock reading: the scheduler passes
+/// its one per-turn `now`, so the pump does not re-read the clock.
+pub(crate) fn pump_legacy_at(
+    state: &ServicesState,
+    parent_teb: u64,
+    memory: &mut GuestMemory,
+    now: u64,
+) -> Result<(), ExitReason> {
     // Phase 1 (threadpool lock): refresh finished workers once, queue
     // due legacy timers, refresh the exact deadline hint, and learn
     // whether any inline drain is stalled behind pending same-object
@@ -1930,7 +1942,6 @@ pub(crate) fn pump_legacy(
     // during the pump, so phase 2 sees the same threadpool state.
     let needs_blocked_snapshot = {
         let mut tp = state.threadpool().lock().expect("threadpool state");
-        let now = state.clock.performance_count();
         tp.refresh_legacy_workers();
         tp.refresh_pool_workers(now);
         if !tp.deadline_hint_valid || tp.deadline_hint.is_none_or(|hint| hint <= now) {
@@ -1985,7 +1996,7 @@ pub(crate) fn pump_legacy(
             }
         }
         if spawned < MAX_PUMP_SPAWNS && !timer_exhausted {
-            if spawn_one_pool_timer(state, parent_teb, memory)? {
+            if spawn_one_pool_timer(state, parent_teb, memory, now)? {
                 progress = true;
                 spawned += 1;
             } else {
@@ -2228,12 +2239,12 @@ fn spawn_one_pool_timer(
     state: &ServicesState,
     parent_teb: u64,
     memory: &mut GuestMemory,
+    now: u64,
 ) -> Result<bool, ExitReason> {
     let queued = {
         let mut tp = state.threadpool().lock().expect("threadpool state");
-        let now = state.clock.performance_count();
         // Refresh already done once by `pump_legacy` this turn (see
-        // `spawn_one_pool_work`); `now` is re-read only for due checks.
+        // `spawn_one_pool_work`); `now` comes from the pump's one reading.
         tp.pop_timer_for_pool(now)
     };
     let Some((timer, callback, context, escape_parallel)) = queued else {

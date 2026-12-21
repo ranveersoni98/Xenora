@@ -167,6 +167,13 @@ pub struct CpuState {
     pub x87_fds: u16,
     /// AMD MONITORX/MWAITX monitor; see [`MonitorState`]. Not architectural.
     pub(crate) monitor: MonitorState,
+    /// EFLAGS bits Xenora keeps but gives no execution behavior to: IF, TF,
+    /// IOPL, NT, RF, VM, AC, VIF, VIP and ID. They are carried through a
+    /// `CONTEXT` (and a later capture) unchanged so a handler's edit is not
+    /// silently lost on resume. The arithmetic flags live in `flags`, DF in
+    /// `df`; no instruction reads this word, because Xenora models neither
+    /// interrupts nor debug traps.
+    pub rflags_system: u32,
 }
 
 impl CpuState {
@@ -192,6 +199,7 @@ impl CpuState {
             x87_fcs: 0,
             x87_fds: 0,
             monitor: MonitorState::default(),
+            rflags_system: 0,
         }
     }
 

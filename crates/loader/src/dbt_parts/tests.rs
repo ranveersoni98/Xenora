@@ -3442,6 +3442,42 @@ fn register_cmpxchg_widths_aliases_and_high_bytes_are_native() {
     assert!(!is_native(&memory_insn));
 }
 
+/// `xchg [rax], rax` names its own destination through the register it
+/// replaces: the memory address is RAX's old value, the memory receives the
+/// old RAX, and RAX receives the old memory word. The plain memory form is not
+/// natively lowered (only the LOCK-prefixed RMW is), so the DBT runs it
+/// through the shared semantics.
+#[test]
+fn xchg_memory_with_its_own_address_register_uses_the_old_address() {
+    let code = [0x48, 0x87, 0x00, 0xF4]; // xchg qword ptr [rax], rax; hlt
+    let word = 0xDEAD_BEEF_0123_4567;
+    let (mut engine, mut native, mut native_memory) = fixture(&code);
+    native_memory
+        .map_region(0x2000, 0x1000, MemoryPermissions::READ_WRITE)
+        .unwrap();
+    native.set(Register::Rax, 0x2000);
+    native_memory.write_u64(0x2000, word).unwrap();
+    let translated = engine.run(&mut native, &mut native_memory, 16);
+    assert_eq!(translated.exit_reason, ExitReason::Halt);
+    assert_eq!(engine.metrics.interpreter_fallbacks, 1);
+
+    let (_, mut interpreted, mut memory) = fixture(&code);
+    memory
+        .map_region(0x2000, 0x1000, MemoryPermissions::READ_WRITE)
+        .unwrap();
+    interpreted.set(Register::Rax, 0x2000);
+    memory.write_u64(0x2000, word).unwrap();
+    let result = crate::cpu::Interpreter::new(interpreted, &mut memory, 16).run();
+    assert_eq!(result.exit_reason, ExitReason::Halt);
+    assert_eq!(result.final_state, translated.final_state);
+    assert_eq!(
+        native_memory.read_u64(0x2000).unwrap(),
+        memory.read_u64(0x2000).unwrap()
+    );
+    assert_eq!(translated.final_state.get(Register::Rax), word);
+    assert_eq!(native_memory.read_u64(0x2000).unwrap(), 0x2000);
+}
+
 #[test]
 fn cmpxchg32_accumulator_upper_half_hit_and_miss() {
     // cmpxchg ebx, ecx (32-bit): success leaves RAX entirely unchanged,

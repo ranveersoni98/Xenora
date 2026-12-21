@@ -432,9 +432,37 @@ fn push(cpu: &mut CpuState, memory: &mut GuestMemory, value: u64) -> Result<(), 
     Ok(())
 }
 
-/// Execute one decoded instruction, advancing RIP. On error nothing changes.
-/// Returns an exit reason when the guest stops voluntarily.
+/// Execute one decoded instruction, advancing RIP. On a fault the guest
+/// register state is the state before the instruction: no partial
+/// architectural effect of the faulting instruction survives. Returns an
+/// exit reason when the guest stops voluntarily.
+///
+/// Two reasons keep state on purpose. #XM (`SimdException`): MXCSR's status
+/// flags record the exception the operation raised, as the hardware leaves
+/// them for a handler. A repeated string instruction: the elements already
+/// done are architectural, and a fault in `CMPS`/`SCAS` under a repeat
+/// restores the flags the repeat began with (Intel SDM Vol. 2B,
+/// REP/REPE/REPZ/REPNE/REPNZ), which the fault path itself does exactly.
 pub fn execute(
+    cpu: &mut CpuState,
+    memory: &mut GuestMemory,
+    insn: &Insn,
+) -> Result<Option<ExitReason>, ExitReason> {
+    let restartable = !(insn.rep && matches!(insn.op, Op::Cmps | Op::Scas));
+    let before = cpu.clone();
+    match execute_inner(cpu, memory, insn) {
+        Err(reason) => {
+            if restartable && reason != ExitReason::SimdException {
+                *cpu = before;
+            }
+            Err(reason)
+        }
+        result => result,
+    }
+}
+
+/// [`execute`]'s instruction dispatch, without the fault rollback.
+fn execute_inner(
     cpu: &mut CpuState,
     memory: &mut GuestMemory,
     insn: &Insn,
@@ -1611,5 +1639,72 @@ mod phoenix_v25_clzero_tests {
         let mut bytes = [0; 64];
         mem.read_bytes(0x5000, &mut bytes).unwrap();
         assert_eq!(bytes, [0x7b; 64]);
+    }
+}
+
+/// A faulting instruction is restarted from its pre-instruction architectural
+/// state: the CONTEXT a handler sees holds no partial effect of it.
+#[cfg(test)]
+mod fault_restart_tests {
+    use super::*;
+    use crate::memory::MemoryPermissions;
+    use crate::x86_decode::decode;
+
+    fn decode_bytes(code: &[u8]) -> Insn {
+        decode(0x1000, |at| {
+            code.get((at - 0x1000) as usize).copied().ok_or(())
+        })
+        .unwrap()
+    }
+
+    fn memory() -> GuestMemory {
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(
+                0x1000,
+                0x1000,
+                MemoryPermissions::READ_WRITE_EXECUTE,
+                &[0x90; 0x1000],
+            )
+            .unwrap();
+        memory
+    }
+
+    #[test]
+    fn a_faulting_store_leaves_the_pre_instruction_state() {
+        // movq [rbx], rax with RBX unmapped.
+        let insn = decode_bytes(&[0x48, 0x89, 0x03]);
+        let mut memory = memory();
+        let mut cpu = CpuState::new(0x1000, 0x8000);
+        cpu.gpr[RAX] = 0x1122_3344_5566_7788;
+        cpu.gpr[RBX] = 0x9000;
+        cpu.flags.cf = true;
+        cpu.flags.zf = true;
+        cpu.df = true;
+        let before = cpu.clone();
+        assert!(matches!(
+            execute(&mut cpu, &mut memory, &insn),
+            Err(ExitReason::MemoryFault(_))
+        ));
+        assert_eq!(cpu, before);
+    }
+
+    #[test]
+    fn a_faulting_rep_element_leaves_the_pointers_and_count_at_it() {
+        // rep movsb: the source is mapped, the destination is not, so the
+        // first element's store faults after its load.
+        let insn = decode_bytes(&[0xF3, 0xA4]);
+        let mut memory = memory();
+        let mut cpu = CpuState::new(0x1000, 0x8000);
+        cpu.gpr[RSI] = 0x1000;
+        cpu.gpr[RDI] = 0x9000;
+        cpu.gpr[RCX] = 4;
+        cpu.flags.zf = true;
+        let before = cpu.clone();
+        assert!(matches!(
+            execute(&mut cpu, &mut memory, &insn),
+            Err(ExitReason::MemoryFault(_))
+        ));
+        assert_eq!(cpu, before);
     }
 }

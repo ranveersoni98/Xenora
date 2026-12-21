@@ -22,11 +22,22 @@ use std::sync::{Arc, Mutex, OnceLock};
 use xenora_loader::cpu::ExitReason;
 use xenora_loader::imports::ImportRegistry;
 use xenora_loader::services::{MockClock, ServicesState, register_standard_services};
-use xenora_loader::startup::{StartupLayout, StartupResult, run_synthetic_startup};
+use xenora_loader::startup::{
+    StartupLayout, StartupResult, run_synthetic_startup,
+    run_synthetic_startup_interpreted_scheduled,
+};
 
 const BUDGET: usize = 1_000_000;
 const IMAGE_BASE: u64 = 0x2_5000_0000;
 const LEVELS: [&str; 4] = ["O0", "O1", "O2", "Os"];
+
+/// Which execution engine runs the guest: the native DBT, or the
+/// scheduler-driven interpreter.
+#[derive(Clone, Copy)]
+enum Engine {
+    Dbt,
+    Interpreter,
+}
 
 /// Stands for "the address of the faulting instruction", which the program
 /// notes and the test checks lies inside the image.
@@ -51,11 +62,11 @@ fn built() -> &'static PathBuf {
     })
 }
 
-fn run(name: &str) -> (StartupResult, Vec<u64>) {
+fn run(name: &str, engine: Engine) -> (StartupResult, Vec<u64>) {
     let bytes = std::fs::read(built().join(format!("{name}.exe"))).expect("read the guest program");
     let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
     let mut registry = ImportRegistry::new();
-    register_standard_services(&mut registry, state);
+    register_standard_services(&mut registry, Arc::clone(&state));
     let notes = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&notes);
     registry.register("xenora_seh.dll", "xenora_note", move |args, _, _| {
@@ -69,8 +80,19 @@ fn run(name: &str) -> (StartupResult, Vec<u64>) {
         stack_top: 0x2_0001_0000,
         tls_base: 0x3_0000_0000,
     };
-    let result = run_synthetic_startup(&bytes, layout, registry, BUDGET)
-        .unwrap_or_else(|error| panic!("{name}: {error}"));
+    let result = match engine {
+        Engine::Dbt => run_synthetic_startup(&bytes, layout, registry, BUDGET),
+        Engine::Interpreter => run_synthetic_startup_interpreted_scheduled(
+            &bytes,
+            layout,
+            registry,
+            state,
+            BUDGET,
+            64,
+            |_| {},
+        ),
+    }
+    .unwrap_or_else(|error| panic!("{name}: {error}"));
     let notes = notes.lock().unwrap().clone();
     (result, notes)
 }
@@ -80,11 +102,11 @@ fn in_image(result: &StartupResult, address: u64) -> bool {
     (IMAGE_BASE..IMAGE_BASE + size).contains(&address)
 }
 
-/// Run `case` at every level and check its exit and its notes.
-fn check(case: &str, exit: ExitReason, expected: &[u64]) {
+/// Run `case` on `engine` at every level and check its exit and its notes.
+fn check_on(case: &str, engine: Engine, exit: ExitReason, expected: &[u64]) {
     for level in LEVELS {
         let name = format!("guest-c-seh-{case}-{level}");
-        let (result, notes) = run(&name);
+        let (result, notes) = run(&name, engine);
         assert_eq!(
             result.execution.exit_reason, exit,
             "{name}: notes so far {notes:x?}"
@@ -97,8 +119,22 @@ fn check(case: &str, exit: ExitReason, expected: &[u64]) {
                 assert_eq!(note, want, "{name}: note {index}, notes {notes:x?}");
             }
         }
-        assert!(result.dbt_metrics.blocks_compiled > 0, "{name}: no block");
+        if matches!(engine, Engine::Dbt) {
+            assert!(result.dbt_metrics.blocks_compiled > 0, "{name}: no block");
+        }
     }
+}
+
+/// Run `case` at every level and check its exit and its notes.
+fn check(case: &str, exit: ExitReason, expected: &[u64]) {
+    check_on(case, Engine::Dbt, exit, expected);
+}
+
+/// The cases that must behave identically on the native DBT and the
+/// interpreter run on both.
+fn check_both(case: &str, exit: ExitReason, expected: &[u64]) {
+    check_on(case, Engine::Dbt, exit, expected);
+    check_on(case, Engine::Interpreter, exit, expected);
 }
 
 #[test]
@@ -119,7 +155,7 @@ fn a_declining_filter_passes_the_fault_to_the_caller() {
 fn a_fault_no_filter_accepts_ends_the_process_with_its_code() {
     for level in LEVELS {
         let name = format!("guest-c-seh-unhandled-{level}");
-        let (result, notes) = run(&name);
+        let (result, notes) = run(&name, Engine::Dbt);
         assert_eq!(
             result.execution.exit_reason,
             ExitReason::ProcessExit(0xC000_0094),
@@ -248,5 +284,64 @@ fn wave65_unhandled_breakpoint_stops_process() {
         "breakpoint_unhandled",
         ExitReason::ProcessExit(0x8000_0003),
         &[68],
+    );
+}
+
+/// A faulting store leaves RAX and RBX as the instruction read them, and
+/// continue-execution restores the handler's MXCSR and full EFLAGS edit. The
+/// retargeted store completes, PUSHFQ reports the restored CF, ZF and DF, and
+/// a second fault's context still carries MXCSR and the unmodelled IF bit.
+#[test]
+fn a_store_fault_resumes_with_the_edited_context() {
+    check_both(
+        "store_resume",
+        ExitReason::ProcessExit(59),
+        &[
+            0x1122_3344_5566_7788, // RAX at the fault
+            0x1230,               // RBX at the fault: the unmapped address
+            0x9FC0,               // MXCSR at the fault
+            0x48,                 // the faulting instruction's first byte
+            0x441,                // CF, ZF and DF after the resume
+            0x1122_3344_5566_7788, // the retargeted store landed
+            0x5F80,               // MXCSR read back by the guest
+            0x5F80,               // MXCSR in the next fault's context
+            1,                    // IF survived in the next fault's context
+        ],
+    );
+}
+
+/// A faulting load does not write its destination register, and after
+/// the handler retargets the source the load completes.
+#[test]
+fn a_read_fault_resumes_with_the_edited_context() {
+    check_both(
+        "read_resume",
+        ExitReason::ProcessExit(58),
+        &[
+            0x0123_4567_89AB_CDEF, // RAX: the sentinel, not a partial load
+            0x1238,               // RBX: the unmapped address
+            0xDEAD_BEEF_CAFE_F00D, // the retargeted load
+        ],
+    );
+}
+
+/// A faulting `rep movsb` leaves RSI, RDI and RCX at the first element
+/// and writes nothing; after the handler retargets RDI the whole copy
+/// completes and the pointers and count are exact.
+#[test]
+fn a_rep_string_fault_resumes_with_the_edited_context() {
+    check_both(
+        "rep_resume",
+        ExitReason::ProcessExit(58),
+        &[
+            0,      // the destination buffer is untouched
+            0,      // RSI - source
+            0x1238, // RDI: the unmapped destination
+            4,      // RCX
+            0x11, 0x22, 0x33, 0x44, // the completed copy
+            4,      // RSI - source
+            4,      // RDI - destination
+            0,      // RCX
+        ],
     );
 }

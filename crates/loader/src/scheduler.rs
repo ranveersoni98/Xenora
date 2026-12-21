@@ -7486,8 +7486,14 @@ impl Scheduler {
         };
         // Diagnostic only (`XENORA_GUEST_RIP_HIST=1`): attribute the busy core
         // to guest RIPs instead of host scheduler frames, with RDI beside each
-        // RIP so a spin's lock address is visible. Off by default.
-        note_guest_rip_sample(cpu.rip, cpu.get(crate::cpu::Register::Rdi));
+        // RIP (a spin's lock address) and the return address on the guest stack
+        // (the caller of a shared helper). Off by default; the stack read runs
+        // only for a sampled pick.
+        note_guest_rip_sample(cpu.rip, cpu.get(crate::cpu::Register::Rdi), || {
+            memory
+                .read_u64(cpu.get(crate::cpu::Register::Rsp))
+                .unwrap_or(0)
+        });
         // Hybrid (`XENORA_THREADS=host`): the slice runs on a persistent
         // host worker while this thread waits for it. Guest semantics are
         // unchanged - exactly one thread touches the engine, memory and
@@ -9088,12 +9094,13 @@ const GUEST_RIP_HIST_ENTRIES: usize = 4096;
 /// entries. Pure so the counting and the cap are testable without a
 /// scheduler.
 fn merge_rip_sample(
-    hist: &mut std::collections::BTreeMap<(u64, u64), u64>,
+    hist: &mut std::collections::BTreeMap<(u64, u64, u64), u64>,
     rip: u64,
     rdi: u64,
+    ret: u64,
     cap: usize,
 ) {
-    let key = (rip, rdi);
+    let key = (rip, rdi, ret);
     if let Some(count) = hist.get_mut(&key) {
         *count = count.saturating_add(1);
     } else if hist.len() < cap {
@@ -9105,26 +9112,27 @@ fn merge_rip_sample(
 /// print the top entries every [`GUEST_RIP_REPORT_SAMPLES`] samples. The map
 /// is bounded and the lock is taken once per sampled pick, never per guest
 /// instruction.
-fn note_guest_rip_sample(rip: u64, rdi: u64) {
+fn note_guest_rip_sample(rip: u64, rdi: u64, ret: impl FnOnce() -> u64) {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Mutex, OnceLock};
     if !guest_rip_histogram_enabled() {
         return;
     }
     static SAMPLES: AtomicU64 = AtomicU64::new(0);
-    static HIST: OnceLock<Mutex<std::collections::BTreeMap<(u64, u64), u64>>> = OnceLock::new();
+    static HIST: OnceLock<Mutex<std::collections::BTreeMap<(u64, u64, u64), u64>>> = OnceLock::new();
     let n = SAMPLES.fetch_add(1, Ordering::Relaxed);
     if n % GUEST_RIP_SAMPLE_EVERY != 0 {
         return;
     }
+    let ret = ret();
     let mut hist = HIST
         .get_or_init(|| Mutex::new(std::collections::BTreeMap::new()))
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    merge_rip_sample(&mut hist, rip, rdi, GUEST_RIP_HIST_ENTRIES);
+    merge_rip_sample(&mut hist, rip, rdi, ret, GUEST_RIP_HIST_ENTRIES);
     let sampled = n / GUEST_RIP_SAMPLE_EVERY + 1;
     if sampled % GUEST_RIP_REPORT_SAMPLES == 0 {
-        let mut top: Vec<((u64, u64), u64)> =
+        let mut top: Vec<((u64, u64, u64), u64)> =
             hist.iter().map(|(&key, &count)| (key, count)).collect();
         top.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
         top.truncate(16);
@@ -12960,23 +12968,23 @@ mod guest_rip_hist_tests {
     use std::collections::BTreeMap;
 
     #[test]
-    fn samples_count_repeated_pairs_and_the_cap_bounds_distinct_ones() {
+    fn samples_count_repeated_triples_and_the_cap_bounds_distinct_ones() {
         let mut hist = BTreeMap::new();
-        // The same RIP with a different RDI is a different pair: the lock
-        // address is part of the sample identity.
-        merge_rip_sample(&mut hist, 0x1000, 0xaa, 3);
-        merge_rip_sample(&mut hist, 0x1000, 0xaa, 3);
-        merge_rip_sample(&mut hist, 0x1000, 0xbb, 3);
-        merge_rip_sample(&mut hist, 0x2000, 0xaa, 3);
-        assert_eq!(hist.get(&(0x1000, 0xaa)), Some(&2));
-        assert_eq!(hist.get(&(0x1000, 0xbb)), Some(&1));
-        assert_eq!(hist.get(&(0x2000, 0xaa)), Some(&1));
+        // RIP, RDI (lock address) and return address are all part of the
+        // sample identity: the caller of a shared helper must be visible.
+        merge_rip_sample(&mut hist, 0x1000, 0xaa, 0xc0, 3);
+        merge_rip_sample(&mut hist, 0x1000, 0xaa, 0xc0, 3);
+        merge_rip_sample(&mut hist, 0x1000, 0xbb, 0xc0, 3);
+        merge_rip_sample(&mut hist, 0x2000, 0xaa, 0xc0, 3);
+        assert_eq!(hist.get(&(0x1000, 0xaa, 0xc0)), Some(&2));
+        assert_eq!(hist.get(&(0x1000, 0xbb, 0xc0)), Some(&1));
+        assert_eq!(hist.get(&(0x2000, 0xaa, 0xc0)), Some(&1));
         assert_eq!(hist.len(), 3);
-        // A new pair at the cap is dropped, but an existing one still counts.
-        merge_rip_sample(&mut hist, 0x3000, 0xaa, 3);
+        // A new triple at the cap is dropped, but an existing one still counts.
+        merge_rip_sample(&mut hist, 0x3000, 0xaa, 0xc0, 3);
         assert_eq!(hist.len(), 3);
-        assert_eq!(hist.get(&(0x3000, 0xaa)), None);
-        merge_rip_sample(&mut hist, 0x1000, 0xaa, 3);
-        assert_eq!(hist.get(&(0x1000, 0xaa)), Some(&3));
+        assert_eq!(hist.get(&(0x3000, 0xaa, 0xc0)), None);
+        merge_rip_sample(&mut hist, 0x1000, 0xaa, 0xc0, 3);
+        assert_eq!(hist.get(&(0x1000, 0xaa, 0xc0)), Some(&3));
     }
 }

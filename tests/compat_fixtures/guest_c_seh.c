@@ -20,6 +20,7 @@
  */
 
 typedef unsigned long u32; /* 32 bits under the Windows x64 data model */
+typedef unsigned char u8;
 typedef unsigned long long u64;
 
 __declspec(dllimport) void ExitProcess(unsigned int status);
@@ -50,7 +51,35 @@ struct pointers {
 
 /* Fields of the x64 CONTEXT record, as indexes of 8-byte words: Rcx at byte
  * offset 0x80, Rsp at 0x98 and Rip at 0xF8. */
-enum { CONTEXT_RCX = 0x80 / 8, CONTEXT_RSP = 0x98 / 8, CONTEXT_RIP = 0xF8 / 8 };
+enum {
+    CONTEXT_RCX = 0x80 / 8,
+    CONTEXT_RSP = 0x98 / 8,
+    CONTEXT_RIP = 0xF8 / 8,
+    CONTEXT_RAX = 0x78 / 8,
+    CONTEXT_RBX = 0x90 / 8,
+    CONTEXT_RSI = 0xA8 / 8,
+    CONTEXT_RDI = 0xB0 / 8
+};
+
+/* The MXCSR and EFLAGS fields of the CONTEXT, by byte offset. The surrounding
+ * qword holds a segment selector or Dr0, which a handler that edits one u32
+ * must not clobber, so they are read and written through these helpers. */
+enum { MXCSR_OFFSET = 0x34, EFLAGS_OFFSET = 0x44 };
+
+static u32 context_word(const u64 *context, u32 offset) {
+    return *(const u32 *)((const u8 *)context + offset);
+}
+static void set_context_word(u64 *context, u32 offset, u32 value) {
+    *(u32 *)((u8 *)context + offset) = value;
+}
+static u32 read_mxcsr(void) {
+    u32 value;
+    __asm__ volatile("stmxcsr %0" : "=m"(value));
+    return value;
+}
+static void write_mxcsr(u32 value) {
+    __asm__ volatile("ldmxcsr %0" : : "m"(value));
+}
 
 static volatile int zero;
 static volatile int sink;
@@ -406,6 +435,138 @@ static int breakpoint_unhandled(void) {
         xenora_note(98);
     }
     return 1;
+}
+
+/* A faulting instruction is restarted from its pre-instruction state,
+ * and continue-execution restores the whole CONTEXT the handler was given:
+ * MXCSR, the full EFLAGS word (including bits with no CPU model) and every
+ * GPR, not just the arithmetic flags and XMM registers. */
+
+#define MXCSR_FAULT 0x9FC0u
+#define MXCSR_RESUME 0x5F80u
+/* IF (no model, carried through the CONTEXT), CF and ZF (read back with
+ * PUSHFQ), DF (cleared by the first instruction after the resume). */
+#define EFLAGS_RESUME (0x200u | 0x1u | 0x40u | 0x400u)
+
+static volatile u64 store_sink;
+
+/* The faulting store is `movq %rax, (%rbx)`. The handler notes RAX and RBX as
+ * the instruction read them, RBX still naming the unmapped address, MXCSR as
+ * set before it, and the opcode byte at RIP (0x48, REX.W). It then retargets
+ * the store and edits MXCSR and EFLAGS. Notes 0x1122334455667788, 0x1230,
+ * 0x9FC0, 0x48; returns continue-execution. */
+static long store_fix(struct pointers *exception) {
+    u64 *context = exception->context;
+    xenora_note(context[CONTEXT_RAX]);
+    xenora_note(context[CONTEXT_RBX]);
+    xenora_note(context_word(context, MXCSR_OFFSET));
+    xenora_note(*(const u8 *)context[CONTEXT_RIP]);
+    context[CONTEXT_RBX] = (u64)&store_sink;
+    set_context_word(context, MXCSR_OFFSET, MXCSR_RESUME);
+    set_context_word(context, EFLAGS_OFFSET, EFLAGS_RESUME);
+    return -1;
+}
+
+/* The second fault's context still carries the handler's MXCSR and IF.
+ * Notes 0x5F80 and 1; accepts the exception. */
+static long store_second_check(struct pointers *exception) {
+    u64 *context = exception->context;
+    xenora_note(context_word(context, MXCSR_OFFSET));
+    xenora_note((context_word(context, EFLAGS_OFFSET) & 0x200u) != 0);
+    return 1;
+}
+
+/* The retargeted store completes, the restored MXCSR is readable, and the
+ * restored CF, ZF and DF are in PUSHFQ's word (0x441 after masking). Notes
+ * 0x1122334455667788, 0x1230, 0x9FC0, 0x48, 0x441, 0x1122334455667788,
+ * 0x5F80, 0x5F80, 1; exits 59. */
+static int store_resume(void) {
+    u64 word;
+    write_mxcsr(MXCSR_FAULT);
+    __try {
+        __asm__ volatile("movq %%rax, (%%rbx)"
+                         :
+                         : "a"(0x1122334455667788ull), "b"(0x1230ull)
+                         : "memory");
+    } __except (store_fix(_exception_info())) {
+        return 57;
+    }
+    /* DF comes from the restored CONTEXT: read the word and clear DF before
+     * any other compiled code runs. */
+    __asm__ volatile("pushfq; pop %0; cld" : "=r"(word) : : "memory");
+    xenora_note(word & 0xCD5);
+    xenora_note(store_sink);
+    xenora_note(read_mxcsr());
+    __try {
+        *(volatile int *)0x1240 = 1;
+    } __except (store_second_check(_exception_info())) {
+        return 59;
+    }
+    return 58;
+}
+
+static u64 read_source = 0xDEADBEEFCAFEF00Dull;
+
+/* The faulting load is `movq (%rbx), %rax`: RAX still holds the sentinel the
+ * instruction had not replaced and RBX names the unmapped address. Notes
+ * 0x0123456789ABCDEF and 0x1238, retargets the load and continues. */
+static long read_fix(struct pointers *exception) {
+    u64 *context = exception->context;
+    xenora_note(context[CONTEXT_RAX]);
+    xenora_note(context[CONTEXT_RBX]);
+    context[CONTEXT_RBX] = (u64)&read_source;
+    return -1;
+}
+
+/* The retargeted load completes. Notes 0x0123456789ABCDEF, 0x1238,
+ * 0xDEADBEEFCAFEF00D; exits 58. */
+static int read_resume(void) {
+    u64 probe = 0x0123456789ABCDEFull;
+    __try {
+        __asm__ volatile("movq (%%rbx), %%rax" : "+a"(probe) : "b"(0x1238ull) : "memory");
+    } __except (read_fix(_exception_info())) {
+        return 57;
+    }
+    xenora_note(probe);
+    return 58;
+}
+
+static u8 rep_source[4] = {0x11, 0x22, 0x33, 0x44};
+static u8 rep_dest[4];
+
+/* The faulting `rep movsb` has moved no element: RSI, RDI and RCX are the
+ * values it began with, RDI names the unmapped destination, and the
+ * destination buffer is untouched. Notes 0, 0, 0x1238, 4; retargets RDI and
+ * continues. */
+static long rep_fix(struct pointers *exception) {
+    u64 *context = exception->context;
+    xenora_note(rep_dest[0]);
+    xenora_note(context[CONTEXT_RSI] - (u64)rep_source);
+    xenora_note(context[CONTEXT_RDI]);
+    xenora_note(context[CONTEXT_RCX]);
+    context[CONTEXT_RDI] = (u64)rep_dest;
+    return -1;
+}
+
+/* The retargeted copy completes. Notes 0, 0, 0x1238, 4, 0x11, 0x22, 0x33,
+ * 0x44, 4, 4, 0; exits 58. */
+static int rep_resume(void) {
+    u64 si = (u64)rep_source;
+    u64 di = 0x1238;
+    u64 cx = 4;
+    __try {
+        __asm__ volatile("rep movsb" : "+S"(si), "+D"(di), "+c"(cx) : : "memory");
+    } __except (rep_fix(_exception_info())) {
+        return 57;
+    }
+    xenora_note(rep_dest[0]);
+    xenora_note(rep_dest[1]);
+    xenora_note(rep_dest[2]);
+    xenora_note(rep_dest[3]);
+    xenora_note(si - (u64)rep_source);
+    xenora_note(di - (u64)rep_dest);
+    xenora_note(cx);
+    return 58;
 }
 
 void entry(void) {

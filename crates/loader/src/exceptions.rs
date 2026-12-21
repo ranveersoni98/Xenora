@@ -17,7 +17,7 @@
 //! behaviour those pages leave unknown. Nothing here was compared with Windows
 //! or with an Xbox console.
 
-use crate::cpu::{CpuState, ExitReason, Register};
+use crate::cpu::{CpuState, ExitReason, Mxcsr, Register};
 use crate::imports::{CALLBACK_RETURN, ENTRY_RETURN, ImportRegistry, ServiceStatus, Win64Args};
 use crate::memory::{GuestMemory, MemoryError};
 use crate::pe::{MappedImageBacking, ParsedPe};

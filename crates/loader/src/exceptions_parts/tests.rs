@@ -602,4 +602,96 @@ mod tests {
             "misaligned unwind data"
         );
     }
+
+    /// The record a capture writes is the record a resume reads: MXCSR from
+    /// the header field, every modelled flag, DF, the EFLAGS bits without a
+    /// model (kept in `rflags_system`) and the GPR, RIP and XMM fields.
+    #[test]
+    fn a_context_round_trips_mxcsr_full_eflags_gprs_rip_and_xmm() {
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(STACK, 0x2000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let mut cpu = CpuState::new(BASE + BEGIN, STACK + 0x1000);
+        cpu.gpr[Register::Rax as usize] = 0x1122_3344_5566_7788;
+        cpu.gpr[Register::R15 as usize] = 0x99AA_BBCC_DDEE_FF00;
+        cpu.xmm[3] = 0x0123_4567_89AB_CDEF_FEDC_BA98_7654_3210;
+        cpu.mxcsr = crate::cpu::Mxcsr(0x9FC0);
+        cpu.flags.cf = true;
+        cpu.flags.pf = true;
+        cpu.flags.af = true;
+        cpu.flags.zf = true;
+        cpu.flags.sf = true;
+        cpu.flags.of = true;
+        cpu.df = true;
+        // IF and AC have no model, but a handler's edit must survive.
+        cpu.rflags_system = 0x4_0200;
+
+        write_context(&mut memory, STACK, &cpu).unwrap();
+        assert_eq!(memory.read_u32(STACK + 0x30).unwrap(), CONTEXT_FULL);
+        // Both copies of MXCSR a CONTEXT carries.
+        assert_eq!(memory.read_u32(STACK + 0x34).unwrap(), 0x9FC0);
+        assert_eq!(memory.read_u32(STACK + 0x118).unwrap(), 0x9FC0);
+        // Every modelled flag, DF and both unmodelled bits, plus fixed bit 1.
+        let word = memory.read_u32(STACK + 0x44).unwrap();
+        assert_eq!(word & 0xCD5, 0xCD5);
+        assert_eq!(word & 0x4_0200, 0x4_0200);
+
+        let mut loaded = cpu.clone();
+        loaded.gpr = [0; 16];
+        loaded.xmm = [0; 16];
+        loaded.mxcsr = crate::cpu::Mxcsr::default();
+        loaded.flags = crate::cpu::RFlags::default();
+        loaded.df = false;
+        loaded.rflags_system = 0;
+        loaded.rip = 0;
+        load_registers(&memory, STACK, &mut loaded).unwrap();
+        assert_eq!(loaded, cpu);
+    }
+
+    /// A MXCSR word with a reserved bit set is refused as `LDMXCSR` refuses it.
+    #[test]
+    fn a_context_with_reserved_mxcsr_bits_is_refused() {
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(STACK, 0x1000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let cpu = CpuState::new(0, 0);
+        write_context(&mut memory, STACK, &cpu).unwrap();
+        memory.write_u32(STACK + 0x34, 0x1_0000).unwrap();
+        let mut loaded = cpu.clone();
+        assert_eq!(
+            load_registers(&memory, STACK, &mut loaded),
+            Err(ExitReason::GeneralProtection)
+        );
+        assert_eq!(loaded.mxcsr, cpu.mxcsr, "refused, not half applied");
+    }
+
+    /// A CONTEXT carries FS/GS selectors, never their bases: the thread's TEB
+    /// mapping must survive a resume unchanged.
+    #[test]
+    fn a_context_leaves_the_threads_fs_and_gs_bases_alone() {
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(STACK, 0x1000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let mut cpu = CpuState::new(0, 0);
+        cpu.gs_base = 0x3_0000_0000;
+        cpu.fs_base = 0x3_0000_1000;
+        write_context(&mut memory, STACK, &cpu).unwrap();
+        for (offset, selector) in [
+            (0x38, 0x33),
+            (0x3A, 0x2B),
+            (0x3C, 0x2B),
+            (0x3E, 0x53),
+            (0x40, 0x2B),
+            (0x42, 0x2B),
+        ] {
+            memory.write_u16(STACK + offset, selector).unwrap();
+        }
+        let mut loaded = cpu.clone();
+        load_registers(&memory, STACK, &mut loaded).unwrap();
+        assert_eq!(loaded.gs_base, cpu.gs_base);
+        assert_eq!(loaded.fs_base, cpu.fs_base);
+    }
 }

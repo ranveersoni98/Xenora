@@ -3131,8 +3131,14 @@ impl Emitter<'_> {
                 } else {
                     self.load_rm(X9, insn, completed);
                     self.load_reg(X10, insn.reg);
-                    self.store_reg(insn.reg, insn.size, X9);
+                    // The register receives the old memory value only after
+                    // the memory store has succeeded: store_rm can fault and
+                    // exit the block, and a faulting exchange must leave the
+                    // register unchanged. X21 keeps the value across the
+                    // store, which uses X9 for its address.
+                    self.asm.mov_reg_64(X21, X9);
                     self.store_rm(insn, X10, completed);
+                    self.store_reg(insn.reg, insn.size, X21);
                 }
             }
             Op::Xadd => {

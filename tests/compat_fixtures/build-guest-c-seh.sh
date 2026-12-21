@@ -127,7 +127,8 @@ for level in O0 O1 O2 Os; do
         illegal finally_across_frames finally_same_frame continue_execution \
         filter_continue filter_execute filter_search filter_context \
         except_context veh_continue veh_search thread_name filter_nested \
-        debug_break breakpoint_handled breakpoint_unhandled; do
+        debug_break breakpoint_handled breakpoint_unhandled \
+        store_resume read_resume rep_resume; do
         name="guest-c-seh-$case-$level"
         "$clang" --target=x86_64-pc-windows-msvc "-$level" -fasync-exceptions \
             -ffreestanding -fno-stack-protector -Wall -Wextra -Werror \

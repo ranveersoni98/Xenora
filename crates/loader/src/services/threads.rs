@@ -1153,6 +1153,45 @@ impl ThreadTable {
         matches!(self.waits.get(&thread.teb), Some(Pending::Objects(_)))
     }
 
+    /// `(address, width)` of thread `id`'s pending address wait, if it has
+    /// one: the parked worker resolves the guest word from this while it
+    /// still holds the memory reference.
+    pub(crate) fn pending_address(&self, id: u32) -> Option<(u64, u8)> {
+        let thread = self.threads.get(&id)?;
+        match self.waits.get(&thread.teb)? {
+            Pending::Address(wait) => Some((wait.address, wait.size)),
+            _ => None,
+        }
+    }
+
+    /// The deadline of thread `id`'s pending wait, if it has one: a parked
+    /// host worker must not sleep past it.
+    pub(crate) fn pending_deadline(&self, id: u32) -> Option<u64> {
+        let thread = self.threads.get(&id)?;
+        self.waits.get(&thread.teb).and_then(Pending::deadline)
+    }
+
+    /// Test seam: park thread `id` in a same-process address wait on
+    /// `address` (4-byte compare snapshot) with an optional deadline.
+    #[cfg(test)]
+    pub(crate) fn park_address_for_test(&mut self, id: u32, address: u64, deadline: Option<u64>) {
+        let Some(thread) = self.threads.get_mut(&id) else {
+            return;
+        };
+        thread.run = RunState::Blocked(1);
+        self.waits.insert(
+            thread.teb,
+            Pending::Address(AddressWait {
+                address,
+                deadline,
+                ticket: 1,
+                woken: false,
+                compare: [0; 8],
+                size: 4,
+            }),
+        );
+    }
+
     pub(crate) fn wait_probe_snapshot(&self, id: u32, now: u64) -> WaitProbe {
         let Some(thread) = self.threads.get(&id) else {
             return WaitProbe::NotReady;
@@ -1433,10 +1472,13 @@ impl ThreadTable {
     /// Whether thread `id` is blocked in a wait shape the release-driven host
     /// park (`XENORA_PREEMPTIVE_WAITS`) covers: kernel-object waits
     /// (`Pending::Objects`), the shape the title's futex/wait-manager slot
-    /// waits and event handoffs use. Guest-lock waits (section, SRW,
-    /// condition, init-once) keep the cooperative retry path: parking their
-    /// owner can invert the guest lock order the scheduler's holder boost
-    /// exists to break, and their wakes already bump the generation.
+    /// waits and event handoffs use. Same-process address waits are parked by
+    /// the scheduler on their own guest word when it is resolvable (see
+    /// `WordPark`), not through this predicate. Guest-lock waits (section,
+    /// SRW, condition, init-once) keep the cooperative retry path unless the
+    /// separate opt-in is set: parking their owner can invert the guest lock
+    /// order the scheduler's holder boost exists to break, and their wakes
+    /// already bump the generation.
     pub(crate) fn wait_is_host_parkable(&self, id: u32) -> bool {
         let Some(thread) = self.threads.get(&id) else {
             return false;
@@ -2046,16 +2088,26 @@ impl ServicesState {
                     .any(|thread| thread.teb == teb && thread.suspend == 0))
             .then_some(wait)
         });
+        let mut woken = false;
         if all {
             for wait in eligible {
                 wait.woken = true;
+                woken = true;
                 self.hooks.signal();
                 self.hooks.bump_wake_generation();
             }
         } else if let Some(wait) = eligible.min_by_key(|wait| wait.ticket) {
             wait.woken = true;
+            woken = true;
             self.hooks.signal();
             self.hooks.bump_wake_generation();
+        }
+        drop(table);
+        // A waiter parked on the word itself (preemptive host park) does not
+        // observe the generation bump: wake its Mach wait directly. The
+        // table lock is dropped first (word watch is a leaf after it).
+        if woken {
+            crate::host_threads::wake_watched_word(address);
         }
     }
 
@@ -4286,6 +4338,7 @@ mod phoenix_cix_tests {
                 owner_id,
                 &parked_shutdown,
                 Some(lock_address),
+                None,
                 std::time::Duration::from_millis(20),
             );
             sender.send(()).unwrap();

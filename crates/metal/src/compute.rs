@@ -1707,6 +1707,16 @@ impl NativeCompute {
         crate::archive::library_cache_stats()
     }
 
+    /// `(hits, misses, pruned)` for the opt-in weak shared prepared-pipeline
+    /// table (`XENORA_PSO_SHARED_PIPELINE_CACHE=1`). Cumulative for the
+    /// process; the table holds no strong reference, so a pipeline is
+    /// released with its parent entry and a later identical prepare is a
+    /// miss that recompiles.
+    #[must_use]
+    pub fn shared_pipeline_cache_stats(&self) -> (u64, u64, u64) {
+        render::shared_pipeline_cache_stats()
+    }
+
     /// Returns per-archive telemetry for every attached archive, in attach
     /// order, including cumulative bases from serialize-once replacements.
     /// Empty when no archive is attached.

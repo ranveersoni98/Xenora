@@ -79,6 +79,11 @@ fn allocate_deferred_pipeline(
                     "[SLOT86-DEFERRED] handle={ptr:#x} reason={reason}; draws fail loudly at bind"
                 );
             }
+            // The deferred path used to reach no milestone call site, so a
+            // boot run consisting only of deferrals printed no live counters
+            // at all. The milestone itself is throttled; this just gives it
+            // a call site on the path that actually runs.
+            slot86_live_milestone();
             Ok(0)
         }
         Ok(None) => Ok(OUT_OF_MEMORY),
@@ -4545,6 +4550,41 @@ fn slot86_retry_deferred_on_bind(
     outcome
 }
 
+/// Diagnostic (`XENORA_SLOT86_TRACE`): count compute-PSO attempts and how
+/// many distinct `(root, container)` identities they carry. The compute
+/// creator records a deferred handle per attempt and has no early-outcome
+/// memo, so a boot burst that keeps allocating objects is either a long
+/// enumeration of distinct pipelines or a retry loop over a few of them --
+/// and only the distinct count tells the two apart. Bounded and only on
+/// the trace path; it feeds no decision.
+fn note_compute_pso_identity(root: u64, bytes: &[u8]) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Mutex, OnceLock};
+    const CAP: usize = 65536;
+    static ATTEMPTS: AtomicU64 = AtomicU64::new(0);
+    static DISTINCT: OnceLock<Mutex<std::collections::BTreeSet<u64>>> = OnceLock::new();
+    let attempt = ATTEMPTS.fetch_add(1, Ordering::Relaxed) + 1;
+    let digest = {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        root.hash(&mut hasher);
+        bytes.hash(&mut hasher);
+        hasher.finish()
+    };
+    let distinct = DISTINCT.get_or_init(|| Mutex::new(std::collections::BTreeSet::new()));
+    let mut distinct = distinct.lock().unwrap_or_else(|e| e.into_inner());
+    if distinct.len() < CAP {
+        distinct.insert(digest);
+    }
+    if attempt == 1 || attempt % 1024 == 0 {
+        eprintln!(
+            "[COMPUTE-PSO-DISTINCT] attempts={attempt} distinct={} cap={CAP} bytes_last={}",
+            distinct.len(),
+            bytes.len()
+        );
+    }
+}
+
 fn phoenix_v8_compute_pso(
     objects: &Mutex<Objects>,
     vt: &[u64],
@@ -4640,6 +4680,7 @@ fn phoenix_v8_compute_pso(
         }
     }
     if std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
+        note_compute_pso_identity(root, &bytes);
         eprintln!(
             "[PHOENIX-V8-COMPUTE] slot={} root={root:#x} code_bytes={size} outcome=deferred",
             if extended { 62 } else { 11 }

@@ -1650,6 +1650,28 @@ pub(crate) fn concurrent_execution() -> bool {
     threads_are_concurrent()
 }
 
+/// Whether two guest threads can actually be executing at the same time:
+/// concurrent mode *and* an effective parallel width above one. With
+/// `XENORA_CONCURRENT_PAIR` off (or a requested width of one) the
+/// executor keeps the cooperative one-slice dispatch, where exactly one
+/// guest thread runs at a time.
+///
+/// The DBT lowering uses this, not [`concurrent_execution`], for choices
+/// that are only unsafe under real overlap (the shared-memory access path
+/// and the inline CASAL fast path). In single-slice dispatch the inline
+/// span proofs and inline CAS are as safe as in the sequential executor,
+/// and forcing the shared path instead costs a region lock and a full
+/// resolution on every guest load/store: a host sample of the busy core
+/// in a single-slice run showed roughly a third of its samples in
+/// `SharedMemory`/`GuestMemory` resolution alone.
+pub(crate) fn guest_overlap_possible() -> bool {
+    #[cfg(test)]
+    if let Some(value) = CONCURRENT_OVERRIDE.with(std::cell::Cell::get) {
+        return value;
+    }
+    threads_are_concurrent() && parallel_width() > 1
+}
+
 #[cfg(test)]
 thread_local! {
     /// Per-test-thread override of the concurrent latch: the environment is

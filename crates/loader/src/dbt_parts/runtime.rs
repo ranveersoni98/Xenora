@@ -1865,7 +1865,7 @@ extern "C" fn fast_load_probe(ctx: *mut BlockContext, address: u64, size: u64) -
         // while two guest threads can execute. Serve this access through the
         // shared handle (the region's own lock) and leave the mirror cold, so
         // every emitted inline check misses and comes back here.
-        if crate::scheduler::concurrent_execution() || (*ctx).shared != 0 {
+        if crate::scheduler::guest_overlap_possible() || (*ctx).shared != 0 {
             return shared_probe_load(ctx, address, size);
         }
         fast_span_cache_reset_if_fresh(ctx);
@@ -2015,7 +2015,7 @@ extern "C" fn fast_store_probe(ctx: *mut BlockContext, address: u64, value: u64,
         note_store(ctx, address, size);
         // Concurrent executor: no inline proof may be cached (see
         // `fast_load_probe`); write through the shared handle instead.
-        if crate::scheduler::concurrent_execution() || (*ctx).shared != 0 {
+        if crate::scheduler::guest_overlap_possible() || (*ctx).shared != 0 {
             shared_probe_store(ctx, address, value, size);
             return;
         }

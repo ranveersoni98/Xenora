@@ -219,6 +219,20 @@ fn an_exception_inside_the_filter_takes_the_default_action() {
     check("filter_nested", ExitReason::ProcessExit(0xE000_5EA7), &[66]);
 }
 
+/// A vectored handler runs before any SEH frame. Continue-execution resumes
+/// from its edited context; continue-search hands the exception to SEH. The
+/// 0x406d1388 thread-naming raise still returns to its caller.
+#[test]
+fn a_vectored_handler_can_continue_or_decline() {
+    check(
+        "veh_continue",
+        ExitReason::ProcessExit(54),
+        &[0xC000_0005, 64],
+    );
+    check("veh_search", ExitReason::ProcessExit(55), &[71, 70, 72, 1, 1]);
+    check("thread_name", ExitReason::ProcessExit(56), &[80]);
+}
+
 #[test]
 fn wave65_instruction_breakpoint_is_caught() {
     check(

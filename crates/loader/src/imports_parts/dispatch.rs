@@ -286,24 +286,25 @@ impl ImportRegistry {
         // block entry and almost every guest RIP is plain guest code.
         // Every trampoline address is arithmetic from
         // `IMPORT_TRAMPOLINE_BASE_VA`: the return sentinels below it are
-        // one stride apart down to `EH3_CATCH`, and both bound trampolines
-        // (`bind_slot`) and dynamic ones (`trampoline_address`) sit at
-        // `BASE + index * STRIDE` for a service index. `handlers` only
+        // one stride apart down to `VECTORED_RETURN`, and both bound
+        // trampolines (`bind_slot`) and dynamic ones (`trampoline_address`)
+        // sit at `BASE + index * STRIDE` for a service index. `handlers` only
         // ever grows (registration appends), so `handlers.len()` is a
         // conservative high-water bound on those indices — stale-high
         // after a revoke is fine, it only admits a hash lookup that then
         // misses. The bound is also an invariant `dispatch` itself relies
         // on, indexing `handlers[service_idx]`.
-        if rip < crate::exceptions::EH3_CATCH {
+        if rip < crate::exceptions::VECTORED_RETURN {
             return false;
         }
         if rip < IMPORT_TRAMPOLINE_BASE_VA {
             // Every return sentinel sits exactly one stride below the next,
-            // from `EH3_CATCH` up to `CALLBACK_RETURN` (the constants are
-            // defined as that chain), so the nine-way comparison is one
+            // from `VECTORED_RETURN` up to `CALLBACK_RETURN` (the constants
+            // are defined as that chain), so the comparison chain is one
             // arithmetic test. A non-sentinel in the page is either below
-            // `EH3_CATCH` (rejected above) or off the stride grid.
-            return (rip - crate::exceptions::EH3_CATCH).is_multiple_of(IMPORT_TRAMPOLINE_STRIDE);
+            // `VECTORED_RETURN` (rejected above) or off the stride grid.
+            return (rip - crate::exceptions::VECTORED_RETURN)
+                .is_multiple_of(IMPORT_TRAMPOLINE_STRIDE);
         }
         let offset = rip - IMPORT_TRAMPOLINE_BASE_VA;
         if offset % IMPORT_TRAMPOLINE_STRIDE != 0 {
@@ -376,6 +377,9 @@ impl ImportRegistry {
         }
         if rip == crate::exceptions::EH3_CATCH {
             return crate::exceptions::eh3_catch(cpu, memory);
+        }
+        if rip == crate::exceptions::VECTORED_RETURN {
+            return crate::exceptions::vectored_resume(cpu, memory);
         }
         if rip == crate::tls::TLS_CALLBACK_RETURN || rip == crate::services::threads::THREAD_RETURN
         {

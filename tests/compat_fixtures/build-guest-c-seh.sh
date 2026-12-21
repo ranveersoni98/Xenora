@@ -105,6 +105,8 @@ EXPORTS
     RaiseException
     DebugBreak
     SetUnhandledExceptionFilter
+    AddVectoredExceptionHandler
+    RemoveVectoredExceptionHandler
 DEF
 cat > ucrtbase.def <<'DEF'
 LIBRARY ucrtbase.dll
@@ -124,7 +126,8 @@ for level in O0 O1 O2 Os; do
     for case in divide search unhandled write_fault read_fault execute_fault \
         illegal finally_across_frames finally_same_frame continue_execution \
         filter_continue filter_execute filter_search filter_context \
-        except_context filter_nested debug_break breakpoint_handled breakpoint_unhandled; do
+        except_context veh_continue veh_search thread_name filter_nested \
+        debug_break breakpoint_handled breakpoint_unhandled; do
         name="guest-c-seh-$case-$level"
         "$clang" --target=x86_64-pc-windows-msvc "-$level" -fasync-exceptions \
             -ffreestanding -fno-stack-protector -Wall -Wextra -Werror \

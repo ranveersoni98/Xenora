@@ -2301,8 +2301,20 @@ impl GraphicsContext {
     ) -> Result<GraphicsHandle, GraphicsError> {
         use xenora_shader::phoenix_v36_graphics as v36;
         // PHOENIX_V44_EXPLICIT_NATIVE: opt-in, no fallback success.
-        if std::env::var_os("XENORA_PHOENIX_V44_EXPLICIT").is_some_and(|v| v == "1")
-            && !spec.abi.vertex_buffers.is_empty()
+        // A shape carrying textures, scalar constants/buffers or constant
+        // buffers cannot be compiled by the V36 graphics path at all (the
+        // gate below refuses it), so it is admitted through the same V44
+        // planner and explicit-subset validation the opt-in branch uses,
+        // instead of the blanket refusal. Routing decides only which
+        // validator sees the shape: every unsupported entry still fails
+        // closed in the V44 planner with its own named error.
+        let v44_extended_abi = !spec.abi.scalar_constants.is_empty()
+            || !spec.abi.scalar_buffers.is_empty()
+            || !spec.abi.constant_buffers.is_empty()
+            || !spec.abi.texture_bindings.is_empty();
+        if v44_extended_abi
+            || (std::env::var_os("XENORA_PHOENIX_V44_EXPLICIT").is_some_and(|v| v == "1")
+                && !spec.abi.vertex_buffers.is_empty())
         {
             // The v44 compiler lives in another module and does not take
             // the gate itself, so bound the whole creation here.

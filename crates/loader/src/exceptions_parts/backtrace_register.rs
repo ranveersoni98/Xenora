@@ -5,7 +5,12 @@ fn backtrace_end(pc: u64) -> bool {
         || end_of_stack(pc)
         || matches!(
             pc,
-            EXCEPTION_RETURN | FILTER_RETURN | SCOPE_RETURN | EH3_RETURN | EH3_CATCH
+            EXCEPTION_RETURN
+                | FILTER_RETURN
+                | SCOPE_RETURN
+                | EH3_RETURN
+                | EH3_CATCH
+                | VECTORED_RETURN
         )
 }
 

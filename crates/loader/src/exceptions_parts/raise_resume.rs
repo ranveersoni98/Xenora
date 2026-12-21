@@ -30,6 +30,10 @@ fn raise_trace_sampled(code: u32) -> bool {
     *count <= 100 || *count % 10_000 == 0
 }
 
+/// `MS_VC_EXCEPTION`: the thread-naming signal libraries raise for a
+/// debugger. With no debugger it returns to the caller.
+const MS_VC_EXCEPTION: u32 = 0x406d_1388;
+
 /// The unhandled-exception filter returned to [`FILTER_RETURN`] with its
 /// result in EAX.
 pub(crate) fn filter_resume(
@@ -178,7 +182,15 @@ pub(crate) fn raise_record(
     write_context(memory, scratch + EXCEPTION_CONTEXT_AT, &origin)?;
     let mut dispatch = Dispatch::search(origin, scratch, false);
     dispatch.raised = true;
-    walk(dispatch, cpu, memory)
+    // Vectored handlers run before the SEH search, as on Windows. The
+    // thread-naming signal (MS_VC_EXCEPTION) returns to the caller when no
+    // handler or debugger consumes it.
+    let fallback = if code == MS_VC_EXCEPTION {
+        VectoredFallback::Resume
+    } else {
+        VectoredFallback::Search
+    };
+    dispatch_vectored(dispatch, fallback, cpu, memory)
 }
 
 /// `RaiseException(code, flags, count, arguments)`.
@@ -187,13 +199,6 @@ fn raise_exception(
     cpu: &mut CpuState,
     memory: &mut GuestMemory,
 ) -> Result<(), ExitReason> {
-    // MS_VC_EXCEPTION (0x406d1388) is the Visual Studio thread-naming
-    // signal: libraries raise it purely for a debugger's benefit, and
-    // Windows resumes the caller when no debugger consumes it. The
-    // title's Bink threads name themselves this way at startup.
-    if args.rcx as u32 == 0x406d_1388 {
-        return Ok(());
-    }
     // The documented argument count is ignored when the array is null.
     let count = if args.r9 == 0 {
         0

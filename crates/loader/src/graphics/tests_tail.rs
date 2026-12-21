@@ -1893,11 +1893,25 @@ mod phoenix_cxcvii_root_signature_tests {
         let mut g = GraphicsContext::new();
         let device = g.create_device().unwrap();
 
+        // The picker shape also reaches constant data through a descriptor
+        // table, not only through root constants: a CBV range at b0.
+        let mut model = observed_mixed_model();
+        model.parameters.push(Rts0Parameter {
+            visibility: 5,
+            binding: Binding::Table(vec![Rts0Range {
+                kind: 2,
+                count: 1,
+                register: 0,
+                space: 0,
+                flags: 0,
+                offset: 0,
+            }]),
+        });
         let handle = g
-            .create_com_root_signature_model(device, observed_mixed_model())
+            .create_com_root_signature_model(device, model.clone())
             .unwrap();
         let signature = g.root_signatures.get(&handle).unwrap().clone();
-        assert_eq!(signature.model, observed_mixed_model());
+        assert_eq!(signature.model, model);
 
         // t0 resolves from the root SRV descriptor and s0 from the static
         // sampler record: the binding origin does not decide resolution.
@@ -1992,15 +2006,51 @@ mod phoenix_cxcvii_root_signature_tests {
             }
         }
 
+        // The table CBV: an 8-byte constant buffer reached through one
+        // descriptor in a CBV/SRV/UAV heap bound at parameter 2.
+        let cbv_bytes: [u8; 8] = [0x00, 0x00, 0x80, 0x3f, 0x00, 0x00, 0x00, 0xc0];
+        let cbv = g
+            .create_committed_resource(
+                device,
+                ResourceDesc {
+                    dimension: ResourceDimension::Buffer,
+                    width: 256,
+                    height: 1,
+                    depth_or_array_size: 1,
+                    mip_levels: 1,
+                    format_rgba8: false,
+                },
+                ResourceStates::COMMON,
+                None,
+            )
+            .unwrap();
+        g.resources.get_mut(&cbv).unwrap().data[..8].copy_from_slice(&cbv_bytes);
+        let cbv_heap = g.create_descriptor_heap(device, 0, 1, true).unwrap();
+        g.write_descriptor(
+            g.cpu_descriptor_handle_for_heap_start(cbv_heap).unwrap(),
+            DescriptorHeapType::CbvSrvUav,
+            Descriptor::Cbv {
+                resource: cbv,
+                offset: 0,
+                size: 8,
+            },
+            Some(device),
+        )
+        .unwrap();
+
         let mut bindings = TableBindings::default();
         bindings.root_signature = Some((handle, signature.clone()));
         bindings.root_srvs.insert(0, TEXTURE_VA);
         bindings
             .root_constants
             .insert(1, vec![0x3f80_0000, 0x4000_0000]);
+        bindings.srv_heap = Some(cbv_heap.id);
+        bindings.tables[2] = Some(g.gpu_descriptor_handle_for_heap_start(cbv_heap).unwrap());
+        bindings.table_revisions[2] = Some(g.descriptor_heap(cbv_heap).unwrap().revision);
 
         // The ABI a pixel shader translation produces for a sample through
-        // t0/s0 plus one 8-byte constant buffer.
+        // t0/s0 plus two 8-byte constant buffers: root constants at slot 0
+        // and the table CBV at slot 1.
         let abi = xenora_shader::GraphicsAbi {
             texture_bindings: vec![xenora_shader::TextureBinding {
                 resource: 0,
@@ -2008,7 +2058,10 @@ mod phoenix_cxcvii_root_signature_tests {
                 texture: 0,
                 sampler_index: 0,
             }],
-            constant_buffers: vec![xenora_shader::ConstantBuffer { slot: 0, size: 8 }],
+            constant_buffers: vec![
+                xenora_shader::ConstantBuffer { slot: 0, size: 8 },
+                xenora_shader::ConstantBuffer { slot: 1, size: 8 },
+            ],
             ..Default::default()
         };
         let sampled = g
@@ -2021,13 +2074,29 @@ mod phoenix_cxcvii_root_signature_tests {
         );
         assert_eq!(sampled.5.filter, SamplerDesc::point_clamp().filter);
         let constants = g
-            .resolve_explicit_abi_constants(&memory, &bindings, device, &abi.constant_buffers)
+            .resolve_explicit_abi_constants(&memory, &bindings, device, &abi.constant_buffers[..1])
             .unwrap();
         assert_eq!(constants.len(), 1);
         assert_eq!(
             constants[0].bytes,
             [0x3f80_0000u32.to_le_bytes(), 0x4000_0000u32.to_le_bytes()].concat()
         );
+        // The generic resolver prefers root constants, so the table CBV is
+        // proved separately with that source unbound: one descriptor at
+        // parameter 2 resolves to the buffer bytes above.
+        let mut table_only = bindings.clone();
+        table_only.root_constants.clear();
+        let table_constants = g
+            .resolve_explicit_abi_constants(
+                &memory,
+                &table_only,
+                device,
+                &abi.constant_buffers[1..],
+            )
+            .unwrap();
+        assert_eq!(table_constants.len(), 1);
+        assert_eq!(table_constants[0].slot, 1);
+        assert_eq!(table_constants[0].bytes, cbv_bytes);
 
         // Software reference: the same root bindings rasterize and sample.
         g.validate_sampled_texture_binding(&bindings, &signature, device, None)
@@ -5150,6 +5219,16 @@ mod phoenix_v44_rect_e2e_tests {
             plan.textures[0].sampler_source,
             PhoenixV46SamplerSource::Static { index: 0, .. }
         ));
+
+        // The V36 entry routes the same shape to the V44 validator. The
+        // V36 compiler cannot consume textures, scalars or constant
+        // buffers, so the blanket V36 refusal must not be the outcome.
+        let routed = g
+            .phoenix_v36_create_graphics_pipeline(
+                device, &[], &[], &vs, &ps, root, &spec, [8, 0], [0; 7],
+            )
+            .unwrap();
+        assert!(g.rdna2_pipelines[&routed].phoenix_v44.is_some());
     }
 }
 

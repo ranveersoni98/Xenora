@@ -6888,9 +6888,9 @@ pub static SERVICES: [ServiceMetadata; 1187] = [
         result: "ptr",
         status: ServiceStatus::Partial,
         aliases: &["api-ms-win-core-errorhandling-l1-1-1.dll"],
-        failure: "a fresh non-null synthetic handle; handlers are recorded nowhere and never invoked, so a title registering one for its own exceptions observes its handle without Xenora delivering vectored callbacks",
+        failure: "0 for a null handler or at the 64-handler process bound; the handler runs with a guest EXCEPTION_POINTERS before SEH, but continue-execution restores only the CONTEXT integer registers, RIP, XMM registers and arithmetic flags, not MXCSR or the segment registers",
         reference: "errhandlingapi.h AddVectoredExceptionHandler",
-        tests: &["crt_startup_handlers_return_the_previous_handler"],
+        tests: &["a_vectored_handler_can_continue_or_decline", "crt_startup_handlers_return_the_previous_handler"],
     },
     ServiceMetadata {
         library: "kernel32.dll",
@@ -6899,9 +6899,9 @@ pub static SERVICES: [ServiceMetadata; 1187] = [
         result: "u32",
         status: ServiceStatus::Partial,
         aliases: &["api-ms-win-core-errorhandling-l1-1-1.dll"],
-        failure: "1 always; synthetic handles are not tracked",
+        failure: "0 for a handle that is not registered",
         reference: "errhandlingapi.h RemoveVectoredExceptionHandler",
-        tests: &["crt_startup_handlers_return_the_previous_handler"],
+        tests: &["a_vectored_handler_can_continue_or_decline", "crt_startup_handlers_return_the_previous_handler"],
     },
     ServiceMetadata {
         library: "kernel32.dll",
@@ -18623,15 +18623,12 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         }
         Ok(1)
     });
-    let vectored_counter = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0x1_0000));
-    let counter = std::sync::Arc::clone(&vectored_counter);
-    registry.register_with_status("kernel32.dll", "AddVectoredExceptionHandler", ServiceStatus::Partial, move |_args, _cpu, _memory| {
-        Ok(counter.fetch_add(0x10, std::sync::atomic::Ordering::Relaxed))
+    registry.register_with_status("kernel32.dll", "AddVectoredExceptionHandler", ServiceStatus::Partial, move |args, _cpu, memory| {
+        Ok(memory.add_vectored_exception_handler(args.rcx != 0, args.rdx))
     });
-    registry.register_with_status("kernel32.dll", "RemoveVectoredExceptionHandler", ServiceStatus::Partial, move |_args, _cpu, _memory| {
-        Ok(1)
+    registry.register_with_status("kernel32.dll", "RemoveVectoredExceptionHandler", ServiceStatus::Partial, move |args, _cpu, memory| {
+        Ok(memory.remove_vectored_exception_handler(args.rcx))
     });
-    let _ = vectored_counter;
     let s = state.clone();
     registry.register_with_status("kernel32.dll", "GetLogicalProcessorInformation", ServiceStatus::Partial, move |args, cpu, memory| {
         let call = Call::new(args, cpu, memory);

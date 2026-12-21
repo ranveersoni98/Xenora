@@ -24,6 +24,7 @@ use crate::pe::{MappedImageBacking, ParsedPe};
 
 mod faults;
 mod msvc_class_throw;
+mod vectored;
 pub(crate) use msvc_class_throw::RuntimeClassException;
 mod msvc_eh3;
 mod msvc_eh3_metadata;
@@ -33,6 +34,9 @@ mod scope;
 pub(crate) use faults::dispatch_fault;
 pub(crate) use msvc_eh3::{EH3_CATCH, EH3_RETURN, Eh3Catch, Eh3Frame, eh3_catch, eh3_resume};
 pub(crate) use scope::{SCOPE_RETURN, ScopeWalk, scope_resume};
+pub(crate) use vectored::{
+    VectoredCall, VectoredFallback, VectoredHandler, dispatch_vectored, vectored_resume,
+};
 
 const KERNEL32: &str = "kernel32.dll";
 
@@ -46,6 +50,11 @@ const _: () = assert!(EXCEPTION_RETURN & !0xFFF == crate::imports::RETURN_SENTIN
 /// [`filter_resume`].
 pub(crate) const FILTER_RETURN: u64 = SCOPE_RETURN - crate::imports::IMPORT_TRAMPOLINE_STRIDE;
 const _: () = assert!(FILTER_RETURN & !0xFFF == crate::imports::RETURN_SENTINEL_PAGE);
+
+/// Return address under a vectored exception handler. Reaching it continues
+/// [`vectored_resume`].
+pub(crate) const VECTORED_RETURN: u64 = EH3_CATCH - crate::imports::IMPORT_TRAMPOLINE_STRIDE;
+const _: () = assert!(VECTORED_RETURN & !0xFFF == crate::imports::RETURN_SENTINEL_PAGE);
 
 /// `UnhandledExceptionFilter` results (`SetUnhandledExceptionFilter`).
 const FILTER_CONTINUE_EXECUTION: i32 = -1;

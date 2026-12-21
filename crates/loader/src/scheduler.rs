@@ -1370,6 +1370,17 @@ fn recording_owner_boost_enabled() -> bool {
         .get_or_init(|| std::env::var_os("XENORA_RECORDING_OWNER_BOOST").is_some_and(|v| v == "1"))
 }
 
+/// `XENORA_MAIN_WAVE_SLICE=1`, latched once: admit the main guest thread as a
+/// slice of a parallel wave. Off by default: the first paired runs with it on
+/// stalled at 108-109 boot markers versus the 145 baseline of the paired runs
+/// without it, so it stays opt-in until a run shows a gain.
+fn main_wave_slice_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("XENORA_MAIN_WAVE_SLICE").is_some_and(|value| value == "1")
+    })
+}
+
 /// One guest lock a parking thread still owns, found by [`park_held_locks`]:
 /// the lock address, its recursion depth and where the address was seen
 /// (`reg:r13` or `stack+0x18`).
@@ -8142,6 +8153,11 @@ impl Scheduler {
         if width < 2 {
             return None;
         }
+        // The main thread keeps the caller's engine unless main-slice
+        // admission is explicitly enabled (see `main_wave_slice_enabled`).
+        if first == main_id && !main_wave_slice_enabled() {
+            return None;
+        }
         let SliceEngine::Dbt(main_engine) = engine else {
             return None;
         };
@@ -8163,6 +8179,10 @@ impl Scheduler {
             let Some(pick) = self.next_ready(report.turns, memory, report) else {
                 break;
             };
+            if pick.id == main_id && !main_wave_slice_enabled() {
+                self.put_back_pick(pick.id, pick.credit);
+                break;
+            }
             let quantum = adaptive_quantum(self.quantum, pick.credit, pick.uncontended);
             let reserved: usize = slices.iter().map(|slice| slice.limit).sum();
             let remaining = budget.saturating_sub(report.instructions.saturating_add(reserved));

@@ -1127,6 +1127,128 @@ fn dxil_bind_wait_budget(
     }
 }
 
+/// Default shared allowance of blocking bind-wait per presented frame, in
+/// milliseconds. `XENORA_PSO_BIND_WAIT_MS` overrides it; `0` makes every bind
+/// poll once and return instead of sleeping. The allowance is shared by every
+/// recording thread and refills when the present count advances, so a burst
+/// of first binds cannot add up to an unbounded host wait on pipeline
+/// compilation while guest-visible state is held. The reference loader
+/// measured a 1000 ms per-pipeline budget as roughly 1 fps for about 45 s on
+/// a cold cache; 100 ms was fine in play. The per-bind budgets above still
+/// apply: this is a shared cap on top of them, never an extension.
+const DXIL_BIND_WAIT_ALLOWANCE_DEFAULT_MS: u64 = 100;
+
+fn dxil_bind_wait_allowance_from(var: Option<&str>) -> std::time::Duration {
+    match var.and_then(|value| value.trim().parse::<u64>().ok()) {
+        Some(ms) => std::time::Duration::from_millis(ms),
+        None => std::time::Duration::from_millis(DXIL_BIND_WAIT_ALLOWANCE_DEFAULT_MS),
+    }
+}
+
+fn dxil_bind_wait_allowance() -> std::time::Duration {
+    static ALLOWANCE: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
+    *ALLOWANCE.get_or_init(|| {
+        let raw = std::env::var_os("XENORA_PSO_BIND_WAIT_MS");
+        dxil_bind_wait_allowance_from(raw.as_deref().and_then(|value| value.to_str()))
+    })
+}
+
+/// Blocking-wait time already spent in the current window, shared by every
+/// recording thread. The window belongs to one present count and expires
+/// after [`DXIL_BIND_WAIT_ALLOWANCE_WINDOW`] even without a new present, so a
+/// stalled present counter cannot refuse binds forever (and the allowance is
+/// a rate bound, not a bank that grows with frame rate).
+struct DxilBindWaitAllowance {
+    presents: Option<u64>,
+    started: Option<std::time::Instant>,
+    spent: std::time::Duration,
+}
+
+/// Wall-clock length of one allowance window. At 1 fps this is the frame
+/// itself; at higher rates it keeps the shared bound meaningful instead of
+/// multiplying the allowance by the frame rate.
+const DXIL_BIND_WAIT_ALLOWANCE_WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
+
+static DXIL_BIND_WAIT_ALLOWANCE: Mutex<DxilBindWaitAllowance> = Mutex::new(DxilBindWaitAllowance {
+    presents: None,
+    started: None,
+    spent: std::time::Duration::ZERO,
+});
+
+/// Binds that stopped blocking because this present window's shared
+/// allowance was spent. Diagnostic; no decision reads it.
+static DXIL_BIND_WAIT_ALLOWANCE_EXHAUSTED: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Remaining blocking time in `presents`' window, starting a fresh window
+/// when the present count moved. Pure over the state and the explicit
+/// allowance so the sharing rule is unit-tested without the global.
+fn dxil_bind_wait_allowance_remaining_in(
+    state: &mut DxilBindWaitAllowance,
+    presents: u64,
+    allowance: std::time::Duration,
+    now: std::time::Instant,
+) -> std::time::Duration {
+    let expired = state
+        .started
+        .is_none_or(|started| now.duration_since(started) >= DXIL_BIND_WAIT_ALLOWANCE_WINDOW);
+    if state.presents != Some(presents) || expired {
+        state.presents = Some(presents);
+        state.started = Some(now);
+        state.spent = std::time::Duration::ZERO;
+    }
+    allowance.saturating_sub(state.spent)
+}
+
+fn dxil_bind_wait_allowance_remaining(presents: u64) -> std::time::Duration {
+    let allowance = dxil_bind_wait_allowance();
+    let mut state = DXIL_BIND_WAIT_ALLOWANCE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    dxil_bind_wait_allowance_remaining_in(&mut state, presents, allowance, std::time::Instant::now())
+}
+
+fn dxil_bind_wait_allowance_spend_in(
+    state: &mut DxilBindWaitAllowance,
+    presents: u64,
+    waited: std::time::Duration,
+    now: std::time::Instant,
+) {
+    let expired = state
+        .started
+        .is_none_or(|started| now.duration_since(started) >= DXIL_BIND_WAIT_ALLOWANCE_WINDOW);
+    if state.presents != Some(presents) || expired {
+        state.presents = Some(presents);
+        state.started = Some(now);
+        state.spent = std::time::Duration::ZERO;
+    }
+    state.spent = state.spent.saturating_add(waited);
+}
+
+fn dxil_bind_wait_allowance_spend(presents: u64, waited: std::time::Duration) {
+    let mut state = DXIL_BIND_WAIT_ALLOWANCE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    dxil_bind_wait_allowance_spend_in(&mut state, presents, waited, std::time::Instant::now());
+}
+
+/// Drops the shared window between tests: present counts do not advance in a
+/// test process, so a spent window would otherwise outlive the test that
+/// spent it and tighten every later bind in the same second.
+#[cfg(test)]
+fn dxil_bind_wait_allowance_reset() {
+    let mut state = DXIL_BIND_WAIT_ALLOWANCE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    state.presents = None;
+    state.started = None;
+    state.spent = std::time::Duration::ZERO;
+}
+
+fn dxil_bind_wait_allowance_exhausted() -> u64 {
+    DXIL_BIND_WAIT_ALLOWANCE_EXHAUSTED.load(std::sync::atomic::Ordering::Relaxed) as u64
+}
+
 /// Frame-aware-grace observation state over `milestone_counters`
 /// snapshots taken at bind-wait entry. `observe` returns
 /// `(large_frame_seen, burst_unpresented)` for the budget pick;
@@ -1584,12 +1706,27 @@ fn dxil_retry_deferred_waiting(
                     }
                     return Slot86RetryOutcome::RefusedRecent;
                 }
+                // Shared per-present allowance: the bind stops blocking
+                // once this window's pool is spent. The compile above stays
+                // queued (the poll promoted it to the bind-waited lane), and
+                // the guest retries on its next bind; no success is
+                // fabricated here.
+                let allowance = dxil_bind_wait_allowance_remaining(presents);
+                if allowance.is_zero() {
+                    DXIL_BIND_WAIT_ALLOWANCE_EXHAUSTED
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if in_flight && !screen {
+                        dxil_note_inflight_miss(&retry_key, presents);
+                    }
+                    return Slot86RetryOutcome::RefusedRecent;
+                }
                 note_screen_wait("pending-compile");
-                std::thread::sleep(
-                    deadline
-                        .saturating_duration_since(std::time::Instant::now())
-                        .min(std::time::Duration::from_millis(2)),
-                );
+                let pause = deadline
+                    .saturating_duration_since(std::time::Instant::now())
+                    .min(std::time::Duration::from_millis(2))
+                    .min(allowance);
+                std::thread::sleep(pause);
+                dxil_bind_wait_allowance_spend(presents, pause);
             }
             Slot86RetryOutcome::BudgetExhausted => {
                 // The shared window/bank refills with time (and the
@@ -1617,12 +1754,19 @@ fn dxil_retry_deferred_waiting(
                     }
                     return Slot86RetryOutcome::BudgetExhausted;
                 }
+                let allowance = dxil_bind_wait_allowance_remaining(presents);
+                if allowance.is_zero() {
+                    DXIL_BIND_WAIT_ALLOWANCE_EXHAUSTED
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return Slot86RetryOutcome::BudgetExhausted;
+                }
                 note_screen_wait("retry-budget");
-                std::thread::sleep(
-                    deadline
-                        .saturating_duration_since(std::time::Instant::now())
-                        .min(std::time::Duration::from_millis(2)),
-                );
+                let pause = deadline
+                    .saturating_duration_since(std::time::Instant::now())
+                    .min(std::time::Duration::from_millis(2))
+                    .min(allowance);
+                std::thread::sleep(pause);
+                dxil_bind_wait_allowance_spend(presents, pause);
             }
             Slot86RetryOutcome::Failed(reason) => {
                 // Ordinary pipelines drop on a failed inline compile
@@ -1650,12 +1794,29 @@ fn dxil_retry_deferred_waiting(
                     }
                     return Slot86RetryOutcome::Failed(reason);
                 }
+                let allowance = dxil_bind_wait_allowance_remaining(presents);
+                if allowance.is_zero() {
+                    DXIL_BIND_WAIT_ALLOWANCE_EXHAUSTED
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if screen {
+                        slot86_requeue_screen_after_pending_drop(state, objects, pipeline);
+                        dxil_screen_draw_count(
+                            &DXIL_SCREEN_DRAW_PENDING_DROPS,
+                            "pending-drop",
+                            list,
+                            pipeline,
+                            "wait allowance exhausted; pipeline re-queued for next bind",
+                        );
+                    }
+                    return Slot86RetryOutcome::Failed(reason);
+                }
                 note_screen_wait("compile-failed-retry");
-                std::thread::sleep(
-                    deadline
-                        .saturating_duration_since(std::time::Instant::now())
-                        .min(std::time::Duration::from_millis(2)),
-                );
+                let pause = deadline
+                    .saturating_duration_since(std::time::Instant::now())
+                    .min(std::time::Duration::from_millis(2))
+                    .min(allowance);
+                std::thread::sleep(pause);
+                dxil_bind_wait_allowance_spend(presents, pause);
             }
             Slot86RetryOutcome::RefusedPermanent(reason) => {
                 // A concurrent promotion removes the retry entry, which
@@ -2298,6 +2459,65 @@ mod bind_wait_budget_tests {
         assert_eq!(
             dxil_bind_wait_budget(100_000, 100_000, 999, true, false, true, true),
             DXIL_BIND_WAIT_LONG
+        );
+    }
+
+    #[test]
+    fn shared_wait_allowance_parses_and_refills_per_present() {
+        assert_eq!(
+            dxil_bind_wait_allowance_from(None),
+            Duration::from_millis(DXIL_BIND_WAIT_ALLOWANCE_DEFAULT_MS)
+        );
+        assert_eq!(
+            dxil_bind_wait_allowance_from(Some("250")),
+            Duration::from_millis(250)
+        );
+        assert_eq!(dxil_bind_wait_allowance_from(Some("0")), Duration::ZERO);
+        assert_eq!(
+            dxil_bind_wait_allowance_from(Some("not-a-number")),
+            Duration::from_millis(DXIL_BIND_WAIT_ALLOWANCE_DEFAULT_MS)
+        );
+        // Every bind in one present shares the window; a new present refills.
+        let allowance = Duration::from_millis(100);
+        let now = std::time::Instant::now();
+        let mut window = DxilBindWaitAllowance {
+            presents: None,
+            started: None,
+            spent: Duration::ZERO,
+        };
+        assert_eq!(
+            dxil_bind_wait_allowance_remaining_in(&mut window, 7, allowance, now),
+            allowance
+        );
+        dxil_bind_wait_allowance_spend_in(&mut window, 7, Duration::from_millis(60), now);
+        assert_eq!(
+            dxil_bind_wait_allowance_remaining_in(&mut window, 7, allowance, now),
+            Duration::from_millis(40)
+        );
+        dxil_bind_wait_allowance_spend_in(&mut window, 7, Duration::from_millis(90), now);
+        assert_eq!(
+            dxil_bind_wait_allowance_remaining_in(&mut window, 7, allowance, now),
+            Duration::ZERO
+        );
+        assert_eq!(
+            dxil_bind_wait_allowance_remaining_in(&mut window, 8, allowance, now),
+            allowance
+        );
+        // A stalled present counter cannot refuse binds forever: the same
+        // window refills once its scheduler window has elapsed.
+        dxil_bind_wait_allowance_spend_in(&mut window, 8, allowance, now);
+        assert_eq!(
+            dxil_bind_wait_allowance_remaining_in(&mut window, 8, allowance, now),
+            Duration::ZERO
+        );
+        assert_eq!(
+            dxil_bind_wait_allowance_remaining_in(
+                &mut window,
+                8,
+                allowance,
+                now + DXIL_BIND_WAIT_ALLOWANCE_WINDOW
+            ),
+            allowance
         );
     }
 

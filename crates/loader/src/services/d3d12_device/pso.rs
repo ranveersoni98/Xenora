@@ -2168,6 +2168,9 @@ struct Slot86LiveSnapshot {
     bind_wait_max_ns: u64,
     bind_wait_failed: u64,
     bind_wait_failed_ns: u64,
+    /// Binds that stopped blocking because the shared per-present wait
+    /// allowance was spent (see `dxil_bind_wait_allowance`).
+    wait_allowance_exhausted: u64,
     prewarm_landed: u64,
     gate_waits: u64,
     gate_wait_ns: u64,
@@ -2219,6 +2222,7 @@ fn slot86_live_snapshot() -> Slot86LiveSnapshot {
         bind_wait_max_ns: SLOT86_HITCH_BIND_WAIT_MAX_NS.load(AtomicOrdering::Relaxed),
         bind_wait_failed: SLOT86_HITCH_BIND_WAIT_FAILED.load(AtomicOrdering::Relaxed),
         bind_wait_failed_ns: SLOT86_HITCH_BIND_WAIT_FAILED_NS.load(AtomicOrdering::Relaxed),
+        wait_allowance_exhausted: dxil_bind_wait_allowance_exhausted(),
         prewarm_landed: SLOT86_HITCH_PREWARM_LANDED.load(AtomicOrdering::Relaxed),
         gate_waits,
         gate_wait_ns,
@@ -2238,7 +2242,7 @@ fn slot86_live_ms(ns: u64) -> u64 {
 
 fn slot86_live_line(snapshot: &Slot86LiveSnapshot) -> String {
     format!(
-        "[SLOT86-LIVE] requests={} compiles={} warm={} (early_memo={} pipeline_cache={} prewarm_promotions={}) compile_ms={} compile_max_ms={} compile_failures={} bind_waits={} bind_wait_ms={} bind_wait_max_ms={} bind_wait_failed={} bind_wait_failed_ms={} prewarm_landed={} gate_waits={} gate_wait_ms={} gate_hold_ms={} gate_hold_max_ms={} queued={} bind_queued={} priority_queued={} screen_queued={} parked={}",
+        "[SLOT86-LIVE] requests={} compiles={} warm={} (early_memo={} pipeline_cache={} prewarm_promotions={}) compile_ms={} compile_max_ms={} compile_failures={} bind_waits={} bind_wait_ms={} bind_wait_max_ms={} bind_wait_failed={} bind_wait_failed_ms={} wait_allowance_exhausted={} prewarm_landed={} gate_waits={} gate_wait_ms={} gate_hold_ms={} gate_hold_max_ms={} queued={} bind_queued={} priority_queued={} screen_queued={} parked={}",
         snapshot.guest_requests,
         snapshot.compiler_invocations,
         slot86_live_warm_hits(snapshot),
@@ -2253,6 +2257,7 @@ fn slot86_live_line(snapshot: &Slot86LiveSnapshot) -> String {
         slot86_live_ms(snapshot.bind_wait_max_ns),
         snapshot.bind_wait_failed,
         slot86_live_ms(snapshot.bind_wait_failed_ns),
+        snapshot.wait_allowance_exhausted,
         snapshot.prewarm_landed,
         snapshot.gate_waits,
         slot86_live_ms(snapshot.gate_wait_ns),
@@ -3045,7 +3050,7 @@ pub fn slot86_flush_used_pipelines() {
         .lock()
         .map_or(0, |cache| cache.map.len());
     eprintln!(
-        "[SLOT86-CREATION-COUNTS] guest_pso_requests={guest_pso_requests} unique_native_pipelines={unique_native_pipelines} compiler_invocations={} cache_hits={} early_memo_hits={early_memo_hits} pipeline_cache_hits={pipeline_cache_hits} prewarm_promotions={prewarm_promotions} deferred_registrations={} sharing_hits={} sharing_misses={} sharing_no_key={} compile_ms={} compile_max_ms={} compile_failures={} bind_waits={} bind_wait_ms={} bind_wait_max_ms={} bind_wait_failed={} bind_wait_failed_ms={} prewarm_landed={}",
+        "[SLOT86-CREATION-COUNTS] guest_pso_requests={guest_pso_requests} unique_native_pipelines={unique_native_pipelines} compiler_invocations={} cache_hits={} early_memo_hits={early_memo_hits} pipeline_cache_hits={pipeline_cache_hits} prewarm_promotions={prewarm_promotions} deferred_registrations={} sharing_hits={} sharing_misses={} sharing_no_key={} compile_ms={} compile_max_ms={} compile_failures={} bind_waits={} bind_wait_ms={} bind_wait_max_ms={} bind_wait_failed={} bind_wait_failed_ms={} wait_allowance_exhausted={} prewarm_landed={}",
         SLOT86_COMPILER_INVOCATIONS.load(Relaxed),
         early_memo_hits + pipeline_cache_hits + prewarm_promotions,
         SLOT86_DEFERRED_REGISTRATIONS.load(Relaxed),
@@ -3060,6 +3065,7 @@ pub fn slot86_flush_used_pipelines() {
         slot86_live_ms(SLOT86_HITCH_BIND_WAIT_MAX_NS.load(Relaxed)),
         SLOT86_HITCH_BIND_WAIT_FAILED.load(Relaxed),
         slot86_live_ms(SLOT86_HITCH_BIND_WAIT_FAILED_NS.load(Relaxed)),
+        dxil_bind_wait_allowance_exhausted(),
         SLOT86_HITCH_PREWARM_LANDED.load(Relaxed),
     );
     if !slot86_prewarm_enabled() {
@@ -4140,6 +4146,7 @@ fn slot86_terminal_memo_reason_for(error: &GraphicsError, attempts: u32) -> Opti
 /// bounded by that loop's own per-class wait budget, not by a retry
 /// spend budget here.
 #[allow(dead_code)]
+#[derive(Debug)]
 enum Slot86RetryOutcome {
     Promoted(GraphicsHandle),
     RefusedPermanent(String),
@@ -6976,6 +6983,11 @@ mod pso_tests {
         used.unsaved = 0;
         used.last_save = None;
         used.first_unsaved_at = None;
+        drop(used);
+        // Present counts do not advance in a test process, so a spent shared
+        // bind-wait window would otherwise leak into the next test at the
+        // same present count.
+        dxil_bind_wait_allowance_reset();
     }
 
     fn device_setup() -> (
@@ -7853,6 +7865,66 @@ mod pso_tests {
             assert_eq!(object.kind, Kind::Rdna2Pipeline);
             assert_ne!(object.handle, GraphicsHandle::NULL);
             assert!(!objects.0.get(&list).unwrap().dxil_suppressed);
+        }
+    }
+
+    #[test]
+    fn pso_bind_wait_stops_at_the_shared_allowance_and_retries() {
+        let (state, registry, objects, mut m, device) = device_setup();
+        write_vs_ps_stream(&mut m);
+        m.write_u64(0x20920, 0xdead_beef).unwrap();
+        assert_eq!(slot86(&registry, &mut m, device, 0x20900, 0x20920), 0);
+        let deferred = m.read_u64(0x20920).unwrap();
+        assert_eq!(deferred_kind(&objects, deferred), Kind::DxilPipeline);
+        wait_prewarm_settled(&objects, deferred);
+
+        // A deliberately slow stub compiler: the wait below must stop at the
+        // shared allowance, not at this compile's completion.
+        state
+            .graphics
+            .lock()
+            .unwrap()
+            .set_rdna2_abi_pipeline_backend(
+                move |vs, ps, abi: &GraphicsAbi| {
+                    std::thread::sleep(Duration::from_secs(2));
+                    let compiled =
+                        xenora_shader::compile_graphics_with_abi(Architecture::Gfx1030, vs, ps, abi)
+                            .map_err(|error: CompileError| {
+                                GraphicsError::BackendError(error.to_string())
+                            })?;
+                    Ok(CompiledRdna2Pipeline {
+                        uses_textures: false,
+                        msl: compiled.msl.into(),
+                        prepared: None,
+                        prepared_desc: None,
+                    })
+                },
+                |_| Err(GraphicsError::Unsupported("test renderer")),
+            );
+        // Exhaust this present window's shared allowance. While the stub holds
+        // the graphics lock the present count reads as 0, so the window is
+        // the one the wait below observes.
+        dxil_bind_wait_allowance_spend(0, Duration::from_secs(60));
+        let list = create_list_for_bind(&registry, &mut m, device);
+        let started = Instant::now();
+        let outcome = dxil_retry_deferred_waiting(&state, &objects, list, deferred, device);
+        let waited = started.elapsed();
+        assert!(
+            matches!(
+                outcome,
+                Slot86RetryOutcome::RefusedRecent | Slot86RetryOutcome::BudgetExhausted
+            ),
+            "the bind returns a documented pending outcome, never a success: {outcome:?}"
+        );
+        assert!(
+            waited < Duration::from_secs(1),
+            "the bind must not block on the slow compile: waited {waited:?}"
+        );
+        // The compile stayed queued and settles; the retry promotes it.
+        wait_prewarm_settled(&objects, deferred);
+        match dxil_retry_deferred_waiting(&state, &objects, list, deferred, device) {
+            Slot86RetryOutcome::Promoted(handle) => assert_ne!(handle, GraphicsHandle::NULL),
+            other => panic!("retry promotes the parked pipeline: {other:?}"),
         }
     }
 
@@ -9023,6 +9095,7 @@ mod pso_tests {
             bind_wait_max_ns: 300_000_000,
             bind_wait_failed: 1,
             bind_wait_failed_ns: 100_000_000,
+            wait_allowance_exhausted: 6,
             prewarm_landed: 1,
             gate_waits: 3,
             gate_wait_ns: 40_000_000,
@@ -9049,7 +9122,7 @@ mod pso_tests {
             "{line}"
         );
         assert!(
-            line.contains("bind_wait_failed=1 bind_wait_failed_ms=100"),
+            line.contains("bind_wait_failed=1 bind_wait_failed_ms=100 wait_allowance_exhausted=6"),
             "{line}"
         );
         assert!(

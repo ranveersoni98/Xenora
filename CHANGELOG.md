@@ -109,6 +109,8 @@ exact revision and known limitations.
 
 ### Added
 
+- The `[wait-mgr]` dump now reports exact queue occupancy (`q=`, `ready=`, per-queue head/ready counts) and the owner thread ids waiting on each waitable (`t=[...]`); ring occupancy uses the consumer sequence predicate, and the opt-in `XENORA_WAIT_MGR_RESCUE` counts delivered ring entries instead of trusting the manager's waiter counter when it is readable. Verified by the wait-manager tests (3 passed) and the full loader suite (2603 passed / 3 pre-existing failures). Diagnostic only; a following run with `XENORA_WAIT_MGR_DUMP` distinguishes a lost signal (`ready>0` with every slot parked) from idle workers (`ready=0`, stuck job body).
+
 - Opt-in keyed weak sharing of prepared Metal pipelines (`XENORA_PSO_SHARED_PIPELINE_CACHE=1`, off by default): the key comes from the single pipeline-description constructor (MSL content id, entry names, formats, sample count, blend attachments) and never per-draw state; equal keys promote the same compiled pipeline, dead weak slots are pruned and counted, and prepared state is released with its parent instead of outliving it. Verified by the weak-share/gate/lazy-variant tests (4 passed) and the prepared/archive suites (58 passed). The runtime gain is inferred, not measured, so the switch stays off.
 
 ### Changed

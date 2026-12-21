@@ -4920,6 +4920,24 @@ impl Scheduler {
                         out,
                         " c{class}:pending={pending},threads={count},arr={threads:#x}"
                     );
+                    // Delivered work in the class's ring queues: `ready` is
+                    // the exact number of waitables a worker could dequeue
+                    // now (the consumer's own sequence predicate), and each
+                    // `qN:h=<index>,r=<ready>` pins a queue's consumer index.
+                    // `?` means the queue array is unreadable, so `pending`
+                    // above is the callback's `+0x1c` counter instead.
+                    match crate::services::threads::wait_manager_queues(memory, entry) {
+                        Some(queues) => {
+                            let _ =
+                                write!(out, ",q={},ready={}", queues.queues.len(), queues.ready);
+                            for (index, (head, ready)) in queues.queues.iter().take(8).enumerate() {
+                                let _ = write!(out, " q{index}:h={head:#x},r={ready}");
+                            }
+                        }
+                        None => {
+                            let _ = write!(out, ",q=?,ready=?");
+                        }
+                    }
                     if threads != 0 {
                         for slot in 0..count.min(8) {
                             let s = threads.saturating_add(u64::from(slot) * 0x40);
@@ -4929,12 +4947,20 @@ impl Scheduler {
                             // a thread parked on this event prints the same
                             // pointer as `o0=...` in its wait summary, which
                             // is what proves a slot-to-thread mapping in one
-                            // run instead of inferring it across runs.
+                            // run instead of inferring it across runs. The
+                            // owning guest thread ids follow from the same
+                            // identity when the thread table is free.
                             match self.state.try_waitable_address(handle) {
                                 Some(pointer) => {
+                                    let owners = self
+                                        .state
+                                        .threads
+                                        .try_lock()
+                                        .map(|table| table.waiters_on_waitable(pointer))
+                                        .unwrap_or_default();
                                     let _ = write!(
                                         out,
-                                        " [{slot}:st={state},ev={handle:#x}@{pointer:#x}]"
+                                        " [{slot}:st={state},ev={handle:#x}@{pointer:#x},t={owners:?}]"
                                     );
                                 }
                                 None => {

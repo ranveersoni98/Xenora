@@ -1579,8 +1579,18 @@ fn log_park_held_locks(memory: &GuestMemory, id: u32, cpu: &CpuState, locks: &[P
         if !logged.insert((id, lock.lock)) {
             continue;
         }
+        // The title's recursive lock word is {owner TID in the high half,
+        // held bit 0 | waiter count << 1 in the low half}; a critical section
+        // keeps its owner at +0x10 instead. Print the raw word and both
+        // readings so a stall names the owner without another watch run.
+        let word = memory.read_u64(lock.lock).unwrap_or(0);
+        let owner = (word >> 32) as u32;
+        let mutex_owner = memory
+            .read_u32(lock.lock.wrapping_add(0x10))
+            .unwrap_or(u32::MAX);
+        let waiters = (word as u32) >> 1;
         eprintln!(
-            "[park-holding-lock] id={id} teb={:#x} tid={tid:#x} lock={:#x} depth={} source={} rip={:#x}",
+            "[park-holding-lock] id={id} teb={:#x} tid={tid:#x} lock={:#x} depth={} source={} rip={:#x} word={word:#x} owner={owner:#x} mutex_owner={mutex_owner:#x} waiters={waiters}",
             cpu.gs_base, lock.lock, lock.depth, lock.source, cpu.rip
         );
     }
@@ -9077,36 +9087,99 @@ pub(crate) fn park_blocked_slice_with_backstop(
             if target == id {
                 return;
             }
-            let mut table = state.threads.lock().expect("guest thread table");
-            table.request_park_rescue(target);
+            let fresh = {
+                let mut table = state.threads.lock().expect("guest thread table");
+                table.request_park_rescue(target)
+            };
+            if fresh {
+                // A parked target reads its rescue only on its next park
+                // iteration; advance the generation so it wakes now instead
+                // of after its own backstop. Once per new request (the set
+                // dedupes) and only on the backstop path, never in the hot
+                // slice or park path.
+                crate::host_threads::notify_wait_park();
+            }
         }
     }
 }
 
-/// What a parked slice's backstop dispatches for a recheck: the slice
-/// itself when it parked owning a guest lock (its `held_lock`), or the owner
-/// of the lock it waits behind when the existing probe accessors can name
-/// that owner - the same edges the deadlock-cycle alarm builds from
-/// `WaitProbe::Section`/`Condition`/`InitOnce`. `None` keeps the slice
-/// parked.
+/// What a parked slice's backstop dispatches for a recheck: the terminal
+/// owner of the chain it waits behind, so the owner can run its release
+/// instead of every waiter re-parking forever. The chain is followed through
+/// the same owner edges the deadlock-cycle alarm builds from
+/// `WaitProbe::Section`/`Condition`/`InitOnce` (see [`rescue_chain_head`]).
+/// `None` keeps the slice parked: no owner is resolvable, or the chain closes
+/// into a waits-for cycle no dispatch can release (the alarm names it).
 pub(crate) fn park_rescue_target(
     state: &ServicesState,
     id: u32,
     held_lock: Option<u64>,
 ) -> Option<u32> {
-    if held_lock.is_some() {
-        return Some(id);
-    }
-    let wait = {
-        let table = state.threads.lock().expect("guest thread table");
-        table.park_rescue_wait(id)?
-    };
-    match wait {
-        crate::services::threads::ParkRescueWait::Section(lock) => {
-            crate::services::section_owner_thread(state, lock)
+    let chain = rescue_chain_head(id, |current| {
+        let wait = {
+            let table = state.threads.lock().expect("guest thread table");
+            table.park_rescue_wait(current)
+        }?;
+        match wait {
+            crate::services::threads::ParkRescueWait::Section(lock) => {
+                crate::services::section_owner_thread(state, lock)
+            }
+            crate::services::threads::ParkRescueWait::InitOnce(once) => {
+                crate::services::init_once_owner(state, once)
+            }
         }
-        crate::services::threads::ParkRescueWait::InitOnce(once) => {
-            crate::services::init_once_owner(state, once)
+    });
+    match chain {
+        RescueChain::Head(head) => Some(head),
+        // A true cycle: every member is parked on the next, so dispatching
+        // one only re-parks it on the same lock. Leave it to the
+        // deadlock-cycle alarm instead of ping-ponging rescues forever.
+        RescueChain::Cycle => None,
+        // No wait edge resolves: a slice that parked owning a guest lock is
+        // dispatched once so it can run its own release.
+        RescueChain::NoEdge => held_lock.map(|_| id),
+    }
+}
+
+/// Most owner edges one park backstop follows before the rescue stops:
+/// bounded so a long or growing chain cannot scan the whole thread table.
+const PARK_RESCUE_CHAIN_MAX: usize = 8;
+
+/// Outcome of following owner edges from a parked slice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RescueChain {
+    /// The acyclic chain's terminal owner (no outgoing edge), whose progress
+    /// releases every waiter behind it.
+    Head(u32),
+    /// The chain closes into a waits-for cycle: dispatch cannot release it.
+    Cycle,
+    /// The starting thread has no resolvable owner edge.
+    NoEdge,
+}
+
+/// Follow `owner_of` from `start`, bounded by [`PARK_RESCUE_CHAIN_MAX`] and
+/// cycle-aware, mirroring `waits_for_chain_head` (the transitive-holder walk
+/// over the deadlock-edge set). Pure, so the chain rules are testable without
+/// a scheduler.
+fn rescue_chain_head(start: u32, mut owner_of: impl FnMut(u32) -> Option<u32>) -> RescueChain {
+    let mut seen = [0u32; PARK_RESCUE_CHAIN_MAX];
+    let mut len = 0;
+    let mut current = start;
+    loop {
+        if seen[..len].contains(&current) {
+            return RescueChain::Cycle;
+        }
+        if len == PARK_RESCUE_CHAIN_MAX {
+            // Too long to resolve cheaply: the last known owner is still the
+            // best bounded target.
+            return RescueChain::Head(current);
+        }
+        seen[len] = current;
+        len += 1;
+        match owner_of(current) {
+            Some(owner) if owner != current => current = owner,
+            _ if current == start => return RescueChain::NoEdge,
+            _ => return RescueChain::Head(current),
         }
     }
 }
@@ -10015,7 +10088,10 @@ mod park_lock_tests {
 
 #[cfg(test)]
 mod park_rescue_tests {
-    use super::{WordPark, park_blocked_slice_with_backstop};
+    use super::{
+        PARK_RESCUE_CHAIN_MAX, RescueChain, WordPark, park_blocked_slice_with_backstop,
+        rescue_chain_head,
+    };
     use crate::cpu::CpuState;
     use crate::host_threads::WordWatch;
     use crate::memory::GuestMemory;
@@ -10128,6 +10204,45 @@ mod park_rescue_tests {
             .recv_timeout(Duration::from_secs(2))
             .expect("the expired address wait never returned");
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn rescue_chain_prefers_the_terminal_owner_and_stops_at_cycles() {
+        // Acyclic chain 1 -> 2 -> 3: the terminal owner is the target.
+        let edges = |id| match id {
+            1 => Some(2),
+            2 => Some(3),
+            _ => None,
+        };
+        assert_eq!(rescue_chain_head(1, edges), RescueChain::Head(3));
+        // A thread with no edge has nothing to rescue.
+        assert_eq!(rescue_chain_head(9, edges), RescueChain::NoEdge);
+        // A self-edge is not a chain.
+        assert_eq!(
+            rescue_chain_head(4, |id| (id == 4).then_some(4)),
+            RescueChain::NoEdge
+        );
+        // Two- and three-thread cycles are refused: no member can release them.
+        let pair = |id| match id {
+            1 => Some(2),
+            2 => Some(1),
+            _ => None,
+        };
+        assert_eq!(rescue_chain_head(1, pair), RescueChain::Cycle);
+        let triple = |id| match id {
+            1 => Some(2),
+            2 => Some(3),
+            3 => Some(1),
+            _ => None,
+        };
+        assert_eq!(rescue_chain_head(1, triple), RescueChain::Cycle);
+        // The walk is bounded: a chain longer than the cap returns the last
+        // owner it saw instead of scanning forever.
+        let endless = |id: u32| Some(id + 1);
+        assert_eq!(
+            rescue_chain_head(0, endless),
+            RescueChain::Head(PARK_RESCUE_CHAIN_MAX as u32)
+        );
     }
 
     #[test]

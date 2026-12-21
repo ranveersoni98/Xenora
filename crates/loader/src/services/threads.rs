@@ -672,7 +672,9 @@ pub(crate) struct ThreadTable {
 /// What a parked thread's wait exposes to the scheduler's owner rescue:
 /// the address of the lock it waits behind, or the one-time-initialization
 /// guard. Only the waits whose owner the scheduler's existing probes can
-/// name (the same edges the deadlock-cycle alarm builds) appear here.
+/// name (the same edges the deadlock-cycle alarm builds) appear here; an
+/// SRW wait is absent because the slim lock has no owner-thread accessor
+/// (a shared holder is not a single thread anyway).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ParkRescueWait {
     Section(u64),
@@ -687,7 +689,13 @@ fn cix_sleep_not_due(wait: Option<&Pending>, now: u64) -> bool {
 /// `XENORA_PREEMPTIVE_GUEST_LOCKS=1`, latched once: extends the release-driven
 /// host park to guest-lock waits (section, SRW, condition, init-once).
 /// Default off: a live run hung with a section waiter parked and its owner
-/// never scheduled, so the shape needs its own A/B before it is trusted.
+/// never scheduled. The park-side owner chain now dispatches an acyclic owner
+/// and refuses to ping-pong a waits-for cycle (proved by
+/// `parked_section_waiter_dispatches_its_owner` and
+/// `mutual_section_wait_cycle_is_not_ping_ponged`), but a true cycle among
+/// parked lock owners cannot be released without forcing a guest lock, which
+/// would corrupt guest state. It stays opt-in until a run shows the boot
+/// advancing with it on.
 fn guest_lock_parking_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
@@ -1511,9 +1519,11 @@ impl ThreadTable {
             // Experimental guest-lock parking
             // (`XENORA_PREEMPTIVE_GUEST_LOCKS=1`, default off): a live
             // hang was observed when a section waiter parked while the
-            // section owner never got scheduled, so this stays opt-in
-            // until a run proves the generation park + idle park resolve
-            // the owner's release.
+            // section owner never got scheduled. The owner rescue now
+            // follows the owner chain (bounded and cycle-aware, see
+            // `scheduler::park_rescue_target`) instead of always waking
+            // the waiter, but a mutual waits-for cycle still cannot be
+            // released by dispatch, so this stays opt-in.
             Some(
                 Pending::Section { .. }
                 | Pending::Srw { .. }
@@ -4492,6 +4502,147 @@ mod phoenix_cix_tests {
             crate::scheduler::park_rescue_target(&state, worker_id, None),
             None
         );
+        state.detach_scheduler(&mut memory, None);
+    }
+
+    /// Spawn one host park loop for guest thread `id` with an injectable
+    /// backstop; the channel fires when the loop returns. The returned
+    /// shutdown flag ends a loop that is still parked.
+    fn spawn_park_loop(
+        state: &Arc<ServicesState>,
+        id: u32,
+        held_lock: Option<u64>,
+        backstop: std::time::Duration,
+    ) -> (
+        std::sync::mpsc::Receiver<()>,
+        std::thread::JoinHandle<()>,
+        Arc<AtomicBool>,
+    ) {
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let parked_state = Arc::clone(state);
+        let parked_shutdown = Arc::clone(&shutdown);
+        let worker = std::thread::spawn(move || {
+            crate::scheduler::park_blocked_slice_with_backstop(
+                &parked_state,
+                id,
+                &parked_shutdown,
+                held_lock,
+                None,
+                backstop,
+            );
+            sender.send(()).unwrap();
+        });
+        (receiver, worker, shutdown)
+    }
+
+    #[test]
+    fn parked_section_waiter_dispatches_its_owner() {
+        // The live-hang shape: a waiter parks on a section while it still
+        // owns another lock, and the section's owner is parked on an
+        // unsignalled event. The waiter's backstop must dispatch the owner
+        // (the only thread that can release the section), not wake the
+        // waiter itself to re-park on the same lock.
+        let (state, mut memory, main_teb, worker_teb, worker_id) = attached_with_worker();
+        let main_id = state.thread_id_of(main_teb);
+        let section = 0x50000;
+        memory
+            .map_region(section, 0x1000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory.write_u32(section + 8, u32::MAX).unwrap();
+        assert!(
+            super::super::synch::enter_section(&state, &mut memory, section, main_teb).unwrap()
+        );
+        let event = super::super::events::create_event_typed(&state, main_teb, 0, 0, 0, 0).unwrap();
+        let event_arc = waitable(&state, event);
+        {
+            let mut table = state.threads.lock().unwrap();
+            table.waits.insert(
+                main_teb,
+                Pending::Objects(PendingWait {
+                    objects: vec![event_arc],
+                    pulse_epochs: vec![0],
+                    all: false,
+                    deadline: None,
+                }),
+            );
+            table.threads.get_mut(&main_id).unwrap().run = RunState::Blocked(2);
+            table
+                .waits
+                .insert(worker_teb, Pending::Section { lock: section });
+            table.threads.get_mut(&worker_id).unwrap().run = RunState::Blocked(1);
+        }
+        // Both loops run with a short backstop: the owner's event stays
+        // unsignalled, so only the waiter's rescue can make its park return.
+        let (owner_done, owner_worker, _owner_shutdown) =
+            spawn_park_loop(&state, main_id, None, std::time::Duration::from_millis(25));
+        let (waiter_done, waiter_worker, _waiter_shutdown) = spawn_park_loop(
+            &state,
+            worker_id,
+            Some(0x1234),
+            std::time::Duration::from_millis(20),
+        );
+        owner_done
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the parked waiter's rescue never dispatched the section owner");
+        super::super::synch::leave_section(&state, &mut memory, section, main_teb).unwrap();
+        waiter_done
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the waiter never observed the released section");
+        owner_worker.join().unwrap();
+        waiter_worker.join().unwrap();
+        state.detach_scheduler(&mut memory, None);
+    }
+
+    #[test]
+    fn mutual_section_wait_cycle_is_not_ping_ponged() {
+        // A true waits-for cycle: the worker owns A and waits on B, the main
+        // thread owns B and waits on A. No dispatch can release either side,
+        // so the backstop must not wake a member just to re-park it on the
+        // same lock; the deadlock-cycle alarm owns this case.
+        let (state, mut memory, main_teb, worker_teb, worker_id) = attached_with_worker();
+        let main_id = state.thread_id_of(main_teb);
+        let (a, b) = (0x60000, 0x70000);
+        for section in [a, b] {
+            memory
+                .map_region(section, 0x1000, MemoryPermissions::READ_WRITE)
+                .unwrap();
+            memory.write_u32(section + 8, u32::MAX).unwrap();
+        }
+        assert!(super::super::synch::enter_section(&state, &mut memory, a, worker_teb).unwrap());
+        assert!(super::super::synch::enter_section(&state, &mut memory, b, main_teb).unwrap());
+        {
+            let mut table = state.threads.lock().unwrap();
+            table.waits.insert(worker_teb, Pending::Section { lock: b });
+            table.threads.get_mut(&worker_id).unwrap().run = RunState::Blocked(1);
+            table.waits.insert(main_teb, Pending::Section { lock: a });
+            table.threads.get_mut(&main_id).unwrap().run = RunState::Blocked(2);
+        }
+        let (worker_done, worker_worker, worker_shutdown) = spawn_park_loop(
+            &state,
+            worker_id,
+            None,
+            std::time::Duration::from_millis(20),
+        );
+        let (main_done, main_worker, main_shutdown) =
+            spawn_park_loop(&state, main_id, None, std::time::Duration::from_millis(20));
+        // Several backstops of both loops: neither member is dispatched.
+        assert!(
+            worker_done
+                .recv_timeout(std::time::Duration::from_millis(300))
+                .is_err(),
+            "a cycle member was dispatched to re-park on the same lock"
+        );
+        assert!(
+            main_done
+                .recv_timeout(std::time::Duration::from_millis(300))
+                .is_err(),
+            "a cycle member was dispatched to re-park on the same lock"
+        );
+        worker_shutdown.store(true, Ordering::Release);
+        main_shutdown.store(true, Ordering::Release);
+        worker_worker.join().unwrap();
+        main_worker.join().unwrap();
         state.detach_scheduler(&mut memory, None);
     }
 

@@ -241,10 +241,22 @@ pub(crate) fn pump_serialized_callback(
     parent_teb: u64,
     memory: &mut GuestMemory,
 ) -> Result<(), ExitReason> {
+    let now_ticks = state.clock.performance_count();
+    pump_serialized_callback_at(state, parent_teb, memory, now_ticks)
+}
+
+/// [`pump_serialized_callback`] at a caller-supplied guest-clock reading:
+/// the scheduler passes its one per-turn `now`; the host `Instant` used for
+/// worker refresh is still taken here.
+pub(crate) fn pump_serialized_callback_at(
+    state: &ServicesState,
+    parent_teb: u64,
+    memory: &mut GuestMemory,
+    now_ticks: u64,
+) -> Result<(), ExitReason> {
     let (completed_runs, item) = {
         let mut queues = state.gdk_queues.lock().expect("GDK queue handle table");
         let now = Instant::now();
-        let now_ticks = state.clock.performance_count();
         queues.refresh_pool_workers(now, Some(now_ticks));
         let worker_changed = std::mem::take(
             &mut queues.worker_notification_pending

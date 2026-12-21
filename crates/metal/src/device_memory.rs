@@ -130,6 +130,45 @@ impl AllocatedReading {
         )
     }
 
+    /// Effective working-set budget in bytes: the recommendation lowered
+    /// to `asked_bytes` when the caller names a smaller cap. Same values
+    /// as [`MetalDeviceMemory::budget_bytes`], from the two counters
+    /// alone.
+    #[must_use]
+    pub fn budget_bytes(&self, asked_bytes: u64) -> u64 {
+        budget_for(self.recommended_working_set_bytes, asked_bytes)
+    }
+
+    /// Eviction/pressure target: the budget less a sixteenth of it, floor
+    /// [`MIN_WORKING_SET_MARGIN_BYTES`]. Same values as
+    /// [`MetalDeviceMemory::target_bytes`], from the two counters alone.
+    #[must_use]
+    pub fn target_bytes(&self, asked_bytes: u64) -> u64 {
+        target_for(self.recommended_working_set_bytes, asked_bytes)
+    }
+
+    /// Bytes between the allocated total (plus `grown_bytes` allocated
+    /// since this reading) and [`Self::target_bytes`]; 0 at or past the
+    /// target, and 0 when the recommendation is unknown.
+    #[must_use]
+    pub fn room_to_target_bytes(&self, asked_bytes: u64, grown_bytes: u64) -> u64 {
+        self.target_bytes(asked_bytes)
+            .saturating_sub(self.allocated_bytes.saturating_add(grown_bytes))
+    }
+
+    /// Bytes the allocated total (plus `grown_bytes` since this reading)
+    /// is past [`Self::target_bytes`]; 0 at or under the target, and 0
+    /// when the recommendation is unknown (no comparison is possible).
+    #[must_use]
+    pub fn bytes_over_target(&self, asked_bytes: u64, grown_bytes: u64) -> u64 {
+        if self.recommended_working_set_bytes == 0 {
+            return 0;
+        }
+        self.allocated_bytes
+            .saturating_add(grown_bytes)
+            .saturating_sub(self.target_bytes(asked_bytes))
+    }
+
     /// Recommended working set minus allocated bytes; `None` when the
     /// recommendation is unknown (zero). Saturates instead of wrapping.
     #[must_use]
@@ -390,7 +429,7 @@ impl MetalDeviceMemory {
     /// value instead of ignoring the recommendation entirely.
     #[must_use]
     pub fn budget_bytes(&self, asked_bytes: u64) -> u64 {
-        budget_for(self.recommended_working_set_bytes, asked_bytes)
+        self.allocated_reading().budget_bytes(asked_bytes)
     }
 
     /// Target the device should stay under: the effective budget less a
@@ -404,7 +443,7 @@ impl MetalDeviceMemory {
     /// callers that enforce one.
     #[must_use]
     pub fn target_bytes(&self, asked_bytes: u64) -> u64 {
-        target_for(self.recommended_working_set_bytes, asked_bytes)
+        self.allocated_reading().target_bytes(asked_bytes)
     }
 
     /// [`ResidencyPressure`] of this snapshot against an asked cap.
@@ -432,8 +471,8 @@ impl MetalDeviceMemory {
     /// target, and 0 when the recommendation is unknown.
     #[must_use]
     pub fn room_to_target_bytes(&self, asked_bytes: u64, grown_bytes: u64) -> u64 {
-        self.target_bytes(asked_bytes)
-            .saturating_sub(self.allocated_bytes.saturating_add(grown_bytes))
+        self.allocated_reading()
+            .room_to_target_bytes(asked_bytes, grown_bytes)
     }
 
     /// Bytes the allocated total (plus `grown_bytes` since this snapshot)
@@ -441,12 +480,8 @@ impl MetalDeviceMemory {
     /// when the recommendation is unknown (no comparison is possible).
     #[must_use]
     pub fn bytes_over_target(&self, asked_bytes: u64, grown_bytes: u64) -> u64 {
-        if self.recommended_working_set_bytes == 0 {
-            return 0;
-        }
-        self.allocated_bytes
-            .saturating_add(grown_bytes)
-            .saturating_sub(self.target_bytes(asked_bytes))
+        self.allocated_reading()
+            .bytes_over_target(asked_bytes, grown_bytes)
     }
 
     /// Advisory classification of this snapshot; see [`ResidencyAdvice`].
@@ -741,6 +776,34 @@ mod tests {
         assert!(line.contains("metal_recommended_mb=unknown"), "{line}");
         assert!(line.contains("metal_headroom_mb=unknown"), "{line}");
         assert!(line.contains("pressure=unknown"), "{line}");
+    }
+
+    #[test]
+    fn allocated_reading_exposes_budget_target_and_overage_without_a_snapshot() {
+        let gib = 1u64 << 30;
+        let reading = AllocatedReading {
+            allocated_bytes: 14 * gib,
+            recommended_working_set_bytes: 16 * gib,
+        };
+        // Values derived from the two counters alone: a 16 GiB
+        // recommendation is a 16 GiB budget and a 15 GiB target.
+        assert_eq!(reading.budget_bytes(0), 16 * gib);
+        assert_eq!(reading.target_bytes(0), 15 * gib);
+        assert_eq!(reading.room_to_target_bytes(0, 0), gib);
+        assert_eq!(reading.bytes_over_target(0, 0), 0);
+        assert_eq!(reading.bytes_over_target(0, 2 * gib), gib);
+        // An asked cap lowers the budget and the target derived from it.
+        assert_eq!(reading.budget_bytes(8 * gib), 8 * gib);
+        assert_eq!(reading.target_bytes(8 * gib), 8 * gib - gib / 2);
+        // Unknown recommendation: no budget, no target, no claimed excess.
+        let unknown = AllocatedReading {
+            allocated_bytes: u64::MAX,
+            recommended_working_set_bytes: 0,
+        };
+        assert_eq!(unknown.budget_bytes(0), 0);
+        assert_eq!(unknown.target_bytes(0), 0);
+        assert_eq!(unknown.room_to_target_bytes(0, 0), 0);
+        assert_eq!(unknown.bytes_over_target(0, 0), 0);
     }
 
     #[test]

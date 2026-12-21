@@ -353,7 +353,7 @@ impl NativeCompute {
         // GPU-side buffer is filled directly in shared storage: one write
         // pass, no throwaway host vector and no host->device copy of the
         // poison/zero pattern (a pool miss also skips newBufferWithBytes).
-        let words = uninitialized_words(output_word_count);
+        let words = Vec::with_capacity(output_word_count);
         let fill = if flat || matches!(input, ComputeInput::WordsZeroed(_)) {
             0
         } else {

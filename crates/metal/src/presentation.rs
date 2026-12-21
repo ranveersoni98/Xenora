@@ -633,16 +633,35 @@ impl PresentedTiming {
         }
         self.frames_presented_on_glass
             .fetch_add(1, Ordering::Relaxed);
-        let previous_bits = self
-            .last_presented_time_bits
-            .swap(presented_time_secs.to_bits(), Ordering::AcqRel);
+        // Publish the on-glass time as a monotonic maximum. Presented
+        // handlers run asynchronously on Metal's queue and can overlap,
+        // so a callback for an earlier drawable may arrive after a later
+        // one. A blind swap would let it rewind the watermark: the next
+        // callback would then measure a delta across two display
+        // intervals (inflating the mean, percentiles and hitch counters),
+        // and two concurrent callbacks could both measure from the same
+        // previous time. The compare-exchange keeps the latest on-glass
+        // time and hands the delta to exactly one callback.
+        let new_bits = presented_time_secs.to_bits();
+        let mut previous_bits = self.last_presented_time_bits.load(Ordering::Acquire);
+        loop {
+            if f64::from_bits(previous_bits) >= presented_time_secs {
+                return;
+            }
+            match self.last_presented_time_bits.compare_exchange_weak(
+                previous_bits,
+                new_bits,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => previous_bits = actual,
+            }
+        }
         if previous_bits == 0 {
             return;
         }
         let previous = f64::from_bits(previous_bits);
-        if presented_time_secs <= previous {
-            return;
-        }
         let scaled_ns = (presented_time_secs - previous) * 1_000_000_000.0;
         let delta_ns = if scaled_ns >= u64::MAX as f64 {
             u64::MAX
@@ -4191,7 +4210,11 @@ mod tests {
         timing.snapshot_into(&mut stats);
         assert_eq!(stats.frames_never_presented, 1);
         assert_eq!(stats.frames_presented_on_glass, 2);
-        assert_eq!(stats.last_presented_time_secs, 4.0);
+        // The backwards callback does not become the watermark: the
+        // latest on-glass time stays the maximum (5.0), so a later
+        // callback measures its delta from 5.0 rather than from the
+        // stale 4.0 callback.
+        assert_eq!(stats.last_presented_time_secs, 5.0);
         assert_eq!(stats.last_present_delta_ns, 0);
         assert_eq!(stats.min_present_delta_ns, 0);
         assert_eq!(stats.max_present_delta_ns, 0);
@@ -4206,6 +4229,27 @@ mod tests {
         assert_eq!(fresh.frames_never_presented, 0);
         assert_eq!(fresh.mean_present_delta_ns, 0);
         assert_eq!(fresh.present_delta_buckets, [0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn presented_timing_never_rewinds_its_watermark_on_out_of_order_callbacks() {
+        // Presented handlers are asynchronous: a callback for an
+        // earlier drawable can land after a later one. The watermark
+        // must stay at the maximum on-glass time, so the following
+        // callback measures one real display interval (5.0 -> 6.0),
+        // not a double interval measured from the stale 4.0 callback.
+        let timing = PresentedTiming::new();
+        timing.record(5.0);
+        timing.record(4.0);
+        timing.record(6.0);
+
+        let mut stats = PresentationStats::default();
+        timing.snapshot_into(&mut stats);
+        assert_eq!(stats.last_presented_time_secs, 6.0);
+        assert_eq!(stats.last_present_delta_ns, 1_000_000_000);
+        assert_eq!(stats.mean_present_delta_ns, 1_000_000_000);
+        assert_eq!(stats.max_present_delta_ns, 1_000_000_000);
+        assert_eq!(stats.present_delta_buckets, [0, 0, 0, 0, 1]);
     }
 
     #[test]

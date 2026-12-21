@@ -65,6 +65,36 @@ fn decode_block_captures_only_the_complete_instructions_in_its_budget() {
 }
 
 #[test]
+fn decode_block_reuses_a_dense_span_only_inside_its_region() {
+    // One continuous instruction stream split over two adjacent executable
+    // regions: the decoder may keep the first region's host span while
+    // instruction starts stay inside it, but must resolve the next region at
+    // the boundary instead of reading past the first region's storage.
+    let mut code = [0x90u8; 20].to_vec();
+    code.extend_from_slice(&[0x90; 10]);
+    code.extend_from_slice(&mov_eax(7));
+    let mut memory = GuestMemory::new();
+    memory
+        .map_region_with_data(ENTRY, 20, MemoryPermissions::READ_EXECUTE, &code[..20])
+        .unwrap();
+    memory
+        .map_region_with_data(
+            ENTRY + 20,
+            code.len() - 20,
+            MemoryPermissions::READ_EXECUTE,
+            &code[20..],
+        )
+        .unwrap();
+
+    let mut insns = Vec::new();
+    let block = decode_block(&memory, ENTRY, MAX_BLOCK_INSTRUCTIONS, &mut insns).unwrap();
+    assert_eq!(insns.len(), code.len());
+    assert_eq!(block.next_rip, ENTRY + code.len() as u64);
+    assert_eq!(block.source.as_ref(), code.as_slice());
+    assert_eq!(insns.last().map(|insn| insn.op), Some(Op::Hlt));
+}
+
+#[test]
 fn dense_code_comparison_distinguishes_mismatch_from_ineligible_span() {
     let mut memory = GuestMemory::new();
     memory

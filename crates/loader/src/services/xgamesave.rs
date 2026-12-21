@@ -1335,10 +1335,9 @@ mod tests {
         let state = ServicesState::new(Arc::new(MockClock::new(0)));
         let mut memory = GuestMemory::new();
         let block = allocate_guest(&mut memory, ASYNC_BLOCK_SIZE).unwrap();
-        assert_eq!(
-            super::super::xasync::complete_native_offline(&state, &mut memory, block, 0),
-            Ok(0)
-        );
+        // Completed payload-free blocks are reusable. Supply an invalid
+        // callback instead to exercise rollback on a rejected completion.
+        memory.write_u64(block + 16, 1).unwrap();
         let root = std::env::temp_dir().join(format!(
             "xenora-save-provider-rollback-{}-{}",
             std::process::id(),

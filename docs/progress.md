@@ -1785,6 +1785,16 @@ producer of its post (the sync-step, run on the pool thread) simply never
 runs again. No fix claimed; next target is what job should re-enter the
 sync-step and why the pool thread pops no work for it.
 
+Also decoded in the same session: the `int3` at guest `0x152237178` is the
+title's own `assert(!vector_A.empty())` inside PE `0x142236e00`. Vector A is
+filled only after a per-thread VFS resolver (`[[gs:0x58]+0x7f0]`, entries at
+`+0x300` with stride `0x100`, count at `+0xc04`, special index `+0xc08`, flag
+`+0xc0c`) successfully opens `appdata0.rpf`; when that open fails the count is
+0 and the assert fires before any append. Xenora has opened `appdata0.rpf` in
+other runs, so this is an ordering or visibility problem in the per-thread
+mount state, not a missing host file. The exact reason the lookup fails is
+unresolved (evidence class U).
+
 ## Remaining work
 
 The proposed 32-byte Xbox descriptor heap layout remains unverified (evidence

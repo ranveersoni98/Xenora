@@ -38,6 +38,30 @@ fn output(
     device.newTextureWithDescriptor(&desc)
 }
 
+/// The validated content rectangle the temporal scaler should process when
+/// its color texture is `texture_extent`, or `None` when that texture cannot
+/// be the scaler's input.
+///
+/// Apple documents setting `inputContentWidth`/`inputContentHeight` on every
+/// encode as a required step (`MTLFXTemporalScaler.h`, "Upscale a rendering by
+/// following these steps for every render pass", step 2;
+/// <https://developer.apple.com/documentation/metalfx/mtlfxtemporalscaler>),
+/// and the header requires the width to be at most `inputWidth`
+/// (<https://developer.apple.com/documentation/metalfx/mtlfxtemporalscalerbase/inputcontentwidth>).
+/// The presenter always supplies the whole color texture, so the content
+/// rectangle is that texture's extent; a texture whose extent differs from the
+/// descriptor input extent is refused instead of encoding a stale region.
+#[must_use]
+fn temporal_input_content(
+    config: &TemporalScalerConfig,
+    texture_extent: (usize, usize),
+) -> Option<(usize, usize)> {
+    if texture_extent.0 == 0 || texture_extent.1 == 0 || texture_extent != config.input {
+        return None;
+    }
+    Some(texture_extent)
+}
+
 struct History {
     config: TemporalScalerConfig,
     scaler: Retained<ProtocolObject<dyn MTLFXTemporalScaler>>,
@@ -119,11 +143,20 @@ impl TemporalScalerStage for Temporal {
         if scale.contains(&0.0) || inputs.exposure.is_some_and(|v| v <= 0.0) {
             return false;
         }
+        // Apple requires the content region every pass; the whole color
+        // texture is the input here (see `temporal_input_content`).
+        let Some((content_width, content_height)) =
+            temporal_input_content(&h.config, (color.width(), color.height()))
+        else {
+            return false;
+        };
         let s = &h.scaler;
         // SAFETY: the presenter checked device, size, format and required usages.
         // All input textures are retained through command completion.
         unsafe {
             s.setColorTexture(Some(color));
+            s.setInputContentWidth(content_width);
+            s.setInputContentHeight(content_height);
             s.setDepthTexture(Some(&depth.0));
             s.setMotionTexture(Some(&motion.0));
             s.setOutputTexture(Some(&h.texture));
@@ -193,6 +226,28 @@ mod tests {
             );
         }
         t
+    }
+    #[test]
+    fn temporal_input_content_is_the_whole_color_texture() {
+        let config = TemporalScalerConfig::new(
+            (1280, 720),
+            (1920, 1080),
+            MTLPixelFormat::RGBA8Unorm,
+            MTLPixelFormat::Depth32Float,
+            MTLPixelFormat::RG16Float,
+        );
+        // The presenter's color texture is the descriptor input: the
+        // content region Apple asks for every encode is the whole texture.
+        assert_eq!(
+            temporal_input_content(&config, (1280, 720)),
+            Some((1280, 720))
+        );
+        // A texture that is not the descriptor input (stale-size scaler)
+        // never validates, so `encode` falls back instead of scaling a
+        // region the scaler was not created for.
+        assert_eq!(temporal_input_content(&config, (1920, 1080)), None);
+        assert_eq!(temporal_input_content(&config, (640, 360)), None);
+        assert_eq!(temporal_input_content(&config, (0, 0)), None);
     }
     #[test]
     #[ignore = "requires a MetalFX interpolation-capable device"]

@@ -350,7 +350,7 @@ impl NativeCompute {
                     // Readback destination only: retire() overwrites every
                     // word from the completed slot buffers before this is
                     // observable (and drops it unread on error).
-                    output: uninitialized_words(resources.word_counts[*slot]),
+                    output: Vec::with_capacity(resources.word_counts[*slot]),
                 },
             )
             .collect();

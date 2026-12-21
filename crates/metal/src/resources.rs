@@ -32,9 +32,10 @@ use xenora_texture::{
     TextureMetadata,
 };
 
+use crate::device_memory::AllocatedReading;
 use crate::sampler::MetalSampler;
 use crate::texture_pipeline::Rgba8TextureDesc;
-use crate::{MetalDeviceMemory, MetalError, NativeCompute, Rgba8MipLevel};
+use crate::{MetalError, NativeCompute, Rgba8MipLevel};
 
 /// Upper bound on one placement heap arena in bytes (64 MiB).
 pub const MAX_HEAP_BYTES: usize = 64 * 1024 * 1024;
@@ -85,7 +86,7 @@ static NEXT_ARENA: AtomicU64 = AtomicU64::new(1);
 /// [`LiveHeapBytesGuard`]). This is the counter the per-heap clamp in
 /// `HeapArena::new` lacked: many individually-small heaps used to be
 /// unbounded in sum. Admission compares this total against the creating
-/// device's [`MetalDeviceMemory::target_bytes`] (see
+/// device's [`crate::MetalDeviceMemory::target_bytes`] (see
 /// [`heap_cumulative_admits`]); the counter itself is process-global, so
 /// with several devices the cumulative leg is device-agnostic while the
 /// snapshot leg uses the creating device. Loader-side placement caps
@@ -100,44 +101,44 @@ pub fn live_placement_heap_bytes() -> u64 {
 
 /// Whether admitting `incoming` bytes on top of `cumulative_before` live
 /// placement-heap bytes stays within the governor target derived from
-/// `snapshot`. Pure, for unit tests.
+/// `reading`. Pure, for unit tests.
 ///
 /// Two legs, both required: the cumulative total itself must not exceed
-/// [`MetalDeviceMemory::target_bytes`], and
-/// [`MetalDeviceMemory::bytes_over_target`] with the cumulative total as
+/// [`crate::MetalDeviceMemory::target_bytes`], and
+/// [`crate::MetalDeviceMemory::bytes_over_target`] with the cumulative total as
 /// growth must be zero. The second leg is conservative by construction:
-/// the snapshot's allocated bytes already include the live heaps counted
+/// the reading's allocated bytes already include the live heaps counted
 /// in `cumulative_before`, so those bytes are counted twice and creation
 /// is refused earlier than the target alone would require. A zero target
 /// (unknown recommendation, or a budget at/below the least margin)
 /// admits everything, matching the `Unknown` semantics of
-/// [`MetalDeviceMemory`]: no clamp is derivable and nothing is refused
+/// [`crate::MetalDeviceMemory`]: no clamp is derivable and nothing is refused
 /// wholesale on tiny-budget devices.
 fn heap_cumulative_admits(
-    snapshot: &MetalDeviceMemory,
+    reading: &AllocatedReading,
     cumulative_before: u64,
     incoming: u64,
 ) -> bool {
-    let target = snapshot.target_bytes(0);
+    let target = reading.target_bytes(0);
     if target == 0 {
         return true;
     }
     let cumulative_after = cumulative_before.saturating_add(incoming);
-    cumulative_after <= target && snapshot.bytes_over_target(0, cumulative_after) == 0
+    cumulative_after <= target && reading.bytes_over_target(0, cumulative_after) == 0
 }
 
 /// Atomically reserve `bytes` against the cumulative registry when
-/// [`heap_cumulative_admits`] allows it for `snapshot`. The compare-
+/// [`heap_cumulative_admits`] allows it for `reading`. The compare-
 /// exchange loop rechecks admission against the freshly loaded total,
 /// so concurrent creators cannot both slip past the target. On refusal
 /// the counter is unchanged.
-fn try_reserve_live_heap_bytes(snapshot: &MetalDeviceMemory, bytes: u64) -> bool {
+fn try_reserve_live_heap_bytes(reading: &AllocatedReading, bytes: u64) -> bool {
     if bytes == 0 {
         return true;
     }
     let mut current = LIVE_PLACEMENT_HEAP_BYTES.load(Ordering::Relaxed);
     loop {
-        if !heap_cumulative_admits(snapshot, current, bytes) {
+        if !heap_cumulative_admits(reading, current, bytes) {
             return false;
         }
         let Some(next) = current.checked_add(bytes) else {
@@ -800,8 +801,8 @@ impl HeapArena {
         // recommendation. Cumulative pressure across arenas is clamped
         // by the process-global registry below against
         // `MetalDeviceMemory::target_bytes`.
-        let snapshot = compute.device_memory_snapshot();
-        let recommended = snapshot.budget_bytes(0);
+        let reading = compute.allocated_reading();
+        let recommended = reading.budget_bytes(0);
         if !heap_size_within_budget(config.size_bytes, recommended) {
             return Err(MetalError::new(
                 "heap size",
@@ -817,14 +818,14 @@ impl HeapArena {
         // nothing; the reservation of the actual capacity below is
         // the race backstop.
         let cumulative = live_placement_heap_bytes();
-        if !heap_cumulative_admits(&snapshot, cumulative, pooled_bytes_u64(config.size_bytes)) {
+        if !heap_cumulative_admits(&reading, cumulative, pooled_bytes_u64(config.size_bytes)) {
             return Err(MetalError::new(
                 "heap budget",
                 format!(
                     "cumulative live placement heap bytes {cumulative} + {} would exceed the device memory target of {} bytes (allocated {} bytes)",
                     config.size_bytes,
-                    snapshot.target_bytes(0),
-                    snapshot.allocated_bytes
+                    reading.target_bytes(0),
+                    reading.allocated_bytes
                 ),
             ));
         }
@@ -892,13 +893,13 @@ impl HeapArena {
             // the pool, as on the other error paths here. The
             // reservation is released in `ArenaState::drop`.
             let counted_bytes = pooled_bytes_u64(actual_capacity);
-            if !try_reserve_live_heap_bytes(&snapshot, counted_bytes) {
+            if !try_reserve_live_heap_bytes(&reading, counted_bytes) {
                 return Err(MetalError::new(
                     "heap budget",
                     format!(
                         "cumulative live placement heap bytes {} + {counted_bytes} would exceed the device memory target of {} bytes",
                         live_placement_heap_bytes(),
-                        snapshot.target_bytes(0)
+                        reading.target_bytes(0)
                     ),
                 ));
             }
@@ -2791,16 +2792,16 @@ impl NativeCompute {
         // exceed the device target (see `heap_cumulative_admits`);
         // under budget this changes nothing. Aliases reserve nothing
         // new: they share the original heap's reservation.
-        let snapshot = self.device_memory_snapshot();
+        let reading = self.allocated_reading();
         let predicted_bytes = pooled_bytes_u64(bytes.max(req.size));
         let cumulative = live_placement_heap_bytes();
-        if alias.is_none() && !heap_cumulative_admits(&snapshot, cumulative, predicted_bytes) {
+        if alias.is_none() && !heap_cumulative_admits(&reading, cumulative, predicted_bytes) {
             return Err(MetalError::new(
                 "MSAA placement",
                 format!(
                     "cumulative live placement heap bytes {cumulative} + {predicted_bytes} would exceed the device memory target of {} bytes (allocated {} bytes)",
-                    snapshot.target_bytes(0),
-                    snapshot.allocated_bytes
+                    reading.target_bytes(0),
+                    reading.allocated_bytes
                 ),
             ));
         }
@@ -2832,13 +2833,13 @@ impl NativeCompute {
             // failure the heap drops unused and nothing was reserved;
             // on later placement failure the guard drops likewise.
             let counted_bytes = pooled_bytes_u64(heap.0.size());
-            if !try_reserve_live_heap_bytes(&snapshot, counted_bytes) {
+            if !try_reserve_live_heap_bytes(&reading, counted_bytes) {
                 return Err(MetalError::new(
                     "MSAA placement",
                     format!(
                         "cumulative live placement heap bytes {} + {counted_bytes} would exceed the device memory target of {} bytes",
                         live_placement_heap_bytes(),
-                        snapshot.target_bytes(0)
+                        reading.target_bytes(0)
                     ),
                 ));
             }
@@ -4619,50 +4620,42 @@ mod sampler_tests {
         assert!(!heap_size_within_budget((64 << 20) + 1, 64 << 20));
     }
 
-    fn memory_snapshot(
+    fn memory_reading(
         allocated_bytes: u64,
         recommended_working_set_bytes: u64,
-    ) -> MetalDeviceMemory {
-        MetalDeviceMemory {
+    ) -> AllocatedReading {
+        AllocatedReading {
             allocated_bytes,
             recommended_working_set_bytes,
-            max_buffer_length_bytes: 0,
-            unified_memory: true,
-            highest_known_apple_family: None,
-            metal4_family_supported: false,
-            argument_buffer_tier: None,
-            bc_texture_compression_supported: false,
-            max_threads_per_threadgroup: [0; 3],
-            max_threadgroup_memory_bytes: 0,
         }
     }
 
     #[test]
     fn cumulative_heap_admits_unknown_and_tiny_targets() {
         // Unknown recommendation: target is zero, nothing is clamped.
-        let unknown = memory_snapshot(u64::MAX, 0);
+        let unknown = memory_reading(u64::MAX, 0);
         assert!(heap_cumulative_admits(&unknown, u64::MAX, u64::MAX));
         // Tiny budget at/below the 256 MiB least margin also yields a
         // zero target; admission must not refuse everything there.
-        let tiny = memory_snapshot(0, 128 << 20);
+        let tiny = memory_reading(0, 128 << 20);
         assert_eq!(tiny.target_bytes(0), 0);
         assert!(heap_cumulative_admits(&tiny, 0, 64 << 20));
     }
 
     #[test]
-    fn cumulative_heap_admission_uses_target_and_snapshot_allocated() {
+    fn cumulative_heap_admission_uses_target_and_reading_allocated() {
         let gib = 1u64 << 30;
         // 16 GiB recommendation gives a 15 GiB target.
-        let reading = memory_snapshot(0, 16 * gib);
+        let reading = memory_reading(0, 16 * gib);
         assert_eq!(reading.target_bytes(0), 15 * gib);
         // Cumulative total at the target fits; past it does not.
         assert!(heap_cumulative_admits(&reading, 14 * gib, gib));
         assert!(!heap_cumulative_admits(&reading, 14 * gib, gib + 1));
         assert!(!heap_cumulative_admits(&reading, u64::MAX, 1));
-        // The snapshot leg: allocated bytes plus the cumulative total
+        // The allocated leg: allocated bytes plus the cumulative total
         // (conservatively double-counting live heaps already inside
         // allocated) must also stay at or under the target.
-        let busy = memory_snapshot(14 * gib, 16 * gib);
+        let busy = memory_reading(14 * gib, 16 * gib);
         assert!(heap_cumulative_admits(&busy, 0, gib));
         assert!(!heap_cumulative_admits(&busy, 0, 2 * gib));
         assert!(heap_cumulative_admits(&busy, 0, 0));

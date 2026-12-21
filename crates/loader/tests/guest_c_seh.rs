@@ -265,7 +265,11 @@ fn a_vectored_handler_can_continue_or_decline() {
         ExitReason::ProcessExit(54),
         &[0xC000_0005, 64],
     );
-    check("veh_search", ExitReason::ProcessExit(55), &[71, 70, 72, 1, 1]);
+    check(
+        "veh_search",
+        ExitReason::ProcessExit(55),
+        &[71, 70, 72, 1, 1],
+    );
     check("thread_name", ExitReason::ProcessExit(56), &[80]);
 }
 
@@ -298,14 +302,14 @@ fn a_store_fault_resumes_with_the_edited_context() {
         ExitReason::ProcessExit(59),
         &[
             0x1122_3344_5566_7788, // RAX at the fault
-            0x1230,               // RBX at the fault: the unmapped address
-            0x9FC0,               // MXCSR at the fault
-            0x48,                 // the faulting instruction's first byte
-            0x441,                // CF, ZF and DF after the resume
+            0x1230,                // RBX at the fault: the unmapped address
+            0x9FC0,                // MXCSR at the fault
+            0x48,                  // the faulting instruction's first byte
+            0x441,                 // CF, ZF and DF after the resume
             0x1122_3344_5566_7788, // the retargeted store landed
-            0x5F80,               // MXCSR read back by the guest
-            0x5F80,               // MXCSR in the next fault's context
-            1,                    // IF survived in the next fault's context
+            0x5F80,                // MXCSR read back by the guest
+            0x5F80,                // MXCSR in the next fault's context
+            1,                     // IF survived in the next fault's context
         ],
     );
 }
@@ -319,7 +323,7 @@ fn a_read_fault_resumes_with_the_edited_context() {
         ExitReason::ProcessExit(58),
         &[
             0x0123_4567_89AB_CDEF, // RAX: the sentinel, not a partial load
-            0x1238,               // RBX: the unmapped address
+            0x1238,                // RBX: the unmapped address
             0xDEAD_BEEF_CAFE_F00D, // the retargeted load
         ],
     );
@@ -339,9 +343,9 @@ fn a_rep_string_fault_resumes_with_the_edited_context() {
             0x1238, // RDI: the unmapped destination
             4,      // RCX
             0x11, 0x22, 0x33, 0x44, // the completed copy
-            4,      // RSI - source
-            4,      // RDI - destination
-            0,      // RCX
+            4,    // RSI - source
+            4,    // RDI - destination
+            0,    // RCX
         ],
     );
 }

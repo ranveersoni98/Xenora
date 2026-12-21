@@ -5621,7 +5621,7 @@ pub struct GraphicsContext {
     cpu_heap_bases: std::collections::BTreeMap<u64, u32>,
     root_signatures: HashMap<GraphicsHandle, RootSignature>,
     pub last_presentation: Arc<Mutex<FramePresentation>>,
-    pub presented_frames: Arc<Mutex<Vec<SwapChainPresentedFrame>>>,
+    pub presented_frames: Arc<Mutex<std::collections::VecDeque<SwapChainPresentedFrame>>>,
     /// Whether presents retain `presented_frames` (opt-in; see
     /// `GraphicsContext::set_presented_frame_history`). Off by default, so
     /// the 256-entry / 320 MiB evidence history costs nothing unless asked

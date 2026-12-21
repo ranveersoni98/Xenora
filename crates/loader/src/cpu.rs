@@ -2491,6 +2491,11 @@ pub struct Interpreter<'a> {
     /// configured (`XENORA_RIP_WATCH` unset or empty), so `step` skips
     /// the per-instruction watch lookup entirely in the common case.
     pub rip_watch_empty: bool,
+    /// Latched at construction from [`crate::guest_word_watch::enabled`]:
+    /// `step` samples the watched guest words after each instruction only
+    /// when `XENORA_GUEST_WORD_WATCH` armed at least one. Off means one
+    /// plain-field test and no memory reads.
+    pub guest_word_watch: bool,
     /// Latched at construction from [`bink_writeback_watch_enabled`]:
     /// mirrors the atomic gate into a plain field so `step` does not
     /// load the atomic (or re-probe the env latch) per instruction.
@@ -2549,6 +2554,10 @@ impl<'a> Interpreter<'a> {
         let intro_splash_driver_rip = memory
             .main_image
             .map(|image| image.base.saturating_add(INTRO_SPLASH_DRIVER_RVA));
+        let guest_word_watch = crate::guest_word_watch::enabled();
+        if guest_word_watch {
+            crate::guest_word_watch::note_baseline(&*memory);
+        }
         Self {
             cpu,
             memory,
@@ -2561,6 +2570,7 @@ impl<'a> Interpreter<'a> {
             watch_prev_rip: 0,
             watch_logs: 0,
             rip_watch_empty,
+            guest_word_watch,
             bink_watch_enabled,
             intro_splash_force,
             intro_splash_driver_rip,
@@ -3332,6 +3342,13 @@ impl<'a> Interpreter<'a> {
             Some(outcome) => outcome,
             None => x86_exec::execute(&mut self.cpu, self.memory, &insn),
         };
+        // Guest-word watch (diagnostic; inert unless armed): attribute any
+        // watched-word transition to this instruction's RIP and the thread's
+        // TEB. Sampling after execution keeps the word reads off the
+        // instruction's own critical path and adds no guest-visible state.
+        if self.guest_word_watch {
+            crate::guest_word_watch::poll(&*self.memory, rip, self.cpu.gs_base);
+        }
         // Null-object dispatch refusal (see `step` doc and
         // `observe_guest_null_dispatch`): only after a committed control
         // transfer to 0, only for Call/Jmp/Ret, and only when 0 is not

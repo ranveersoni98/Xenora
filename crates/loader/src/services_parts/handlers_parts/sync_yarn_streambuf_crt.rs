@@ -71,7 +71,7 @@
     }
 
     pub fn delete_critical_section(context: &mut ServiceContext<'_>, section: u64) -> Outcome<()> {
-        super::synch::delete_critical_section(context.state, section)
+        super::synch::delete_critical_section(context.state, context.memory, section)
     }
 
     pub fn initialize_critical_section_ex(

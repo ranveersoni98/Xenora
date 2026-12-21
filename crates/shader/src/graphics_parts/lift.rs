@@ -313,12 +313,8 @@ fn lift(
     // written by modeled compares and nonzero-SCC scalar ALU ops,
     // consumed by s_cselect and s_cbranch_scc. None = unknown/invalidated.
     let mut scc_value: Option<Value> = None;
-    // V77-D diagnostic ring: the last 16 decoded instructions, dumped when
-    // XENORA_DIAG_UNINITIALIZED_VGPR is set and a read hits a register with
-    // no recorded value. Shows whether a defining instruction (for example
-    // an interpolation phase) reached the lifter at all.
+    // The diagnostic prints the decoded program directly on a missing register.
     let diag_vgpr = std::env::var_os("XENORA_DIAG_UNINITIALIZED_VGPR").is_some();
-    let mut recent_instructions: Vec<String> = Vec::new();
     // V77-D forward diamond: capture/restore of the scalar state above.
     macro_rules! scalar_snapshot {
         () => {
@@ -5073,12 +5069,6 @@ fn lift(
             let end = u16::from(wdst).saturating_add(wspan).min(256);
             for r in u16::from(wdst)..end {
                 vgpr_last_write[usize::from(r)] = offset;
-            }
-        }
-        if diag_vgpr {
-            recent_instructions.push(format!("{offset:#x}: {instruction}"));
-            if recent_instructions.len() > 512 {
-                recent_instructions.remove(0);
             }
         }
     }

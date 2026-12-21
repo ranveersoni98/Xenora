@@ -3,7 +3,9 @@
 //!
 //! Decoding uses AVFoundation's AVAssetReader (VideoToolbox-backed H.264 /
 //! HEVC decode on Apple Silicon) configured for 32BGRA pixel buffers, so
-//! frames arrive as plain RGBA bytes ready for Metal upload. Encoding for
+//! frames arrive in the decoder's native BGRA order, which is also Metal's
+//! native `MTLPixelFormatBGRA8Unorm` order: a frame can be uploaded to a
+//! Metal texture unchanged. Encoding for
 //! authored test media uses AVAssetWriter with CMSampleBuffers built from
 //! CVPixelBuffers. Playback pacing reuses the media sync core's 100 ns
 //! timestamp units (presentation timestamps are converted from CMTime).
@@ -124,14 +126,47 @@ fn permute_channels_2103_scalar(src: &[u8], dst: &mut [u8]) {
     }
 }
 
-/// One decoded movie frame: tightly packed RGBA8 bytes plus its
+/// Pack `height` rows of `width * 4` bytes from a strided source into
+/// `dst`, dropping the padding between rows.
+///
+/// AVFoundation vends BGRA rows padded to the CVPixelBuffer row stride.
+/// This is a plain row copy with no channel permutation: BGRA is both the
+/// decoder's native order and a native Metal texture format
+/// (`MTLPixelFormatBGRA8Unorm`), so the bytes can go to the GPU unchanged.
+/// `dst` keeps its allocation across calls (`clear` + one `reserve`), so a
+/// pacing loop can reuse one frame buffer.
+///
+/// # Safety
+/// `src` must be valid for `height` rows of `row_bytes` bytes, each row
+/// holding at least `width * 4` readable bytes.
+unsafe fn pack_rows(
+    src: *const u8,
+    row_bytes: usize,
+    dst: &mut Vec<u8>,
+    width: usize,
+    height: usize,
+) {
+    dst.clear();
+    dst.reserve(width * height * 4);
+    for y in 0..height {
+        // SAFETY: the caller guarantees each row is readable for
+        // width * 4 bytes at row_bytes spacing.
+        let row = unsafe { std::slice::from_raw_parts(src.add(y * row_bytes), width * 4) };
+        dst.extend_from_slice(row);
+    }
+}
+
+/// One decoded movie frame: tightly packed BGRA8 bytes plus its
 /// presentation timestamp in 100 ns units (the media sync core's unit).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DecodedMovieFrame {
     pub width: u32,
     pub height: u32,
     pub pts_100ns: i64,
-    pub rgba: Vec<u8>,
+    /// Packed `MTLPixelFormatBGRA8Unorm` bytes (B, G, R, A per pixel), rows
+    /// tightly packed. This is the decoder's native order, so no channel
+    /// permutation is needed before a Metal upload.
+    pub bgra: Vec<u8>,
 }
 
 /// Convert a presentation timestamp to 100 ns units, or `None` when the
@@ -315,30 +350,20 @@ fn pixel_buffer_to_frame(
         let height = CVPixelBufferGetHeight(image_buffer);
         let row_bytes = CVPixelBufferGetBytesPerRowOfPlane(image_buffer, 0);
         let base = CVPixelBufferGetBaseAddressOfPlane(image_buffer, 0);
-        let mut rgba = vec![0u8; (width * height * 4) as usize];
-        // Reader output is BGRA; swap R/B into RGBA order. vImage takes
-        // the CVPixelBuffer row stride directly; scalar rows are the
-        // fallback when vImage reports an error.
-        // SAFETY: `base` is the locked plane-0 address and `rgba` is a
-        // fresh packed buffer of exactly width*height*4 bytes.
-        let permuted = permute_channels_2103_vimage(
+        // The reader output is BGRA, the decoder's native order and a
+        // native Metal texture format, so the rows are copied verbatim
+        // (stride padding dropped) with no channel permutation. The buffer
+        // is filled by the copy alone: no zero-fill pass, no shuffle pass.
+        let mut bgra = Vec::new();
+        // SAFETY: `base` is the locked plane-0 address and each of the
+        // `height` rows is readable for `width * 4` bytes.
+        pack_rows(
             base as *const u8,
             row_bytes as usize,
-            rgba.as_mut_ptr(),
-            width as usize * 4,
+            &mut bgra,
             width as usize,
             height as usize,
         );
-        if !permuted {
-            for y in 0..height as usize {
-                let row = std::slice::from_raw_parts(
-                    (base as *const u8).add(y * row_bytes as usize),
-                    width as usize * 4,
-                );
-                let dst = &mut rgba[y * width as usize * 4..(y + 1) * width as usize * 4];
-                permute_channels_2103_scalar(row, dst);
-            }
-        }
         CVPixelBufferUnlockBaseAddress(image_buffer, CVPixelBufferLockFlags(0));
         let pts_time = sample.presentation_time_stamp();
         let pts_100ns = cm_time_to_100ns(&pts_time)
@@ -347,7 +372,7 @@ fn pixel_buffer_to_frame(
             width: u32::try_from(width).map_err(|_| "frame width overflow")?,
             height: u32::try_from(height).map_err(|_| "frame height overflow")?,
             pts_100ns,
-            rgba,
+            bgra,
         })
     }
 }
@@ -658,6 +683,28 @@ mod tests {
     }
 
     #[test]
+    fn pack_rows_drops_stride_padding_in_decoder_order() {
+        // 3x2 pixels in 16-byte rows (4 pad bytes of 0xEE per row): the
+        // packed result must be exactly the 12 used bytes per row, in the
+        // source's BGRA order, with no padding and no channel swap.
+        let mut strided_src = vec![0xEEu8; 16 * 2];
+        for i in 0..24usize {
+            strided_src[(i / 12) * 16 + (i % 12)] = (i * 7 + 1) as u8;
+        }
+        let mut expected = vec![0u8; 24];
+        for y in 0..2 {
+            expected[y * 12..(y + 1) * 12].copy_from_slice(&strided_src[y * 16..y * 16 + 12]);
+        }
+        // A pre-sized buffer must be reused, not reallocated per row.
+        let mut got: Vec<u8> = Vec::with_capacity(64);
+        let ptr = got.as_ptr();
+        // SAFETY: source rows are 16 bytes with 12 readable; 3x2 pixels.
+        unsafe { pack_rows(strided_src.as_ptr(), 16, &mut got, 3, 2) };
+        assert_eq!(got, expected);
+        assert_eq!(got.as_ptr(), ptr, "pack_rows reallocated the frame buffer");
+    }
+
+    #[test]
     fn cm_time_to_100ns_rejects_unanchorable_stamps() {
         fn t(value: i64, timescale: i32, flags: CMTimeFlags, epoch: i64) -> CMTime {
             CMTime {
@@ -740,15 +787,19 @@ mod tests {
         assert_eq!(frames.len(), 3, "frames: {}", frames.len());
         for (frame, expected) in frames.iter().zip([[255, 0, 0], [0, 255, 0], [0, 0, 255]]) {
             assert_eq!((frame.width, frame.height), (w, h));
+            assert_eq!(frame.bgra.len(), (w * h * 4) as usize);
             let center = (h / 2 * w + w / 2) as usize * 4;
-            let px = &frame.rgba[center..center + 4];
+            let px = &frame.bgra[center..center + 4];
+            // Frames keep the decoder's native BGRA order, so the expected
+            // RGBA color has its red and blue channels swapped.
+            let expected_bgra = [expected[2], expected[1], expected[0]];
             for c in 0..3 {
-                let diff = (i32::from(px[c]) - i32::from(expected[c])).abs();
+                let diff = (i32::from(px[c]) - i32::from(expected_bgra[c])).abs();
                 assert!(
                     diff <= 16,
                     "channel {c}: got {}, want {}",
                     px[c],
-                    expected[c]
+                    expected_bgra[c]
                 );
             }
         }

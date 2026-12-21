@@ -710,7 +710,7 @@ fn copy_slot_output(
     outputs: &[SharedBuffer],
     word_counts: &[usize],
     slot: usize,
-    destination: &mut [u32],
+    destination: &mut Vec<u32>,
 ) {
     let buffer = outputs
         .get(slot)
@@ -719,7 +719,7 @@ fn copy_slot_output(
         .get(slot)
         .copied()
         .unwrap_or_else(|| panic!("output slot {slot} has no word count"));
-    debug_assert_eq!(destination.len(), word_count);
+    assert!(destination.capacity() >= word_count);
     let byte_len = word_count * size_of::<u32>();
     // SAFETY: The initialized shared output is distinct from the host vector
     // and the GPU has finished writing to it. Both ranges hold byte_len bytes
@@ -730,6 +730,8 @@ fn copy_slot_output(
             destination.as_mut_ptr().cast::<u8>(),
             byte_len,
         );
+        // Publish the words only after the entire copy has initialized them.
+        destination.set_len(word_count);
     }
 }
 

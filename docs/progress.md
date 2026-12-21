@@ -1612,6 +1612,28 @@ counter is readable. The discriminator for the next run: `ready>0` with every
 slot parked proves a lost signal (the exact rescue applies), while `ready=0`
 proves idle workers and leaves the stuck job body as the blocker.
 
+### Wait-manager discriminator resolved: idle workers, no lost signal (2026-12-21)
+
+Evidence class L (live dump with `XENORA_CIX_SCHED_TRACE=1` and
+`XENORA_WAIT_MGR_DUMP=0x1571bfd00`). The last dump of the v73 run reads
+`c0:pending=0,threads=8,q=6,ready=0`, every one of the eight slots parked
+(`st=0`) with no waiting owner ids (`t=[]`), and the same shape in classes
+1 and 3. Under the recorded discriminator that is the *idle-workers* case,
+not a lost signal: the class rings hold no takeable entry, so the rescue
+path has nothing to deliver. The blocker is the stuck job body that the
+workers are not running, not a dropped wake in the wait manager.
+
+The body is parked in the futex acquire wait (see the MONITORX/MWAITX
+section): the slot callback claims a slot, finds no work, waits on the slot
+event, and the busy thread spins in `WaitForSingleObject` from the futex
+acquire helper. The recursive lock keeps `{high32 owner TID, low32 held |
+waiters<<1}`, so the remaining question is which thread owns the word at the
+stall; the wait-manager protocol itself has no owner field to read.
+
+Consequence: stop spending runs on wait-manager rescue. The next useful
+evidence is either a full host-thread executor that lets every owner run, or
+a live owner dump of the recursive lock word.
+
 ## Remaining work
 
 The proposed 32-byte Xbox descriptor heap layout remains unverified (evidence

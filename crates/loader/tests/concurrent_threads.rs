@@ -81,6 +81,8 @@ fn program(main: &str) -> Program {
         include_str!("threads/taskqueue.txt")
     } else if main.starts_with("main_wave") {
         include_str!("threads/wave.txt")
+    } else if main.starts_with("main_blocked") {
+        include_str!("threads/blocked.txt")
     } else {
         include_str!("threads/program.txt")
     };
@@ -213,6 +215,12 @@ struct Run {
     workers: usize,
     /// Waves dispatched through the pool (see `Scheduler::parallel_waves`).
     waves: usize,
+    /// Slices whose host worker parked on a wait (see
+    /// `Scheduler::host_parked_slices`).
+    host_parked: usize,
+    /// Address-wait slices that parked on their own guest word (see
+    /// `Scheduler::word_parked_slices`).
+    word_parked: usize,
 }
 
 impl Run {
@@ -300,6 +308,8 @@ fn run_with(main: &str, quantum: usize, budget: usize) -> Run {
         parallel: scheduler.parallel_slices(),
         workers: scheduler.parallel_workers(),
         waves: scheduler.parallel_waves(),
+        host_parked: scheduler.host_parked_slices(),
+        word_parked: scheduler.word_parked_slices(),
     }
 }
 
@@ -398,6 +408,62 @@ fn concurrent_mode_runs_worker_threads_on_their_own_engines() {
     assert_eq!(wave.out(6), 0, "main_wave did not wait on every worker");
 }
 
+/// Ticks the runner does while the other worker is blocked (matches `TICKS`
+/// in blocked.c).
+const BLOCKED_TICKS: u64 = 2000;
+
+/// A guest thread blocked in an object wait does not stop the runnable one:
+/// the waiter records its block, the runner does exactly `BLOCKED_TICKS`
+/// increments and signals the event, and the waiter resumes and records its
+/// completion. The exact counters prove both sides made progress; a
+/// scheduler that serialized behind the blocked thread would exhaust the
+/// budget with no `done`.
+#[test]
+fn a_blocked_guest_thread_does_not_stop_a_runnable_one() {
+    let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    latch_concurrent_environment(wave_width());
+    let run = run_with("main_blocked_object", DEFAULT_QUANTUM, BUDGET).halted();
+    assert_eq!(run.out(0), 1, "the waiter never recorded its block");
+    assert_eq!(
+        run.out(1),
+        BLOCKED_TICKS,
+        "the runner did not finish its work while the waiter was blocked"
+    );
+    assert_eq!(run.out(2), 1, "the waiter never resumed after the signal");
+    assert_eq!(run.out(4), 0, "main did not join both workers");
+    assert!(
+        run.host_parked > 0,
+        "the blocked object wait never parked its host worker"
+    );
+}
+
+/// The same witness for a same-process address wait: the parked slice sleeps
+/// on the guest's own compare word (the word watch wakes it when the runner
+/// stores), not on an unrelated global signal, and the runner still runs.
+#[test]
+fn a_blocked_address_wait_parks_on_its_word() {
+    let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    latch_concurrent_environment(wave_width());
+    let run = run_with("main_blocked_word", DEFAULT_QUANTUM, BUDGET).halted();
+    assert_eq!(run.out(0), 1, "the waiter never recorded its block");
+    assert_eq!(
+        run.out(1),
+        BLOCKED_TICKS,
+        "the runner did not finish its work while the waiter was blocked"
+    );
+    assert_eq!(
+        run.out(2),
+        1,
+        "the waiter never resumed after the word store"
+    );
+    assert_eq!(run.out(4), 0, "main did not join both workers");
+    assert!(
+        run.word_parked > 0,
+        "the address wait never parked on its word (host parked {})",
+        run.host_parked
+    );
+}
+
 /// Latch the concurrent executor for this binary. The two tests hold
 /// `SERIAL` and set the same values, so the process-wide latch happens once.
 fn latch_concurrent_environment(width: u64) {
@@ -412,6 +478,10 @@ fn latch_concurrent_environment(width: u64) {
             // Main-slice admission is opt-in (it regressed live boot when on by
             // default); the witness test exercises the enabled path.
             std::env::set_var("XENORA_MAIN_WAVE_SLICE", "1");
+            // Release-driven host parks: a blocked slice's worker parks and
+            // its siblings keep executing (the blocked-versus-runnable
+            // witness asserts both sides progress).
+            std::env::set_var("XENORA_PREEMPTIVE_WAITS", "1");
         }
     });
 }

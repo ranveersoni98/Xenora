@@ -231,6 +231,147 @@ fn prepared_recency() -> std::sync::MutexGuard<'static, PreparedPipelineRecency>
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// Whether the weak shared-pipeline layer is enabled
+/// (`XENORA_PSO_SHARED_PIPELINE_CACHE=1`; default off until measured). When
+/// on, a prepared pipeline is shared through a weak slot per key instead of
+/// being retained by the strong prepared cache, so it is released with its
+/// parent pipeline entry.
+fn shared_pipeline_cache_enabled_from(var: Option<&str>) -> bool {
+    var == Some("1")
+}
+
+fn shared_pipeline_cache_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        shared_pipeline_cache_enabled_from(
+            std::env::var_os("XENORA_PSO_SHARED_PIPELINE_CACHE")
+                .as_deref()
+                .and_then(|value| value.to_str()),
+        )
+    })
+}
+
+/// One weak slot per key, guarded per slot: a value is built once and shared
+/// while any parent still holds it, and a dead slot is pruned on the next
+/// access. Deliberately holds no strong reference, so a value is released
+/// with its last parent instead of being retained by this table.
+struct WeakShare<K, V> {
+    slots: std::sync::Mutex<
+        std::collections::HashMap<K, std::sync::Arc<std::sync::Mutex<std::sync::Weak<V>>>>,
+    >,
+    hits: std::sync::atomic::AtomicU64,
+    misses: std::sync::atomic::AtomicU64,
+    pruned: std::sync::atomic::AtomicU64,
+}
+
+impl<K: Eq + std::hash::Hash + Clone, V> WeakShare<K, V> {
+    fn new() -> Self {
+        Self {
+            slots: std::sync::Mutex::new(std::collections::HashMap::new()),
+            hits: std::sync::atomic::AtomicU64::new(0),
+            misses: std::sync::atomic::AtomicU64::new(0),
+            pruned: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    /// The live shared value for `key`, if any. A dead slot is removed (only
+    /// when it is still the slot observed, so a racing insert is never
+    /// dropped) and counted as a miss.
+    fn get(&self, key: &K) -> Option<std::sync::Arc<V>> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let slot = self
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(key)
+            .cloned();
+        let Some(slot) = slot else {
+            self.misses.fetch_add(1, Relaxed);
+            return None;
+        };
+        let value = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .upgrade();
+        match value {
+            Some(value) => {
+                self.hits.fetch_add(1, Relaxed);
+                Some(value)
+            }
+            None => {
+                let mut slots = self
+                    .slots
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if slots
+                    .get(key)
+                    .is_some_and(|current| std::sync::Arc::ptr_eq(current, &slot))
+                {
+                    slots.remove(key);
+                    self.pruned.fetch_add(1, Relaxed);
+                }
+                drop(slots);
+                self.misses.fetch_add(1, Relaxed);
+                None
+            }
+        }
+    }
+
+    /// Publishes `value` for `key` unless a live value is already there.
+    fn put(&self, key: K, value: &std::sync::Arc<V>) {
+        let mut slots = self
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match slots.get(&key) {
+            Some(slot) => {
+                let mut weak = slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if weak.upgrade().is_none() {
+                    *weak = std::sync::Arc::downgrade(value);
+                }
+            }
+            None => {
+                slots.insert(
+                    key,
+                    std::sync::Arc::new(std::sync::Mutex::new(std::sync::Arc::downgrade(value))),
+                );
+            }
+        }
+    }
+
+    fn stats(&self) -> (u64, u64, u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        (
+            self.hits.load(Relaxed),
+            self.misses.load(Relaxed),
+            self.pruned.load(Relaxed),
+        )
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+}
+
+fn shared_prepared_pipelines()
+-> &'static WeakShare<PreparedPipelineKey, PreparedRenderPipeline> {
+    static SHARED: std::sync::OnceLock<
+        WeakShare<PreparedPipelineKey, PreparedRenderPipeline>,
+    > = std::sync::OnceLock::new();
+    SHARED.get_or_init(WeakShare::new)
+}
+
+/// `(hits, misses, pruned)` for the opt-in weak shared prepared-pipeline table.
+pub(crate) fn shared_pipeline_cache_stats() -> (u64, u64, u64) {
+    shared_prepared_pipelines().stats()
+}
+
 /// Drop one entry from a full prepared-pipeline cache, returning its
 /// key-text bytes. The victim is the least recently used entry tracked by
 /// `recency` (hits refresh an entry, so a repeatedly prepared pipeline is
@@ -440,7 +581,11 @@ impl NativeCompute {
             },
         };
 
-        {
+        let shared = shared_pipeline_cache_enabled();
+        if shared && let Some(hit) = shared_prepared_pipelines().get(&key) {
+            return Ok(hit);
+        }
+        if !shared {
             let cache = self
                 .render_pipelines
                 .lock()
@@ -485,7 +630,11 @@ impl NativeCompute {
                 // inserted its pipeline and left the in-flight registry,
                 // and must reuse that build instead of compiling a
                 // duplicate and discarding it.
-                {
+                if shared {
+                    if let Some(hit) = shared_prepared_pipelines().get(&key) {
+                        return Ok(hit);
+                    }
+                } else {
                     let cache = self
                         .render_pipelines
                         .lock()
@@ -1005,6 +1154,12 @@ impl NativeCompute {
                 )?;
 
                 let arc = std::sync::Arc::new(prepared);
+                if shared {
+                    // Weak sharing: publish without retaining, so the state
+                    // lives exactly as long as its parent pipeline entry.
+                    shared_prepared_pipelines().put(key, &arc);
+                    return Ok(arc);
+                }
                 let mut cache = self
                     .render_pipelines
                     .lock()
@@ -1399,6 +1554,68 @@ mod prepared_cache_lru_tests {
             prepared_key_hash(&first),
             prepared_key_hash(&test_key("kernel void b() {}"))
         );
+    }
+
+    #[test]
+    fn shared_pipeline_gate_is_off_by_default() {
+        assert!(!shared_pipeline_cache_enabled_from(None));
+        assert!(!shared_pipeline_cache_enabled_from(Some("0")));
+        assert!(shared_pipeline_cache_enabled_from(Some("1")));
+    }
+
+    #[test]
+    fn weak_share_compiles_once_for_equal_keys_and_promotes_twice() {
+        let share: WeakShare<u32, String> = WeakShare::new();
+        let builds = std::cell::Cell::new(0);
+        let build = |key: u32| {
+            builds.set(builds.get() + 1);
+            std::sync::Arc::new(format!("pipeline-{key}"))
+        };
+        // First description: miss, one compile, publish.
+        assert!(share.get(&7).is_none());
+        let first = build(7);
+        share.put(7, &first);
+        // Two later consumers with equal arguments share that one result.
+        let second = share.get(&7).expect("shared");
+        let third = share.get(&7).expect("shared");
+        assert!(std::sync::Arc::ptr_eq(&first, &second));
+        assert!(std::sync::Arc::ptr_eq(&first, &third));
+        assert_eq!(builds.get(), 1, "one compile for equal arguments");
+        // A differing argument misses.
+        assert!(share.get(&8).is_none());
+        assert_eq!(builds.get(), 1);
+        let (hits, misses, pruned) = share.stats();
+        assert_eq!((hits, misses, pruned), (2, 2, 0));
+    }
+
+    #[test]
+    fn weak_share_prunes_only_dead_slots() {
+        let share: WeakShare<u32, String> = WeakShare::new();
+        let live = std::sync::Arc::new("live".to_string());
+        share.put(1, &live);
+        {
+            let dead = std::sync::Arc::new("dead".to_string());
+            share.put(2, &dead);
+        } // the parent releases the second value
+        assert_eq!(share.len(), 2);
+        assert!(share.get(&2).is_none(), "dead slot misses");
+        assert_eq!(share.len(), 1, "only the dead slot is pruned");
+        assert!(share.get(&1).is_some(), "live slot retained");
+        assert_eq!(share.stats().2, 1);
+    }
+
+    #[test]
+    fn lazy_rect_list_variant_is_dropped_with_its_parent() {
+        // The prepared state of a lazily created rectangle-list pipeline is
+        // the lazy variant: it must be released with the pipeline entry that
+        // owns it, never retained by the sharing table.
+        let share: WeakShare<u32, String> = WeakShare::new();
+        let parent = std::sync::Arc::new("rect-list-prepared".to_string());
+        share.put(42, &parent);
+        assert!(share.get(&42).is_some());
+        drop(parent);
+        assert!(share.get(&42).is_none(), "released with its parent");
+        assert_eq!(share.len(), 0, "no leak in the sharing table");
     }
 }
 

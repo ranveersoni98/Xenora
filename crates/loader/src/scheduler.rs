@@ -482,6 +482,9 @@ pub struct Scheduler {
     host_parked: Mutex<std::collections::BTreeSet<u32>>,
     /// Slices that parked a host worker (diagnostic).
     host_parked_slices: std::sync::atomic::AtomicUsize,
+    /// Address-wait slices that parked on their own guest word (diagnostic;
+    /// a subset of the parked slices).
+    word_parked_slices: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     /// Per-thread engines minted so far (diagnostic: proves the concurrent
     /// path actually dispatched a thread onto its own engine).
     thread_engines_minted: std::sync::atomic::AtomicUsize,
@@ -1804,6 +1807,8 @@ struct WaveJob {
     /// `XENORA_PREEMPTIVE_WAITS=1`: park a blocked slice's host worker
     /// instead of returning it to the scheduler for a retry.
     preemptive: bool,
+    /// Address waits that parked on their own guest word (diagnostic).
+    word_parked: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// A guest slice's CPU and engine, sent back after a parked slice woke.
@@ -1896,69 +1901,86 @@ impl SliceWorker {
                             crate::dbt::GuestAccess::shared(memory),
                             job.limit,
                         );
-                        if job.preemptive
-                            && result.exit_reason == ExitReason::GuestBlocked
-                            && job
-                                .state
-                                .threads
-                                .lock()
-                                .expect("guest thread table")
-                                .wait_is_host_parkable(job.id)
-                        {
-                            // Any guest lock this slice still owns when it
-                            // parks: the owner rescue in `park_blocked_slice`
-                            // uses it after the park backstop. The memory
-                            // borrow is still valid here - the Parked
-                            // completion below hands it back to the
-                            // scheduler - and the reference is dropped
-                            // before this worker blocks.
-                            let held_lock = {
-                                let memory = unsafe { &*(job.memory as *const GuestMemory) };
+                        if job.preemptive && result.exit_reason == ExitReason::GuestBlocked {
+                            // Everything the parked slice needs is resolved
+                            // while the memory reference is still valid: the
+                            // guest lock it owns and, for an address wait,
+                            // its own compare word. Neither descriptor holds
+                            // a reference, so both outlive the hand-back. The
+                            // thread table lock is released before the lock
+                            // scan and before the park.
+                            let (parkable, word) = {
+                                let table = job.state.threads.lock().expect("guest thread table");
+                                let parkable = table.wait_is_host_parkable(job.id);
+                                let word = if parkable {
+                                    None
+                                } else {
+                                    address_park_word(memory, &table, job.id)
+                                };
+                                (parkable || word.is_some(), word)
+                            };
+                            let held_lock = if parkable {
                                 let locks = park_held_locks(memory, &cpu);
                                 if park_lock_trace_enabled() {
                                     log_park_held_locks(memory, job.id, &cpu, &locks);
                                 }
                                 locks.first().map(|lock| lock.lock)
+                            } else {
+                                None
                             };
-                            // Hand the completion back first so the
-                            // scheduler's wave returns and it can keep
-                            // running other guest threads. This worker then
-                            // blocks on the wait's real host primitive; the
-                            // release path advances `WaitPark`'s generation
-                            // and wakes it. Mark the worker busy *before*
-                            // handing the completion back: the scheduler may
-                            // dispatch the next wave as soon as it receives
-                            // it, and must not queue a job on a worker that
-                            // is about to park.
-                            worker_parked.store(true, std::sync::atomic::Ordering::SeqCst);
-                            completed = true;
-                            let parked = TokenBound(WaveCompletion::Parked { id: job.id, result });
-                            if done_tx.send(parked).is_err() {
-                                return false;
+                            if parkable {
+                                if word.is_some() {
+                                    job.word_parked
+                                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                }
+                                // Hand the completion back first so the
+                                // scheduler's wave returns and it can keep
+                                // running other guest threads. This worker
+                                // then blocks on the wait's real host
+                                // primitive; the release path advances
+                                // `WaitPark`'s generation (or wakes the
+                                // watched word) and wakes it. Mark the worker
+                                // busy *before* handing the completion back:
+                                // the scheduler may dispatch the next wave as
+                                // soon as it receives it, and must not queue a
+                                // job on a worker that is about to park.
+                                worker_parked.store(true, std::sync::atomic::Ordering::SeqCst);
+                                completed = true;
+                                let parked =
+                                    TokenBound(WaveCompletion::Parked { id: job.id, result });
+                                if done_tx.send(parked).is_err() {
+                                    return false;
+                                }
+                                park_blocked_slice(
+                                    &job.state,
+                                    job.id,
+                                    &job.shutdown,
+                                    held_lock,
+                                    word,
+                                );
+                                worker_parked.store(false, std::sync::atomic::Ordering::SeqCst);
+                                // Wake (or shutdown): give the CPU and engine
+                                // back. The scheduler may have ended the thread
+                                // meanwhile; it drops them then.
+                                if job
+                                    .ready
+                                    .send(ParkedReady {
+                                        id: job.id,
+                                        cpu,
+                                        engine,
+                                    })
+                                    .is_err()
+                                {
+                                    return false;
+                                }
+                                // The scheduler may be parked in `idle` (no
+                                // ready guest thread) when the backstop timeout
+                                // wakes this worker without a release-side bump:
+                                // wake it so the restored thread is drained now,
+                                // not at the next unrelated deadline.
+                                job.state.hooks.bump_wake_generation();
+                                return true;
                             }
-                            park_blocked_slice(&job.state, job.id, &job.shutdown, held_lock);
-                            worker_parked.store(false, std::sync::atomic::Ordering::SeqCst);
-                            // Wake (or shutdown): give the CPU and engine
-                            // back. The scheduler may have ended the thread
-                            // meanwhile; it drops them then.
-                            if job
-                                .ready
-                                .send(ParkedReady {
-                                    id: job.id,
-                                    cpu,
-                                    engine,
-                                })
-                                .is_err()
-                            {
-                                return false;
-                            }
-                            // The scheduler may be parked in `idle` (no
-                            // ready guest thread) when the backstop timeout
-                            // wakes this worker without a release-side bump:
-                            // wake it so the restored thread is drained now,
-                            // not at the next unrelated deadline.
-                            job.state.hooks.bump_wake_generation();
-                            return true;
                         }
                         completed = true;
                         let done = TokenBound(WaveCompletion::Done(WaveDone {
@@ -2062,10 +2084,13 @@ impl Default for SlicePool {
 impl Drop for SlicePool {
     fn drop(&mut self) {
         // Wake every parked slice before the workers are joined: a worker
-        // blocked in `park_blocked_slice` would otherwise never leave.
+        // blocked in `park_blocked_slice` would otherwise never leave. A
+        // slice parked on its guest word is not reachable through the
+        // generation notify, so wake the watched words too.
         self.shutdown
             .store(true, std::sync::atomic::Ordering::Release);
         crate::host_threads::notify_wait_park();
+        crate::host_threads::wake_all_watched_words();
     }
 }
 
@@ -2805,6 +2830,7 @@ impl Scheduler {
             preemptive_waits: concurrent && crate::host_threads::preemptive_waits_enabled(),
             host_parked: Mutex::new(std::collections::BTreeSet::new()),
             host_parked_slices: std::sync::atomic::AtomicUsize::new(0),
+            word_parked_slices: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             parallel_slices: std::sync::atomic::AtomicUsize::new(0),
             thread_engines_minted: std::sync::atomic::AtomicUsize::new(0),
             stall_breaker_enabled: stall_breaker_enabled_from(
@@ -2853,6 +2879,14 @@ impl Scheduler {
     /// when the switch is off or no slice blocked).
     pub fn host_parked_slices(&self) -> usize {
         self.host_parked_slices
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Address-wait slices that parked on their own guest word (diagnostic;
+    /// a subset of [`Self::host_parked_slices`], zero unless the word could
+    /// be resolved and the preemptive switch is on).
+    pub fn word_parked_slices(&self) -> usize {
+        self.word_parked_slices
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
@@ -3491,10 +3525,7 @@ impl Scheduler {
         debug_assert_eq!(result.exit_reason, ExitReason::GuestBlocked);
         self.host_parked_slices
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.host_parked
-            .lock()
-            .expect("host parked")
-            .insert(id);
+        self.host_parked.lock().expect("host parked").insert(id);
         // Same charging as `finish_thread`: the stopping dispatch is not in
         // `instructions_executed`.
         let stopped = matches!(
@@ -5733,9 +5764,16 @@ impl Scheduler {
         let Some((guest_addr, expected)) = word else {
             return false;
         };
-        let Some((host, _, _)) = memory.dense_write_span(guest_addr, 4) else {
+        let Some((host, guest_base, _)) = memory.dense_write_span(guest_addr, 4) else {
             return false;
         };
+        // `dense_write_span` names the region base; the watch must sit on the
+        // word itself (the previous shape waited on the base word, so a futex
+        // release anywhere else in the region never woke it).
+        let Ok(offset) = usize::try_from(guest_addr - guest_base) else {
+            return false;
+        };
+        let host = host.wrapping_add(offset);
         if !self.word_armed.lock().expect("word armed").insert(id) {
             return true;
         }
@@ -7132,11 +7170,7 @@ impl Scheduler {
                         // of a fabricated token).
                         if self.preemptive_waits {
                             let futex_wait = {
-                                let table = self
-                                    .state
-                                    .threads
-                                    .lock()
-                                    .expect("guest thread table");
+                                let table = self.state.threads.lock().expect("guest thread table");
                                 table.wait_stack_references_futex_manager_wait(memory, id)
                             };
                             if futex_wait {
@@ -7372,17 +7406,12 @@ impl Scheduler {
             .min()
         {
             let remaining = deadline.saturating_sub(now);
-            // Coalesce sub-floor parks: entering the kernel for a few
-            // microseconds costs more than the wait saves. The floor can
-            // only make the backstop deadline later, by less than
-            // `MIN_PARK_TICKS`: every wake site still bumps the generation
-            // and ends the park early, and an already-due deadline does not
-            // sleep at all.
-            let park_ticks = if remaining == 0 {
-                0
-            } else {
-                remaining.max(MIN_PARK_TICKS)
-            };
+            // Sleep exactly to the deadline. A floor that rounded a short
+            // wait up to 100 µs advanced the clock past the deadline, which
+            // a continued run observes as the rest of its sleep being lost
+            // (the scheduler resumes it late). Waking early is already free:
+            // every wake site bumps the generation.
+            let park_ticks = remaining;
             // Hybrid (`XENORA_THREADS=host`): wait on the generation-counted
             // parker, so any guest signal returns the idle loop at once
             // instead of after the full sleep. The deadline stays the same
@@ -8335,6 +8364,7 @@ impl Scheduler {
                     shutdown: Arc::clone(&pool.shutdown),
                     ready: pool.ready_tx.clone(),
                     preemptive,
+                    word_parked: std::sync::Arc::clone(&self.word_parked_slices),
                 })
                 .collect();
             let skipped = pool.dispatch_with(jobs, |completion| match completion {
@@ -8818,6 +8848,54 @@ fn wake_probe_ready(
 /// gets one chance before the slice parks again.
 const HOST_PARK_BACKSTOP: std::time::Duration = std::time::Duration::from_secs(1);
 
+/// An address wait's own compare word, resolved by the wave worker while it
+/// still holds the memory reference (the parked slice holds none). The host
+/// address is the dense region storage of the aligned 4-byte guest word; the
+/// waiter blocks on that word through Mach ULW and the guest store path wakes
+/// it through [`crate::host_threads::WordWatch`], so the wait ends on the
+/// actual waitable instead of an unrelated global signal.
+pub(crate) struct WordPark {
+    watch: &'static crate::host_threads::WordWatch,
+    /// Aligned guest address the store registry is keyed by.
+    address: u64,
+    /// Host address of the same 4-byte word.
+    host: usize,
+    /// Word value observed when the descriptor was built.
+    expected: u32,
+}
+
+/// Resolve the word an address wait may park on: 1/2/4-byte waits whose
+/// aligned 4-byte word lies in one writable dense region. Wider waits and
+/// non-dense words keep the cooperative retry (no word to wait on).
+fn address_park_word(
+    memory: &GuestMemory,
+    table: &crate::services::threads::ThreadTable,
+    id: u32,
+) -> Option<WordPark> {
+    let watch = crate::host_threads::WordWatch::global()?;
+    let (address, size) = table.pending_address(id)?;
+    if size > 4 {
+        return None;
+    }
+    let aligned = address & !3;
+    let (host, guest_base, _) = memory.dense_write_span(aligned, 4)?;
+    let offset = usize::try_from(aligned.checked_sub(guest_base)?).ok()?;
+    let host = host.wrapping_add(offset);
+    // SAFETY: `dense_write_span` proved an aligned, writable, 4-byte dense
+    // word at `host`; the waiter keeps the guest word logically live for the
+    // whole wait (Windows requires the address to stay valid while waiting),
+    // and the region's storage does not move while the region is mapped.
+    let expected = unsafe {
+        (*(host as *const std::sync::atomic::AtomicU32)).load(std::sync::atomic::Ordering::Acquire)
+    };
+    Some(WordPark {
+        watch,
+        address: aligned,
+        host: host as usize,
+        expected,
+    })
+}
+
 /// Block a wave worker whose guest slice just parked on a wait
 /// (`XENORA_PREEMPTIVE_WAITS=1`) until the wait's readiness probe reports
 /// it can run again, or the pool shuts down.
@@ -8831,6 +8909,11 @@ const HOST_PARK_BACKSTOP: std::time::Duration = std::time::Duration::from_secs(1
 /// `SchedulerHooks::signal`/`bump_wake_generation` calling
 /// `notify_wait_park`.
 ///
+/// `word` names an address wait's own guest word (see [`WordPark`]): that
+/// slice parks on the word itself, so a guest store or `WakeByAddress` on
+/// it ends the wait directly, and the park never sleeps past the wait's
+/// deadline.
+///
 /// `held_lock` is the guest lock this slice still owned when it parked
 /// (the `[park-holding-lock]` detection, taken by the worker while it can
 /// still read guest memory). After one backstop with the wait still not
@@ -8843,8 +8926,9 @@ fn park_blocked_slice(
     id: u32,
     shutdown: &std::sync::atomic::AtomicBool,
     held_lock: Option<u64>,
+    word: Option<WordPark>,
 ) {
-    park_blocked_slice_with_backstop(state, id, shutdown, held_lock, HOST_PARK_BACKSTOP);
+    park_blocked_slice_with_backstop(state, id, shutdown, held_lock, word, HOST_PARK_BACKSTOP);
 }
 
 /// [`park_blocked_slice`] with an injectable backstop, so the rescue can be
@@ -8854,6 +8938,7 @@ pub(crate) fn park_blocked_slice_with_backstop(
     id: u32,
     shutdown: &std::sync::atomic::AtomicBool,
     held_lock: Option<u64>,
+    word: Option<WordPark>,
     backstop: std::time::Duration,
 ) {
     let started = std::time::Instant::now();
@@ -8863,7 +8948,7 @@ pub(crate) fn park_blocked_slice_with_backstop(
             return;
         }
         let now = state.clock.performance_count();
-        let (probe, rescued) = {
+        let (probe, rescued, deadline) = {
             let mut table = state.threads.lock().expect("guest thread table");
             let Some(thread) = table.threads.get(&id) else {
                 return;
@@ -8877,6 +8962,7 @@ pub(crate) fn park_blocked_slice_with_backstop(
             (
                 table.wait_probe_snapshot(id, now),
                 table.take_park_rescue(id),
+                table.pending_deadline(id),
             )
         };
         if rescued {
@@ -8903,15 +8989,40 @@ pub(crate) fn park_blocked_slice_with_backstop(
                 deadline.is_some_and(|deadline| now >= deadline)
             }
             // Address waits need guest memory to probe; a parked slice has
-            // none. Wake and let the scheduler's retry read it.
-            crate::services::threads::WaitProbe::Address { .. } => true,
+            // none. With a word to wait on the park below is exact; without
+            // one, wake and let the scheduler's retry read it.
+            crate::services::threads::WaitProbe::Address { .. } => word.is_none(),
             // Object waits still pending, or an opaque NotReady.
             crate::services::threads::WaitProbe::NotReady => false,
         };
         if ready {
             return;
         }
-        generation = crate::host_threads::park_wait(generation, Some(backstop));
+        match &word {
+            Some(word) => {
+                // Never sleep past the wait's own deadline: an expired
+                // timed wait is completion (WAIT_TIMEOUT) and the next
+                // probe reports it Ready.
+                let timeout = deadline.map_or(backstop, |deadline| {
+                    std::time::Duration::from_nanos(
+                        deadline.saturating_sub(now).saturating_mul(100),
+                    )
+                    .min(backstop)
+                });
+                if crate::host_threads::park_on_word(
+                    word.watch,
+                    word.address,
+                    word.host,
+                    word.expected,
+                    Some(timeout),
+                ) {
+                    // The word changed: let the scheduler re-read it and
+                    // resume (or re-park) the wait authoritatively.
+                    return;
+                }
+            }
+            None => generation = crate::host_threads::park_wait(generation, Some(backstop)),
+        }
         // Owner rescue, once per backstop: the slice itself parked owning a
         // guest lock, or it waits behind a lock owner the existing probes can
         // name. Dispatching the owner for a recheck is what lets it run its
@@ -9013,7 +9124,8 @@ fn note_guest_rip_sample(rip: u64, rdi: u64) {
     merge_rip_sample(&mut hist, rip, rdi, GUEST_RIP_HIST_ENTRIES);
     let sampled = n / GUEST_RIP_SAMPLE_EVERY + 1;
     if sampled % GUEST_RIP_REPORT_SAMPLES == 0 {
-        let mut top: Vec<((u64, u64), u64)> = hist.iter().map(|(&key, &count)| (key, count)).collect();
+        let mut top: Vec<((u64, u64), u64)> =
+            hist.iter().map(|(&key, &count)| (key, count)).collect();
         top.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
         top.truncate(16);
         eprintln!(
@@ -9236,12 +9348,6 @@ fn any_long_blocked_in(parked: &std::collections::BTreeMap<u32, usize>, turns: u
         .values()
         .any(|&parked_turn| blocked_exceeds_boost(parked_turn, turns))
 }
-
-/// Smallest park in `idle` (100-ns ticks): 100 µs. Below this the kernel
-/// round trip costs more than the wait, so a short remainder is rounded up
-/// to it. The park is a backstop (wake sites bump the generation), so the
-/// resulting lateness of a deadline is bounded by this floor.
-const MIN_PARK_TICKS: u64 = 1_000;
 
 /// `XENORA_IDLE_DEADLINE_TRACE=1`: name the earliest deadline source when
 /// it is within 5 ms of `now`, so a live run can tell a title's short poll
@@ -9863,12 +9969,17 @@ mod park_lock_tests {
 
 #[cfg(test)]
 mod park_rescue_tests {
-    use super::park_blocked_slice_with_backstop;
+    use super::{WordPark, park_blocked_slice_with_backstop};
     use crate::cpu::CpuState;
+    use crate::host_threads::WordWatch;
     use crate::memory::GuestMemory;
     use crate::services::{MockClock, ServicesState};
     use std::sync::Arc;
-    use std::time::Duration;
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::time::{Duration, Instant};
+
+    /// Guest address of the address wait these tests park on.
+    const WAIT_ADDRESS: u64 = 0x40_0000;
 
     /// One attached guest thread parked in a wait: the thread table entry the
     /// park loop probes, with no pending wait (an opaque not-ready probe).
@@ -9888,6 +9999,91 @@ mod park_rescue_tests {
         (state, id)
     }
 
+    /// One attached guest thread parked in a 4-byte address wait.
+    fn parked_address_state(deadline: Option<u64>) -> (Arc<ServicesState>, u32, Arc<MockClock>) {
+        let clock = Arc::new(MockClock::new(0));
+        let state = Arc::new(ServicesState::new(Arc::clone(&clock) as Arc<_>));
+        let memory = GuestMemory::default();
+        let main = CpuState {
+            gs_base: 0x7000,
+            ..CpuState::default()
+        };
+        let id = state.attach_scheduler(&main, &memory).unwrap();
+        state
+            .threads
+            .lock()
+            .unwrap()
+            .park_address_for_test(id, WAIT_ADDRESS, deadline);
+        (state, id, clock)
+    }
+
+    /// Run one parked slice in the background; the channel fires when the
+    /// park returns.
+    fn spawn_park(
+        state: &Arc<ServicesState>,
+        id: u32,
+        word: Option<WordPark>,
+        backstop: Duration,
+    ) -> (std::sync::mpsc::Receiver<()>, std::thread::JoinHandle<()>) {
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let parked_state = Arc::clone(state);
+        let worker = std::thread::spawn(move || {
+            park_blocked_slice_with_backstop(&parked_state, id, &shutdown, None, word, backstop);
+            sender.send(()).unwrap();
+        });
+        (receiver, worker)
+    }
+
+    #[test]
+    fn word_park_wakes_on_its_own_word_store() {
+        let (state, id, _clock) = parked_address_state(None);
+        let watch: &'static WordWatch = Box::leak(Box::new(WordWatch::new()));
+        let word = Arc::new(AtomicU32::new(0));
+        let word_park = WordPark {
+            watch,
+            address: WAIT_ADDRESS,
+            host: word.as_ptr() as usize,
+            expected: 0,
+        };
+        let (receiver, worker) = spawn_park(&state, id, Some(word_park), Duration::from_secs(5));
+        // No signal: the slice must stay parked instead of returning on the
+        // first generation sample.
+        assert!(
+            receiver.recv_timeout(Duration::from_millis(100)).is_err(),
+            "the parked slice returned without its word changing"
+        );
+        word.store(1, Ordering::SeqCst);
+        watch.on_store(WAIT_ADDRESS, 4);
+        receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the guest word store never woke the parked slice");
+        worker.join().unwrap();
+    }
+
+    /// A parked address wait never sleeps past its deadline: once the clock
+    /// passes it, the park returns on its own timeout + probe instead of
+    /// waiting out the multi-second backstop.
+    #[test]
+    fn word_park_honors_the_wait_deadline() {
+        let (state, id, clock) = parked_address_state(Some(20_000));
+        let watch: &'static WordWatch = Box::leak(Box::new(WordWatch::new()));
+        let word = AtomicU32::new(0);
+        let word_park = WordPark {
+            watch,
+            address: WAIT_ADDRESS,
+            host: word.as_ptr() as usize,
+            expected: 0,
+        };
+        let (receiver, worker) = spawn_park(&state, id, Some(word_park), Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(50));
+        clock.advance(1_000_000);
+        receiver
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the expired address wait never returned");
+        worker.join().unwrap();
+    }
+
     #[test]
     fn parked_owner_is_dispatched_after_the_backstop() {
         let (state, id) = parked_state();
@@ -9900,6 +10096,7 @@ mod park_rescue_tests {
                 id,
                 &shutdown,
                 Some(0x1234_5678),
+                None,
                 Duration::from_millis(20),
             );
             sender.send(()).unwrap();
@@ -9922,6 +10119,7 @@ mod park_rescue_tests {
                 &parked_state,
                 id,
                 &parked_shutdown,
+                None,
                 None,
                 Duration::from_millis(10),
             );
@@ -12551,6 +12749,7 @@ mod wave_pool_tests {
             shutdown,
             ready,
             preemptive: false,
+            word_parked: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
     }
 

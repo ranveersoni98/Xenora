@@ -147,21 +147,23 @@ pub(crate) struct WordWatch {
 }
 
 impl WordWatch {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             entries: Mutex::new(std::collections::BTreeMap::new()),
             active: AtomicU32::new(0),
         }
     }
 
-    /// The process-wide registry, when `XENORA_WORD_WATCH=1`.
+    /// The process-wide registry: enabled by `XENORA_WORD_WATCH=1` or by the
+    /// preemptive-wait mode, whose parked slices wait on the guest word
+    /// itself instead of only on the global wake generation.
     pub(crate) fn global() -> Option<&'static WordWatch> {
         static WATCH: std::sync::OnceLock<Option<WordWatch>> = std::sync::OnceLock::new();
         WATCH
             .get_or_init(|| {
-                std::env::var_os("XENORA_WORD_WATCH")
-                    .is_some_and(|v| v == "1")
-                    .then(WordWatch::new)
+                (std::env::var_os("XENORA_WORD_WATCH").is_some_and(|v| v == "1")
+                    || preemptive_waits_enabled())
+                .then(WordWatch::new)
             })
             .as_ref()
     }
@@ -192,18 +194,56 @@ impl WordWatch {
             return;
         }
         let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        for (&watched, &(host, expected, _)) in
-            entries.range(address..address.saturating_add(len.max(1)))
+        // A watched word is 4 bytes, so an entry starting up to 3 bytes
+        // before the store still overlaps it (the previous range started at
+        // the store address and missed exactly those sub-word waits).
+        for (&watched, &(host, expected, waiters)) in
+            entries.range(address.saturating_sub(3)..address.saturating_add(len.max(1)))
         {
-            let _ = watched;
             // SAFETY: the waiter holds a guard, so the host word is the
             // dense region storage of this guest address, alive and
-            // aligned for the whole wait. Only a word that actually left
-            // its parked value wakes: a same-value store is no release.
+            // aligned for the whole wait. A shared entry wakes on every
+            // store (two waiters can park with different observed values
+            // and one stored value cannot represent both); otherwise only
+            // a word that actually left its parked value wakes, because a
+            // same-value store is no release.
+            let _ = watched;
             let word = unsafe { &*(host as *const AtomicU32) };
-            if word.load(Ordering::Acquire) != expected {
+            if waiters > 1 || word.load(Ordering::Acquire) != expected {
                 unsafe { os_sync_wake_by_address_all(host as *mut u8, 4, 0) };
             }
+        }
+    }
+
+    /// Wake every waiter whose watched word overlaps `address`, whatever the
+    /// word now holds: a `WakeByAddress` returns its waiter even when the
+    /// value is unchanged, so the parked word wait must end too.
+    pub(crate) fn wake_address(&self, address: u64) {
+        if self.active.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        for (&watched, &(host, _, _)) in
+            entries.range(address.saturating_sub(3)..address.saturating_add(4))
+        {
+            let _ = watched;
+            // SAFETY: as in `on_store`: a registered entry's host word is a
+            // live, aligned 4-byte guest word for the waiter's whole wait.
+            unsafe { os_sync_wake_by_address_all(host as *mut u8, 4, 0) };
+        }
+    }
+
+    /// Wake every waiter: called when the wave pool shuts down, so a slice
+    /// parked on a word (which the generation notify cannot reach) still
+    /// leaves before its worker is joined.
+    pub(crate) fn wake_all(&self) {
+        if self.active.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        for &(host, _, _) in entries.values() {
+            // SAFETY: as in `on_store`.
+            unsafe { os_sync_wake_by_address_all(host as *mut u8, 4, 0) };
         }
     }
 }
@@ -256,6 +296,22 @@ pub(crate) fn note_guest_store(address: u64, len: u64) {
         watch.on_store(address, len);
     }
     note_monitor_store(address, len);
+}
+
+/// Wake a watched word by guest address (a `WakeByAddress` on it): the
+/// parked waiter returns even when the value did not change.
+pub(crate) fn wake_watched_word(address: u64) {
+    if let Some(watch) = WordWatch::global() {
+        watch.wake_address(address);
+    }
+}
+
+/// Wake every watched word (wave-pool shutdown: a slice parked on a word is
+/// not reachable through the global wake generation).
+pub(crate) fn wake_all_watched_words() {
+    if let Some(watch) = WordWatch::global() {
+        watch.wake_all();
+    }
 }
 
 /// Slots in the lock-free MONITORX/MWAITX park registry. A waiter that finds
@@ -366,9 +422,8 @@ fn note_monitor_store(address: u64, len: u64) {
 /// the park stays opt-in until a run shows it helps.
 pub(crate) fn monitor_park_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        std::env::var_os("XENORA_MONITOR_PARK").is_some_and(|value| value == "1")
-    })
+    *ENABLED
+        .get_or_init(|| std::env::var_os("XENORA_MONITOR_PARK").is_some_and(|value| value == "1"))
 }
 
 pub(crate) fn park_on_monitor(
@@ -1090,5 +1145,67 @@ mod tests {
         let now = latch.park(seen, Some(Duration::from_millis(20)));
         assert_eq!(now, seen);
         assert!(start.elapsed() >= Duration::from_millis(15));
+    }
+
+    /// A store inside a watched 4-byte word but starting after its first
+    /// byte still wakes the waiter: the registry matches overlapping
+    /// ranges, not only keys at or above the store address.
+    #[test]
+    fn sub_word_store_wakes_the_containing_word_waiter() {
+        let watch: &'static WordWatch = Box::leak(Box::new(WordWatch::new()));
+        let word = Arc::new(AtomicU32::new(0));
+        let host = word.as_ptr() as usize;
+        let guest = 0x2000u64;
+        let waiter_word = Arc::clone(&word);
+        let waiter =
+            std::thread::spawn(move || wait_on_u32(&waiter_word, 0, Some(Duration::from_secs(5))));
+        let _guard = watch.watch(guest, host, 0);
+        std::thread::sleep(Duration::from_millis(20));
+        word.store(0x0000_0100, Ordering::SeqCst);
+        watch.on_store(guest + 2, 1);
+        assert!(
+            waiter.join().unwrap(),
+            "sub-word store did not wake the waiter"
+        );
+    }
+
+    /// `WakeByAddress` returns its waiter even when the value did not
+    /// change, so the explicit wake must end the Mach wait directly.
+    #[test]
+    fn wake_address_releases_the_word_wait_without_a_value_change() {
+        let watch: &'static WordWatch = Box::leak(Box::new(WordWatch::new()));
+        let word = Arc::new(AtomicU32::new(0));
+        let host = word.as_ptr() as usize;
+        let guest = 0x3000u64;
+        let waiter_word = Arc::clone(&word);
+        let waiter =
+            std::thread::spawn(move || wait_on_u32(&waiter_word, 0, Some(Duration::from_secs(5))));
+        let _guard = watch.watch(guest, host, 0);
+        std::thread::sleep(Duration::from_millis(20));
+        watch.wake_address(guest);
+        assert!(
+            waiter.join().unwrap(),
+            "wake_address did not release the waiter"
+        );
+    }
+
+    /// Two waiters may park on one word with different observed values; the
+    /// entry cannot keep both, so a shared entry wakes on every store.
+    #[test]
+    fn shared_word_entry_wakes_on_any_store() {
+        let watch: &'static WordWatch = Box::leak(Box::new(WordWatch::new()));
+        let word = Arc::new(AtomicU32::new(5));
+        let host = word.as_ptr() as usize;
+        let guest = 0x4000u64;
+        let first_guard = watch.watch(guest, host, 5);
+        let _second_guard = watch.watch(guest, host, 5);
+        let waiter_word = Arc::clone(&word);
+        let waiter =
+            std::thread::spawn(move || wait_on_u32(&waiter_word, 5, Some(Duration::from_secs(5))));
+        std::thread::sleep(Duration::from_millis(20));
+        // The word still reads 5: a lone entry would not wake, a shared one does.
+        watch.on_store(guest, 4);
+        assert!(waiter.join().unwrap());
+        drop(first_guard);
     }
 }

@@ -409,6 +409,9 @@ fn latch_concurrent_environment(width: u64) {
             std::env::set_var("XENORA_THREADS", "concurrent");
             std::env::set_var("XENORA_CONCURRENT_PAIR", "1");
             std::env::set_var("XENORA_CONCURRENT_SLICES", width.to_string());
+            // Main-slice admission is opt-in (it regressed live boot when on by
+            // default); the witness test exercises the enabled path.
+            std::env::set_var("XENORA_MAIN_WAVE_SLICE", "1");
         }
     });
 }

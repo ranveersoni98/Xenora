@@ -1570,6 +1570,48 @@ spinner stops burning the core and the owner can run. A parked spinner
 still does not unblock a deadlocked owner, so the owner's wait remains the
 next target if the park does not release it.
 
+### Wait-manager slot protocol decoded (2026-12-21)
+
+Evidence class L (live RIP/RDI/return histogram plus static decode of the
+title image); no fix claimed.
+
+The hottest guest sample is the wait-manager slot callback `0x14221c1f0`
+(entered from `0x142215ea0` as `callback([waitctx+8])`, registered per slot by
+`0x141ad0d60`/`0x141ad0ef0`), not a lock acquire. Decoded layouts:
+
+- Manager `M` (0x40 bytes): `+0x00` slot array, `+0x08` queue array,
+  `+0x10` class index, `+0x14` slot count, `+0x18` queue count,
+  `+0x1c` waiter counter, `+0x20` running flag, `+0x28`/`+0x30`
+  previous/next class.
+- Slot `S` (0x40 bytes): `+0x00` registered callback token, `+0x08` manager,
+  `+0x10` claim word (1 = a worker is dispatching, 0 = parked),
+  `+0x18` event handle, `+0x20` slot index.
+- Queue `Q` (0x6008 bytes): ring of 0x800 entries, consumer index at `+0x04`,
+  sequence words at `+0x08+4*i`, entry pointers at `+0x2008+8*i`; entry `i`
+  is takeable exactly when its sequence word is `i+1` (`0x144d9da60`).
+
+The callback claims `S+0x10` with `xchg`, dequeues from `M+0x30` then `M`,
+restores the claim and dispatches if it found work; otherwise it calls
+`WaitForSingleObject(S+0x18, INFINITE)` and loops while `[M+0x20] != 0`. At the
+sampled park the worker has already cleared its claim, so the parked waiter
+owns nothing - this protocol has no owner-TID field to read. The separate
+recursive lock (`0x140004b40` acquire, `0x144d9dab0` release) keeps
+`{high32 owner TID, low32 bit0 held | waiter count<<1}` at `+0x00`, recursion
+at `+0x10` and the spin count at `+0x1c`; release clears the owner and calls
+the wake helper only when the old low half had waiter bits.
+
+Reference divergence: Wine's `RtlWaitOnAddress` removes waiters and alerts
+each TID explicitly, and the native reference port marks waiters before sleeping, while the
+title's wake helper (`0x1400062d0`) can stamp the waiting state without posting
+and expect a parallel recheck - the shape Xenora's cooperative default parks.
+
+The `[wait-mgr]` dump now prints exact ring occupancy (`q=`, `ready=`,
+per-queue `qN:h=,r=`) and the owner thread ids waiting on each waitable
+(`t=[...]`); the rescue counts delivered ring entries when the manager
+counter is readable. The discriminator for the next run: `ready>0` with every
+slot parked proves a lost signal (the exact rescue applies), while `ready=0`
+proves idle workers and leaves the stuck job body as the blocker.
+
 ## Remaining work
 
 The proposed 32-byte Xbox descriptor heap layout remains unverified (evidence

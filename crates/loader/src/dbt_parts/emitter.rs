@@ -1294,7 +1294,7 @@ impl Emitter<'_> {
             // The CASAL fast path writes through a host pointer with no
             // region lock; with two guest threads executing, it must take
             // the checked helper instead (see `concurrent_execution`).
-            && !crate::scheduler::concurrent_execution();
+            && !crate::scheduler::guest_overlap_possible();
         let mut misses: Vec<(usize, Condition)> = Vec::new();
         let mut inline_done_branch = None;
         if inline_ok {

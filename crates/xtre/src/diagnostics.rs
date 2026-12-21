@@ -415,14 +415,17 @@ pub struct SampleSummary {
 #[derive(Clone, Debug, Default)]
 struct SampleRing {
     values: Vec<u32>,
+    next: usize,
 }
 
 impl SampleRing {
     fn push(&mut self, value: u32) {
         if self.values.len() == DIAGNOSTIC_SAMPLE_CAPACITY {
-            self.values.remove(0);
+            self.values[self.next] = value;
+            self.next = (self.next + 1) % DIAGNOSTIC_SAMPLE_CAPACITY;
+        } else {
+            self.values.push(value);
         }
-        self.values.push(value);
     }
 
     fn summary(&self) -> Option<SampleSummary> {

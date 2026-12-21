@@ -1104,12 +1104,21 @@ pub(super) fn leave_critical_section(
 /// was never initialized is the documented unsupported case.
 pub(super) fn delete_critical_section(
     state: &ServicesState,
+    memory: &mut GuestMemory,
     address: u64,
 ) -> Result<(), ExitReason> {
     let mut synch = state.synch.lock().expect("guest synchronization state");
-    if synch.sections.remove(&address).is_none() {
+    if !synch.sections.contains_key(&address) {
         return unsupported();
     }
+    // A free section otherwise looks exactly like a static initializer.
+    // Invalidate that marker before removing the record so a write fault
+    // leaves ownership and spin bookkeeping intact.
+    let lock = address
+        .checked_add(CS_LOCK_COUNT)
+        .ok_or_else(|| fault(MemoryError::Overflow))?;
+    memory.write_u32(lock, 0).map_err(fault)?;
+    synch.sections.remove(&address);
     synch
         .section_spins
         .retain(|&(_, section), _| section != address);
@@ -1301,7 +1310,13 @@ pub(super) fn resume_sleep(
                 return Some(Err(ExitReason::GuestBlocked));
             }
             sleep.phase = SleepPhase::TimedOut;
-            table.end_sleep(teb, sleep.phase);
+            // Take the queue place `end_sleep` assigns: the sleeper's
+            // pre-sleep ticket predates every waiter that queued while it
+            // slept, and using it in the SRW fairness check below would let
+            // the timed-out sleeper barge ahead of them
+            // (docs/runtime/threads.md: the sleep "queues for the lock behind
+            // the threads already waiting").
+            sleep.ticket = table.end_sleep(teb, sleep.phase);
         }
         sleep
     };
@@ -2161,20 +2176,21 @@ pub(super) fn fls_free(
     // The slot is released first; its callback then receives each
     // thread's nonnull value, in TEB order, on the calling thread.
     let mut values = Vec::new();
-    synch.fls_values.retain(|&(_, slot), value| {
-        if slot == index {
+    synch.fls_values.retain(|&(_, key), value| {
+        if key == index && slot.callback != 0 {
             values.push(*value);
         }
-        slot != index
+        key != index
     });
-    if slot.callback == 0 || values.is_empty() {
+    drop(synch);
+    let mut values = values.into_iter();
+    let Some(first) = values.next() else {
         return Ok(CallbackStart::Return(1));
-    }
-    let first = values.remove(0);
+    };
     Ok(CallbackStart::Call {
         task: Box::new(FlsCleanup {
             callback: slot.callback,
-            values: values.into_iter(),
+            values,
         }),
         entry: slot.callback,
         args: [first, 0, 0, 0],
@@ -3596,6 +3612,100 @@ mod concurrent_sync_tests {
         );
         assert!(!holds_srw(&state, LOCK, main, SrwMode::Exclusive));
         clock.advance(1_000_000_000);
+        assert_eq!(
+            sleep_condition_variable_srw(&state, &mut memory, main, VARIABLE, LOCK, 10, 0),
+            Ok(0)
+        );
+        assert_eq!(state.last_error(main), ERROR_TIMEOUT);
+        assert!(holds_srw(&state, LOCK, main, SrwMode::Exclusive));
+        assert_eq!(
+            release_srw(&state, &mut memory, LOCK, main, SrwMode::Exclusive),
+            Ok(())
+        );
+        state.detach_scheduler(&mut memory, None);
+    }
+
+    /// A condition-variable sleep that times out queues for its lock behind
+    /// the waiters that queued while it slept (docs/runtime/threads.md: "A
+    /// thread whose condition-variable sleep ends queues for the lock behind
+    /// the threads already waiting"). The timeout retry must use the place
+    /// `end_sleep` assigned, not the sleeper's pre-sleep ticket, which
+    /// predates every waiter that queued while it slept.
+    #[test]
+    fn timed_out_condition_sleeper_queues_behind_older_lock_waiters() {
+        let (state, mut memory, main, worker, clock) = attached_two_thread_state();
+        assert_ne!(
+            state
+                .create_thread(
+                    main,
+                    &mut memory,
+                    &ThreadRequest {
+                        stack: 0,
+                        start: 0x1000,
+                        parameter: 0,
+                        suspended: false,
+                        reservation: false,
+                        id_output: 0,
+                    },
+                )
+                .unwrap(),
+            0
+        );
+        let second = {
+            let table = state.threads.lock().unwrap();
+            table
+                .threads
+                .values()
+                .map(|thread| thread.teb)
+                .filter(|teb| *teb != main && *teb != worker)
+                .min()
+                .expect("the second worker thread")
+        };
+        assert_eq!(
+            acquire_srw(&state, &mut memory, LOCK, main, SrwMode::Exclusive),
+            Ok(0)
+        );
+        // Main sleeps on the variable, releasing the lock.
+        assert_eq!(
+            sleep_condition_variable_srw(&state, &mut memory, main, VARIABLE, LOCK, 10, 0),
+            Err(ExitReason::GuestBlocked)
+        );
+        // The first worker takes the released lock, and the second queues
+        // behind it. Both queue while main sleeps, so their places are newer
+        // than main's pre-sleep ticket.
+        assert_eq!(
+            acquire_srw(&state, &mut memory, LOCK, worker, SrwMode::Exclusive),
+            Ok(0)
+        );
+        assert_eq!(
+            acquire_srw(&state, &mut memory, LOCK, second, SrwMode::Exclusive),
+            Err(ExitReason::GuestBlocked)
+        );
+        // The holder releases; the lock is free while the second worker has
+        // not been dispatched yet.
+        assert_eq!(
+            release_srw(&state, &mut memory, LOCK, worker, SrwMode::Exclusive),
+            Ok(())
+        );
+        clock.advance(1_000_000_000);
+        // Main's sleep times out. It was re-queued behind the second worker,
+        // so it must not take the free lock ahead of it.
+        assert_eq!(
+            sleep_condition_variable_srw(&state, &mut memory, main, VARIABLE, LOCK, 10, 0),
+            Err(ExitReason::GuestBlocked),
+            "the timed-out sleeper barged ahead of a waiter queued while it slept"
+        );
+        // The older waiter takes the lock next.
+        assert_eq!(
+            acquire_srw(&state, &mut memory, LOCK, second, SrwMode::Exclusive),
+            Ok(0)
+        );
+        assert!(holds_srw(&state, LOCK, second, SrwMode::Exclusive));
+        assert_eq!(
+            release_srw(&state, &mut memory, LOCK, second, SrwMode::Exclusive),
+            Ok(())
+        );
+        // Main's retry reacquires and reports the timeout.
         assert_eq!(
             sleep_condition_variable_srw(&state, &mut memory, main, VARIABLE, LOCK, 10, 0),
             Ok(0)

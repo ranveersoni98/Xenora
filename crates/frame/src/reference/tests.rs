@@ -860,6 +860,7 @@ fn a8_clear_and_read_keep_one_alpha_byte_per_texel() {
     assert_eq!((*readback).as_ref(), &[64, 64]);
 }
 
+#[test]
 fn a_depth_only_pass_shadows_the_next_pass() {
     let size = 8;
     let mut backend = SoftwareBackend::new();

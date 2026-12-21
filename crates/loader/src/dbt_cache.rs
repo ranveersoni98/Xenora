@@ -715,7 +715,6 @@ impl PersistentTranslationCache {
         let key = identity.file_key(translation.start_rip, translation.block_limit);
         let _lock = FileLock::new(&self.lock_path(), true)?;
         self.ensure_loaded_locked()?;
-        self.forget_miss(key);
         let mut guard = self.state.lock().unwrap_or_else(|error| error.into_inner());
         let state = guard.as_mut().expect("loaded under the lock");
         let replacing = state.index.contains_key(&key);
@@ -750,6 +749,9 @@ impl PersistentTranslationCache {
                 seq,
             },
         );
+        // Readers record misses under the index lock. Invalidate only after
+        // publication so a racing reader cannot hide the new record.
+        self.forget_miss(key);
         drop(guard);
         if self.unsynced.fetch_add(1, Ordering::Relaxed) + 1 >= SYNC_BATCH_ENTRIES {
             self.sync_pending()?;
@@ -806,7 +808,6 @@ impl PersistentTranslationCache {
                     *location,
                 ),
                 None => {
-                    drop(state);
                     self.remember_miss(key);
                     return Ok(None);
                 }

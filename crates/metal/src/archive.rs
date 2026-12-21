@@ -4516,8 +4516,8 @@ mod tests {
         persist_library_metallib, record_completed_save, render_autosave_due, sanitize_device_slug,
         serialized_size_estimate, shard_file_names, shard_index, sorted_library_function_names,
         stale_temp_pid, take_flushable_save, updated_bytes_per_add_estimate,
-        validate_attached_archive_count,
-        validate_serialized_archive_len, with_serial_library_compile, write_library_manifest,
+        validate_attached_archive_count, validate_serialized_archive_len,
+        with_serial_library_compile, write_library_manifest,
     };
 
     #[test]
@@ -5759,7 +5759,10 @@ mod tests {
         let second: std::sync::Arc<str> = std::sync::Arc::from("kernel void a() {}");
         // Distinct allocations with equal contents agree (content addressing),
         // and a repeat on the same allocation is served from the memo.
-        assert_eq!(msl_content_id_cached(&first), msl_content_id_cached(&second));
+        assert_eq!(
+            msl_content_id_cached(&first),
+            msl_content_id_cached(&second)
+        );
         assert_eq!(msl_content_id_cached(&first), msl_content_id_cached(&first));
         let other: std::sync::Arc<str> = std::sync::Arc::from("kernel void b() {}");
         assert_ne!(msl_content_id_cached(&first), msl_content_id_cached(&other));

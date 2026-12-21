@@ -905,23 +905,24 @@ impl NativeCompute {
                 MTLTextureUsage::RenderTarget,
             )?;
             // Depth32Float depth is read back below by a compute dispatch,
-            // so it needs ShaderRead usage and a Store. Depth32FloatStencil8
-            // depth/stencil is never read back (this API returns `None` for
-            // it) and the texture is local to this call, so both its
-            // ShaderRead usage and its store are pass-local only.
+            // so it needs ShaderRead usage, a Store and Private backing.
+            // Depth32FloatStencil8 depth/stencil is never read back (this
+            // API returns `None` for it) and the texture is local to this
+            // call, so it lives only inside this pass: memoryless tile memory
+            // with no backing allocation, paired with the DontCare store
+            // below (memoryless attachments cannot be loaded or stored).
             let depth_read_back = depth_format == PreparedDepthFormat::Depth32Float;
             let depth_usage = if depth_read_back {
                 MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead
             } else {
                 MTLTextureUsage::RenderTarget
             };
-            let depth = self.new_target(
-                depth_format.metal(),
-                w,
-                h,
-                MTLStorageMode::Private,
-                depth_usage,
-            )?;
+            let depth_storage = if depth_read_back {
+                MTLStorageMode::Private
+            } else {
+                MTLStorageMode::Memoryless
+            };
+            let depth = self.new_target(depth_format.metal(), w, h, depth_storage, depth_usage)?;
             let pass = MTLRenderPassDescriptor::renderPassDescriptor();
             let attachment = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
             attachment.setTexture(Some(&color));

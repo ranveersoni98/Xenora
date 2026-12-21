@@ -33,6 +33,19 @@
 //!   (`parallelRenderCommandEncoderWithDescriptor:`,
 //!   `renderCommandEncoder`), not invented names.
 //!
+//! Metal 4 (macOS 26+) replaces `MTLParallelRenderCommandEncoder` with a
+//! suspend/resume chain over *several* command buffers, each with its own
+//! render encoder: Apple documents (`MTL4RenderEncoderOptions`) that the
+//! first command buffer starts the pass with `suspending`, the last starts
+//! it with `resuming`, every intermediate one with both, and that all of
+//! them are committed together in submission order. [`EncodePlan::
+//! metal4_segment_options`] expresses that arrangement for a plan and
+//! [`metal4_options_chain_is_valid`] checks it. The Metal 4 encode plumbing
+//! itself is not implemented here: it needs `MTL4CommandQueue`/
+//! `MTL4CommandBuffer`/`MTL4CommandAllocator`, which this crate's
+//! `objc2-metal` features do not enable, and the command queue is owned by
+//! the prepared render path, not by this module.
+//!
 //! Correctness contract (why the gate defaults off):
 //!
 //! * One parallel encoder encodes **one** render pass. Every draw in a
@@ -355,6 +368,101 @@ pub enum EncodePlan {
     /// encoder. Segments are contiguous, in order, balanced (sizes
     /// differ by at most one), and cover the batch exactly.
     Parallel { segments: Vec<Segment> },
+}
+
+/// The subset of `MTL4RenderEncoderOptions` (macOS 26+) that one command
+/// buffer of a stitched Metal 4 render pass needs.
+///
+/// Metal 4 encodes one render pass across several command buffers: the
+/// first suspends the pass, the last resumes it, and every intermediate
+/// command buffer does both. The booleans map one to one onto
+/// `MTL4RenderEncoderOptionSuspending` and `MTL4RenderEncoderOptionResuming`
+/// ([`Self::raw_value`] is the documented bit value).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Metal4EncoderOptions {
+    /// `MTL4RenderEncoderOptionSuspending`: Metal may stitch this encoder's
+    /// work with a later resuming encoder.
+    pub suspending: bool,
+    /// `MTL4RenderEncoderOptionResuming`: continues the work of an earlier
+    /// suspending encoder.
+    pub resuming: bool,
+}
+
+impl Metal4EncoderOptions {
+    /// `MTL4RenderEncoderOptionNone`.
+    pub const NONE: Self = Self {
+        suspending: false,
+        resuming: false,
+    };
+    /// `MTL4RenderEncoderOptionSuspending`: the first command buffer.
+    pub const SUSPENDING: Self = Self {
+        suspending: true,
+        resuming: false,
+    };
+    /// `MTL4RenderEncoderOptionResuming`: the last command buffer.
+    pub const RESUMING: Self = Self {
+        suspending: false,
+        resuming: true,
+    };
+    /// `Resuming | Suspending`: an intermediate command buffer.
+    pub const RESUMING_AND_SUSPENDING: Self = Self {
+        suspending: true,
+        resuming: true,
+    };
+
+    /// The `MTL4RenderEncoderOptions` bit value (`suspending` is `1 << 0`,
+    /// `resuming` is `1 << 1`).
+    #[must_use]
+    pub const fn raw_value(self) -> usize {
+        (self.suspending as usize) | ((self.resuming as usize) << 1)
+    }
+}
+
+impl EncodePlan {
+    /// The Metal 4 suspend/resume options for each segment's command buffer,
+    /// in submission order, or `None` when the plan is not a stitched pass.
+    ///
+    /// A serial plan has no chain, and a one-segment plan has nothing to
+    /// stitch: Metal 4 requires at least a suspending first command buffer
+    /// and a resuming last one.
+    #[must_use]
+    pub fn metal4_segment_options(&self) -> Option<Vec<Metal4EncoderOptions>> {
+        let Self::Parallel { segments } = self else {
+            return None;
+        };
+        if segments.len() < 2 {
+            return None;
+        }
+        let last = segments.len() - 1;
+        Some(
+            (0..segments.len())
+                .map(|index| match index {
+                    0 => Metal4EncoderOptions::SUSPENDING,
+                    index if index == last => Metal4EncoderOptions::RESUMING,
+                    _ => Metal4EncoderOptions::RESUMING_AND_SUSPENDING,
+                })
+                .collect(),
+        )
+    }
+}
+
+/// True when `options` is one valid Metal 4 suspend/resume chain for a single
+/// render pass: at least two command buffers, the first suspending, the last
+/// resuming, every intermediate one both, and no command buffer resuming
+/// before it has suspended.
+#[must_use]
+pub fn metal4_options_chain_is_valid(options: &[Metal4EncoderOptions]) -> bool {
+    let Some((first, rest)) = options.split_first() else {
+        return false;
+    };
+    let Some((last, middle)) = rest.split_last() else {
+        return false;
+    };
+    *first == Metal4EncoderOptions::SUSPENDING
+        && *last == Metal4EncoderOptions::RESUMING
+        && middle
+            .iter()
+            .all(|options| *options == Metal4EncoderOptions::RESUMING_AND_SUSPENDING)
 }
 
 /// Decide serial vs. parallel encoding for one same-pass batch.
@@ -765,6 +873,94 @@ mod tests {
             plan_parallel_encode(&batch(3), &config),
             EncodePlan::Parallel { .. }
         ));
+    }
+
+    #[test]
+    fn metal4_segment_options_form_one_suspend_resume_chain() {
+        use Metal4EncoderOptions as Options;
+
+        // A serial plan has no Metal 4 chain.
+        let serial = plan_parallel_encode(&batch(1000), &ParallelEncodeConfig::serial());
+        assert_eq!(serial.metal4_segment_options(), None);
+
+        // One segment has nothing to stitch, even through a parallel plan.
+        let one = ParallelEncodeConfig::enabled_with(64, 1);
+        let single = plan_parallel_encode(&batch(500), &one);
+        assert!(matches!(single, EncodePlan::Parallel { .. }));
+        assert_eq!(single.metal4_segment_options(), None);
+
+        // Two command buffers: suspend, then resume.
+        let two = ParallelEncodeConfig::enabled_with(64, 2);
+        let options = plan_parallel_encode(&batch(128), &two)
+            .metal4_segment_options()
+            .expect("two-segment chain");
+        assert_eq!(options, vec![Options::SUSPENDING, Options::RESUMING]);
+        assert!(metal4_options_chain_is_valid(&options));
+
+        // Eight command buffers: first suspends, last resumes, all middle do
+        // both, and the chain is as long as the segment list.
+        let eight = ParallelEncodeConfig::enabled_with(64, 8);
+        let plan = plan_parallel_encode(&batch(1000), &eight);
+        let EncodePlan::Parallel { segments } = &plan else {
+            panic!("expected parallel");
+        };
+        let options = plan.metal4_segment_options().expect("eight-segment chain");
+        assert_eq!(options.len(), segments.len());
+        assert_eq!(options[0], Options::SUSPENDING);
+        assert_eq!(options[segments.len() - 1], Options::RESUMING);
+        assert!(
+            options[1..segments.len() - 1]
+                .iter()
+                .all(|options| *options == Options::RESUMING_AND_SUSPENDING)
+        );
+        assert!(metal4_options_chain_is_valid(&options));
+
+        // The bit values are the documented MTL4RenderEncoderOptions ones.
+        assert_eq!(Options::NONE.raw_value(), 0);
+        assert_eq!(Options::SUSPENDING.raw_value(), 1);
+        assert_eq!(Options::RESUMING.raw_value(), 2);
+        assert_eq!(Options::RESUMING_AND_SUSPENDING.raw_value(), 3);
+    }
+
+    #[test]
+    fn metal4_chain_validator_rejects_broken_arrangements() {
+        use Metal4EncoderOptions as Options;
+        assert!(!metal4_options_chain_is_valid(&[]));
+        assert!(!metal4_options_chain_is_valid(&[Options::SUSPENDING]));
+        assert!(!metal4_options_chain_is_valid(&[Options::RESUMING]));
+        assert!(!metal4_options_chain_is_valid(&[
+            Options::RESUMING,
+            Options::SUSPENDING
+        ]));
+        assert!(!metal4_options_chain_is_valid(&[
+            Options::SUSPENDING,
+            Options::SUSPENDING
+        ]));
+        assert!(!metal4_options_chain_is_valid(&[
+            Options::RESUMING,
+            Options::RESUMING
+        ]));
+        assert!(!metal4_options_chain_is_valid(&[
+            Options::SUSPENDING,
+            Options::RESUMING,
+            Options::RESUMING
+        ]));
+        // A second chain after a completed one is not one stitched pass.
+        assert!(!metal4_options_chain_is_valid(&[
+            Options::SUSPENDING,
+            Options::RESUMING,
+            Options::SUSPENDING,
+            Options::RESUMING
+        ]));
+        assert!(metal4_options_chain_is_valid(&[
+            Options::SUSPENDING,
+            Options::RESUMING
+        ]));
+        assert!(metal4_options_chain_is_valid(&[
+            Options::SUSPENDING,
+            Options::RESUMING_AND_SUSPENDING,
+            Options::RESUMING
+        ]));
     }
 
     #[test]

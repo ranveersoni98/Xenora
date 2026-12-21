@@ -1451,8 +1451,11 @@ impl ThreadTable {
     }
 
     /// End a condition-variable sleep. The thread now queues for its lock, behind
-    /// the threads already waiting for it.
-    pub(super) fn end_sleep(&mut self, teb: u64, phase: SleepPhase) {
+    /// the threads already waiting for it. Returns the queue place it was
+    /// given: the retry's fairness check must compare against that place, not
+    /// against the sleeper's pre-sleep ticket, which predates every waiter
+    /// that queued while it slept.
+    pub(super) fn end_sleep(&mut self, teb: u64, phase: SleepPhase) -> u64 {
         let place = self.ticket();
         if let Some(Pending::Condition(sleep)) = self.waits.get_mut(&teb) {
             (sleep.phase, sleep.ticket) = (phase, place);
@@ -1462,6 +1465,7 @@ impl ThreadTable {
         {
             thread.run = RunState::Blocked(place);
         }
+        place
     }
 
     /// Whether another thread that can run waits, since before `ticket`, to own
@@ -2106,8 +2110,8 @@ impl ServicesState {
     /// An expired or suspended waiter does not consume a wake.
     pub(crate) fn wake_address(&self, address: u64, all: bool) {
         let now = self.clock.performance_count();
-        let mut table = self.threads.lock().expect("guest thread table");
-        let table = &mut *table;
+        let mut guard = self.threads.lock().expect("guest thread table");
+        let table = &mut *guard;
         let threads = &table.threads;
         let eligible = table.waits.iter_mut().filter_map(|(&teb, pending)| {
             let Pending::Address(wait) = pending else {
@@ -2135,7 +2139,7 @@ impl ServicesState {
             self.hooks.signal();
             self.hooks.bump_wake_generation();
         }
-        drop(table);
+        drop(guard);
         // A waiter parked on the word itself (preemptive host park) does not
         // observe the generation bump: wake its Mach wait directly. The
         // table lock is dropped first (word watch is a leaf after it).

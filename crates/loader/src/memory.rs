@@ -1084,10 +1084,7 @@ impl RegionData {
         }
     }
 
-    fn resize_dense(
-        &mut self,
-        new_len: usize,
-    ) -> Result<(), std::collections::TryReserveError> {
+    fn resize_dense(&mut self, new_len: usize) -> Result<(), std::collections::TryReserveError> {
         match self {
             Self::Dense(bytes) => bytes.resize(new_len),
             Self::Wave49 { .. } | Self::MappedView { .. } | Self::PhoenixPhysical { .. } => {

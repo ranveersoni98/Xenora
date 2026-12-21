@@ -17,18 +17,48 @@ fn decode_block(
     let mut fetched = [0; MAX_BLOCK_INSTRUCTIONS * MAX_INSTRUCTION_LEN];
     let mut fetched_len = 0;
     let mut rip = start_rip;
+    // The dense executable span resolved for an earlier instruction of this
+    // block: host pointer at `base`, and the first guest address past it.
+    // Consecutive instructions almost always lie in the same region, so
+    // keeping the span turns the per-instruction region search
+    // (`instruction_bytes` binary-searches the region table) into one
+    // comparison. The span stays valid exactly as long as the one resolved
+    // for a single instruction did: dense storage does not move while this
+    // decode runs, and the whole decode is one such run.
+    let mut dense_span: Option<(*const u8, u64, u64)> = None;
     while decoded.len() < block_limit {
         // Dense executable regions with a maximum-length instruction at
-        // this RIP decode from their slice (one region scan per
-        // instruction instead of per byte); every other shape keeps the
+        // this RIP decode from their slice (one region scan per region the
+        // block walks, not per instruction); every other shape keeps the
         // per-byte fetch. Both closures record the fetched bytes in order,
         // so the source slice below is unaffected.
-        let insn = if let Some((code, code_len)) = memory.instruction_bytes(rip) {
+        let cached = dense_span.filter(|&(_, base, end)| rip >= base && rip < end);
+        let insn = if let Some((code, base, end)) = cached {
+            // SAFETY: as below: the span points into the dense region's
+            // storage, which does not move while this decode runs (no
+            // exclusive mutation), and is only read here.
+            let code = unsafe { std::slice::from_raw_parts(code, (end - base) as usize) };
+            decode(rip, |address| {
+                let index = address.wrapping_sub(base) as usize;
+                let byte = code
+                    .get(index)
+                    .copied()
+                    .ok_or(MemoryError::UnmappedAddress(address))?;
+                if let Some(slot) = fetched.get_mut(fetched_len) {
+                    *slot = byte;
+                }
+                fetched_len += 1;
+                Ok(byte)
+            })
+        } else if let Some((code, code_len)) = memory.instruction_bytes(rip) {
             // SAFETY: the span points into the dense region's storage, which
             // does not move while this decode runs (no exclusive mutation),
             // and is only read here.
             let code = unsafe { std::slice::from_raw_parts(code, code_len) };
             let start = rip;
+            dense_span = rip
+                .checked_add(code_len as u64)
+                .map(|end| (code.as_ptr(), rip, end));
             decode(rip, |address| {
                 let index = address.wrapping_sub(start) as usize;
                 let byte = code
@@ -42,6 +72,7 @@ fn decode_block(
                 Ok(byte)
             })
         } else {
+            dense_span = None;
             decode(rip, |address| {
                 let byte = memory.fetch_instruction_byte(address)?;
                 if let Some(slot) = fetched.get_mut(fetched_len) {

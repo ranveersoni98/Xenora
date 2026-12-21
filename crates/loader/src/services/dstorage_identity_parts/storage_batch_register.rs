@@ -553,7 +553,6 @@ pub(super) fn register(
                         // instead of faulting the polling guest.
                         return Ok(if slot == 3 { 1 } else { CIV_INVALIDARG });
                     };
-                    drop(st);
                     if hr == PENDING {
                         let now = Instant::now();
                         let (pending_for, polls, reported) =

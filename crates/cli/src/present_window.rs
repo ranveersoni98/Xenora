@@ -1967,6 +1967,35 @@ fn display_link_preferred_frame_latency() -> f32 {
     }
 }
 
+/// One-shot window shortcuts the loop's KeyDown path owns.
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WindowShortcut {
+    Preset1080,
+    Preset1440,
+    ToggleFullScreen,
+}
+
+/// Classify a KeyDown's characters into a one-shot window shortcut and
+/// whether it should fire now. Holding a key down makes AppKit deliver
+/// repeated KeyDown events (`-[NSEvent isARepeat]`), and an AppKit key
+/// equivalent runs once per press, so a repeat is still consumed here
+/// (swallowed, never forwarded to AppKit, which would beep for an
+/// unhandled key) but performs nothing: re-running the action per
+/// repeat would toggle fullscreen at the repeat rate and re-create the
+/// title string and resize the window for a preset already applied.
+/// Pure so the repeat policy is testable without a run loop.
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+fn window_shortcut(characters: &str, is_repeat: bool) -> Option<(WindowShortcut, bool)> {
+    let shortcut = match characters {
+        "1" => WindowShortcut::Preset1080,
+        "2" => WindowShortcut::Preset1440,
+        "f" | "F" => WindowShortcut::ToggleFullScreen,
+        _ => return None,
+    };
+    Some((shortcut, !is_repeat))
+}
+
 /// Warmup input-hold drain window: release this long after the first
 /// guest packet once the mailbox is empty (see [`WarmupInputHold`]).
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
@@ -3043,23 +3072,24 @@ where
                 let mut consumed = false;
                 if event.r#type() == NSEventType::KeyDown
                     && let Some(chars) = event.charactersIgnoringModifiers()
+                    && let Some((shortcut, fire)) =
+                        window_shortcut(&chars.to_string(), event.isARepeat())
                 {
-                    match chars.to_string().as_str() {
-                        "1" => {
-                            apply_preset_without_restart(PresentationPreset::P1080);
-                            consumed = true;
+                    if fire {
+                        match shortcut {
+                            WindowShortcut::Preset1080 => {
+                                apply_preset_without_restart(PresentationPreset::P1080);
+                            }
+                            WindowShortcut::Preset1440 => {
+                                apply_preset_without_restart(PresentationPreset::P1440);
+                            }
+                            WindowShortcut::ToggleFullScreen => {
+                                app.activate();
+                                window.toggleFullScreen(None);
+                            }
                         }
-                        "2" => {
-                            apply_preset_without_restart(PresentationPreset::P1440);
-                            consumed = true;
-                        }
-                        "f" | "F" => {
-                            app.activate();
-                            window.toggleFullScreen(None);
-                            consumed = true;
-                        }
-                        _ => {}
                     }
+                    consumed = true;
                 }
                 // Physical keyboard -> virtual pad (keyboard controller
                 // mode): record held keys so the poll thread publishes
@@ -3600,6 +3630,37 @@ fn app_nap_activity_options_match_sdk_nsprocessinfo_h() {
         NS_ACTIVITY_PRESENT_WINDOW & NS_ACTIVITY_USER_INITIATED,
         NS_ACTIVITY_USER_INITIATED
     );
+}
+
+#[cfg(all(test, target_arch = "aarch64", target_os = "macos"))]
+#[test]
+fn window_shortcut_fires_once_per_press_and_consumes_repeats() {
+    // A fresh press fires the one-shot action.
+    assert_eq!(
+        window_shortcut("1", false),
+        Some((WindowShortcut::Preset1080, true))
+    );
+    assert_eq!(
+        window_shortcut("2", false),
+        Some((WindowShortcut::Preset1440, true))
+    );
+    assert_eq!(
+        window_shortcut("f", false),
+        Some((WindowShortcut::ToggleFullScreen, true))
+    );
+    assert_eq!(
+        window_shortcut("F", false),
+        Some((WindowShortcut::ToggleFullScreen, true))
+    );
+    // Repeats from a held key stay consumed (the loop must not forward
+    // them to AppKit) but perform nothing.
+    for characters in ["1", "2", "f", "F"] {
+        let (_, fire) = window_shortcut(characters, true).expect("shortcut key stays consumed");
+        assert!(!fire, "{characters} repeat must not re-fire");
+    }
+    // Unrelated keys are not consumed by this path.
+    assert_eq!(window_shortcut("x", false), None);
+    assert_eq!(window_shortcut("", false), None);
 }
 
 #[cfg(all(test, target_arch = "aarch64", target_os = "macos"))]

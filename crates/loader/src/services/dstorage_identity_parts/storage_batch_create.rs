@@ -104,14 +104,7 @@
             } else {
                 input
             };
-            // Every rebuild pack writes its whole block, so a successful
-            // decode fills all `output` bytes; a failed one is dropped
-            // unread. Skips the per-request zero-fill of the old vec!.
-            let mut decoded = Vec::with_capacity(output);
-            // SAFETY: capacity >= output (with_capacity above); the slice
-            // is only read after decode_bcp returns Ok, by which point
-            // every byte has been written by the rebuild packs.
-            unsafe { decoded.set_len(output) };
+            let mut decoded = vec![0; output];
             decode_bcp(bcpack, stage_src, &mut decoded).map_err(|_| DS_INVALID_DATA)?;
             Ok(decoded)
         } else if zlib {

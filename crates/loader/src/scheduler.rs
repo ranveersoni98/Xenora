@@ -9252,7 +9252,8 @@ fn note_guest_rip_sample(rip: u64, rdi: u64, ret: impl FnOnce() -> u64) {
         return;
     }
     static SAMPLES: AtomicU64 = AtomicU64::new(0);
-    static HIST: OnceLock<Mutex<std::collections::BTreeMap<(u64, u64, u64), u64>>> = OnceLock::new();
+    static HIST: OnceLock<Mutex<std::collections::BTreeMap<(u64, u64, u64), u64>>> =
+        OnceLock::new();
     let n = SAMPLES.fetch_add(1, Ordering::Relaxed);
     if n % GUEST_RIP_SAMPLE_EVERY != 0 {
         return;

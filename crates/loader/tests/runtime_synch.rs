@@ -603,11 +603,14 @@ fn init_once_runs_one_initializer_and_publishes_its_context() {
         RUNTIME_LIMIT
     );
 
-    assert_eq!(
-        guest.call("InitOnceBeginInitialize", &[once, 2, pending, 0]),
-        0
-    );
-    assert_eq!(guest.error(), ERROR_NOT_SUPPORTED);
+    // An asynchronous caller observes the already published context.
+    assert_eq!(begin(&mut guest, 2), 1);
+    assert_eq!(guest.u64_at(pending), 0xffff_ffff_0000_0000);
+    assert_eq!(guest.u64_at(context), 0x1000);
+    // CHECK_ONLY and ASYNC are mutually exclusive.
+    assert_eq!(begin(&mut guest, 3), 0);
+    assert_eq!(guest.error(), ERROR_INVALID_PARAMETER);
+    assert_eq!(guest.u64_at(pending), u64::MAX);
     assert_eq!(guest.call("InitOnceBeginInitialize", &[once, 0, 0, 0]), 0);
     assert_eq!(guest.error(), ERROR_INVALID_PARAMETER);
 }

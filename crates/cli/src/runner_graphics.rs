@@ -973,8 +973,7 @@ fn submit_retained_queued(
         None => {
             let created =
                 NativeCompute::retained_draw_queue_from_arc(gpu, 2).map_err(backend_error)?;
-            guard.insert(created);
-            guard.as_mut().expect("queue just inserted")
+            guard.insert(created)
         }
     };
     queue.retire_completed().map_err(backend_error)?;

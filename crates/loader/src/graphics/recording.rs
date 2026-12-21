@@ -1381,7 +1381,9 @@ impl GraphicsContext {
             .values()
             .filter_map(|heap| heap.range_base.map(|base| base + heap.slots.len() as u32))
             .max()
-            .unwrap_or(0);
+            // A CPU-only heap without an explicit address must not mint
+            // a null CPU handle. Shader-visible ranges retain GPU slot zero.
+            .unwrap_or(u32::from(!shader_visible && cpu_base.is_none()));
         let pooled_byte_base = u64::from(candidate) * u64::from(DESCRIPTOR_HANDLE_INCREMENT);
         let pooled_byte_end = pooled_byte_base + span;
         let collides_guest_cpu = cpu_base.is_none()

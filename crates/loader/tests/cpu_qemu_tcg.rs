@@ -97,10 +97,8 @@ fn run_case(code: &[u8], engine: Engine) -> Result<Record, ExitReason> {
     memory.write_u64(DATA + 8, 0xdead_beef_dead_beef).unwrap();
     memory.write_u64(DATA + 16, RIGHT_GUARD).unwrap();
 
-    let mut cpu = CpuState {
-        rip: CODE,
-        ..CpuState::default()
-    };
+    let mut cpu = CpuState::default();
+    cpu.rip = CODE;
     cpu.set(Register::Rsp, STACK + 0xff8);
     cpu.set(Register::Rdi, DATA);
     let result = match engine {

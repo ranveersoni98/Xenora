@@ -571,6 +571,21 @@ fn insert_waitable_handle(
             access,
         },
     );
+    if handle_trace_wanted(handle) {
+        let object_ptr = Arc::as_ptr(&object) as u64;
+        let kind = match &*object.lock().expect("guest waitable state") {
+            Waitable::Event { .. } => "Event",
+            Waitable::Semaphore { .. } => "Semaphore",
+            Waitable::Mutex { .. } => "Mutex",
+            Waitable::Thread { .. } => "Thread",
+        };
+        trace_handle_range(
+            "insert",
+            handle,
+            teb,
+            &format!("ptr={object_ptr:#x} kind={kind}"),
+        );
+    }
     if event_trace_enabled() || event_trace_id_filter().is_some() {
         // Sampled insert trace: first 200 inserts per waitable kind, then
         // every 10,000th; the kind string is only formatted when sampled.
@@ -796,7 +811,7 @@ pub(super) fn wait_for_single(
     }
     trace_polled_object(state, handle, teb, timeout);
     if handle_trace_wanted(handle) {
-        trace_handle_range("wait", handle, teb, &format!("timeout={timeout}"));
+        trace_wait_target(state, handle, teb, timeout);
     }
     run_pending_children_for_wait(state, &[handle], memory);
     if timeout != 0 {
@@ -1905,6 +1920,37 @@ fn handle_trace_wanted(handle: u64) -> bool {
         Some((lo, hi)) => (*lo..=*hi).contains(&handle),
         None => false,
     }
+}
+
+fn trace_wait_target(state: &Arc<ServicesState>, handle: u64, teb: u64, timeout: u32) {
+    let detail = {
+        let objects = state.objects.lock().expect("guest object state");
+        match objects.handles.get(&handle) {
+            Some(GuestObject::Waitable {
+                state: waitable,
+                access,
+            }) => {
+                let ptr = Arc::as_ptr(waitable) as u64;
+                let guard = waitable.lock().expect("guest waitable state");
+                let kind = match &*guard {
+                    Waitable::Event {
+                        manual_reset,
+                        signaled,
+                        ..
+                    } => format!("Event(manual={manual_reset},signaled={signaled})"),
+                    Waitable::Semaphore { count, maximum, .. } => {
+                        format!("Semaphore(count={count},max={maximum})")
+                    }
+                    Waitable::Mutex { owner, .. } => format!("Mutex(owner={owner:?})"),
+                    Waitable::Thread { id, .. } => format!("Thread(id={id})"),
+                };
+                format!("timeout={timeout} ptr={ptr:#x} kind={kind} access={access:#x}")
+            }
+            Some(_) => format!("timeout={timeout} non-waitable"),
+            None => format!("timeout={timeout} unmapped"),
+        }
+    };
+    trace_handle_range("wait", handle, teb, &detail);
 }
 
 fn trace_handle_range(kind: &str, handle: u64, teb: u64, detail: &str) {

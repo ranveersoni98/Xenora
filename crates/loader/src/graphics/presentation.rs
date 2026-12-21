@@ -61,26 +61,30 @@ const PRESENTED_FRAMES_MAX_BYTES: usize = 320 * 1024 * 1024;
 /// Evict oldest presented frames until both retention ceilings in
 /// [`trim_presented_frames`] hold or only the newest frame remains.
 fn trim_presented_frames_with_caps(
-    frames: &mut Vec<SwapChainPresentedFrame>,
+    frames: &mut std::collections::VecDeque<SwapChainPresentedFrame>,
     max_entries: usize,
     max_bytes: usize,
-) {
-    let mut total_bytes = frames
-        .iter()
-        .fold(0usize, |acc, frame| acc.saturating_add(frame.pixels.len()));
-    while frames.len() > 1 && (frames.len() > max_entries || total_bytes > max_bytes) {
-        total_bytes = total_bytes.saturating_sub(frames[0].pixels.len());
-        frames.remove(0);
+) -> usize {
+    let Some(newest) = frames.back() else {
+        return 0;
+    };
+    let newest_bytes = newest.pixels.len();
+    let mut total: usize = frames.iter().map(|frame| frame.pixels.len()).sum();
+    while frames.len() > 1 && (frames.len() > max_entries || total > max_bytes) {
+        total -= frames.pop_front().expect("older frame").pixels.len();
     }
+    total - newest_bytes
 }
 
 /// [`trim_presented_frames_with_caps`] at the production ceilings.
-fn trim_presented_frames(frames: &mut Vec<SwapChainPresentedFrame>) {
+fn trim_presented_frames(
+    frames: &mut std::collections::VecDeque<SwapChainPresentedFrame>,
+) -> usize {
     trim_presented_frames_with_caps(
         frames,
         PRESENTED_FRAMES_MAX_ENTRIES,
         PRESENTED_FRAMES_MAX_BYTES,
-    );
+    )
 }
 
 /// Bytes per guest plane record in a `PresentX` planes array: 72-byte
@@ -2123,7 +2127,7 @@ impl GraphicsContext {
     /// digest; an explicit `XENORA_PRESENT_SHA256=0` still leaves it
     /// zero (see [`present_swapchain_sha256_enabled`]).
     pub fn presented_frames_snapshot(&self) -> Vec<SwapChainPresentedFrame> {
-        let mut frames = self.presented_frames.lock().unwrap().clone();
+        let mut frames: Vec<_> = self.presented_frames.lock().unwrap().clone().into();
         if present_swapchain_sha256_enabled() {
             for frame in &mut frames {
                 if frame.pixel_sha256 == [0; 32] {
@@ -2161,11 +2165,10 @@ impl GraphicsContext {
             return;
         }
         if let Ok(mut list) = self.presented_frames.lock() {
-            list.push(frame);
-            trim_presented_frames(&mut list);
-            let mut history = list[..list.len() - 1].iter().map(|f| f.pixels.len()).sum();
+            list.push_back(frame);
+            let mut history = trim_presented_frames(&mut list);
             while !self.history_charge.resize(history) {
-                history -= list.remove(0).pixels.len();
+                history -= list.pop_front().expect("charged frame").pixels.len();
             }
         }
     }
@@ -7091,6 +7094,7 @@ mod multiplane_present_tests {
 
     #[test]
     fn presented_frame_history_trim_bounds_entries_and_bytes() {
+        use std::collections::VecDeque;
         let frame = |seq: u64, bytes: usize| SwapChainPresentedFrame {
             swapchain_id: 1,
             buffer_index: 0,
@@ -7105,7 +7109,7 @@ mod multiplane_present_tests {
             presented_ns: 0,
             backend: GraphicsBackendId::MetalNative,
         };
-        let seqs = |frames: &[SwapChainPresentedFrame]| {
+        let seqs = |frames: &VecDeque<SwapChainPresentedFrame>| {
             frames
                 .iter()
                 .map(|frame| frame.present_sequence)
@@ -7113,27 +7117,27 @@ mod multiplane_present_tests {
         };
 
         // Entry cap: oldest evict first, newest kept in order.
-        let mut frames: Vec<_> = (1..=4).map(|seq| frame(seq, 4)).collect();
-        trim_presented_frames_with_caps(&mut frames, 2, usize::MAX);
+        let mut frames: VecDeque<_> = (1..=4).map(|seq| frame(seq, 4)).collect();
+        assert_eq!(trim_presented_frames_with_caps(&mut frames, 2, usize::MAX), 4);
         assert_eq!(seqs(&frames), vec![3, 4]);
 
         // Byte cap: evict oldest until the retained total fits.
-        let mut frames: Vec<_> = (1..=4).map(|seq| frame(seq, 4)).collect();
+        let mut frames: VecDeque<_> = (1..=4).map(|seq| frame(seq, 4)).collect();
         trim_presented_frames_with_caps(&mut frames, 256, 8);
         assert_eq!(seqs(&frames), vec![3, 4]);
 
         // The single newest frame is kept even when it alone exceeds the
         // byte ceiling (a ceiling, not a drop rule for the latest frame).
-        let mut frames = vec![frame(1, 4), frame(2, 16)];
-        trim_presented_frames_with_caps(&mut frames, 256, 8);
+        let mut frames = VecDeque::from([frame(0, 4), frame(1, 0), frame(2, 16)]);
+        assert_eq!(trim_presented_frames_with_caps(&mut frames, 256, 8), 0);
         assert_eq!(seqs(&frames), vec![2]);
 
         // Under both ceilings nothing is evicted, including the empty and
         // small-frame shapes that must keep the old 256-entry behaviour.
-        let mut frames: Vec<_> = (1..=3).map(|seq| frame(seq, 4)).collect();
+        let mut frames: VecDeque<_> = (1..=3).map(|seq| frame(seq, 4)).collect();
         trim_presented_frames(&mut frames);
         assert_eq!(seqs(&frames), vec![1, 2, 3]);
-        let mut empty: Vec<SwapChainPresentedFrame> = Vec::new();
+        let mut empty = VecDeque::new();
         trim_presented_frames(&mut empty);
         assert!(empty.is_empty());
     }

@@ -522,8 +522,6 @@ impl FileJob {
         let data = (|| {
             let previous_capacity = scratch.capacity();
             let start = Instant::now();
-            // `read_at` fills every byte or errors (host_read.rs), so the
-            // scratch needs no zero-fill before the read; see `fill_input`.
             let result = {
                 let source = &self.source;
                 let offset = self.offset;
@@ -779,11 +777,7 @@ fn reserve_input(input: &mut Vec<u8>, size: usize) -> Result<(), u64> {
 //   own no `GuestMemory` handle; the drain thread owns `&mut
 //   GuestMemory` and lands the bytes. No second staging buffer exists.
 // - Worker decoded: file -> scratch, decode -> decoded Vec (the decode
-//   write itself), decoded Vec -> guest (1 copy). Before this change
-//   the BCPack output Vec was additionally zero-filled (`vec![0;
-//   output]` in the shared decoder) even though `decode_bcp` writes
-//   every destination byte; `decode_worker_bytes` below decodes into
-//   uninitialized capacity instead. A zlib stage before BCPack still
+//   write itself), decoded Vec -> guest (1 copy). A zlib stage before BCPack still
 //   allocates its inflated intermediate: `decode_bcp` consumes a whole
 //   `&[u8]` before rebuilding blocks, and the zlib decoder only hands
 //   back an owned `Vec`, so the inflated bytes must exist contiguously
@@ -809,42 +803,26 @@ fn reserve_input(input: &mut Vec<u8>, size: usize) -> Result<(), u64> {
 //   this service has no `MTLDevice`. Shared-buffer coherence at
 //   command-buffer boundaries likewise never arises host-side.
 
-/// Grow `input` to `size` bytes by filling its spare capacity directly,
-/// without zero-filling bytes the filler is about to overwrite. The
-/// filler must overwrite every byte of the slice or return `Err`.
-/// On `Err`, `input` keeps length 0 (capacity retained for reuse), so
-/// no uninitialized byte is ever observed through the Vec.
+/// Reuse initialized bytes and clear the visible length on a failed read.
 fn fill_input(
     input: &mut Vec<u8>,
     size: usize,
     fill: impl FnOnce(&mut [u8]) -> Result<(), u64>,
 ) -> Result<(), u64> {
-    input.clear();
-    input.try_reserve_exact(size).map_err(|_| E_OUTOFMEMORY)?;
-    let spare = input.spare_capacity_mut();
-    debug_assert!(spare.len() >= size);
-    // SAFETY: `try_reserve_exact(size)` on the cleared Vec guarantees at
-    // least `size` writable spare slots. The Vec stays at length 0 and
-    // is not read, moved, or dropped while `fill` runs; on failure it
-    // remains length 0, so no uninitialized byte is observed.
-    let buf = unsafe { std::slice::from_raw_parts_mut(spare.as_mut_ptr().cast::<u8>(), size) };
-    fill(buf)?;
-    // SAFETY: `fill` returned `Ok`, and its contract is that every byte
-    // of the slice was overwritten (`read_at` reads exactly or errors).
-    unsafe { input.set_len(size) };
+    input.truncate(size);
+    if input.try_reserve_exact(size - input.len()).is_err() {
+        input.clear();
+        return Err(E_OUTOFMEMORY);
+    }
+    input.resize(size, 0);
+    if let Err(error) = fill(input) {
+        input.clear();
+        return Err(error);
+    }
     Ok(())
 }
 
-/// Worker-path decode with the shared decoder's stage order (zlib
-/// inflation first, BCPack second), but the BCPack output is decoded
-/// straight into uninitialized capacity: `decode_bcp` writes every
-/// destination byte on success (plain packs fill each block range;
-/// BC6/BC7 copy a full 16-byte block), so the zero-fill the shared
-/// decoder applied was a whole-output memset thrown away immediately.
-/// Zlib-only streams delegate to the same owned-Vec decoder as before
-/// (it builds output by pushing, no zero-fill). The zlib->BCPack
-/// inflated intermediate remains allocated for the reason given in the
-/// audit comment above.
+/// Decode in stage order, inflating zlib before BCPack.
 fn decode_worker_bytes(
     input: &[u8],
     output: usize,
@@ -908,16 +886,11 @@ fn decode_worker_into(
         input
     };
     decoded.try_reserve_exact(output).map_err(|_| E_OUTOFMEMORY)?;
-    let spare = decoded.spare_capacity_mut();
-    debug_assert!(spare.len() >= output);
-    // SAFETY: as in `fill_input`, `decoded` stays at length 0 while the
-    // decoder runs; a decode error leaves it at length 0 unread.
-    let buf = unsafe { std::slice::from_raw_parts_mut(spare.as_mut_ptr().cast::<u8>(), output) };
-    decode_bcp(bcpack, stage_src, buf).map_err(|_| DS_INVALID_DATA)?;
-    // SAFETY: `decode_bcp` returned `Ok`, which requires every block of
-    // the destination to have been rebuilt (see above), so all `output`
-    // bytes are initialized.
-    unsafe { decoded.set_len(output) };
+    decoded.resize(output, 0);
+    if decode_bcp(bcpack, stage_src, decoded).is_err() {
+        decoded.clear();
+        return Err(DS_INVALID_DATA);
+    }
     Ok(())
 }
 
@@ -1054,7 +1027,7 @@ mod worker_copy_tests {
     }
 
     #[test]
-    fn fill_input_overwrites_without_zero_fill_and_fails_at_len_zero() {
+    fn fill_input_reuses_storage_and_fails_at_len_zero() {
         let mut buf = vec![9u8; 4];
         fill_input(&mut buf, 6, |b| {
             b.fill(7);

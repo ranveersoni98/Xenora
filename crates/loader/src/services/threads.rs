@@ -785,6 +785,29 @@ impl ThreadTable {
         Some(out)
     }
 
+    /// Guest thread ids whose parked object wait names the waitable at
+    /// host address `pointer` (the identity `try_waitable_address` returns
+    /// for a handle, and `describe_wait` prints as `o0=<ptr>`). Diagnostic
+    /// only: read-only and sorted, used by the `[wait-mgr]` dump to name
+    /// the thread a slot's event parks.
+    pub(crate) fn waiters_on_waitable(&self, pointer: u64) -> Vec<u32> {
+        let mut ids: Vec<u32> = self
+            .threads
+            .iter()
+            .filter_map(|(&id, thread)| {
+                let Pending::Objects(wait) = self.waits.get(&thread.teb)? else {
+                    return None;
+                };
+                wait.objects
+                    .iter()
+                    .any(|object| Arc::as_ptr(object) as u64 == pointer)
+                    .then_some(id)
+            })
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
     /// Cheap readiness snapshot for the scheduler's wake pass: everything
     /// needed to decide a retry without holding the thread table.
     /// Contended waitables report ready (optimistic dispatch; see the
@@ -2784,13 +2807,76 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
     const _: () = assert!(THREAD_ALL_ACCESS & SYNCHRONIZE != 0);
 }
 
+/// One wait-manager class's delivered-work snapshot: the completed-waitable
+/// ring queues at `entry+0x8` (count `entry+0x18`) and, for each queue, the
+/// consumer index (`+0x4`) and how many entries are ready for it.
+///
+/// A queue is `0x6008` bytes: a ring of 0x800 entries whose sequence words
+/// start at `+0x8` and whose entry pointers start at `+0x2008`. The
+/// consumer (`0x144d9da60`) only takes entry `i` when its sequence word
+/// reads `i + 1`, so walking from the current index while that holds is
+/// exactly the count of waitables a worker could dequeue right now - the
+/// real "signal count", unlike the `+0x1c` waiter counter that the wait
+/// callback adjusts after the fact.
+pub(crate) struct WaitManagerQueues {
+    /// Sum of ready entries over every queue.
+    pub(crate) ready: u64,
+    /// `(consumer index, ready entries)` per queue, in queue order.
+    pub(crate) queues: Vec<(u32, u32)>,
+}
+
+/// Read the delivered-work rings of the wait-manager class at `entry`.
+/// `None` when the class has no readable queue array (older snapshots, or
+/// a class that has not allocated its rings yet); the caller then falls
+/// back to the `+0x1c` counter. Bounded: at most 64 queues and 64 entries
+/// per queue, and any unreadable field abandons the snapshot.
+pub(crate) fn wait_manager_queues(memory: &GuestMemory, entry: u64) -> Option<WaitManagerQueues> {
+    const QUEUE_STRIDE: u64 = 0x6008;
+    const QUEUE_ENTRIES: u32 = 0x800;
+    const QUEUE_INDEX: u64 = 0x4;
+    const QUEUE_SEQUENCE: u64 = 0x8;
+    const MAX_QUEUES: u32 = 64;
+    const MAX_READY_SCAN: u32 = 64;
+    let base = memory.read_u64(entry.checked_add(0x8)?).ok()?;
+    let count = memory.read_u32(entry.checked_add(0x18)?).ok()?;
+    if base == 0 || count == 0 || count > MAX_QUEUES {
+        return None;
+    }
+    let mut ready = 0u64;
+    let mut queues = Vec::with_capacity(count as usize);
+    for index in 0..count {
+        let queue = base.checked_add(u64::from(index).checked_mul(QUEUE_STRIDE)?)?;
+        let tail = memory.read_u32(queue.checked_add(QUEUE_INDEX)?).ok()?;
+        let mut entries = 0u32;
+        while entries < MAX_READY_SCAN {
+            let slot = tail.wrapping_add(entries) & (QUEUE_ENTRIES - 1);
+            let sequence = memory
+                .read_u32(
+                    queue
+                        .checked_add(QUEUE_SEQUENCE)?
+                        .checked_add(u64::from(slot) * 4)?,
+                )
+                .ok()?;
+            if sequence != tail.wrapping_add(entries).wrapping_add(1) {
+                break;
+            }
+            entries += 1;
+        }
+        ready = ready.saturating_add(u64::from(entries));
+        queues.push((tail, entries));
+    }
+    Some(WaitManagerQueues { ready, queues })
+}
+
 /// One wait-manager class's rescue decision (the `[wait-mgr]` snapshot in
 /// `scheduler.rs`). Reads the class entry at `entry`: worker array at `+0`,
-/// thread count at `+0x14`, pending work at `+0x1c`; slots are 0x40 apart
-/// with a state word at `+0x10` and the event handle at `+0x18`. Work is
-/// signalled by claiming a slot and `SetEvent` on its handle, so pending
-/// work with every slot parked on an unsignalled event means that signal was
-/// lost: re-deliver it by signalling one parked slot's event.
+/// thread count at `+0x14`; slots are 0x40 apart with a state word at
+/// `+0x10` and the event handle at `+0x18`. Delivered work is counted from
+/// the ring queues ([`wait_manager_queues`]) when they are readable, and
+/// from the callback-maintained `+0x1c` counter otherwise. Work is
+/// signalled by claiming a slot and `SetEvent` on its handle, so delivered
+/// work with every slot parked on an unsignalled event means that signal
+/// was lost: re-deliver it by signalling one parked slot's event.
 ///
 /// Bounded and conservative: at most one slot per call, at most
 /// `MAX_RESCUE_SLOTS` slots scanned, and any unreadable field, non-event
@@ -2808,7 +2894,10 @@ pub(crate) fn rescue_wait_manager_class(
     const MAX_RESCUE_SLOTS: u32 = 64;
     let threads = memory.read_u64(entry).ok()?;
     let count = memory.read_u32(entry + 0x14).ok()?;
-    let pending = memory.read_u32(entry + 0x1c).ok()?;
+    let pending = match wait_manager_queues(memory, entry) {
+        Some(queues) => queues.ready,
+        None => u64::from(memory.read_u32(entry + 0x1c).ok()?),
+    };
     if threads == 0 || count == 0 || count > MAX_RESCUE_SLOTS || pending == 0 {
         return None;
     }
@@ -4452,5 +4541,80 @@ mod phoenix_cix_tests {
         memory.write_u32(ENTRY + 0x1c, 5).unwrap();
         memory.write_u32(SLOTS + 0x40 + 0x10, 1).unwrap();
         assert_eq!(rescue_wait_manager_class(&state, &memory, ENTRY), None);
+    }
+
+    #[test]
+    fn wait_manager_rescue_counts_delivered_ring_entries() {
+        // Class 0 with a readable ring queue: one completed waitable is
+        // delivered, every slot is parked and the callback's +0x1c counter
+        // reads zero. The ring is the authoritative signal, so the rescue
+        // still wakes a slot; once the ring is drained, a stale nonzero
+        // counter alone must not over-release.
+        let state = Arc::new(ServicesState::new(Arc::new(super::super::MockClock::new(
+            0,
+        ))));
+        let mut memory = GuestMemory::new();
+        const ENTRY: u64 = 0x4_0000;
+        const SLOTS: u64 = 0x5_0000;
+        const QUEUES: u64 = 0x6_0000;
+        memory
+            .map_region(ENTRY, 0x1000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory
+            .map_region(SLOTS, 0x1000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory
+            .map_region(QUEUES, 0x7000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let event = super::super::events::create_event_typed(&state, 1, 0, 0, 0, 0).unwrap();
+        memory.write_u64(ENTRY, SLOTS).unwrap();
+        memory.write_u32(ENTRY + 0x14, 1).unwrap();
+        memory.write_u64(ENTRY + 0x8, QUEUES).unwrap();
+        memory.write_u32(ENTRY + 0x18, 1).unwrap();
+        memory.write_u32(SLOTS + 0x10, 0).unwrap();
+        memory.write_u64(SLOTS + 0x18, event).unwrap();
+        // Consumer index 0, entry 0 ready: its sequence word reads index+1.
+        memory.write_u32(QUEUES + 0x4, 0).unwrap();
+        memory.write_u32(QUEUES + 0x8, 1).unwrap();
+        let snapshot = wait_manager_queues(&memory, ENTRY).unwrap();
+        assert_eq!(
+            (snapshot.ready, snapshot.queues.as_slice()),
+            (1, &[(0, 1)][..])
+        );
+        assert_eq!(rescue_wait_manager_class(&state, &memory, ENTRY), Some(0));
+        // Consume the redelivered wake, then leave the ring empty: the
+        // consumer marks entry 0 free with index + 0x800.
+        super::super::events::wait_for_single(&state, &mut memory, 1, event, 0, 0, false).unwrap();
+        memory.write_u32(QUEUES + 0x8, 0x800).unwrap();
+        memory.write_u32(ENTRY + 0x1c, 5).unwrap();
+        let snapshot = wait_manager_queues(&memory, ENTRY).unwrap();
+        assert_eq!(snapshot.ready, 0);
+        assert_eq!(rescue_wait_manager_class(&state, &memory, ENTRY), None);
+    }
+
+    #[test]
+    fn wait_manager_queues_walks_the_ring_across_the_index_wrap() {
+        let mut memory = GuestMemory::new();
+        const ENTRY: u64 = 0x4_0000;
+        const QUEUES: u64 = 0x6_0000;
+        memory
+            .map_region(ENTRY, 0x1000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory
+            .map_region(QUEUES, 0x7000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory.write_u64(ENTRY + 0x8, QUEUES).unwrap();
+        memory.write_u32(ENTRY + 0x18, 1).unwrap();
+        // Consumer index 0x7ff: entries at 0x7ff and 0 are ready, the
+        // third is not, so the walk stops at the first gap.
+        memory.write_u32(QUEUES + 0x4, 0x7ff).unwrap();
+        memory.write_u32(QUEUES + 0x8 + 0x7ff * 4, 0x800).unwrap();
+        memory.write_u32(QUEUES + 0x8, 0x801).unwrap();
+        memory.write_u32(QUEUES + 0x8 + 4, 0).unwrap();
+        let snapshot = wait_manager_queues(&memory, ENTRY).unwrap();
+        assert_eq!(
+            (snapshot.ready, snapshot.queues.as_slice()),
+            (2, &[(0x7ff, 2)][..])
+        );
     }
 }

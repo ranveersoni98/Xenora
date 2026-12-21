@@ -1664,12 +1664,34 @@ pump gate false -> movie callback never runs -> no BinkOpen -> no movie ->
 no picker. The causal link from the splash gate to the movie is inferred, not
 proven, because the movie record flags were not observable in v73.
 
-Next run's bounded watch (existing facility, no code needed):
-`XENORA_WATCH_RIPS=0x14293f1e0,0x1421b8940,0x143a1aeb9,0x143a1af1c,0x143a1af22,0x143a1af27,0x143a18620,0x14442ebe6,0x14442f056,0x145536e00`
-with a raised `XENORA_WATCH_RIP_REGS_MAX`. Absence of `0x1421b8940` confirms
-gate 1; hits at `0x143a1af27` prove the record flags pass; hits at
-`0x14442ebe6` print the movie object, whose `+452`/`+560` bytes identify the
-next gate.
+### Watch-address base and v76 measurement (2026-12-21, evidence class L)
+
+The `XENORA_WATCH_RIPS` list above was stated in PE file addresses.
+Xenora maps the image at `0x150000000` (the PE preferred base is
+`0x140000000`), so guest RIP watches need runtime addresses, i.e. file
+address `+ 0x10000000`. The v75 run watched the file addresses and reported
+zero hits for all ten; that was a wrong-base artifact, not evidence of
+absence. The log itself shows the relocation (`cleared skip byte at
+0x15684841e before the splash driver at 0x15081b270`). Corrected runtime
+addresses are `0x15081b270` (driver), `0x151c1ace0` (skip-byte getter,
+`mov al,[0x14684841e]`, i.e. runtime `0x15684841e`), `0x15293f1e0` (gate 1),
+`0x152237ba0` (pump), `0x1521b8940` (callback), and the movie chain at
+`0x153a1af27`, `0x15442ebe6`, `0x15442f056`, `0x155536e00`.
+
+v76 (the first run with the corrected addresses, ~11 minutes before a stale
+watchdog killed it) reached `splash_open=true`, 23 threads,
+`storage_completed=4199`, `pipelines_created=4`, `bink_open_calls=0`. Watches
+fired at `0x15293f1e0` (hits=1, `rcx=rdi=0x1c01196a30`, the packcache holder)
+and `0x15081b270` (hits=1); `0x152237ba0`, `0x1521b8940`, `0x15442ebe6` and
+`0x155536e00` were zero. So the driver executes and gate 1 executes, while
+the pump body and the callback do not. The driver decodes as: getter
+`0x141c1ace0`, `test al,al`, `jne 0x14081b2de` (skip pump; that path calls
+`0x142237d50` and `0x1421b8960`); the fall-through calls `0x142258cc0` and
+`0x142257e00`, builds the callback record at `rsp+0x30` and calls the pump
+`0x142237ba0` at `0x14081b2cf`. v77 watches those branch and call sites to
+decide whether the skip-byte branch is taken or the pump call is blocked by
+the preceding calls. No fix yet; the missing fifth packcache registration is
+still the open cause.
 
 ## Remaining work
 

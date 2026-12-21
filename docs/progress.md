@@ -1758,6 +1758,20 @@ returns from the splash create/movie call and reaches the pump. The only
 regularly executed watchpoints were `0x1523cb280` and `0x155441be0` (tens
 of thousands of hits). No fix claimed.
 
+A stack walk of every parked thread (v89: `XENORA_STACK_WALK_RIP` over the
+image, `XENORA_STACK_WALK_ALL=1`, 5 s threshold, real `.pdata` unwinding)
+then named where main blocks. Its chain is
+`0x1556a1e5a -> 0x155a91c0d -> 0x151d109c9 -> 0x1500661f0 -> 0x1553ebf3a -> 0x1553ec04f -> 0x15081b253 -> 0x142240da0 -> 0x1423cef51 -> Sleep`
+(innermost last): the splash initialization at `0x142240da0` (called from
+the function at `0x14081b24e`, before the pump driver) alternates between
+allocating and sleeping inside the phase wait stub `0x1423ceeb0` at
+`0x1423cef51`, i.e. it polls phase-semaphore handle `0x774`. That is the
+same supply break the earlier traces recorded, now seen directly from
+main's unwound stack: the stub never observes a release, the splash init
+never returns, and the pump/gate never run. Meanwhile the seven pipeline
+workers are parked on one semaphore (`count=0/32767`) whose futex is what
+the remaining ready thread spins on. No fix claimed.
+
 ## Remaining work
 
 The proposed 32-byte Xbox descriptor heap layout remains unverified (evidence

@@ -121,6 +121,19 @@ pub fn target_for_build(image_base: u64, build_hash_hex: &str) -> Option<Engagem
         .map(|layout| layout.resolve(image_base))
 }
 
+/// Lowercase hex BLAKE3 of an executable's file bytes, the form
+/// [`BuildId`] matches: 64 hex digits, no `0x` prefix.
+pub fn build_hash_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+
+    let digest = crate::services::d3d12_device::slot86_blake3(bytes);
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
 /// Whether the account picker is engaged in a run of a build named by
 /// `build_hash_hex`: false when the build is unknown, whatever memory holds.
 pub fn detect(words: &impl GuestWords, image_base: u64, build_hash_hex: &str) -> bool {
@@ -267,6 +280,21 @@ mod tests {
             }
             previous = listener;
         }
+    }
+
+    #[test]
+    fn build_hash_is_lowercase_blake3_hex() {
+        let hash = build_hash_hex(b"abc");
+        assert_eq!(
+            hash,
+            "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
+        );
+        assert_eq!(hash.len(), 64);
+        assert!(
+            hash.bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        );
+        assert_ne!(build_hash_hex(b"abd"), hash);
     }
 
     #[test]

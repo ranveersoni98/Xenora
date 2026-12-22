@@ -342,18 +342,41 @@ mod wave87_api_set_tests {
 mod wave87b_crt {
     use crate::cpu::ExitReason;
     use crate::imports::{ImportRegistry, ServiceStatus};
-    use crate::memory::{GuestMemory, MemoryError};
+    use crate::memory::{GuestMemory, MemoryError, SharedMemory};
 
     const MODULE: &str = "api-ms-win-crt-private-l1-1-0.dll";
+
+    /// A little-endian UTF-16 read source: the exclusive path reads the
+    /// `GuestMemory` directly, the shared path goes through each region's
+    /// own lock.
+    trait U16Source {
+        fn read_guest_u16(&self, address: u64) -> Result<u16, MemoryError>;
+    }
+
+    impl U16Source for GuestMemory {
+        fn read_guest_u16(&self, address: u64) -> Result<u16, MemoryError> {
+            self.read_u16(address)
+        }
+    }
+
+    impl U16Source for SharedMemory<'_> {
+        fn read_guest_u16(&self, address: u64) -> Result<u16, MemoryError> {
+            let mut bytes = [0u8; 2];
+            self.read_bytes(address, &mut bytes)?;
+            Ok(u16::from_le_bytes(bytes))
+        }
+    }
 
     fn advance(ptr: u64) -> Result<u64, ExitReason> {
         ptr.checked_add(2)
             .ok_or(ExitReason::MemoryFault(MemoryError::Overflow))
     }
 
-    fn wcschr(memory: &GuestMemory, mut ptr: u64, target: u16) -> Result<u64, ExitReason> {
+    fn wcschr(memory: &impl U16Source, mut ptr: u64, target: u16) -> Result<u64, ExitReason> {
         loop {
-            let ch = memory.read_u16(ptr).map_err(ExitReason::MemoryFault)?;
+            let ch = memory
+                .read_guest_u16(ptr)
+                .map_err(ExitReason::MemoryFault)?;
 
             if ch == target {
                 return Ok(ptr);
@@ -365,15 +388,19 @@ mod wave87b_crt {
         }
     }
 
-    fn wcsstr(memory: &GuestMemory, mut haystack: u64, needle: u64) -> Result<u64, ExitReason> {
-        let first = memory.read_u16(needle).map_err(ExitReason::MemoryFault)?;
+    fn wcsstr(memory: &impl U16Source, mut haystack: u64, needle: u64) -> Result<u64, ExitReason> {
+        let first = memory
+            .read_guest_u16(needle)
+            .map_err(ExitReason::MemoryFault)?;
 
         if first == 0 {
             return Ok(haystack);
         }
 
         loop {
-            let ch = memory.read_u16(haystack).map_err(ExitReason::MemoryFault)?;
+            let ch = memory
+                .read_guest_u16(haystack)
+                .map_err(ExitReason::MemoryFault)?;
 
             if ch == 0 {
                 return Ok(0);
@@ -384,13 +411,13 @@ mod wave87b_crt {
                 let mut n = needle;
 
                 loop {
-                    let expected = memory.read_u16(n).map_err(ExitReason::MemoryFault)?;
+                    let expected = memory.read_guest_u16(n).map_err(ExitReason::MemoryFault)?;
 
                     if expected == 0 {
                         return Ok(haystack);
                     }
 
-                    let actual = memory.read_u16(h).map_err(ExitReason::MemoryFault)?;
+                    let actual = memory.read_guest_u16(h).map_err(ExitReason::MemoryFault)?;
 
                     if actual != expected {
                         break;
@@ -415,8 +442,13 @@ mod wave87b_crt {
                 MODULE,
                 "wcschr",
                 ServiceStatus::Implemented,
-                |args, _, memory| wcschr(memory, args.rcx, args.rdx as u16),
+                |args, _, memory| wcschr(&*memory, args.rcx, args.rdx as u16),
             );
+            // Read-only UTF-16 scan: every access goes through the shared
+            // byte accessors, so it can run beside other guest slices.
+            registry.set_shared_handler(MODULE, "wcschr", |args, _, memory| {
+                wcschr(memory, args.rcx, args.rdx as u16)
+            });
         }
 
         if !registry.has_binding(MODULE, "wcsstr") {
@@ -424,8 +456,11 @@ mod wave87b_crt {
                 MODULE,
                 "wcsstr",
                 ServiceStatus::Implemented,
-                |args, _, memory| wcsstr(memory, args.rcx, args.rdx),
+                |args, _, memory| wcsstr(&*memory, args.rcx, args.rdx),
             );
+            registry.set_shared_handler(MODULE, "wcsstr", |args, _, memory| {
+                wcsstr(memory, args.rcx, args.rdx)
+            });
         }
     }
 

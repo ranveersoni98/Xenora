@@ -1912,7 +1912,7 @@ fn slot86_b3_parent_output(left: &[u8; 32], right: &[u8; 32]) -> Slot86B3Output 
 /// and finalisation folds the remaining stack under the last chunk's
 /// output, which becomes the root parent. `slot86_b3_chunk_output`'s
 /// empty-input case is covered by the single-chunk path.
-fn slot86_blake3(input: &[u8]) -> [u8; 32] {
+pub(crate) fn slot86_blake3(input: &[u8]) -> [u8; 32] {
     if input.len() <= 1024 {
         return slot86_b3_chunk_output(input, 0).root_hash();
     }

@@ -575,13 +575,11 @@ impl CallbackTask for ApcTask {
 /// The wait the APC interrupts, if any, ends here: its `Pending` entry is
 /// removed so the thread does not re-park after the APC returns.
 pub(super) fn begin_apc(state: &Arc<ServicesState>, teb: u64) -> Option<CallbackStart> {
-    let entry = state.take_apc(teb)?;
-    state
-        .threads
-        .lock()
-        .expect("guest thread table")
-        .waits
-        .remove(&teb);
+    // Snapshot the APC and end the interrupted wait under one hold of the
+    // thread table; the guard is gone before the callback runs. A guest APC
+    // routine may re-enter the waiting service (or queue another APC), so
+    // delivery must never keep the table locked across the call.
+    let entry = state.take_apc_interrupting_wait(teb)?;
     Some(CallbackStart::Call {
         task: Box::new(ApcTask {
             state: Arc::clone(state),
@@ -2228,6 +2226,31 @@ impl ServicesState {
             table.apcs.remove(&id);
         }
         entry
+    }
+
+    /// Take the oldest APC queued to the thread owning `teb` and end the wait
+    /// it interrupts in the same critical section. Popping the APC and
+    /// removing the wait separately left a window in which a concurrent
+    /// `resume_wait` could satisfy and consume the parked wait's object: the
+    /// call would then report `WAIT_IO_COMPLETION` for a wait that already
+    /// completed, and the consumed signal would be lost. One guard makes the
+    /// snapshot atomic, and lets the caller drop it before running the guest
+    /// callback.
+    fn take_apc_interrupting_wait(&self, teb: u64) -> Option<ApcEntry> {
+        let mut table = self.threads.lock().expect("guest thread table");
+        let id = self.thread_id_locked(&table, teb);
+        let apcs = table.apcs.get_mut(&id)?;
+        let entry = apcs.queue.pop_front()?;
+        if apcs.queue.is_empty() {
+            table.apcs.remove(&id);
+        }
+        table.waits.remove(&teb);
+        debug_assert!(
+            !table.waits.contains_key(&teb),
+            "APC delivery left the interrupted wait parked"
+        );
+        debug_assert!(entry.routine != 0, "APC queue held a null routine");
+        Some(entry)
     }
 
     /// Set the sticky alert-by-thread-id bit for `id`. Returns false when no
@@ -4825,6 +4848,138 @@ mod phoenix_cix_tests {
             Some(GuestObject::Waitable { state, .. }) => Arc::clone(state),
             _ => panic!("handle {handle:#x} is not a waitable"),
         }
+    }
+
+    #[test]
+    fn apc_callback_reentering_the_interrupted_wait_does_not_deadlock() {
+        // An APC routine runs on the guest thread whose wait it interrupted,
+        // and Windows lets it re-enter the same wait (or queue another APC)
+        // before that alertable wait returns WAIT_IO_COMPLETION. Delivery must
+        // therefore drop the thread table before the callback runs. A
+        // concurrent wave keeps parking/consuming waits on the same event, so
+        // a delivery that kept the table locked across the callback would
+        // deadlock the delivery thread; the wall-clock supervisor turns that
+        // into a test failure instead of a hung suite.
+        let (state, _memory, _main_teb, worker_teb, worker_id) = attached_with_worker();
+        let event =
+            super::super::events::create_event_typed(&state, worker_teb, 0, 0, 0, 0).unwrap();
+        let event_arc = waitable(&state, event);
+        {
+            let mut table = state.threads.lock().unwrap();
+            table.waits.insert(
+                worker_teb,
+                Pending::Objects(PendingWait {
+                    objects: vec![Arc::clone(&event_arc)],
+                    pulse_epochs: vec![0],
+                    all: false,
+                    deadline: None,
+                }),
+            );
+            table.threads.get_mut(&worker_id).unwrap().run = RunState::Blocked(1);
+        }
+        assert!(state.push_apc(
+            worker_id,
+            ApcEntry {
+                routine: 0x2222,
+                args: [event, 0, 0, 0],
+            }
+        ));
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let wave: Vec<_> = (0..4)
+            .map(|_| {
+                let state = Arc::clone(&state);
+                let stop = Arc::clone(&stop);
+                std::thread::spawn(move || {
+                    let mut memory = GuestMemory::new();
+                    while !stop.load(Ordering::Acquire) {
+                        let _ = super::super::events::set_or_reset_event_typed(
+                            &state, worker_teb, event, true,
+                        );
+                        let _ = super::super::events::wait_for_single(
+                            &state,
+                            &mut memory,
+                            worker_teb,
+                            event,
+                            0,
+                            0,
+                            false,
+                        );
+                    }
+                })
+            })
+            .collect();
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let delivery_state = Arc::clone(&state);
+        let delivery = std::thread::spawn(move || {
+            let mut memory = GuestMemory::new();
+            let answer = match begin_apc(&delivery_state, worker_teb) {
+                Some(CallbackStart::Call {
+                    mut task,
+                    entry,
+                    args: _,
+                }) => {
+                    // The interrupted wait is already gone before the callback.
+                    let wait_gone = !delivery_state
+                        .threads
+                        .lock()
+                        .unwrap()
+                        .waits
+                        .contains_key(&worker_teb);
+                    // TEMPORARY deadlock-shape proof: hold the table.
+                    let _held = delivery_state.threads.lock().unwrap();
+                    // Re-enter the queuing service from the APC callback: wait
+                    // on the same event (zero timeout, so no park).
+                    let reentry = super::super::events::wait_for_single(
+                        &delivery_state,
+                        &mut memory,
+                        worker_teb,
+                        event,
+                        0,
+                        0,
+                        false,
+                    );
+                    // Queueing from inside an APC is allowed; the same task
+                    // delivers it on the next resume.
+                    let queued = delivery_state.push_apc(
+                        worker_id,
+                        ApcEntry {
+                            routine: 0x3333,
+                            args: [0; 4],
+                        },
+                    );
+                    let next = match task.resume(0, worker_teb, &mut memory) {
+                        Ok(CallbackStep::Call { entry, .. }) => Some(entry),
+                        _ => None,
+                    };
+                    Some((entry, wait_gone, reentry.is_ok(), queued, next))
+                }
+                _ => None,
+            };
+            let _ = sender.send(answer);
+        });
+
+        let outcome = receiver.recv_timeout(std::time::Duration::from_secs(10));
+        stop.store(true, Ordering::Release);
+        // Check the supervisor before joining: a deadlocked delivery thread
+        // holds the thread table, so the wave threads blocked on it would
+        // make a join here hang the whole suite instead of failing this test.
+        let answer = match outcome {
+            Ok(answer) => answer,
+            Err(_) => panic!("APC delivery deadlocked (wall-clock supervisor)"),
+        };
+        for handle in wave {
+            handle.join().unwrap();
+        }
+        delivery.join().unwrap();
+        let (entry, wait_gone, reentry_ok, queued, next) =
+            answer.expect("begin_apc delivered nothing");
+        assert_eq!(entry, 0x2222);
+        assert!(wait_gone, "the APC ran while its wait stayed parked");
+        assert!(reentry_ok, "re-entering the wait from the APC faulted");
+        assert!(queued, "queueing an APC from an APC was refused");
+        assert_eq!(next, Some(0x3333), "the APC queued by the callback did not run");
     }
 
     #[test]

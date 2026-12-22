@@ -305,6 +305,18 @@ impl<'a> GuestAccess<'a> {
         }
     }
 
+    /// The region-locked byte view in both modes. A shared slice returns the
+    /// handle its permit already covers; the exclusive arm wraps its own
+    /// memory, where no other slice runs and the per-region locks are
+    /// uncontended. Callers that only read and write guest pointers through
+    /// this view do not need an [`ExclusiveWindow`].
+    pub(crate) fn shared_memory(&self) -> SharedMemory<'_> {
+        match self {
+            Self::Exclusive(memory) => SharedMemory::new(memory),
+            Self::Shared { shared, .. } => *shared,
+        }
+    }
+
     /// Read bytes; works in both modes (`GuestMemory` reads take `&self`).
     pub(crate) fn read_bytes(&self, address: u64, dst: &mut [u8]) -> Result<(), MemoryError> {
         match self {

@@ -1351,6 +1351,16 @@ fn parallel_pairs_enabled() -> bool {
 /// value cannot spawn an unbounded number of host threads per turn.
 const MAX_PARALLEL_SLICES: usize = 32;
 
+/// Upper bound on live wave workers, which is not the per-turn wave width
+/// above. Runnable demand grows the pool and a parked worker keeps its own
+/// thread, so the worst case is one worker per running guest thread plus one
+/// per parked guest thread. The guest caps threads at
+/// [`crate::services::threads::MAX_THREADS`] (128), so twice that bounds both
+/// sets. Each worker is one OS thread with Rust's default 2 MiB stack
+/// reservation (lazily committed on macOS), so this is at most 512 MiB of
+/// reserved address space - a budget, not resident memory.
+const MAX_WAVE_WORKERS: usize = 2 * crate::services::threads::MAX_THREADS;
+
 /// Most guest slices one scheduler turn may run at once: every core the host
 /// offers, capped by [`MAX_PARALLEL_SLICES`]. `XENORA_CONCURRENT_SLICES` still
 /// overrides the width for A/B measurement, and
@@ -1763,16 +1773,18 @@ struct HostSliceWorker {
     /// Runs the worker loop as a host-executor body (token or token-free).
     executor: crate::host_threads::HostExecutor,
     jobs: Option<std::sync::mpsc::Sender<HostSliceJob>>,
-    done: std::sync::mpsc::Receiver<TokenBound<ExecutionResult>>,
+    done: std::sync::mpsc::Receiver<TokenBound<(CpuState, ExecutionResult)>>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
 /// One slice handed to the worker: raw addresses valid until the matching
-/// completion is received.
+/// completion is received. The CPU (which carries the TEB in `gs_base`) is
+/// owned by the body for the slice, not borrowed through a pointer: the
+/// worker returns it with the completion.
 struct HostSliceJob {
     engine: usize,
     memory: usize,
-    cpu: usize,
+    cpu: TokenBound<CpuState>,
     graphics: usize,
     limit: usize,
 }
@@ -1780,7 +1792,8 @@ struct HostSliceJob {
 impl HostSliceWorker {
     fn new() -> Self {
         let (jobs, job_rx) = std::sync::mpsc::channel::<HostSliceJob>();
-        let (done_tx, done) = std::sync::mpsc::channel::<TokenBound<ExecutionResult>>();
+        let (done_tx, done) =
+            std::sync::mpsc::channel::<TokenBound<(CpuState, ExecutionResult)>>();
         let executor = crate::host_threads::HostExecutor::new();
         let handle = executor.spawn(move |guard| {
             // Wait for the next slice without the token: the guest body
@@ -1800,7 +1813,8 @@ impl HostSliceWorker {
                 // duration; the erased lifetimes never outlive the job.
                 let engine = unsafe { &mut *(job.engine as *mut SliceEngine<'static>) };
                 let memory = unsafe { &mut *(job.memory as *mut GuestMemory) };
-                let cpu = unsafe { &mut *(job.cpu as *mut CpuState) };
+                // Owned for this slice's lifetime, returned below.
+                let TokenBound(mut cpu) = job.cpu;
                 let graphics = unsafe {
                     &*(job.graphics
                         as *const std::sync::Arc<
@@ -1810,9 +1824,9 @@ impl HostSliceWorker {
                 let result = crate::graphics::GraphicsContext::with_guest_write_epochs(
                     graphics,
                     memory,
-                    |memory| engine.run_slice(cpu, memory, job.limit),
+                    |memory| engine.run_slice(&mut cpu, memory, job.limit),
                 );
-                if done_tx.send(TokenBound(result)).is_err() {
+                if done_tx.send(TokenBound((cpu, result))).is_err() {
                     break;
                 }
             }
@@ -1839,15 +1853,20 @@ impl HostSliceWorker {
             .send(HostSliceJob {
                 engine: engine as *mut SliceEngine<'_> as usize,
                 memory: memory as *mut GuestMemory as usize,
-                cpu: cpu as *mut CpuState as usize,
+                // Hand the CPU (and with it the TEB) to the body; it comes
+                // back on the completion below.
+                cpu: TokenBound(std::mem::take(cpu)),
                 graphics: graphics as *const _ as usize,
                 limit,
             })
             .expect("guest slice worker");
-        self.done
+        let (returned, result) = self
+            .done
             .recv()
             .expect("guest slice completion")
-            .into_inner()
+            .into_inner();
+        *cpu = returned;
+        result
     }
 }
 
@@ -2216,17 +2235,18 @@ impl SlicePool {
     /// wait. A parked worker is not reading its job channel, so it must not
     /// count against the wave width: the caller asks for as many runnable
     /// slices as it wants to dispatch, and parked slices do not shrink that.
-    /// The total stays bounded by [`MAX_PARALLEL_SLICES`]; if that many
-    /// workers are parked, the surplus jobs still come back unstarted.
+    /// Growth is by runnable demand only, bounded by [`MAX_WAVE_WORKERS`]
+    /// (the documented host-thread budget); the per-turn wave width
+    /// [`MAX_PARALLEL_SLICES`] does not cap the pool.
     fn ensure_free(&mut self, count: usize) {
-        let count = count.min(MAX_PARALLEL_SLICES);
+        let count = count.min(MAX_WAVE_WORKERS);
         loop {
             let free = self
                 .workers
                 .iter()
                 .filter(|worker| !worker.parked.load(std::sync::atomic::Ordering::Relaxed))
                 .count();
-            if free >= count || self.workers.len() >= MAX_PARALLEL_SLICES {
+            if free >= count || self.workers.len() >= MAX_WAVE_WORKERS {
                 break;
             }
             let index = self.workers.len();
@@ -4754,9 +4774,11 @@ impl Scheduler {
             // callback registered for the UI event means the start screen is
             // interactive. `engagement::detect` resolves the known layout's
             // RVAs against the placed image's real base and gates the bounded
-            // walk on the title build hash (`XENORA_BUILD_HASH`, hex prefix or
-            // full hash); an unknown build or image degrades to "none"
-            // instead of reading unrelated addresses.
+            // walk on the title build hash: the main executable's BLAKE3 hex
+            // recorded in `ServicesState` at image load, or the
+            // `XENORA_BUILD_HASH` test/dev override (hex prefix or full hash),
+            // which wins when set. An unknown build or image degrades to
+            // "none" instead of reading unrelated addresses.
             //
             // Addresses are quoted as RVAs under a mapping base:
             // 0x142355ef0 and 0x152355ef0 are the SAME callback under the
@@ -4765,13 +4787,20 @@ impl Scheduler {
             // their base.
             static ENGAGEMENT_HASH: std::sync::OnceLock<Option<String>> =
                 std::sync::OnceLock::new();
-            let engagement_hash =
-                ENGAGEMENT_HASH.get_or_init(|| std::env::var("XENORA_BUILD_HASH").ok());
-            let engagement_str = match engagement_engaged(
+            let engagement_hash = ENGAGEMENT_HASH.get_or_init(|| {
+                engagement_build_hash(&self.state, std::env::var("XENORA_BUILD_HASH").ok())
+            });
+            let engagement = engagement_engaged(
                 memory,
                 memory.main_image.map(|image| image.base),
                 engagement_hash.as_deref(),
-            ) {
+            );
+            // Publish the result for the controller's menu gate: the
+            // account-picker callback being registered means the start
+            // screen accepts input even before the draw-count heuristic
+            // would notice it.
+            self.state.set_engagement(engagement.unwrap_or(false));
+            let engagement_str = match engagement {
                 Some(engaged) => engaged.to_string(),
                 None => "none".to_owned(),
             };
@@ -8505,6 +8534,10 @@ impl Scheduler {
                         }
                     }
                 }
+                // Every slice but the first goes back: the first is the
+                // caller's pick and runs on the serial path, while slices
+                // 1..index had their CPUs restored above and must be queued
+                // again or they stay Ready with nothing to pick them.
                 for slice in &slices[1..] {
                     self.put_back_pick(slice.id, slice.credit);
                 }
@@ -9646,6 +9679,17 @@ fn engagement_engaged(
 ) -> Option<bool> {
     let (image_base, build_hash) = (image_base?, build_hash?);
     Some(crate::engagement::detect(memory, image_base, build_hash))
+}
+
+/// The build hash the engagement walk uses. `XENORA_BUILD_HASH` is a
+/// test/dev override and wins; otherwise the hash `ServicesState` recorded
+/// from the main executable at image load is used. Neither present means the
+/// walk is skipped.
+fn engagement_build_hash(
+    state: &crate::services::ServicesState,
+    override_hash: Option<String>,
+) -> Option<String> {
+    override_hash.or_else(|| state.build_hash().map(str::to_owned))
 }
 
 fn any_long_blocked_in(parked: &std::collections::BTreeMap<u32, usize>, turns: usize) -> bool {
@@ -13309,6 +13353,36 @@ mod wave_pool_tests {
         );
     }
 
+    /// The pool is bounded by runnable demand and the host-thread budget, not
+    /// by the per-turn wave width: with every worker of the old 32 cap parked,
+    /// surplus runnable jobs still start instead of being handed back.
+    #[test]
+    fn parked_workers_past_the_wave_cap_do_not_starve_runnable_jobs() {
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x1000, 0x1000, MemoryPermissions::READ_WRITE_EXECUTE)
+            .unwrap();
+        memory.write_bytes(0x1000, &[0xF4]).unwrap(); // hlt
+        let mut pool = SlicePool::default();
+        let cap = super::MAX_PARALLEL_SLICES;
+        pool.ensure(cap);
+        for worker in &pool.workers {
+            worker
+                .parked
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        let jobs: Vec<WaveJob> = (0..cap as u32 + 8)
+            .map(|id| job(&memory, id, 0x1000, 1))
+            .collect();
+        let done = completed(pool.dispatch(jobs));
+        assert_eq!(done.len(), cap + 8, "runnable jobs were handed back");
+        assert_eq!(
+            pool.worker_count(),
+            cap + (cap + 8),
+            "the pool did not grow by runnable demand over the parked workers"
+        );
+    }
+
     /// The wave hands each slice to `settle` the moment it arrives, not after
     /// every slice finished: the two one-instruction slices settle while the
     /// long loop is still running, so the loop's id is last in the order.
@@ -13969,9 +14043,13 @@ mod bookkeeping_invariant_tests {
 
 #[cfg(test)]
 mod engagement_diagnostic_tests {
-    use super::engagement_engaged;
-    use crate::engagement::{self, DEFAULT_IMAGE_BASE, GuestWords, KNOWN_LAYOUTS, SERIES_X_1_0_2_1};
+    use super::{engagement_build_hash, engagement_engaged};
+    use crate::engagement::{
+        self, DEFAULT_IMAGE_BASE, GuestWords, KNOWN_LAYOUTS, SERIES_X_1_0_2_1,
+    };
     use crate::memory::{GuestMemory, MemoryPermissions};
+    use crate::services::{MockClock, ServicesState};
+    use std::sync::Arc;
 
     /// A non-default mapping base, as a placed image can have.
     const BASE: u64 = 0x1_4000_0000;
@@ -14043,8 +14121,45 @@ mod engagement_diagnostic_tests {
         }
         assert!(!engagement::detect(&PanicOnRead, BASE, "0000000000000000"));
         let memory = GuestMemory::new();
-        assert_eq!(engagement_engaged(&memory, None, Some("b99f876b74d4a77f")), None);
+        assert_eq!(
+            engagement_engaged(&memory, None, Some("b99f876b74d4a77f")),
+            None
+        );
         assert_eq!(engagement_engaged(&memory, Some(BASE), None), None);
+    }
+
+    /// ServicesState carries the executable hash recorded at image load:
+    /// with it the hub is walked and the matching listener found; without
+    /// it the walk is skipped. `XENORA_BUILD_HASH` remains an override.
+    #[test]
+    fn services_build_hash_gates_the_walk() {
+        let layout = KNOWN_LAYOUTS[0];
+        let memory = memory_with_hub(layout.resolve(BASE).callback);
+        let state = ServicesState::new(Arc::new(MockClock::new(0)));
+        assert_eq!(state.build_hash(), None);
+        assert_eq!(
+            engagement_engaged(
+                &memory,
+                Some(BASE),
+                engagement_build_hash(&state, None).as_deref()
+            ),
+            None
+        );
+        state.set_build_hash(SERIES_X_1_0_2_1.prefix.to_owned());
+        assert_eq!(state.build_hash(), Some(SERIES_X_1_0_2_1.prefix));
+        assert_eq!(
+            engagement_engaged(
+                &memory,
+                Some(BASE),
+                engagement_build_hash(&state, None).as_deref()
+            ),
+            Some(true)
+        );
+        // The environment-style override wins over the executable hash.
+        assert_eq!(
+            engagement_build_hash(&state, Some("0000000000000000".to_owned())).as_deref(),
+            Some("0000000000000000")
+        );
     }
 }
 
@@ -14186,6 +14301,49 @@ mod wave_take_hardening_tests {
         assert!(
             matches!(turn, Turn::Stop(Outcome::Halted)),
             "the due waiter was not serviced with an empty ready queue"
+        );
+    }
+}
+
+#[cfg(test)]
+mod host_slice_worker_tests {
+    use super::{HostSliceWorker, SliceEngine};
+    use crate::cpu::{CpuState, ExitReason};
+    use crate::imports::ImportRegistry;
+    use crate::memory::{GuestMemory, MemoryPermissions};
+    use crate::services::{MockClock, ServicesState};
+    use std::sync::{Arc, Mutex};
+
+    /// The worker body owns the CPU it runs (and with it the TEB in
+    /// `gs_base`) and returns it on completion: the caller's context advances
+    /// by exactly the executed instructions, with no shared raw pointer.
+    #[test]
+    fn the_host_slice_worker_owns_and_returns_the_cpu() {
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(
+                0x1000,
+                0x1000,
+                MemoryPermissions::READ_EXECUTE,
+                &[0x90; 0x1000],
+            )
+            .unwrap();
+        let registry = ImportRegistry::new();
+        let state = ServicesState::new(Arc::new(MockClock::new(0)));
+        let exit_latch = Mutex::new(None);
+        let mut engine = SliceEngine::Interpreter {
+            registry: &registry,
+            state: &state,
+            exit_latch: &exit_latch,
+        };
+        let mut cpu = CpuState::new(0x1000, 0x2000);
+        let worker = HostSliceWorker::new();
+        let result = worker.run(&mut engine, &mut memory, &mut cpu, &state.graphics, 2);
+        assert_eq!(result.exit_reason, ExitReason::StepLimitExceeded);
+        assert_eq!(result.instructions_executed, 2);
+        assert_eq!(
+            cpu.rip, 0x1002,
+            "the CPU the worker owned was not returned to the caller"
         );
     }
 }

@@ -109,6 +109,12 @@ pub struct ServicesState {
     pub clock: Arc<dyn Clock>,
     clock_origin: u64,
     pub process_id: u32,
+    /// BLAKE3 hex of the main executable, recorded once at image load.
+    /// The engagement diagnostic uses it to select per-build offsets.
+    build_hash: OnceLock<String>,
+    /// Latest account-picker engagement detection (see
+    /// [`crate::engagement`]). Read by the controller's menu gate.
+    engagement: AtomicBool,
     priority_boost_disabled: AtomicBool,
     pub thread_id: u32,
     /// Characteristics the guest is told it runs on. These are simulated and
@@ -502,6 +508,31 @@ impl ConsoleState {
 }
 
 impl ServicesState {
+    /// The main executable's BLAKE3 hex, once image load has recorded it.
+    pub fn build_hash(&self) -> Option<&str> {
+        self.build_hash.get().map(String::as_str)
+    }
+
+    /// Record the main executable's BLAKE3 hex. The first value wins, so a
+    /// later load cannot silently retarget per-build offsets.
+    pub fn set_build_hash(&self, hash: String) {
+        let _ = self.build_hash.set(hash);
+    }
+
+    /// Whether the account-picker engagement screen was last detected as
+    /// interactive.
+    pub fn engagement(&self) -> bool {
+        self.engagement.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Record the latest engagement detection result.
+    pub fn set_engagement(&self, engaged: bool) {
+        self.engagement
+            .store(engaged, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl ServicesState {
     /// Record that `teb`'s parked futex word changed (hybrid mode).
     pub(crate) fn note_word_woken(&self, teb: u64) {
         self.word_woken
@@ -527,7 +558,9 @@ impl ServicesState {
             clock,
             priority_boost_disabled: AtomicBool::new(false),
             process_id: 0x4100, // Synthetic process ID
-            thread_id: 0x4104,  // Synthetic main thread ID
+            build_hash: OnceLock::new(),
+            engagement: AtomicBool::new(false),
+            thread_id: 0x4104, // Synthetic main thread ID
             guest_profile: sysinfo::GuestSystemProfile::default(),
             objects: {
                 let objects = ObjectState {
@@ -1215,5 +1248,20 @@ mod last_error_tests {
         .unwrap();
         assert_eq!(state.last_error(teb), 42);
         assert!(state.retire_thread_last_error(teb));
+    }
+}
+
+#[cfg(test)]
+mod engagement_state_tests {
+    use super::*;
+
+    #[test]
+    fn engagement_defaults_off_and_round_trips() {
+        let state = ServicesState::new(Arc::new(MockClock::new(0)));
+        assert!(!state.engagement());
+        state.set_engagement(true);
+        assert!(state.engagement());
+        state.set_engagement(false);
+        assert!(!state.engagement());
     }
 }

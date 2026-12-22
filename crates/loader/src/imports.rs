@@ -8,7 +8,7 @@
 
 use crate::cpu::{CpuState, ExitReason, Register};
 use crate::import_table::{ImportKind, ImportName, ImportTableError, MAX_NAME_LEN, parse_imports};
-use crate::memory::{GuestMemory, MemoryError};
+use crate::memory::{GuestMemory, MemoryError, SharedMemory};
 use crate::pe::ParsedPe;
 use std::collections::HashMap;
 use std::fmt;
@@ -180,6 +180,17 @@ pub type ServiceHandler = Arc<
     dyn Fn(&Win64Args, &mut CpuState, &mut GuestMemory) -> Result<u64, ExitReason> + Send + Sync,
 >;
 
+/// Handler for a service that touches guest memory only through the
+/// region-locked [`SharedMemory`] accessors. When a descriptor has one,
+/// dispatch runs it without an exclusive window, so other guest slices keep
+/// executing; a service that mutates the region table must stay on
+/// [`ServiceHandler`].
+pub(crate) type SharedServiceHandler = Arc<
+    dyn for<'a> Fn(&Win64Args, &mut CpuState, &SharedMemory<'a>) -> Result<u64, ExitReason>
+        + Send
+        + Sync,
+>;
+
 /// Checks the interface object a slot was called on before dispatch.
 ///
 /// `Ok(())` admits the call. `Err(value)` is placed in RAX and returned to the
@@ -316,6 +327,10 @@ pub struct ServiceDescriptor {
     /// Whether the canonical registration key is a symbolic name or an ordinal.
     pub kind: ImportKind,
     pub handler: ServiceHandler,
+    /// Optional region-locked implementation of the same service. Dispatch
+    /// uses it instead of taking an exclusive window; only services that
+    /// never mutate the region table may set it.
+    pub(crate) shared_handler: Option<SharedServiceHandler>,
     pub status: ServiceStatus,
     /// Whether the status came from an explicit status argument or a later
     /// [`ImportRegistry::set_status`] call. [`ImportRegistry::register`] uses
@@ -810,6 +825,7 @@ impl ImportRegistry {
             symbol: key.1.to_string(),
             kind: key.1.kind(),
             handler,
+            shared_handler: None,
             status,
             status_explicit,
             data_import: false,

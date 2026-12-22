@@ -118,6 +118,38 @@ impl ImportRegistry {
         }
     }
 
+    /// Give an already registered service a region-locked implementation
+    /// that dispatch may run without an exclusive window.
+    ///
+    /// # Panics
+    ///
+    /// If the service is not registered. Only a plain service (no method
+    /// guard, callback task or context-service behavior) is accepted: those
+    /// dispatcher paths need the exclusive view, so setting a shared handler
+    /// on one would silently skip their behavior.
+    pub(crate) fn set_shared_handler<F>(&mut self, module: &str, symbol: &str, handler: F)
+    where
+        F: for<'a> Fn(
+                &Win64Args,
+                &mut CpuState,
+                &SharedMemory<'a>,
+            ) -> Result<u64, ExitReason>
+            + Send
+            + Sync
+            + 'static,
+    {
+        let index = self
+            .service_index(module, symbol)
+            .expect("registered service");
+        assert!(
+            self.callback_task(index).is_none()
+                && self.method_entry(index).is_none()
+                && !self.is_context_service(index),
+            "{module}!{symbol} has a dispatcher-only path and cannot run shared"
+        );
+        self.handlers[index].shared_handler = Some(Arc::new(handler));
+    }
+
     /// Register a guest interface-slot entry that reuses the handler and
     /// callback task of an existing named export.
     ///
@@ -162,6 +194,7 @@ impl ImportRegistry {
             symbol: key.1.to_string(),
             kind: ImportKind::Name,
             handler,
+            shared_handler: None,
             status,
             status_explicit,
             data_import: false,

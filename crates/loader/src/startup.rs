@@ -616,6 +616,9 @@ fn run_startup_with(
         size: pe.size_of_image,
         entry_point: image.entry_point,
     });
+    if let Some(state) = scheduler_state {
+        state.set_build_hash(crate::engagement::build_hash_hex(bytes));
+    }
     crate::exceptions::register_exception_directory(
         bytes,
         layout.image_base,

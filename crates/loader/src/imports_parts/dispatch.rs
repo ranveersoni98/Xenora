@@ -319,6 +319,84 @@ impl ImportRegistry {
         self.trampoline_to_service.contains(index) || self.dynamic_trampolines.contains_index(index)
     }
 
+    /// Dispatch a service call from a slice that may hold guest memory
+    /// shared.
+    ///
+    /// A plain service with a region-locked [`SharedServiceHandler`] runs over
+    /// [`SharedMemory`] without an exclusive window, so the other concurrent
+    /// slices keep executing. Every other call - return sentinels, exception
+    /// resume, callback frames, context services, method guards, and services
+    /// that only have the exclusive handler - keeps the exclusive path.
+    /// Returns `None` when an exclusive window could not be taken; the caller
+    /// retries the instruction on a later slice.
+    pub(crate) fn dispatch_with_access(
+        &self,
+        rip: u64,
+        cpu: &mut CpuState,
+        access: &mut crate::dbt::GuestAccess<'_>,
+    ) -> Option<Result<(), ExitReason>> {
+        if let Some(index) = self.trampoline_index(rip)
+            && self.handlers[index].shared_handler.is_some()
+            && self.callback_task(index).is_none()
+            && self.method_entry(index).is_none()
+            && !self.is_context_service(index)
+        {
+            let memory = access.shared_memory();
+            return Some(self.dispatch_shared(index, cpu, &memory));
+        }
+        access.with_exclusive(|memory| self.dispatch(rip, cpu, memory))
+    }
+
+    /// Resolve a RIP in the trampoline range to its service index, without
+    /// accepting return sentinels (those are below the base).
+    fn trampoline_index(&self, rip: u64) -> Option<usize> {
+        if rip < IMPORT_TRAMPOLINE_BASE_VA {
+            return None;
+        }
+        self.trampoline_to_service
+            .get(rip)
+            .or_else(|| self.dynamic_trampolines.get(rip))
+    }
+
+    /// Run one plain service over the region-locked memory view. Mirrors the
+    /// tail of [`Self::dispatch_service`] for a service with no method guard,
+    /// callback task or context-service behavior.
+    fn dispatch_shared(
+        &self,
+        service_idx: usize,
+        cpu: &mut CpuState,
+        memory: &SharedMemory<'_>,
+    ) -> Result<(), ExitReason> {
+        CURRENT_TEB.with(|cell| cell.set(cpu.gs_base));
+        let descriptor = &self.handlers[service_idx];
+        let shared_handler = descriptor
+            .shared_handler
+            .as_ref()
+            .expect("shared dispatch has a shared handler");
+        let rsp = cpu.get(Register::Rsp);
+        let ret_addr = memory.read_u64(rsp).map_err(ExitReason::MemoryFault)?;
+        let after = rsp
+            .checked_add(8)
+            .ok_or(ExitReason::MemoryFault(MemoryError::Overflow))?;
+        let args = Win64Args::new(cpu);
+        let preserved = Nonvolatile::of(cpu);
+        let value = shared_handler(&args, cpu, memory)?;
+        if !preserved.matches(cpu) {
+            return Err(ExitReason::ServiceAbiViolation);
+        }
+        record_service_provenance(
+            &descriptor.module,
+            &descriptor.symbol,
+            ret_addr,
+            &args,
+            value,
+        );
+        cpu.set(Register::Rax, value);
+        cpu.set(Register::Rsp, after);
+        cpu.rip = ret_addr;
+        self.end_call()
+    }
+
     /// Dispatch a service call when guest RIP hits a service trampoline.
     pub fn dispatch(
         &self,
@@ -716,6 +794,75 @@ impl ImportRegistry {
             return Err(ExitReason::GuestYield);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod shared_dispatch_tests {
+    use super::*;
+    use crate::dbt::GuestAccess;
+    use crate::memory::MemoryPermissions;
+    use std::time::{Duration, Instant};
+
+    /// A service with a shared handler must run while another thread is
+    /// active in a shared slice. The exclusive path cannot: it waits for that
+    /// thread's permit to park and gives up after 250 ms. The peer holds its
+    /// shared access for longer than that, so a `Some` result and a fast
+    /// completion prove the window was not taken.
+    #[test]
+    fn shared_service_runs_while_another_shared_slice_is_active() {
+        const STACK: u64 = 0x1800;
+        const RETURN: u64 = 0x4000;
+        const OUT: u64 = 0x1100;
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x1000, 0x2000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory.write_u64(STACK, RETURN).unwrap();
+
+        let mut registry = ImportRegistry::new();
+        registry.register_with_status(
+            "test.dll",
+            "Shared",
+            ServiceStatus::Implemented,
+            |_, _, _| panic!("the exclusive handler ran for a shared service"),
+        );
+        registry.set_shared_handler("test.dll", "Shared", |_, _, memory| {
+            memory
+                .write_u64(OUT, 0x1234)
+                .map_err(ExitReason::MemoryFault)?;
+            Ok(0x99)
+        });
+        let index = registry.service_index("test.dll", "Shared").unwrap();
+        let address = registry.dynamic_trampolines().expose(index);
+        let mut cpu = CpuState::new(address, STACK);
+
+        std::thread::scope(|scope| {
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+            let memory = &memory;
+            scope.spawn(move || {
+                let access = GuestAccess::shared(memory);
+                ready_tx.send(()).unwrap();
+                std::thread::sleep(Duration::from_millis(400));
+                drop(access);
+            });
+            ready_rx.recv().unwrap();
+
+            let mut access = GuestAccess::shared(&memory);
+            let started = Instant::now();
+            let dispatched = registry.dispatch_with_access(address, &mut cpu, &mut access);
+            let elapsed = started.elapsed();
+            dispatched
+                .expect("the shared dispatch took an exclusive window")
+                .expect("shared service");
+            assert!(
+                elapsed < Duration::from_millis(250),
+                "shared dispatch waited {elapsed:?} for a window"
+            );
+        });
+        assert_eq!(cpu.get(Register::Rax), 0x99);
+        assert_eq!(cpu.rip, RETURN);
+        assert_eq!(memory.read_u64(OUT).unwrap(), 0x1234);
     }
 }
 

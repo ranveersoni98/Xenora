@@ -14,7 +14,8 @@ static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
 
 unsafe extern "C" {
     fn pthread_jit_write_protect_np(enabled: i32);
-    fn sys_dcache_flush(start: *mut libc::c_void, len: usize);
+    // Prepares written memory for execution; on Apple silicon this already
+    // brackets the instruction-cache invalidation with data barriers.
     fn sys_icache_invalidate(start: *mut libc::c_void, len: usize);
 }
 
@@ -157,8 +158,8 @@ impl JitMemory {
 
     /// Emit an ARM64 machine code block into the JIT memory.
     ///
-    /// Automatically manages `pthread_jit_write_protect_np`, copies bytes,
-    /// flushes data cache and invalidates instruction cache.
+    /// Automatically manages `pthread_jit_write_protect_np`, copies bytes
+    /// and invalidates the instruction cache.
     pub fn emit_block(&mut self, instructions: &[u32]) -> Result<*const u8, JitError> {
         let bytes_len = emit_len(self.used, instructions.len(), self.publication_limit)?;
 
@@ -172,8 +173,7 @@ impl JitMemory {
             // 2. Copy machine instructions
             std::ptr::copy_nonoverlapping(instructions.as_ptr() as *const u8, dst_ptr, bytes_len);
 
-            // 3. Flush D-cache and invalidate I-cache
-            sys_dcache_flush(dst_ptr as *mut libc::c_void, bytes_len);
+            // 3. Invalidate I-cache (also syncs the D-cache on Apple silicon)
             sys_icache_invalidate(dst_ptr as *mut libc::c_void, bytes_len);
 
             // 4. Restore write-protection (executable only)
@@ -289,7 +289,6 @@ impl JitMemory {
                 // between changing the thread protection and restoring it.
                 pthread_jit_write_protect_np(0);
                 ptr.write(word);
-                sys_dcache_flush(ptr.cast(), 4);
                 sys_icache_invalidate(ptr.cast(), 4);
                 pthread_jit_write_protect_np(1);
             }
@@ -785,6 +784,72 @@ mod tests {
             assert_eq!(entry.cast::<u32>().add(1).read(), MOV_W0_1);
             assert_eq!(entry.cast::<u32>().add(2).read(), RET);
         }
+    }
+
+    /// On Apple Silicon `sys_dcache_flush` is only `dsb ish; ret`: the data
+    /// cache is coherent, and `sys_icache_invalidate` already brackets its
+    /// `ic ivau` loop with `dsb ish` (plus `isb`). Calling both for every
+    /// emitted block or patched word therefore pays for one redundant call
+    /// and barrier. This times a one-word invalidation with and without the
+    /// extra flush; the sign test tolerates scheduler noise but fails if the
+    /// flush is free.
+    #[test]
+    fn dcache_flush_before_icache_invalidate_is_redundant() {
+        unsafe extern "C" {
+            fn sys_dcache_flush(start: *mut libc::c_void, len: usize);
+            fn sys_icache_invalidate(start: *mut libc::c_void, len: usize);
+        }
+        let mut word = NOP;
+        let ptr = std::ptr::addr_of_mut!(word).cast::<libc::c_void>();
+        const CALLS: usize = 4096;
+        const SAMPLES: usize = 21;
+
+        let time = |flush: bool| {
+            let start = std::time::Instant::now();
+            for _ in 0..CALLS {
+                // SAFETY: `ptr` is one aligned, initialized word for the whole
+                // call; both functions only perform cache maintenance on it.
+                unsafe {
+                    if flush {
+                        sys_dcache_flush(ptr, 4);
+                    }
+                    sys_icache_invalidate(ptr, 4);
+                }
+            }
+            start.elapsed()
+        };
+
+        // Warm both paths so no sample pays first-call costs.
+        time(false);
+        time(true);
+        let mut flushed_slower = 0;
+        let mut invalidate_only = std::time::Duration::ZERO;
+        let mut invalidate_and_flush = std::time::Duration::ZERO;
+        for sample in 0..SAMPLES {
+            // Alternate the order to cancel frequency and thermal drift.
+            let (one, two) = if sample % 2 == 0 {
+                (time(false), time(true))
+            } else {
+                (time(true), time(false))
+            };
+            let (only, both) = if sample % 2 == 0 {
+                (one, two)
+            } else {
+                (two, one)
+            };
+            invalidate_only += only;
+            invalidate_and_flush += both;
+            flushed_slower += usize::from(both > only);
+        }
+        eprintln!(
+            "icache only: {:?}/call, dcache+icache: {:?}/call",
+            invalidate_only / (CALLS * SAMPLES) as u32,
+            invalidate_and_flush / (CALLS * SAMPLES) as u32
+        );
+        assert!(
+            flushed_slower >= 18,
+            "redundant dcache flush was not slower ({flushed_slower}/{SAMPLES} samples)"
+        );
     }
 }
 

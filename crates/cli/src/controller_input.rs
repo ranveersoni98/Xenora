@@ -968,6 +968,30 @@ fn menu_active_window_ms() -> u64 {
             .unwrap_or(MENU_ACTIVE_WINDOW_MS)
     })
 }
+
+/// The log line for a detected start screen, naming the draw threshold
+/// actually in force: the caller passes [`menu_min_draws`], which
+/// `XENORA_MENU_GATE_DRAWS` may override, so a run's log never reports a
+/// threshold the gate is not using.
+fn menu_detected_message(menu_gate_label: &str, min_draws: u64) -> String {
+    format!(
+        "[controller] menu mode: start screen detected ({MENU_DETECT_FRAMES} consecutive \
+         presented frames with >= {min_draws} draws); pressing {menu_gate_label} every {} s",
+        MENU_PRESS_INTERVAL_MS / 1_000
+    )
+}
+
+/// The log line for the gate stopping after its active window, naming
+/// the window actually in force: the caller passes
+/// [`menu_active_window_ms`], which `XENORA_MENU_GATE_WINDOW_MS` may
+/// override.
+fn menu_timeout_message(window_ms: u64) -> String {
+    format!(
+        "[controller] menu mode: stopped permanently ({} s after first detected screen)",
+        window_ms / 1_000
+    )
+}
+
 /// The button a menu press asks for by default: A (accept).
 const MENU_BUTTONS: u16 = xenora_input::buttons::A;
 /// Environment variable naming the menu-gate press sequence: button
@@ -1936,8 +1960,8 @@ fn poll_loop(
             let (buttons, event) = menu_gate.update(sample, now_ms);
             match event {
                 MenuGateEvent::Detected => eprintln!(
-                    "[controller] menu mode: start screen detected ({MENU_DETECT_FRAMES} consecutive presented frames with >= {MENU_MIN_DRAWS} draws); pressing {menu_gate_label} every {} s",
-                    MENU_PRESS_INTERVAL_MS / 1_000
+                    "{}",
+                    menu_detected_message(&menu_gate_label, menu_min_draws())
                 ),
                 MenuGateEvent::PressStarted => eprintln!(
                     "[controller] menu mode: {menu_gate_label} press (state-gated; latched until read-acked)"
@@ -1945,10 +1969,9 @@ fn poll_loop(
                 MenuGateEvent::StoppedHeavy => eprintln!(
                     "[controller] menu mode: stopped permanently (presented frame with > {MENU_HEAVY_DRAWS} draws)"
                 ),
-                MenuGateEvent::StoppedTimeout => eprintln!(
-                    "[controller] menu mode: stopped permanently ({} s after first detected screen)",
-                    MENU_ACTIVE_WINDOW_MS / 1_000
-                ),
+                MenuGateEvent::StoppedTimeout => {
+                    eprintln!("{}", menu_timeout_message(menu_active_window_ms()))
+                }
                 MenuGateEvent::None => {}
             }
             buttons
@@ -3821,6 +3844,30 @@ mod tests {
         assert_eq!(
             gate.update(None, detected_at + 3_100),
             (buttons::A, MenuGateEvent::None)
+        );
+    }
+
+    #[test]
+    fn menu_log_messages_name_the_effective_thresholds() {
+        // The gate detects with `menu_min_draws()` and stops with
+        // `menu_active_window_ms()`, both overridable; the log lines
+        // must report those values, not the compiled defaults.
+        let detected = super::menu_detected_message("Down,A", 3);
+        assert!(detected.contains(">= 3 draws"), "{detected}");
+        assert!(
+            !detected.contains(&format!(">= {} draws", super::MENU_MIN_DRAWS)),
+            "a 3-draw override must not be logged as the default: {detected}"
+        );
+        assert!(detected.contains("pressing Down,A every 3 s"), "{detected}");
+
+        let timeout = super::menu_timeout_message(90_000);
+        assert!(timeout.contains("(90 s after"), "{timeout}");
+        assert!(
+            !timeout.contains(&format!(
+                "({} s after",
+                super::MENU_ACTIVE_WINDOW_MS / 1_000
+            )),
+            "a 90 s override must not be logged as the default: {timeout}"
         );
     }
 

@@ -16,7 +16,9 @@ use crate::cpu::ExitReason;
 use crate::imports::{CallbackStart, CallbackStep, CallbackTask, ImportRegistry};
 use crate::memory::{GuestMemory, MemoryError};
 use std::collections::BTreeMap;
+use std::sync::atomic::AtomicU32;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 const ERROR_GEN_FAILURE: u32 = 31;
 const ERROR_TIMEOUT: u32 = 1460;
@@ -1430,6 +1432,147 @@ fn futex_word(bytes: &[u8; 8], width: usize) -> u64 {
     word
 }
 
+/// Host address of the 4-byte aligned word containing the guest word at
+/// `address`, when that whole word lies in one writable dense region.
+/// Returns `(host, aligned)`; `aligned` is the guest address the word
+/// registry is keyed by, so a store to any of the contained bytes (or a
+/// `WakeByAddress` on any of them) overlaps the entry.
+fn dense_word_host(memory: &GuestMemory, address: u64, width: usize) -> Option<(usize, u64)> {
+    if width > 4 {
+        return None;
+    }
+    let aligned = address & !3;
+    let (host, guest_base, _) = memory.dense_write_span(aligned, 4)?;
+    let offset = usize::try_from(aligned.checked_sub(guest_base)?).ok()?;
+    Some((host.wrapping_add(offset) as usize, aligned))
+}
+
+/// The Mach ULW word a guest address wait parks on. The guard keeps the
+/// [`crate::host_threads::WordWatch`] entry registered for the whole park.
+struct WordPark {
+    watch: &'static crate::host_threads::WordWatch,
+    guard: Option<crate::host_threads::WordWatchGuard>,
+    host: usize,
+    aligned: u64,
+    expected: u32,
+}
+
+/// Bounded ULW slice: long enough to catch a real release, short enough that
+/// a token-serialized executor is not held indefinitely when the release
+/// cannot run. A slice that ends without a change falls back to the
+/// cooperative retry (`GuestBlocked`); under the concurrent executor the
+/// waiter keeps parking instead.
+const ADDRESS_WORD_SLICE: Duration = Duration::from_millis(100);
+
+/// `WaitOnAddress` on a dense 1/2/4-byte word: park through Mach ULW on the
+/// containing 4-byte host word and re-check the guest wait state after every
+/// slice.
+///
+/// Apple documents `os_sync_wait_on_address` as an atomic compare-and-wait:
+/// a value that already differs returns immediately, but a
+/// `os_sync_wake_by_address_*` issued before the waiter reaches the kernel
+/// finds no waiter and is not remembered
+/// (<https://developer.apple.com/documentation/os/os_sync_wait_on_address>,
+/// <https://developer.apple.com/documentation/os/os_sync_wake_by_address_all>).
+/// The pending entry is therefore inserted and the word registered under
+/// the thread table lock (the waker takes the same lock) and the `woken`
+/// flag is re-read after each slice, so a wake that lands between the
+/// registration and the kernel wait delays the waiter by one slice instead
+/// of losing it.
+fn park_and_recheck_address(
+    state: &ServicesState,
+    memory: &GuestMemory,
+    teb: u64,
+    address: u64,
+    width: usize,
+    compare: [u8; 8],
+    mut park: WordPark,
+) -> Result<bool, ExitReason> {
+    // A slice that ends without a wake or a value change hands the wait back
+    // to the scheduler unless another guest thread can run during the park.
+    let persistent = crate::scheduler::concurrent_execution();
+    loop {
+        let (deadline, woken) = {
+            let table = state.threads.lock().expect("guest thread table");
+            match table.waits.get(&teb) {
+                Some(Pending::Address(wait)) => (wait.deadline, wait.woken),
+                _ => return Ok(true),
+            }
+        };
+        if woken {
+            let mut table = state.threads.lock().expect("guest thread table");
+            table.waits.remove(&teb);
+            return Ok(true);
+        }
+        let remaining =
+            deadline.map(|deadline| deadline.saturating_sub(state.clock.performance_count()));
+        if remaining == Some(0) {
+            let mut table = state.threads.lock().expect("guest thread table");
+            table.waits.remove(&teb);
+            drop(table);
+            return state.fail(teb, ERROR_TIMEOUT, false);
+        }
+        let slice = remaining
+            .map(|ticks| Duration::from_nanos(ticks.saturating_mul(100)).min(ADDRESS_WORD_SLICE))
+            .unwrap_or(ADDRESS_WORD_SLICE);
+        // SAFETY: `dense_word_host` proved the containing 4-byte word is a
+        // live, aligned dense-region word, and the guard keeps the registry
+        // entry (and therefore the region storage) valid for the park.
+        let word = unsafe { &*(park.host as *const AtomicU32) };
+        let _ = crate::host_threads::wait_on_u32(word, park.expected, Some(slice));
+
+        let mut table = state.threads.lock().expect("guest thread table");
+        let wait = match table.waits.get(&teb) {
+            Some(Pending::Address(wait)) => *wait,
+            _ => return Ok(true),
+        };
+        let mut current = [0u8; 8];
+        if let Err(error) = memory.read_bytes(address, &mut current[..width]) {
+            table.waits.remove(&teb);
+            return Err(fault(error));
+        }
+        if current[..width] != compare[..width] {
+            table.waits.remove(&teb);
+            return Ok(true);
+        }
+        if wait.woken {
+            // The wake may have been issued before the kernel wait began
+            // (and is then not remembered by ULW): the flag is the record.
+            table.waits.remove(&teb);
+            return Ok(true);
+        }
+        if wait
+            .deadline
+            .is_some_and(|deadline| state.clock.performance_count() >= deadline)
+        {
+            table.waits.remove(&teb);
+            drop(table);
+            return state.fail(teb, ERROR_TIMEOUT, false);
+        }
+        // A store to a neighbouring byte of the containing word wakes us
+        // without changing the compared bytes. Refresh the expected word so
+        // the next ULW wait compares against the current value instead of
+        // returning immediately on a mismatch.
+        let expected = match memory.read_u32(park.aligned) {
+            Ok(expected) => expected,
+            Err(error) => {
+                table.waits.remove(&teb);
+                return Err(fault(error));
+            }
+        };
+        if expected != park.expected {
+            park.expected = expected;
+            let old = park.guard.take();
+            park.guard = Some(park.watch.watch(park.aligned, park.host, expected));
+            drop(old);
+        }
+        drop(table);
+        if !persistent {
+            return Err(ExitReason::GuestBlocked);
+        }
+    }
+}
+
 /// `WaitOnAddress`: TRUE when the address no longer holds the compared value,
 /// FALSE with the last error when the wait expires or never starts. The first
 /// entry of a resumed thread only completes the wait it parked in.
@@ -1508,6 +1651,29 @@ pub(super) fn wait_on_address(
         size: width as u8,
     };
     table.waits.insert(teb, Pending::Address(pending));
+    // Dense 1/2/4-byte words park through Mach ULW by default: register the
+    // containing host word while the thread table is still held, so a
+    // `WakeByAddress` (which takes the same lock and then wakes the registry)
+    // cannot pass between the pending insert and the registration.
+    let park = if width <= 4 {
+        match (
+            dense_word_host(memory, address, width),
+            crate::host_threads::WordWatch::global(),
+        ) {
+            (Some((host, aligned)), Some(watch)) => {
+                memory.read_u32(aligned).ok().map(|expected| WordPark {
+                    watch,
+                    guard: Some(watch.watch(aligned, host, expected)),
+                    host,
+                    aligned,
+                    expected,
+                })
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
     drop(table);
     if futex_trace_wanted(FUTEX_TRACE_PARK, address) {
         eprintln!(
@@ -1516,7 +1682,10 @@ pub(super) fn wait_on_address(
             state.hooks.wake_generation()
         );
     }
-    Err(ExitReason::GuestBlocked)
+    match park {
+        Some(park) => park_and_recheck_address(state, memory, teb, address, width, comparing, park),
+        None => Err(ExitReason::GuestBlocked),
+    }
 }
 
 /// `WakeByAddressSingle` and `WakeByAddressAll`: wake one or every wait parked
@@ -3950,5 +4119,80 @@ mod concurrent_sync_tests {
         assert_eq!(waiter_memory.read_u64(CONTEXT), Ok(0x1230));
         assert!(state.threads.lock().unwrap().waits.is_empty());
         state.detach_scheduler(&mut setup_memory, None);
+    }
+
+    /// A dense 4-byte address wait parks through Mach ULW by default (no
+    /// `XENORA_PREEMPTIVE_WAITS` / `XENORA_WORD_WATCH` gate) and a guest
+    /// store through the shared window wakes it. The old cooperative path
+    /// returned `GuestBlocked` before any store, so this fails without the
+    /// park; a store that lands before the kernel wait is seen by ULW's
+    /// atomic compare.
+    #[test]
+    fn address_wait_dense_u32_store_wakes_the_parked_waiter_by_default() {
+        let (state, mut memory, main, _worker, _) = attached_two_thread_state();
+        memory.write_u32(WORD, 0x2a).unwrap();
+        memory.write_u32(COMPARE, 0x2a).unwrap();
+        let outcome = std::thread::scope(|scope| {
+            let waiter =
+                scope.spawn(|| wait_on_address(&state, &memory, main, WORD, COMPARE, 4, u32::MAX));
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while woken_waiters(&state, WORD).is_empty() {
+                assert!(Instant::now() < deadline, "waiter never registered");
+                std::thread::yield_now();
+            }
+            crate::memory::SharedMemory::new(&memory)
+                .write_u32(WORD, 0x2b)
+                .unwrap();
+            waiter.join().unwrap()
+        });
+        assert_eq!(outcome, Ok(true), "the store did not wake the ULW park");
+        assert!(state.threads.lock().unwrap().waits.is_empty());
+    }
+
+    /// Deterministic form of the wake-before-park window: the pending entry
+    /// already carries `woken` when the ULW park helper is entered (the wake
+    /// was issued between registration and the kernel wait, where ULW does
+    /// not remember it). The helper must return the wake without sleeping a
+    /// slice.
+    #[test]
+    fn address_wait_word_park_observes_a_wake_set_before_the_kernel_wait() {
+        let (state, mut memory, main, _worker, _) = attached_two_thread_state();
+        memory.write_u32(WORD, 0).unwrap();
+        memory.write_u32(COMPARE, 0).unwrap();
+        let (host, aligned) = dense_word_host(&memory, WORD, 4).expect("dense word");
+        let watch = crate::host_threads::WordWatch::global().expect("word registry");
+        let guard = watch.watch(aligned, host, 0);
+        {
+            let mut table = state.threads.lock().unwrap();
+            let ticket = table.ticket();
+            table.waits.insert(
+                main,
+                Pending::Address(AddressWait {
+                    address: WORD,
+                    deadline: None,
+                    ticket,
+                    woken: true,
+                    compare: [0; 8],
+                    size: 4,
+                }),
+            );
+        }
+        let park = WordPark {
+            watch,
+            guard: Some(guard),
+            host,
+            aligned,
+            expected: 0,
+        };
+        let started = Instant::now();
+        assert_eq!(
+            park_and_recheck_address(&state, &memory, main, WORD, 4, [0; 8], park),
+            Ok(true)
+        );
+        assert!(
+            started.elapsed() < ADDRESS_WORD_SLICE,
+            "a wake set before the kernel wait was turned into a slice timeout"
+        );
+        assert!(state.threads.lock().unwrap().waits.is_empty());
     }
 }

@@ -559,12 +559,16 @@ impl GraphicsContext {
         }
     }
 
-    /// Try the GPU detile+upload path for one tiled BC1 level: detile on
-    /// the GPU via `NativeCompute::upload_tiled_bc` and read the linear
-    /// compressed bytes back. Returns `None` on ANY failure (no Metal
-    /// device, BC support unavailable, upload/readback error); the caller
-    /// then falls back to CPU detiling, so this path is purely an
-    /// optimization and never changes the returned bytes' meaning.
+    /// Try the GPU detile path for one tiled BC1 level: detile on the GPU
+    /// via `NativeCompute::detile_tiled_bc` and return the linear compressed
+    /// bytes straight from the shared staging buffer. This deliberately
+    /// avoids `upload_tiled_bc` + `read_linear_bytes`: that route detiles
+    /// into the same buffer, blits every subresource into a BC texture and
+    /// copies it all back, while `detile_tiled_bc` hands back exactly the
+    /// buffer the blit would have read from. Returns `None` on ANY failure
+    /// (no Metal device, detile error); the caller then falls back to CPU
+    /// detiling, so this path is purely an optimization and never changes
+    /// the returned bytes' meaning.
     ///
     /// The `NativeCompute` context is created once per thread and reused
     /// (its pipeline cache and the metal crate's pooled detile ring make
@@ -597,16 +601,10 @@ impl GraphicsContext {
             }
         })?;
         let upload = xenora_texture::TiledBcUpload::new(layout, tiled).ok()?;
-        match context.upload_tiled_bc(&upload) {
-            Ok((texture, _report)) => match texture.read_linear_bytes() {
-                Ok(bytes) => Some(bytes),
-                Err(error) => {
-                    Self::note_bc_detile_fallback(&format!("linear readback failed: {error}"));
-                    None
-                }
-            },
+        match context.detile_tiled_bc(&upload) {
+            Ok((bytes, _report)) => Some(bytes),
             Err(error) => {
-                Self::note_bc_detile_fallback(&format!("GPU detile upload failed: {error}"));
+                Self::note_bc_detile_fallback(&format!("GPU detile failed: {error}"));
                 None
             }
         }
@@ -3271,6 +3269,72 @@ mod proven_guest_backing_tests {
             g.read_sampled_texture_level(h, &m, TextureFormat::Bc1Unorm, 1)
                 .is_err()
         );
+    }
+
+    // The sampled BC read prefers the GPU detile. This pins the two GPU
+    // routes to identical bytes so that preference can never change the
+    // sampled result: `detile_tiled_bc` returns the pooled linear staging
+    // buffer directly, while `upload_tiled_bc` + `read_linear_bytes`
+    // detiles into that same buffer, blits every subresource into a BC
+    // texture and copies it back. Multi-mip, multi-layer, non-tight
+    // layout: a difference in subresource ordering, mip/layer slicing or
+    // row pitch would show up here.
+    #[cfg(feature = "gpu-tests")]
+    #[test]
+    fn gpu_detile_matches_texture_upload_readback_for_every_subresource() {
+        use xenora_texture::{BcFormat, SwizzleMode, TiledBcTextureDesc, TiledBcTextureLayout};
+        let context = xenora_metal::NativeCompute::new().expect("native Metal device");
+        for format in [BcFormat::Bc1, BcFormat::Bc7] {
+            let layout = TiledBcTextureLayout::new(TiledBcTextureDesc {
+                width: 13,
+                height: 11,
+                mips: 4,
+                layers: 2,
+                format,
+                swizzle: SwizzleMode::Block4KBS,
+                pipe_bank_xor: 0,
+            })
+            .expect("valid tiled layout");
+            // Tile padding is a sentinel so any padding leakage is visible.
+            let mut tiled = vec![0xa5u8; layout.byte_len()];
+            for layer in 0..2 {
+                for mip in 0..4 {
+                    let fp = layout.footprint(layer, mip).expect("tiled footprint");
+                    let linear: Vec<u8> = (0..fp.linear_bytes)
+                        .map(|i| (i as u8).wrapping_mul(31).wrapping_add(mip as u8))
+                        .collect();
+                    let packed = fp.surface.tile_from_linear(&linear).expect("tile");
+                    tiled[fp.offset..fp.offset + packed.len()].copy_from_slice(&packed);
+                }
+            }
+            let upload = xenora_texture::TiledBcUpload::new(&layout, &tiled).expect("upload");
+
+            let (direct, direct_report) =
+                context.detile_tiled_bc(&upload).expect("direct GPU detile");
+            let (texture, upload_report) =
+                context.upload_tiled_bc(&upload).expect("GPU detile+upload");
+            let readback = texture.read_linear_bytes().expect("linear readback");
+            assert_eq!(
+                direct, readback,
+                "direct detile and upload+readback differ for {format:?}"
+            );
+            assert_eq!(direct_report.linear_bytes, readback.len());
+            assert_eq!(upload_report.linear_bytes, readback.len());
+            for layer in 0..2 {
+                for mip in 0..4 {
+                    let cpu = upload.linearize_cpu(layer, mip).expect("CPU linearize");
+                    let fp = layout
+                        .linear_layout()
+                        .footprint(layer, mip)
+                        .expect("linear footprint");
+                    assert_eq!(
+                        &direct[fp.offset..fp.offset + cpu.len()],
+                        cpu.as_slice(),
+                        "subresource layout differs for {format:?} layer {layer} mip {mip}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

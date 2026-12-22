@@ -1,0 +1,44 @@
+{
+  "schema_version": 1,
+  "general": {
+    "trace": false,
+    "wall_seconds": 60,
+    "save_root": "/tmp/xenora-saves"
+  },
+  "graphics": {
+    "backend": "metal",
+    "present_window": true,
+    "resolution": "1080p",
+    "fullscreen": false,
+    "vsync": true,
+    "frame_cap": 60,
+    "render_scale": 0.75,
+    "frames_in_flight": 3,
+    "present_30hz_pacing": false,
+    "display_link": true,
+    "metal_hud": true,
+    "upscaling": {
+      "mode": "temporal",
+      "quality": "high"
+    }
+  },
+  "input": {
+    "controller": "gamepad",
+    "keymap": "xbox",
+    "hold_warmup": true
+  },
+  "audio": {
+    "output": "coreaudio",
+    "interpolation": "cubic"
+  },
+  "achievements": {
+    "record": true,
+    "notify": false
+  },
+  "notifications": {
+    "request_authorization": "at_startup",
+    "progress_updates": true,
+    "sound": false,
+    "fallback": "stderr"
+  }
+}

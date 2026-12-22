@@ -8,6 +8,20 @@ exact revision and known limitations.
 
 ### Added
 
+- Three standalone policy modules for boot progress: `title_watchdog` (heartbeat model with 1 s looks, 30 unchanged checks or 300 s in a GPU section, a feed policy limited to compile/wait windows and a rate-limited feeder), `frame_budget` (a 10 s first-bind budget where a crashed compile spends the frame, plus a bounded first-bind order list) and `engagement` (a hash-gated, 256-node bounded event-hub walk for the account-picker callback that degrades to false on an unknown build). 29 tests pass; none is wired into the scheduler yet.
+
+- A public-API reference test for the loader's fastmem radix hints (`crates/loader/tests/fastmem_radix_reference.rs`): exact reads, writes and faults for partial pages, holes, read-only and no-access regions, addresses at or above `1<<40`, `u64::MAX`, and four parallel readers sharing one address space.
+
+- A new dependency-free `xenora-userdata` crate: bounded strict JSON read/write, atomic replace, advisory file locks, versioned per-game `game.json`/`config.json`/`achievements.json`/`state.json` handling with monotonic achievement merge, corrupt-file quarantine, and directory identity taken from the game's own configuration. `game.json` schema v2 adds product metadata (title/product/content ids, publisher, version, display name), per-executable hash/size/timestamp objects, DLC and cover-art records, with v1 records migrated on read; mutable run stats live in `state.json`. Verified by 73 tests (61 unit plus 12 fixture-driven integration). CLI integration and macOS notifications are not implemented yet.
+
+- Alertable waits and thread alerts: per-thread APC queues with `NtQueueApcThread`/`QueueUserAPC`, sticky alert state with `NtAlertThreadByThreadId`/`NtWaitForAlertByThreadId`, and alertable object waits that run delivered APCs and return `WAIT_IO_COMPLETION` only after one ran. Verified in an isolated snapshot: threads 29, events 52 and phoenix-final-services 3 pass, plus 4 new alert/APC tests. Classic `NtAlertThread` interruption, I/O-completion APCs and the kernelbase wrappers remain unsupported.
+
+- A synthetic 1:1 real-threads fixture (`crates/loader/tests/real_threads_1to1.rs`): a four-thread semaphore ring and a two-thread event ping-pong, both under a guest spinlock, run in paired mode across all host cores with a bounded supervisor. Both pass with exact handoff counts over roughly 16k-31k parallel slice dispatches, so the paired path is exercised heavily without a lost wake on this workload. It does not reproduce the title's wedge.
+
+- The TSO helpers now carry store ordering in the type: `TsoU32` alongside `TsoWord`, explicit `store_release`/`load_acquire`/`store_relaxed`, `ReleaseStore`/`RelaxedStore` tokens that `ReleaseOrdered` accepts only for the release one, and a `store_load_fence` documenting why it must be `SeqCst`. Verified standalone (`rustc --test tso.rs`, 6 passed); the memory paths do not adopt it yet, and the first adoption site is `note_guest_store` in `host_threads.rs`.
+
+- Opt-in token-free host execution for the guest executor's first step toward 1:1 threads: `XENORA_HOST_FREE_THREADS=1` makes `HostExecutor` bodies run immediately on their own host thread without acquiring the execution token, and token relinquish/reacquire become no-ops in that mode. The default path is unchanged and still serializes. Verified by the `host_threads` tests (30 passed), including a two-host-thread Mach ULW word handoff that would deadlock under the token.
+
 - Metal 4 parallel-encode planning now models Apple's suspend/resume encoder chain: `Metal4EncoderOptions`, `EncodePlan::metal4_segment_options` and a chain validator cover the documented arrangement (first encoder suspends, middle both, last resumes), while the existing Metal 3 `MTLParallelRenderCommandEncoder` path is unchanged and no Metal 4 encoding is claimed. Verified by `cargo test -p xenora-metal --lib parallel` (11 passed, 1 ignored).
 
 - Compute-PSO traffic is now attributable from a traced run: `[COMPUTE-PSO-DISTINCT]` (under `XENORA_SLOT86_TRACE`) reports the number of compute-PSO attempts and how many distinct `(root signature, shader container)` identities they carried (bounded set), and deferred pipeline allocation now reaches the throttled `[SLOT86-LIVE]` milestone, which previously had no call site on the path where a boot run spends all its PSO time. `[SLOT86-LIVE]` also reports `unique_early_keys` (distinct early-memo keys ever stored, first eight key bytes, capped) and `XENORA_SLOT86_EARLY_MEMO_MAX` overrides the memo's entry cap, so one binary can be sized against a measured working set. Measured on the title: with a 262,144-entry cap, requests=47,912, early-memo hits=2,490 and 45,421 distinct keys - the PSO burst is 95% distinct streams, so memo capacity cannot collapse it. Diagnostic only; no decision reads the counters.
@@ -56,6 +70,30 @@ exact revision and known limitations.
 - `XENORA_STACK_WALK_RIP` turns each scheduler snapshot into a debugger-grade guest stack walk: every parked thread's saved context is unwound with the same `RtlLookupFunctionEntry`/`RtlVirtualUnwind` implementation the SEH dispatcher uses, following synthetic service trampolines, callback-task return frames and no-unwind leaf functions explicitly and stopping rather than guessing past an implausible frame. A thread whose chain still contains a configured RIP or `lo:hi` range after `XENORA_STACK_WALK_MS` dumps its full chain as guest RIP plus image RVA and frame provenance, all 16 general registers with the GS base, its pending wait (object type and state, mutex owner TEB, section/SRW/address/sleep identity), and a one-line summary with the first frames of every other live thread. `XENORA_STACK_WALK_ALL=1` dumps every parked thread, `XENORA_STACK_WALK_MAX` caps dumps per thread, and `XENORA_STACK_WALK_FRAMES` bounds the chain. Verified by the range-parsing unit test and live on the title: eight chains of the stalled body thread (TEB `0x608f00000`) all contained the body return address `0x1521b8ff6`, and an all-threads probe walked idle workers and the main loop correctly (recorded in `docs/progress.md`). Diagnostic only; no guest behaviour change.
 
 ### Fixed
+
+- A parked semaphore wait is no longer completed from a futex-word change alone. The title's wait wrapper unregisters its futex slot unconditionally when the wait returns, so a word wake that consumed no semaphore count could free a slot the futex word still named, after which the slot helper answered "free" forever and the thread livelocked. Event and mutex waits keep the recheck. Two regression tests fail before the fix and pass after it, and the events suite passes (54).
+
+- Per-thread DBT engines now share one code-page set per family: a sibling that executes a block it did not translate (dispatcher hit or link stub) still recognises stores into that code, ends its chain and advances its verification epoch instead of trusting a stale translation. The new test fails before the fix; the DBT suite reports 261 passed with one unrelated failure from a concurrent emitter change.
+
+- A waiter parked on a multi-object wait-all no longer reserves a semaphore unit it cannot consume; that reservation could withhold the count from the thread that would signal the other object and deadlock the cooperative scheduler. The new test fails without the fix and the events suite passes (51).
+
+- A thread notification in flight no longer suppresses the forced wake pass when the ready queue is empty, so a due wait is still retried while a notification is pending; wake candidates are filtered so a second notification can never start. The regression test fails with the old gate, and the scheduler suite (115) and pair-mode handoff (2) pass.
+
+- AppKit `flagsChanged` events are now inspected, so Shift, Control, Option, Command and Caps Lock reach the guest key state with one down/up edge per change; left and right are tracked separately and Caps Lock is treated as a toggle. Verified by the present-window tests (30 passed) in an isolated worktree; physical event delivery itself is not unit-tested.
+
+- The window demo loop no longer sleeps a fixed 16 ms after presenting a frame when display sync already paces it; a presented iteration returns straight to event pumping, and only an unpaced iteration (minimized or zero-sized layer) waits one frame interval. Verified by two `present` unit tests; the on-glass pacing itself needs a GPU run.
+
+- D3D12 fence completion cells are now published monotonically: a stale sample can no longer rewind a cell to an older value, which could re-park a `WaitOnAddress` waiter and lose its wake. The new test fails without the fix; the fence wait tests pass (18).
+
+- The Metal timeline probe no longer requests a zero-millisecond shared-event wait in the last sub-millisecond of its budget; the wait slice is clamped to at least 1 ms, so it can actually block instead of busy-spinning while holding the queue order lock. Verified by the timeline tests (22 passed).
+
+- `xenora doctor` no longer reports the deprecated `MTLDevice.isLowPower` as a capability; it is always false on Apple Silicon and inapplicable there. The argument-buffer tier comment now matches the SDK enum. Verified by the doctor binary tests (13 passed) and the doctor integration test (13 passed).
+
+- Menu-mode log lines now print the effective (possibly overridden) draw and window thresholds instead of the compiled-in constants, so debugging the picker with overrides shows the real values. Verified by the controller-input tests (46 passed).
+
+- A timed-out condition-variable sleeper no longer barges ahead of lock waiters that queued while it slept: `end_sleep` now returns the place it was assigned and the timeout retry compares against that place. The regression test fails without the fix and passes with it; the synch suite (31 passed) and the thread suite (27 passed) pass.
+
+- Window shortcuts (`1`, `2`, `f`) now fire once per key press instead of on every AppKit key repeat; repeat events are still consumed so AppKit does not beep. Verified by `cargo test -p xenora --bin xenora present_window::` (29 passed).
 
 - Presented-handler timing now keeps its `presentedTime` watermark monotonic with a compare-exchange loop, so asynchronous or out-of-order callbacks can no longer rewind it and inflate the measured on-glass interval, mean, percentiles or hitch counters. Verified by `cargo test -p xenora-metal presented_timing` (4 passed).
 
@@ -135,6 +173,42 @@ exact revision and known limitations.
 - Opt-in keyed weak sharing of prepared Metal pipelines (`XENORA_PSO_SHARED_PIPELINE_CACHE=1`, off by default): the key comes from the single pipeline-description constructor (MSL content id, entry names, formats, sample count, blend attachments) and never per-draw state; equal keys promote the same compiled pipeline, dead weak slots are pruned and counted, and prepared state is released with its parent instead of outliving it. Verified by the weak-share/gate/lazy-variant tests (4 passed) and the prepared/archive suites (58 passed). The runtime gain is inferred, not measured, so the switch stays off.
 
 ### Changed
+
+- DBT 32-bit XOR lowers to a single zero-extending `EOR Wd, Wn, Wm` instead of `EOR` plus `MOV W11, W11` (encodings verified with LLVM's disassembler; the targeted test is pending behind the build queue).
+
+- JIT code publication drops the redundant `sys_dcache_flush` before `sys_icache_invalidate`; on Darwin the latter already syncs both caches. A paired in-file microbenchmark measured ~7.6% overhead per cache-maintenance call (85 vs 79 ns), on every emitted block and branch patch. The targeted JIT suite passes (16 tests, including the new benchmark test).
+
+- The Mach word park is now unconditional for addressable 1/2/4-byte dense guest words: an address wait parks on its own word regardless of `XENORA_PREEMPTIVE_WAITS` or `XENORA_THREADS`, and the matching drain, idle and wake bookkeeping no longer depends on that switch. Object host parking, notification waits, parallel pairs, main-wave admission and wave width are unchanged. Verified by the scheduler suite (114 passed) and the pair-mode handoff (2 passed); a title run with the switch unset is still needed end-to-end.
+
+- Removed the standalone/fastmem crate and its loader harness: its 40-bit two-level page layout is the loader's existing radix-hint design, the loader already has a stronger in-crate mutation oracle, and the unique portable pieces are now covered inside the loader. 17 tracked files deleted (unstaged).
+
+- Textured BC uploads now use the detile staging result directly instead of creating a BC texture, blitting every subresource into it and reading it back with `getBytes`. An equivalence test over a 13x11 texture with 4 mips and 2 layers for BC1 and BC7 passes under `gpu-tests`, comparing all three paths byte for byte. (The loader comment naming the old route is stale, and the GPU route no longer requires BC texture support; the returned bytes are unchanged.)
+
+- MetalFX spatial fallback logging now builds its diagnostic message only when the one-time log actually fires, removing a per-frame `String` allocation on persistent fallback paths (equal extents, prewarm/adaptation pending, unsupported formats). Verified by the metalfx module tests (30 passed).
+
+- `TextureMetadata::max_mip_levels` is now a named, documented API used by validation, covering square, non-square and non-power-of-two sizes at the exact acceptance boundary (texture suite 9 passed).
+
+- Held-key tracking in the input layer uses a 128-bit bitmap instead of a 64-entry linear array: key down/up/held checks are O(1), release-all is two word stores, and state snapshots walk only set bits in key-code order. Verified by 9 unit tests and the 23-test keyboard acceptance suite (run with `rustc --test` while the workspace was mid-edit).
+
+- The host slice worker now runs as a `HostExecutor` body: it relinquishes the execution token while blocked on its job channel and reacquires it before running a slice, so the default still serializes; with `XENORA_HOST_FREE_THREADS=1` the guard is inert and two guest slices can be in flight. Verified by a child-process test (peak in-flight 1 with the switch off, 2 with it on) and the scheduler suite (115 passed).
+
+- A graphics pass now creates one `MTLDepthStencilState` per distinct depth state instead of one per draw, and rebinds it only when it changes. Verified by a focused unit test (5 draws with 2 states map to 2 native states); the GPU integration test was not run.
+
+- Deferred DXIL pipeline objects are reused by exact pipeline content key: identical content AddRefs the deferred object already handed out instead of a second native-compile attempt, COM allocation and retry registration (measured: 2 requests allocated 2 objects before, 1 object with 2 references after; PSO suite 50 passed). The used-only memory policy is unchanged and peak memory decreases.
+
+- `WaitOnAddress` on a dense 1/2/4-byte guest word now parks in a real Mach ULW wait on the word's own host address by default, re-checking the wake flag after every 100 ms slice so a wake landing before the kernel wait is not lost; 8-byte, non-dense or unmapped words keep the cooperative path. Verified by the synchronization suite (33 passed).
+
+- Mach ULW word waits are now the default in the host-thread layer: the word-watch registry is always available and MONITORX/MWAITX parking is always enabled, with the old `XENORA_WORD_WATCH` / `XENORA_MONITOR_PARK` gates gone (the condvar parkers remain for waits with no addressable word). Guest store publication now uses release/acquire ordering plus a store-load fence in `note_guest_store` when a word is watched. Verified by the host-thread suite in a detached worktree (34 passed); scheduler-side gates remain in `scheduler.rs`.
+
+- Removed the `XENORA_FORCE_INTRO_SPLASH` research override and its block-entry and interpreter hooks; the title's own skip path is the normal path. The hook-snapshot test now covers only the remaining latched gates. The DBT suite was run while other agents were editing the same tree (257 passed, 1 failed on an unrelated in-flight assertion change, 5 ignored).
+
+- Shader inventory rows are written in place: the status is a `Cow` and the row string is built once with `write!`, so a row's allocation count no longer grows with its instruction-word count (measured, 8 one-word rows vs 8 two-word rows: 84 vs 92 allocations before, 20 vs 20 after). Verified by the file's 7 tests.
+
+- A depth/stencil clear immediately followed by a render pass on the same depth target is folded into that pass's clear load action instead of opening an extra render pass and encoder; a clear with no matching pass still gets its own encoder. Verified by the frame suite with `--features gpu-tests` (12 passed, 1 ignored; 14 integration passed) and a negative control that fails without the fold.
+
+- DBT block decoding reuses one dense executable span across the instructions of a block instead of binary-searching the region table per instruction. Measured on the release DBT benchmark: decode 165 µs → 134 µs per 10,002-instruction sample (~19%), 6-10% off cold DBT; warm translation is unchanged. Verified by the DBT suite (258 passed, 5 ignored) with a new two-region regression test.
+
+- The Metal crate root now re-exports `AllocatedReading` and `ResidencyPressure`, which `MetalDeviceMemory`'s public methods already return, so callers can name the values they receive. Compile-surface only: `cargo check -p xenora-metal` finishes with the same 11 pre-existing warnings and `device_memory::tests` passes (16).
 
 - Heap admission now reads only `currentAllocatedSize` and `recommendedMaxWorkingSetSize` through `AllocatedReading` instead of taking a full device capability snapshot (ten `supportsFamily:` probes and the rest) for every heap. Verified by `cargo test -p xenora-metal --lib device_memory::tests` (16 passed) and `resources::sampler_tests` (19 passed).
 

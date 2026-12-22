@@ -1,0 +1,36 @@
+{
+  "schema_version": 1,
+  "game": {
+    "identity": "Example Title",
+    "identity_source": "microsoft_game_config.default_display_name",
+    "directory": "Example-Title",
+    "executable": "ExampleGame.exe",
+    "executable_sha256": null,
+    "service_configuration_id": null
+  },
+  "profiles": {
+    "default": {
+      "display_name": "Player",
+      "xuid": null,
+      "xuid_kind": "none",
+      "updated_at": "2026-12-20T22:11:05Z",
+      "achievements": [
+        {
+          "id": "7",
+          "xbox_id": "7",
+          "name": null,
+          "description": null,
+          "progress": 100,
+          "unlocked": true,
+          "unlocked_at": "2026-12-20T22:11:05Z",
+          "first_seen_at": "2026-12-19T10:00:00Z",
+          "last_reported_at": "2026-12-20T22:11:05Z",
+          "sources": [
+            "xboxlive_progress_update"
+          ]
+        }
+      ]
+    }
+  },
+  "recovery": null
+}

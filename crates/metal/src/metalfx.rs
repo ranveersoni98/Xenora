@@ -1543,15 +1543,25 @@ impl MetalFxSpatialStage {
         .then(|| texture.clone())
     }
 
-    fn log_fallback_once(&mut self, reason: &'static str, detail: String) {
+    /// Log one fallback reason the first time it is seen. `detail` is a
+    /// closure because a persistent cause re-enters the fallback on every
+    /// presented frame: building the message eagerly would allocate a
+    /// `String` per frame for text that is printed once.
+    fn log_fallback_once(&mut self, reason: &'static str, detail: impl FnOnce() -> String) {
         if self.logged_reasons.insert(reason) {
             eprintln!(
-                "[metalfx] spatial scaling falling back to conventional scaling ({reason}): {detail}"
+                "[metalfx] spatial scaling falling back to conventional scaling ({reason}): {}",
+                detail()
             );
         }
     }
 
-    fn fail(&mut self, config: MetalFxSpatialConfig, reason: &'static str, detail: String) {
+    fn fail(
+        &mut self,
+        config: MetalFxSpatialConfig,
+        reason: &'static str,
+        detail: impl FnOnce() -> String,
+    ) {
         self.config = None;
         self.scaler = None;
         self.output_texture = None;
@@ -1577,7 +1587,7 @@ impl MetalFxSpatialStage {
         config: MetalFxSpatialConfig,
     ) -> Option<MetalFxSpatialPrepared> {
         if let Some(rejection) = metalfx_spatial_config_rejection(&config) {
-            let detail = match rejection {
+            self.fail(config, rejection, || match rejection {
                 "invalid-extent" => format!(
                     "spatial scaling needs valid nonzero extents within {MAX_PRESENT_DIMENSION}, \
                      got {}x{} -> {}x{}",
@@ -1601,8 +1611,7 @@ impl MetalFxSpatialStage {
                     config.output_width,
                     config.output_height,
                 ),
-            };
-            self.fail(config, rejection, detail);
+            });
             return None;
         }
         // Cache hit ignores the requested input format (see
@@ -1635,21 +1644,20 @@ impl MetalFxSpatialStage {
         self.adaptation_logged = false;
 
         if !spatial_scaler_os_supported() {
-            let detail = format!(
-                "spatial scaling requires macOS {METALFX_SPATIAL_MIN_MACOS_MAJOR} or later \
-                 (this Mac runs macOS {})",
-                macos_major_version()
-            );
-            self.fail(config, "unsupported-os", detail);
+            self.fail(config, "unsupported-os", || {
+                format!(
+                    "spatial scaling requires macOS {METALFX_SPATIAL_MIN_MACOS_MAJOR} or later \
+                     (this Mac runs macOS {})",
+                    macos_major_version()
+                )
+            });
             return None;
         }
         // SAFETY: `device` is the presenter's live Metal device.
         if !unsafe { MTLFXSpatialScalerDescriptor::supportsDevice(device) } {
-            self.fail(
-                config,
-                "unsupported-device",
-                "MTLFXSpatialScalerDescriptor.supportsDevice returned false for this GPU".into(),
-            );
+            self.fail(config, "unsupported-device", || {
+                "MTLFXSpatialScalerDescriptor.supportsDevice returned false for this GPU".into()
+            });
             return None;
         }
 
@@ -1664,8 +1672,7 @@ impl MetalFxSpatialStage {
             match self.try_prewarm(device, config) {
                 PrewarmAdoption::Adopted(prepared) => return Some(prepared),
                 PrewarmAdoption::Pending => {
-                    self.log_fallback_once(
-                        "prewarm-pending",
+                    self.log_fallback_once("prewarm-pending", || {
                         format!(
                             "spatial scaler for {}x{} -> {}x{} is being created on a \
                              background thread; conventional scaling until it is ready",
@@ -1673,12 +1680,12 @@ impl MetalFxSpatialStage {
                             config.input_height,
                             config.output_width,
                             config.output_height,
-                        ),
-                    );
+                        )
+                    });
                     return None;
                 }
                 PrewarmAdoption::Failed(detail) => {
-                    self.fail(config, "scaler-creation-failed", detail);
+                    self.fail(config, "scaler-creation-failed", || detail);
                     return None;
                 }
             }
@@ -1687,28 +1694,24 @@ impl MetalFxSpatialStage {
         let payload = match build_spatial_scaler_and_output(device, config) {
             Ok(payload) => payload,
             Err(SpatialBuildError::ScalerCreationFailed) => {
-                self.fail(
-                    config,
-                    "scaler-creation-failed",
+                self.fail(config, "scaler-creation-failed", || {
                     format!(
                         "newSpatialScalerWithDevice returned nil for {}x{} -> {}x{}",
                         config.input_width,
                         config.input_height,
                         config.output_width,
                         config.output_height
-                    ),
-                );
+                    )
+                });
                 return None;
             }
             Err(SpatialBuildError::OutputAllocationFailed) => {
-                self.fail(
-                    config,
-                    "output-allocation-failed",
+                self.fail(config, "output-allocation-failed", || {
                     format!(
                         "private RGBA8 output texture allocation failed for {}x{}",
                         config.output_width, config.output_height
-                    ),
-                );
+                    )
+                });
                 return None;
             }
         };
@@ -1901,16 +1904,17 @@ impl MetalFxSpatialStage {
         if color_texture.width() != config.input_width
             || color_texture.height() != config.input_height
         {
-            let detail = format!(
-                "source texture is {}x{} format {:?}, expected {}x{} {:?}",
-                color_texture.width(),
-                color_texture.height(),
-                color_texture.pixelFormat(),
-                config.input_width,
-                config.input_height,
-                config.input_format,
-            );
-            self.log_fallback_once("input-mismatch", detail);
+            self.log_fallback_once("input-mismatch", || {
+                format!(
+                    "source texture is {}x{} format {:?}, expected {}x{} {:?}",
+                    color_texture.width(),
+                    color_texture.height(),
+                    color_texture.pixelFormat(),
+                    config.input_width,
+                    config.input_height,
+                    config.input_format,
+                )
+            });
             return false;
         }
         // The configuration's input format is only the presenter's initial
@@ -1929,12 +1933,13 @@ impl MetalFxSpatialStage {
         if color_texture.pixelFormat() != config.input_format {
             let source_format = color_texture.pixelFormat();
             if !spatial_supported_input_format(source_format) {
-                let detail = format!(
-                    "source texture format {source_format:?} is not a supported \
-                     spatial input format ({}x{} {:?} scaler)",
-                    config.input_width, config.input_height, config.input_format,
-                );
-                self.log_fallback_once("input-format", detail);
+                self.log_fallback_once("input-format", || {
+                    format!(
+                        "source texture format {source_format:?} is not a supported \
+                         spatial input format ({}x{} {:?} scaler)",
+                        config.input_width, config.input_height, config.input_format,
+                    )
+                });
                 return false;
             }
             if self.unsupported_adapted_format == Some(source_format) {
@@ -1949,21 +1954,22 @@ impl MetalFxSpatialStage {
                 match self.try_adapt_scaler(device, adapted) {
                     AdaptationAttempt::Adopted => {}
                     AdaptationAttempt::Pending => {
-                        let detail = format!(
-                            "spatial scaler for {source_format:?} input \
-                             ({}x{} -> {}x{}) is being created on a background \
-                             thread; conventional scaling until it is ready",
-                            adapted.input_width,
-                            adapted.input_height,
-                            adapted.output_width,
-                            adapted.output_height,
-                        );
-                        self.log_fallback_once("adaptation-pending", detail);
+                        self.log_fallback_once("adaptation-pending", || {
+                            format!(
+                                "spatial scaler for {source_format:?} input \
+                                 ({}x{} -> {}x{}) is being created on a background \
+                                 thread; conventional scaling until it is ready",
+                                adapted.input_width,
+                                adapted.input_height,
+                                adapted.output_width,
+                                adapted.output_height,
+                            )
+                        });
                         return false;
                     }
                     AdaptationAttempt::Failed(detail) => {
                         self.unsupported_adapted_format = Some(source_format);
-                        self.log_fallback_once("input-format", detail);
+                        self.log_fallback_once("input-format", || detail);
                         return false;
                     }
                 }
@@ -1972,15 +1978,16 @@ impl MetalFxSpatialStage {
                     Some(scaler) => self.adopt_adapted_scaler(scaler, adapted),
                     None => {
                         self.unsupported_adapted_format = Some(source_format);
-                        let detail = format!(
-                            "newSpatialScalerWithDevice returned nil for {source_format:?} \
-                             input ({}x{} -> {}x{})",
-                            adapted.input_width,
-                            adapted.input_height,
-                            adapted.output_width,
-                            adapted.output_height,
-                        );
-                        self.log_fallback_once("input-format", detail);
+                        self.log_fallback_once("input-format", || {
+                            format!(
+                                "newSpatialScalerWithDevice returned nil for {source_format:?} \
+                                 input ({}x{} -> {}x{})",
+                                adapted.input_width,
+                                adapted.input_height,
+                                adapted.output_width,
+                                adapted.output_height,
+                            )
+                        });
                         return false;
                     }
                 }
@@ -2007,12 +2014,13 @@ impl MetalFxSpatialStage {
         if !output_ok {
             let (width, height, format, storage) =
                 output_facts.unwrap_or((0, 0, config.output_format, MTLStorageMode::Shared));
-            let detail = format!(
-                "private output texture is {width}x{height} {format:?} {storage:?}, \
-                 expected {}x{} {:?} Private",
-                config.output_width, config.output_height, config.output_format,
-            );
-            self.log_fallback_once("output-mismatch", detail);
+            self.log_fallback_once("output-mismatch", || {
+                format!(
+                    "private output texture is {width}x{height} {format:?} {storage:?}, \
+                     expected {}x{} {:?} Private",
+                    config.output_width, config.output_height, config.output_format,
+                )
+            });
             return false;
         }
         let (Some(scaler), Some(output_texture), Some(config)) =
@@ -2023,12 +2031,13 @@ impl MetalFxSpatialStage {
         // SAFETY: `scaler` is this stage's live scaler.
         let required = unsafe { scaler.colorTextureUsage() };
         if !color_texture.usage().contains(required) {
-            let detail = format!(
-                "source texture usage {:?} lacks required {:?}",
-                color_texture.usage(),
-                required
-            );
-            self.log_fallback_once("input-usage", detail);
+            self.log_fallback_once("input-usage", || {
+                format!(
+                    "source texture usage {:?} lacks required {:?}",
+                    color_texture.usage(),
+                    required
+                )
+            });
             return false;
         }
         // Geometry guard (module docs, larp-amd #622): the presented
@@ -2039,17 +2048,21 @@ impl MetalFxSpatialStage {
         let Some((content_width, content_height)) =
             metalfx_spatial_input_content(config, (color_texture.width(), color_texture.height()))
         else {
-            let detail = format!(
-                "picture {}x{} does not lie inside presented texture {}x{} \
-                 (scaler descriptor {}x{})",
-                config.input_content_width,
-                config.input_content_height,
-                color_texture.width(),
-                color_texture.height(),
-                config.input_width,
-                config.input_height,
-            );
-            self.log_fallback_once("input-content", detail);
+            // Copy the config out of `self` so the deferred detail does
+            // not hold a borrow of the stage across the logging call.
+            let expected = *config;
+            self.log_fallback_once("input-content", || {
+                format!(
+                    "picture {}x{} does not lie inside presented texture {}x{} \
+                     (scaler descriptor {}x{})",
+                    expected.input_content_width,
+                    expected.input_content_height,
+                    color_texture.width(),
+                    color_texture.height(),
+                    expected.input_width,
+                    expected.input_height,
+                )
+            });
             return false;
         };
         // SAFETY: the caller uploaded `color_texture` into this command
@@ -2942,6 +2955,38 @@ mod tests {
             );
         }
         assert_eq!(processor.frames_seen(), 1);
+    }
+
+    #[test]
+    fn metalfx_spatial_fallback_detail_is_built_only_when_it_is_logged() {
+        // A persistent fallback cause re-enters `log_fallback_once` every
+        // presented frame (e.g. equal extents, or a source format the
+        // scaler cannot take). The detail closure must run only for the
+        // one frame whose message is actually printed, so repeated
+        // fallbacks do not allocate a String per frame.
+        let mut stage = MetalFxSpatialStage::new();
+        let builds = Cell::new(0u32);
+        for _ in 0..4 {
+            stage.log_fallback_once("repeat", || {
+                builds.set(builds.get() + 1);
+                "detail".to_owned()
+            });
+        }
+        assert_eq!(
+            builds.get(),
+            1,
+            "only the first fallback for a reason may build its detail"
+        );
+        assert!(stage.logged_reasons.contains("repeat"));
+        // A distinct reason is logged (and built) exactly once more.
+        for _ in 0..2 {
+            stage.log_fallback_once("other", || {
+                builds.set(builds.get() + 1);
+                "other".to_owned()
+            });
+        }
+        assert_eq!(builds.get(), 2);
+        assert!(stage.logged_reasons.contains("other"));
     }
 
     #[test]

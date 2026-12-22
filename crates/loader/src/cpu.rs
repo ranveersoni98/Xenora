@@ -1020,70 +1020,6 @@ pub(crate) fn force_bink_writeback_watch_enabled_for_test() {
     BINK_WATCH_ENABLED.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Research override: `XENORA_FORCE_INTRO_SPLASH=1` clears this title
-/// build's "skip introductory splash" byte immediately before the
-/// guest's own splash driver runs.
-///
-/// Static trace of the title: the driver at RVA `0x81b270` calls the
-/// predicate at RVA `0x1c1ace0`, which is a bare load of the byte at
-/// RVA `0x684841e`; a nonzero answer jumps past the splash create call
-/// (`0x2258cc0`) and the surrounding setup. The byte is initialized to
-/// `1` in the image and is recomputed to `1` by the boot updater at
-/// RVA `0x2236c90` from a service-registry query that answers "absent"
-/// on this load, so the guest never runs its splash path. Writing `0`
-/// at the driver's block entry makes the driver's own predicate read
-/// `0` and take the create branch; no code is patched and nothing else
-/// is forced. Off by default; the environment read is latched once
-/// (`intro_splash_force_armed`) and the disabled cost per block entry
-/// is one `OnceLock` read.
-/// `XENORA_FORCE_INTRO_SPLASH=1` gate, latched once. The DBT block-entry
-/// hook checks this before calling [`force_intro_splash_before_block`],
-/// so splash forcing no longer depends on the splash driver RIP also
-/// being present in the diagnostic `XENORA_WATCH_RIPS` list (when the
-/// list was emptied for the fast cycle, forcing silently stopped and
-/// the guest took its skip branch: black window, no splash draws).
-pub(crate) fn intro_splash_force_armed() -> bool {
-    static ARMED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ARMED.get_or_init(|| {
-        matches!(
-            std::env::var_os("XENORA_FORCE_INTRO_SPLASH")
-                .as_deref()
-                .and_then(|value| value.to_str()),
-            Some("1") | Some("true")
-        )
-    })
-}
-
-pub(crate) fn force_intro_splash_before_block(memory: &mut GuestMemory, rip: u64) {
-    if !intro_splash_force_armed() {
-        return;
-    }
-    let Some(image) = memory.main_image else {
-        return;
-    };
-    if rip != image.base.saturating_add(INTRO_SPLASH_DRIVER_RVA) {
-        return;
-    }
-    let skip = image.base.saturating_add(INTRO_SPLASH_SKIP_RVA);
-    if memory.read_u8(skip).ok() != Some(1) {
-        return;
-    }
-    if memory.write_bytes(skip, &[0]).is_ok() {
-        static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-            eprintln!(
-                "[phoenix-cix] intro splash forced: cleared skip byte at {skip:#x} before the splash driver at {rip:#x} (XENORA_FORCE_INTRO_SPLASH=1)"
-            );
-        }
-    }
-}
-
-/// Runtime VA (image-relative) of the splash driver, and image-relative
-/// address of the byte its predicate reads (see
-/// [`force_intro_splash_before_block`]).
-const INTRO_SPLASH_DRIVER_RVA: u64 = 0x81b270;
-const INTRO_SPLASH_SKIP_RVA: u64 = 0x684841e;
-
 /// Opt-in A/B diagnostic: `XENORA_FORCE_FREE_LOCK=<hex image RVA>` writes the
 /// free word (`0xffffffff00000000`) once to the 64-bit lock at
 /// `main_image.base + RVA` when it first observes that lock held.
@@ -2500,24 +2436,6 @@ pub struct Interpreter<'a> {
     /// mirrors the atomic gate into a plain field so `step` does not
     /// load the atomic (or re-probe the env latch) per instruction.
     pub bink_watch_enabled: bool,
-    /// Latched at construction from [`intro_splash_force_armed`], the
-    /// same per-slice latch the DBT block-entry hooks capture: `step`
-    /// then tests a plain field instead of a `OnceLock` load per
-    /// instruction. The latch is process-wide and one-way, so the
-    /// captured value cannot diverge from re-reading it.
-    pub intro_splash_force: bool,
-    /// Splash-driver guest RIP derived from `memory.main_image` at
-    /// construction (`base + INTRO_SPLASH_DRIVER_RVA`, saturating, as
-    /// in [`force_intro_splash_before_block`]), or `None` when no main
-    /// image is recorded. `step` compares RIP against this field before
-    /// calling the forcing helper, so an armed run pays one plain-field
-    /// compare per instruction instead of the helper's `OnceLock` read,
-    /// `main_image` copy and saturating add. `main_image` is assigned
-    /// only during image setup (PE/package/startup mapping), never while
-    /// a slice executes, and the scheduler builds a fresh `Interpreter`
-    /// per slice, so the latched value cannot go stale within a slice;
-    /// on a driver-RIP match `step` still calls the helper unchanged.
-    pub intro_splash_driver_rip: Option<u64>,
     /// Direct-mapped decoded-instruction cache: 256 slots keyed by
     /// `(rip >> 2) & 255`. An entry is reused only when its `rip`
     /// matches and the current `instruction_bytes` slice memcmp-equals
@@ -2550,10 +2468,6 @@ impl<'a> Interpreter<'a> {
         // atomic behind `bink_writeback_watch_enabled`.
         let rip_watch_empty = Self::rip_watch_addresses().is_empty();
         let bink_watch_enabled = bink_writeback_watch_enabled();
-        let intro_splash_force = intro_splash_force_armed();
-        let intro_splash_driver_rip = memory
-            .main_image
-            .map(|image| image.base.saturating_add(INTRO_SPLASH_DRIVER_RVA));
         let guest_word_watch = crate::guest_word_watch::enabled();
         if guest_word_watch {
             crate::guest_word_watch::note_baseline(&*memory);
@@ -2572,8 +2486,6 @@ impl<'a> Interpreter<'a> {
             rip_watch_empty,
             guest_word_watch,
             bink_watch_enabled,
-            intro_splash_force,
-            intro_splash_driver_rip,
             decode_cache: [None; DECODE_CACHE_ENTRIES],
         }
     }
@@ -3263,9 +3175,6 @@ impl<'a> Interpreter<'a> {
         }
         if self.bink_watch_enabled {
             bink_writeback_before_block(&self.cpu, self.memory);
-        }
-        if self.intro_splash_force && Some(self.cpu.rip) == self.intro_splash_driver_rip {
-            force_intro_splash_before_block(self.memory, self.cpu.rip);
         }
         let rip = self.cpu.rip;
         // When a dense executable region holds a maximum-length instruction

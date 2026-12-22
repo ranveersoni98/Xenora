@@ -25,7 +25,7 @@ use objc2::rc::{Allocated, Retained};
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly};
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-use objc2_app_kit::{NSApplication, NSWindow, NSWindowOcclusionState};
+use objc2_app_kit::{NSApplication, NSEventModifierFlags, NSWindow, NSWindowOcclusionState};
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 use objc2_foundation::{NSObject, NSObjectProtocol};
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
@@ -1996,6 +1996,73 @@ fn window_shortcut(characters: &str, is_repeat: bool) -> Option<(WindowShortcut,
     Some((shortcut, !is_repeat))
 }
 
+/// Modifier flag a macOS virtual key code reports through
+/// `flagsChanged`, or `None` for a key that arrives as keyDown/keyUp.
+/// The key codes are the `kVK_*` values `xenora_input::keyboard::keycode`
+/// binds: kVK_Command 0x37, kVK_RightCommand 0x36, kVK_Shift 0x38,
+/// kVK_RightShift 0x3C, kVK_CapsLock 0x39, kVK_Option 0x3A,
+/// kVK_RightOption 0x3D, kVK_Control 0x3B, kVK_RightControl 0x3E.
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+fn modifier_flag_for(key_code: u16) -> Option<NSEventModifierFlags> {
+    use NSEventModifierFlags as Flags;
+    match key_code {
+        0x36 | 0x37 => Some(Flags::Command),
+        0x38 | 0x3C => Some(Flags::Shift),
+        0x39 => Some(Flags::CapsLock),
+        0x3A | 0x3D => Some(Flags::Option),
+        0x3B | 0x3E => Some(Flags::Control),
+        _ => None,
+    }
+}
+
+/// Held state of the AppKit modifier keys, fed by `flagsChanged`
+/// events. AppKit reports modifier keys (Shift, Control, Option,
+/// Command, Caps Lock) only through `flagsChanged`, never as
+/// keyDown/keyUp, so this is the only source of their press/release
+/// edges for the guest pad. One bit per held virtual key code keeps the
+/// left/right keys distinct: both Shift keys can be held at once, and
+/// the aggregate `Shift` flag alone cannot tell which one was released.
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ModifierKeyState {
+    /// Bit `key_code` set while that modifier key is held.
+    held: u64,
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+impl ModifierKeyState {
+    /// Apply one `flagsChanged` event and return the edge to record:
+    /// `Some((key_code, down))` for a modifier key, `None` otherwise.
+    /// `flags` is the event's post-change `modifierFlags` (the pressed
+    /// modifier keys; the lower 16 bits are device-dependent, so only
+    /// the named flags are read).
+    ///
+    /// Caps Lock is a lock, not a held key: one `flagsChanged` per
+    /// press toggles the flag, so the flag itself is the edge state.
+    /// For the other modifiers the aggregate flag is shared by the left
+    /// and right key, so it only decides whether the key can be down;
+    /// the per-key bit tracks which side actually went down or up.
+    fn observe(&mut self, key_code: u16, flags: NSEventModifierFlags) -> Option<(u16, bool)> {
+        let flag = modifier_flag_for(key_code)?;
+        // Every modifier key code is in 0x36..=0x3F, below the 64-bit
+        // width, so the shift cannot overflow.
+        let bit = 1u64 << key_code;
+        let down = if flag == NSEventModifierFlags::CapsLock {
+            flags.contains(flag)
+        } else if !flags.contains(flag) {
+            self.held &= !bit;
+            false
+        } else if self.held & bit == 0 {
+            self.held |= bit;
+            true
+        } else {
+            self.held &= !bit;
+            false
+        };
+        Some((key_code, down))
+    }
+}
+
 /// Warmup input-hold drain window: release this long after the first
 /// guest packet once the mailbox is empty (see [`WarmupInputHold`]).
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
@@ -2678,6 +2745,9 @@ where
         // and their key-up does not touch the shared state; removal
         // happens only on that key-up.
         let mut hold_swallowed_keys = std::collections::BTreeSet::<u16>::new();
+        // Modifier keys arrive only as `flagsChanged`; this is their held
+        // state, used to derive one press/release edge per event.
+        let mut modifier_keys = ModifierKeyState::default();
         // Guest frame grid: the loop wait below expires on this period
         // anchored at the last drained frame instead of polling. Single
         // source of truth is `xenora_loader::scheduler::guest_frame_interval()`
@@ -3117,6 +3187,28 @@ where
                                 shared.record_key(event.keyCode(), false);
                             }
                             consumed = true;
+                        }
+                        NSEventType::FlagsChanged => {
+                            // Modifier keys (Shift, Control, Option,
+                            // Command, Caps Lock) never produce
+                            // keyDown/keyUp, so this is their only edge
+                            // source. Warmup swallows them exactly like
+                            // the key edges above.
+                            if let Some((key_code, down)) =
+                                modifier_keys.observe(event.keyCode(), event.modifierFlags())
+                            {
+                                if warmup_hold.is_active()
+                                    || hold_swallowed_keys.contains(&key_code)
+                                {
+                                    if down {
+                                        hold_swallowed_keys.insert(key_code);
+                                    } else {
+                                        hold_swallowed_keys.remove(&key_code);
+                                    }
+                                } else {
+                                    shared.record_key(key_code, down);
+                                }
+                            }
                         }
                         _ => {}
                     }
@@ -3661,6 +3753,39 @@ fn window_shortcut_fires_once_per_press_and_consumes_repeats() {
     // Unrelated keys are not consumed by this path.
     assert_eq!(window_shortcut("x", false), None);
     assert_eq!(window_shortcut("", false), None);
+}
+
+#[cfg(all(test, target_arch = "aarch64", target_os = "macos"))]
+#[test]
+fn modifier_flags_changed_tracks_each_side_and_caps_lock_lock_state() {
+    use objc2_app_kit::NSEventModifierFlags as Flags;
+    let mut keys = ModifierKeyState::default();
+
+    // Modifier keys never arrive as keyDown: flagsChanged is their only
+    // edge source. Each side is tracked separately even though both
+    // share one aggregate flag.
+    assert_eq!(keys.observe(0x38, Flags::Shift), Some((0x38, true)));
+    assert_eq!(keys.observe(0x3C, Flags::Shift), Some((0x3C, true)));
+    // Releasing the left Shift while the right one is still held keeps
+    // the aggregate Shift flag set; only the per-key state yields the
+    // correct up edge.
+    assert_eq!(keys.observe(0x38, Flags::Shift), Some((0x38, false)));
+    assert_eq!(keys.observe(0x3C, Flags::empty()), Some((0x3C, false)));
+    // Option and Command edges, with the flags accumulating across keys.
+    assert_eq!(keys.observe(0x3A, Flags::Option), Some((0x3A, true)));
+    assert_eq!(
+        keys.observe(0x37, Flags::Option | Flags::Command),
+        Some((0x37, true))
+    );
+    assert_eq!(keys.observe(0x3A, Flags::Command), Some((0x3A, false)));
+    // Caps Lock is a lock: the flag is the state, so a press with the
+    // flag set is down and the next press (flag clear) is up.
+    assert_eq!(keys.observe(0x39, Flags::CapsLock), Some((0x39, true)));
+    assert_eq!(keys.observe(0x39, Flags::empty()), Some((0x39, false)));
+    // A release for a key never seen down cannot fabricate a press.
+    assert_eq!(keys.observe(0x3B, Flags::empty()), Some((0x3B, false)));
+    // Ordinary keys stay on the keyDown/keyUp path.
+    assert_eq!(keys.observe(0x00, Flags::Shift), None);
 }
 
 #[cfg(all(test, target_arch = "aarch64", target_os = "macos"))]

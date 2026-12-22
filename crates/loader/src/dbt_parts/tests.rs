@@ -88,7 +88,8 @@ fn decode_block_reuses_a_dense_span_only_inside_its_region() {
 
     let mut insns = Vec::new();
     let block = decode_block(&memory, ENTRY, MAX_BLOCK_INSTRUCTIONS, &mut insns).unwrap();
-    assert_eq!(insns.len(), code.len());
+    // Thirty NOPs, `mov eax, imm32` and `hlt`.
+    assert_eq!(insns.len(), 32);
     assert_eq!(block.next_rip, ENTRY + code.len() as u64);
     assert_eq!(block.source.as_ref(), code.as_slice());
     assert_eq!(insns.last().map(|insn| insn.op), Some(Op::Hlt));
@@ -6055,24 +6056,14 @@ fn watch_pc_unset_env_silent() {
 
 /// The slice-start hook snapshot (`BlockEntryHooks`) must keep the
 /// block-entry hooks firing at the same RIPs as the former per-block
-/// env/atomic reads: with `XENORA_FORCE_INTRO_SPLASH=1` the DBT loop
-/// clears the skip byte at the splash-driver block entry even with
-/// an empty watch-RIP list (the regression intro-splash forcing was
-/// decoupled from the watch list for), and the latched-off Bink and
-/// predicate gates snapshot as disabled. Runs in a child process so
-/// the process-wide env latches start unset and the child env alone
-/// decides the capture.
+/// env/atomic reads: with `XENORA_BINK_WRITEBACK_WATCH=0` and an unset
+/// `XENORA_PREDICATE_TRACE`, the latched Bink and predicate gates
+/// snapshot as disabled. Runs in a child process so the process-wide
+/// env latches start unset and the child env alone decides the capture.
 #[test]
 fn dbt_hook_snapshot_gates_block_entry_hooks() {
-    const IMAGE_BASE: u64 = 0x1500_0000;
-    const DRIVER_RVA: u64 = 0x81b_270;
-    const SKIP_RVA: u64 = 0x684_841e;
     if std::env::var_os("XENORA_HOOK_SNAPSHOT_CHILD").is_some() {
         let hooks = BlockEntryHooks::capture();
-        assert!(
-            hooks.intro_splash_force,
-            "XENORA_FORCE_INTRO_SPLASH=1 must arm the snapshot"
-        );
         assert!(
             !hooks.bink_writeback_watch,
             "XENORA_BINK_WRITEBACK_WATCH=0 must disarm the snapshot"
@@ -6080,34 +6071,6 @@ fn dbt_hook_snapshot_gates_block_entry_hooks() {
         assert!(
             !hooks.predicate_trace,
             "unset XENORA_PREDICATE_TRACE must leave the snapshot disarmed"
-        );
-
-        let driver = IMAGE_BASE + DRIVER_RVA;
-        let skip = IMAGE_BASE + SKIP_RVA;
-        let mut memory = GuestMemory::new();
-        // `nop; hlt` at the splash driver entry.
-        memory
-            .map_region_with_data(driver, 2, MemoryPermissions::READ_EXECUTE, &[0x90, 0xF4])
-            .unwrap();
-        memory
-            .map_region(skip & !0xfff, 0x1000, MemoryPermissions::READ_WRITE)
-            .unwrap();
-        memory.write_bytes(skip, &[1]).unwrap();
-        memory.main_image = Some(crate::memory::MainImage {
-            base: IMAGE_BASE,
-            size: 0x0690_0000,
-            entry_point: driver,
-        });
-        let mut cpu = CpuState::new(driver, 0);
-        let mut engine = DbtEngine::new(64 * 1024).unwrap();
-        assert_eq!(
-            engine.run(&mut cpu, &mut memory, 4).exit_reason,
-            ExitReason::Halt
-        );
-        assert_eq!(
-            memory.read_u8(skip),
-            Ok(0),
-            "the driver block entry must clear the skip byte through the snapshot gate"
         );
         return;
     }
@@ -6119,10 +6082,8 @@ fn dbt_hook_snapshot_gates_block_entry_hooks() {
             "--nocapture",
         ])
         .env("XENORA_HOOK_SNAPSHOT_CHILD", "1")
-        .env("XENORA_FORCE_INTRO_SPLASH", "1")
         .env("XENORA_BINK_WRITEBACK_WATCH", "0")
         .env_remove("XENORA_PREDICATE_TRACE")
-        .env_remove("XENORA_WATCH_RIPS")
         .output()
         .unwrap();
     let stderr = String::from_utf8(output.stderr).unwrap();

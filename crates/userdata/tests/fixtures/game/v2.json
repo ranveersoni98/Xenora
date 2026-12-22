@@ -1,0 +1,37 @@
+{
+  "schema_version": 2,
+  "identity": "Example Title",
+  "identity_source": "microsoft_game_config.override_display_name",
+  "aliases": [
+    "ExampleGame"
+  ],
+  "created_at": "2026-12-21T18:04:11Z",
+  "last_seen_at": "2026-12-21T18:05:00Z",
+  "display_name": "Example Title",
+  "publisher": "Example Publisher",
+  "version": "1.0.2.1",
+  "title_id": "7952987A",
+  "product_id": "9NL3WWNZLZZN",
+  "content_id": null,
+  "service_configuration_id": null,
+  "cover_art": {
+    "source_path": "/games/ExampleGame/xbs_logo_480.png",
+    "path": null,
+    "resolved": false
+  },
+  "executables": [
+    {
+      "name": "game_scarlett_master.exe",
+      "sha256": "80570046b0e054d213be48552f7c9c85439f3af2efdf51f8a3463c39400acc7c",
+      "size": 120181760,
+      "pe_timestamp": 1730000000
+    }
+  ],
+  "dlc": [
+    {
+      "id": "example-dlc",
+      "name": "Example DLC",
+      "path": null
+    }
+  ]
+}

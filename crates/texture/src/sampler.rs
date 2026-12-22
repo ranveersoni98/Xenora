@@ -103,6 +103,16 @@ impl TextureMetadata {
         Ok(metadata)
     }
 
+    /// The maximum number of mip levels a texture of this size can hold.
+    ///
+    /// A `width` by `height` texture has `floor(log2(max(width, height))) + 1`
+    /// levels, counting down from the base level to 1x1. Both dimensions must
+    /// be non-zero; this is the same bound [`TextureMetadata::new`] enforces on
+    /// `mips`.
+    pub fn max_mip_levels(&self) -> u32 {
+        usize::BITS - self.width.max(self.height).leading_zeros()
+    }
+
     fn validate(&self) -> Result<(), SamplerError> {
         if self.width == 0 || self.height == 0 {
             return Err(SamplerError::InvalidTextureDimensions);
@@ -110,8 +120,7 @@ impl TextureMetadata {
         if self.mips == 0 {
             return Err(SamplerError::InvalidTextureMipCount);
         }
-        let max_mips = usize::BITS - self.width.max(self.height).leading_zeros();
-        if self.mips > max_mips {
+        if self.mips > self.max_mip_levels() {
             return Err(SamplerError::MipOutOfBounds);
         }
         Ok(())
@@ -306,6 +315,29 @@ mod tests {
         let high_lod = SamplerDesc::nearest_clamp().with_lod_range(3.0, 5.0);
         assert_eq!(
             high_lod.validate_against_texture(&meta),
+            Err(SamplerError::MipOutOfBounds)
+        );
+    }
+
+    #[test]
+    fn max_mip_levels_counts_down_to_one_by_one() {
+        let meta = |width, height| TextureMetadata::new(width, height, 1).unwrap();
+        // A 1x1 texture has only its base level.
+        assert_eq!(meta(1, 1).max_mip_levels(), 1);
+        // 16 -> 8 -> 4 -> 2 -> 1.
+        assert_eq!(meta(16, 16).max_mip_levels(), 5);
+        // The smaller axis stops at 1 while the larger keeps halving.
+        assert_eq!(meta(1, 8).max_mip_levels(), 4);
+        assert_eq!(meta(8, 1).max_mip_levels(), 4);
+        // Non-power-of-two dimensions round down: floor(log2(3)) + 1 = 2.
+        assert_eq!(meta(3, 3).max_mip_levels(), 2);
+        // 100 -> 50 -> 25 -> 12 -> 6 -> 3 -> 1.
+        assert_eq!(meta(100, 1).max_mip_levels(), 7);
+        // `new` rejects exactly one level past this bound.
+        let max = meta(16, 16).max_mip_levels();
+        assert!(TextureMetadata::new(16, 16, max).is_ok());
+        assert_eq!(
+            TextureMetadata::new(16, 16, max + 1),
             Err(SamplerError::MipOutOfBounds)
         );
     }

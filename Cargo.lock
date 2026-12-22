@@ -765,6 +765,10 @@ name = "xenora-texture"
 version = "0.1.0"
 
 [[package]]
+name = "xenora-userdata"
+version = "0.1.0"
+
+[[package]]
 name = "xenora-xaudio2"
 version = "0.1.0"
 dependencies = [

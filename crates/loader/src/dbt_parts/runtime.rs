@@ -1272,7 +1272,14 @@ fn move_rep_string(
     };
     let stored = cpu.gpr[Register::Rax as usize] & (u64::MAX >> (64 - 8 * u32::from(size)));
     let stored_bytes = stored.to_le_bytes();
-    let mut buffer = [0u8; REP_STRING_CHUNK_ELEMENTS as usize * 8];
+    // Only the `bytes` prefix of this buffer is ever used, and every byte of
+    // that prefix is written before it is read back for the guest write (the
+    // guest read fills it for MOVS, the lane fill for STOS). Leaving the rest
+    // uninitialised avoids zeroing all 512 bytes once per REP instruction,
+    // which was pure overhead for a short repeat (a 64-byte MOVSB paid 512
+    // bytes of zeroing; even a full MOVSQ chunk paid it on top of the copy).
+    let mut buffer =
+        [std::mem::MaybeUninit::<u8>::uninit(); REP_STRING_CHUNK_ELEMENTS as usize * 8];
     while cpu.gpr[Register::Rcx as usize] != 0 {
         let source = cpu.gpr[Register::Rsi as usize].wrapping_add(segment);
         let destination = cpu.gpr[Register::Rdi as usize];
@@ -1302,17 +1309,23 @@ fn move_rep_string(
             move_string_element(cpu, memory, insn, stored)?;
             continue;
         }
+        // SAFETY: `bytes` never exceeds the buffer length, and both branches
+        // below write every one of those bytes before `guest_write_bytes`
+        // reads them.
+        let chunk = unsafe {
+            std::slice::from_raw_parts_mut(buffer.as_mut_ptr().cast::<u8>(), bytes)
+        };
         if insn.op == Op::Movs {
             memory
-                .guest_read_bytes(source_at, &mut buffer[..bytes])
+                .guest_read_bytes(source_at, &mut chunk[..])
                 .map_err(ExitReason::MemoryFault)?;
         } else {
-            for lane in buffer[..bytes].chunks_mut(usize::from(size)) {
+            for lane in chunk.chunks_mut(usize::from(size)) {
                 lane.copy_from_slice(&stored_bytes[..usize::from(size)]);
             }
         }
         memory
-            .guest_write_bytes(destination_at, &buffer[..bytes])
+            .guest_write_bytes(destination_at, &chunk[..])
             .map_err(ExitReason::MemoryFault)?;
         let moved = elements * element;
         let delta = if backward {
@@ -2935,6 +2948,89 @@ mod fast_load_probe_tests {
         // The exclusive probe still caches, so the gate is what changed.
         assert_eq!(fast_load_probe(&mut ctx, 0x2000, 4), 0x4433_2211);
         assert_ne!(ctx.fast_epoch, 0);
+    }
+
+    /// Opt-in timing for the chunked REP MOVS/STOS helper, which moves guest
+    /// bytes through a fixed 512-byte stack buffer. Run in release on an idle
+    /// host:
+    ///
+    /// ```text
+    /// cargo test --release -p xenora-loader --lib rep_string_chunk_timing -- --ignored --nocapture
+    /// ```
+    ///
+    /// Every sample is checked: the copy must move the seeded source word to
+    /// the destination and exhaust RCX.
+    #[test]
+    #[ignore = "manual REP string timing run; release build on an otherwise idle host"]
+    fn rep_string_chunk_timing() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        const LEN: u64 = 1 << 20;
+        let samples = 9usize;
+        let mut median = |label: &str, mut run: Box<dyn FnMut()>| {
+            let mut timings = Vec::with_capacity(samples);
+            for sample in 0..samples + 2 {
+                let started = Instant::now();
+                run();
+                let elapsed = started.elapsed();
+                if sample >= 2 {
+                    timings.push(elapsed.as_nanos() as f64 / LEN as f64);
+                }
+            }
+            timings.sort_by(f64::total_cmp);
+            println!(
+                "rep-string op={label} bytes={LEN} samples={samples} median_ns_per_byte={:.4}",
+                timings[timings.len() / 2]
+            );
+        };
+
+        for (label, code, size) in [
+            ("movsb", &[0xF3, 0xA4][..], 1u64),
+            ("movsq", &[0xF3, 0x48, 0xA5][..], 8),
+        ] {
+            let insn = decode_one(code);
+            median(
+                label,
+                Box::new(move || {
+                    let mut memory = GuestMemory::new();
+                    memory
+                        .map_region(0x10_0000, LEN as usize, MemoryPermissions::READ_WRITE)
+                        .unwrap();
+                    memory
+                        .map_region(0x30_0000, LEN as usize, MemoryPermissions::READ_WRITE)
+                        .unwrap();
+                    memory.write_u64(0x10_0000, 0x0123_4567_89AB_CDEF).unwrap();
+                    let mut cpu = CpuState::new(0x1000, 0);
+                    cpu.gpr[Register::Rsi as usize] = 0x10_0000;
+                    cpu.gpr[Register::Rdi as usize] = 0x30_0000;
+                    cpu.gpr[Register::Rcx as usize] = LEN / size;
+                    move_rep_string(&mut cpu, &mut memory, &insn).unwrap();
+                    assert_eq!(cpu.gpr[Register::Rcx as usize], 0);
+                    assert_eq!(memory.read_u64(0x30_0000).unwrap(), 0x0123_4567_89AB_CDEF);
+                    black_box(&memory);
+                }),
+            );
+        }
+
+        let insn = decode_one(&[0xF3, 0x48, 0xAB]); // rep stosq
+        median(
+            "stosq",
+            Box::new(move || {
+                let mut memory = GuestMemory::new();
+                memory
+                    .map_region(0x30_0000, LEN as usize, MemoryPermissions::READ_WRITE)
+                    .unwrap();
+                let mut cpu = CpuState::new(0x1000, 0);
+                cpu.gpr[Register::Rax as usize] = 0xA5A5_A5A5_A5A5_A5A5;
+                cpu.gpr[Register::Rdi as usize] = 0x30_0000;
+                cpu.gpr[Register::Rcx as usize] = LEN / 8;
+                move_rep_string(&mut cpu, &mut memory, &insn).unwrap();
+                assert_eq!(cpu.gpr[Register::Rcx as usize], 0);
+                assert_eq!(memory.read_u64(0x30_0000).unwrap(), 0xA5A5_A5A5_A5A5_A5A5);
+                black_box(&memory);
+            }),
+        );
     }
 }
 

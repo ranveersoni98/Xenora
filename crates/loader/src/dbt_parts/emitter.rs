@@ -689,12 +689,14 @@ impl Emitter<'_> {
             (Op::And | Op::Test, false) => asm.ands_reg_32(X11, X9, X10),
             (Op::Or, true) => asm.orr_reg_64(X11, X9, X10),
             (Op::Or, false) => asm.orr_reg_32(X11, X9, X10),
-            (Op::Xor, _) => {
-                asm.eor_reg_64(X11, X9, X10);
-                if !wide {
-                    asm.mov_reg_32(X11, X11);
-                }
-            }
+            (Op::Xor, true) => asm.eor_reg_64(X11, X9, X10),
+            // EOR Wd, Wn, Wm (the shifted-register form with LSR #0 is the
+            // unshifted EOR) writes 32 bits and so zero-extends into X11,
+            // exactly like the ORR W above: the follow-up MOV W11, W11 that
+            // used to widen a 64-bit EOR is redundant for every consumer,
+            // which reads X11 at the operand width only (32-bit TST for
+            // ZF/SF, the low byte for PF/AF, and a 32-bit guest store).
+            (Op::Xor, false) => asm.eor_lsr_32(X11, X9, X10, 0),
             (_, true) => asm.subs_reg_64(X11, X9, X10),
             (_, false) => asm.subs_reg_32(X11, X9, X10),
         }
@@ -3907,6 +3909,35 @@ mod inline_load_tests {
         let words = asm.instructions();
         assert!(!words.contains(&fast_epoch_load_word()), "{words:08x?}");
         assert!(words.iter().any(|word| word & 0xffff_fc1f == 0xd63f_0000));
+    }
+
+    #[test]
+    fn xor_32_emits_a_single_zero_extending_eor() {
+        let mut asm = Arm64Assembler::new();
+        {
+            let mut emitter = Emitter {
+                asm: &mut asm,
+                fault_guards: Vec::new(),
+                portable: true,
+                spin_backedge: None,
+            };
+            emitter.compute(Op::Xor, false);
+        }
+        // EOR W11, W9, W10: one 32-bit EOR. Its 32-bit write zero-extends
+        // into X11, so the separate MOV W11, W11 is gone.
+        assert_eq!(asm.instructions(), [0x4a0a_012b].as_slice());
+        // The 64-bit form still uses the full-width EOR X11, X9, X10.
+        let mut asm = Arm64Assembler::new();
+        {
+            let mut emitter = Emitter {
+                asm: &mut asm,
+                fault_guards: Vec::new(),
+                portable: true,
+                spin_backedge: None,
+            };
+            emitter.compute(Op::Xor, true);
+        }
+        assert_eq!(asm.instructions(), [0xca0a_012b].as_slice());
     }
 
     #[test]

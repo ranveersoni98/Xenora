@@ -251,16 +251,19 @@ impl NativeCompute {
                 .iter()
                 .map(|binding| self.new_bytes_buffer(binding.bytes))
                 .collect::<Result<Vec<_>, _>>()?;
-            let depth_states = pass
-                .draws
-                .iter()
-                .map(|draw| {
-                    depth_texture
-                        .as_ref()
-                        .map(|_| self.graphics_depth_state(draw.depth))
-                        .transpose()
-                })
-                .collect::<Result<Vec<_>, _>>()?;
+            // One MTLDepthStencilState per distinct DepthState, not one per
+            // draw: Apple documents depth-stencil states as persistent
+            // objects to create once and reuse. `draw_depth_states` maps each
+            // draw back to its shared state.
+            let (draw_depth_states, distinct_depth_states) = depth_state_indices(pass.draws);
+            let depth_states = if depth_texture.is_some() {
+                distinct_depth_states
+                    .iter()
+                    .map(|state| self.graphics_depth_state(*state))
+                    .collect::<Result<Vec<_>, _>>()?
+            } else {
+                Vec::new()
+            };
 
             let command = self.queue.commandBuffer().ok_or_else(|| {
                 MetalError::new("commandBuffer", "graphics command buffer creation failed")
@@ -293,9 +296,16 @@ impl NativeCompute {
                 for (binding, buffer) in pass.fragment_constants.iter().zip(&fragment_constants) {
                     encoder.setFragmentBuffer_offset_atIndex(Some(buffer), 0, binding.slot);
                 }
-                for (index, depth_state) in depth_states.iter().enumerate() {
-                    if let Some(depth_state) = depth_state {
-                        encoder.setDepthStencilState(Some(depth_state));
+                let mut bound_depth_state = None;
+                for index in 0..pass.draws.len() {
+                    let state_index = draw_depth_states[index];
+                    if let Some(depth_state) = depth_states.get(state_index) {
+                        // Rebinding the state already in effect is a no-op
+                        // for the encoder, so only set it when it changes.
+                        if bound_depth_state != Some(state_index) {
+                            encoder.setDepthStencilState(Some(depth_state));
+                            bound_depth_state = Some(state_index);
+                        }
                     }
                     encoder.setVertexBuffer_offset_atIndex(
                         positions.as_deref(),
@@ -675,5 +685,57 @@ fn whole_region(width: usize, height: usize) -> MTLRegion {
             height,
             depth: 1,
         },
+    }
+}
+
+/// Maps each draw to one of the pass's distinct depth states, which are
+/// returned in first-use order. Identical [`DepthState`] values share an
+/// index, so a pass creates and binds one `MTLDepthStencilState` for them
+/// instead of one per draw.
+fn depth_state_indices(draws: &[GraphicsPassDraw]) -> (Vec<usize>, Vec<DepthState>) {
+    let mut states: Vec<DepthState> = Vec::new();
+    let mut indices = Vec::with_capacity(draws.len());
+    for draw in draws {
+        let index = match states.iter().position(|state| *state == draw.depth) {
+            Some(index) => index,
+            None => {
+                states.push(draw.depth);
+                states.len() - 1
+            }
+        };
+        indices.push(index);
+    }
+    (indices, states)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::DepthCompare;
+
+    fn draw(depth: DepthState) -> GraphicsPassDraw {
+        GraphicsPassDraw {
+            positions: [[0.0; 4]; 3],
+            depth,
+        }
+    }
+
+    #[test]
+    fn repeated_depth_states_share_one_native_state() {
+        let less = DepthState {
+            compare: DepthCompare::Less,
+            write: true,
+        };
+        let draws = [
+            draw(less),
+            draw(less),
+            draw(DepthState::DISABLED),
+            draw(less),
+            draw(DepthState::DISABLED),
+        ];
+        let (indices, states) = depth_state_indices(&draws);
+        assert_eq!(indices, [0, 0, 1, 0, 1]);
+        assert_eq!(states, [less, DepthState::DISABLED]);
+        assert_eq!(states.len(), 2, "five draws share two distinct states");
     }
 }

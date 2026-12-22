@@ -491,6 +491,83 @@ pub(super) enum Pending {
     InitOnce {
         once: u64,
     },
+    /// Parked in `NtWaitForAlertByThreadId`: woken by
+    /// `NtAlertThreadByThreadId` on this thread (sticky alert bit) or by
+    /// its deadline. This is the address-keyed user futex wait, not a
+    /// classic alertable wait: APCs and `NtAlertThread` do not interrupt
+    /// it.
+    Alert {
+        deadline: Option<u64>,
+        /// Set by an alert landing on this parked wait, so the scheduler
+        /// probe can dispatch it without waiting for the generation sample.
+        woken: bool,
+    },
+}
+
+/// One queued user APC: the guest routine and its four Win64 integer
+/// arguments. `QueueUserAPC` passes `(dwData, 0, 0, 0)`; `NtQueueApcThread`
+/// passes `(Argument1, Argument2, Argument3, 0)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ApcEntry {
+    pub(super) routine: u64,
+    pub(super) args: [u64; 4],
+}
+
+/// Per-thread APC queue. The alert bit of the alert-by-thread-id wait is
+/// separate (`ThreadTable::alerted`): it is not a classic alert and never
+/// delivers an APC.
+#[derive(Default)]
+pub(super) struct ApcState {
+    pub(super) queue: VecDeque<ApcEntry>,
+}
+
+/// Runs the APCs of one thread's queue in the guest thread, one guest call
+/// per `resume`. Created only after an APC was taken, so its final
+/// `Return(0xC0)` (WAIT_IO_COMPLETION) always follows at least one APC.
+pub(super) struct ApcTask {
+    state: Arc<ServicesState>,
+    teb: u64,
+    remaining: usize,
+}
+
+impl CallbackTask for ApcTask {
+    fn resume(&mut self, _: u64, _: u64, _: &mut GuestMemory) -> Result<CallbackStep, ExitReason> {
+        match self.state.take_apc(self.teb) {
+            Some(entry) => {
+                if self.remaining == 0 {
+                    return Err(ExitReason::IllegalInstruction(0xfe));
+                }
+                self.remaining -= 1;
+                Ok(CallbackStep::Call {
+                    entry: entry.routine,
+                    args: entry.args,
+                })
+            }
+            None => Ok(CallbackStep::Return(0xc0)),
+        }
+    }
+}
+
+/// Take one queued APC for the thread owning `teb` and begin running it.
+/// The wait the APC interrupts, if any, ends here: its `Pending` entry is
+/// removed so the thread does not re-park after the APC returns.
+pub(super) fn begin_apc(state: &Arc<ServicesState>, teb: u64) -> Option<CallbackStart> {
+    let entry = state.take_apc(teb)?;
+    state
+        .threads
+        .lock()
+        .expect("guest thread table")
+        .waits
+        .remove(&teb);
+    Some(CallbackStart::Call {
+        task: Box::new(ApcTask {
+            state: Arc::clone(state),
+            teb,
+            remaining: 4095,
+        }),
+        entry: entry.routine,
+        args: entry.args,
+    })
 }
 
 /// Event-specific readiness snapshot for one parked thread (Codex §5A):
@@ -612,6 +689,7 @@ impl Pending {
             Self::TaskQueue { deadline, .. } => *deadline,
             Self::Threadpool { deadline } => *deadline,
             Self::Srw { deadline, .. } => *deadline,
+            Self::Alert { deadline, .. } => *deadline,
             Self::Condition(_)
             | Self::Address(_)
             | Self::Section { .. }
@@ -654,6 +732,15 @@ pub(crate) struct ThreadTable {
     /// Ready threads in the order they run.
     pub(crate) queue: VecDeque<u32>,
     pub(super) waits: BTreeMap<u64, Pending>,
+    /// Per-thread user APC queues, keyed by thread id (ids are never
+    /// reused). Kept across a scheduler detach so an APC queued for the
+    /// main thread before a budget stop still runs after the re-attach;
+    /// worker entries are dropped by `end_thread`.
+    pub(super) apcs: BTreeMap<u32, ApcState>,
+    /// Sticky alert-by-thread-id bits (`NtAlertThreadByThreadId`). Several
+    /// alerts coalesce into one bit, consumed by one
+    /// `NtWaitForAlertByThreadId`, exactly as the Wine tests observe.
+    pub(super) alerted: BTreeSet<u32>,
     /// Threads a parked slice's backstop asked to dispatch once for a
     /// recheck (see the owner rescue in `scheduler::park_blocked_slice`).
     /// Entries are taken by the target's own park loop; ids are never
@@ -788,6 +875,12 @@ impl ThreadTable {
             }
             Pending::InitOnce { once } => {
                 let _ = write!(out, "init_once once={once:#x}");
+            }
+            Pending::Alert { deadline, woken } => {
+                let _ = write!(
+                    out,
+                    "alert_by_thread_id deadline={deadline:?} woken={woken}"
+                );
             }
         }
         Some(out)
@@ -1340,6 +1433,13 @@ impl ThreadTable {
                     }
                 }
             }
+            Some(Pending::Alert { deadline, woken }) => {
+                if *woken || deadline.is_some_and(|deadline| now >= deadline) {
+                    WaitProbe::Ready
+                } else {
+                    WaitProbe::NotReady
+                }
+            }
             // Sleep / TaskQueue / Threadpool (the catch-all kinds): an
             // expired finite deadline completes the wait by age alone
             // (Sleep returns, a task-queue dispatch times out or its
@@ -1389,6 +1489,7 @@ impl ThreadTable {
                 Some(Pending::Threadpool { .. }) => "threadpool",
                 Some(Pending::Section { .. }) => "section",
                 Some(Pending::InitOnce { .. }) => "initonce",
+                Some(Pending::Alert { .. }) => "alert_by_thread_id",
             };
             let deadline = wait.and_then(Pending::deadline);
             let remaining_ms = deadline.map(|d| d.saturating_sub(now) / TICKS_PER_MILLI);
@@ -1958,6 +2059,8 @@ impl ServicesState {
             };
             table.queue.retain(|&queued| queued != id);
             table.waits.remove(&thread.teb);
+            table.apcs.remove(&id);
+            table.alerted.remove(&id);
             if let Some(slot) = thread.slot {
                 table.slots.remove(&slot);
             }
@@ -2056,6 +2159,59 @@ impl ServicesState {
                 .performance_count()
                 .saturating_add(u64::from(milliseconds) * TICKS_PER_MILLI)
         })
+    }
+
+    /// Thread id that owns `teb`, with the main thread as the fallback a
+    /// detached table needs (its entry is only present while attached).
+    fn thread_id_locked(&self, table: &ThreadTable, teb: u64) -> u32 {
+        table.id_of(teb).unwrap_or(self.thread_id)
+    }
+
+    /// Queue a user APC for thread `id`. Returns false when the queue is at
+    /// its bound. A queued APC wakes the target: an alertable wait retries,
+    /// sees the APC and runs it instead of re-parking.
+    pub(super) fn push_apc(&self, id: u32, entry: ApcEntry) -> bool {
+        {
+            let mut table = self.threads.lock().expect("guest thread table");
+            let apcs = table.apcs.entry(id).or_default();
+            if apcs.queue.len() >= 1024 {
+                return false;
+            }
+            apcs.queue.push_back(entry);
+        }
+        self.hooks.signal();
+        true
+    }
+
+    /// Take the oldest APC queued to the thread owning `teb`.
+    pub(super) fn take_apc(&self, teb: u64) -> Option<ApcEntry> {
+        let mut table = self.threads.lock().expect("guest thread table");
+        let id = self.thread_id_locked(&table, teb);
+        let apcs = table.apcs.get_mut(&id)?;
+        let entry = apcs.queue.pop_front();
+        if apcs.queue.is_empty() {
+            table.apcs.remove(&id);
+        }
+        entry
+    }
+
+    /// Set the sticky alert-by-thread-id bit for `id`. Returns false when no
+    /// thread has that id (`STATUS_INVALID_CID`).
+    pub(super) fn set_alert(&self, id: u32) -> bool {
+        {
+            let mut table = self.threads.lock().expect("guest thread table");
+            if id == 0 || (id != self.thread_id && !table.threads.contains_key(&id)) {
+                return false;
+            }
+            table.alerted.insert(id);
+            if let Some(teb) = table.threads.get(&id).map(|thread| thread.teb)
+                && let Some(Pending::Alert { woken, .. }) = table.waits.get_mut(&teb)
+            {
+                *woken = true;
+            }
+        }
+        self.hooks.signal();
+        true
     }
 
     /// Sleep only the calling guest thread. Zero gives up the rest of its turn.
@@ -2738,6 +2894,94 @@ pub(super) fn switch_to_thread_typed(state: &ServicesState, teb: u64) -> Result<
     Ok(u64::from(other))
 }
 
+/// NTSTATUS values for the alert-by-thread-id pair.
+pub(super) const STATUS_ALERTED: u64 = 0x101;
+pub(super) const STATUS_TIMEOUT: u64 = 0x102;
+pub(super) const STATUS_INVALID_CID: u64 = 0xc000_000b;
+pub(super) const STATUS_NOT_SUPPORTED: u64 = 0xc000_00bb;
+
+/// Convert an optional NT `LARGE_INTEGER` timeout pointer into a deadline on
+/// the performance counter. A negative value is relative in 100 ns units, a
+/// positive one is an absolute FILETIME, and zero expires immediately.
+fn nt_deadline(
+    state: &ServicesState,
+    memory: &GuestMemory,
+    timeout: u64,
+) -> Result<Option<u64>, ExitReason> {
+    if timeout == 0 {
+        return Ok(None);
+    }
+    let value = memory.read_u64(timeout).map_err(ExitReason::MemoryFault)? as i64;
+    let now = state.clock.performance_count();
+    if value == 0 {
+        return Ok(Some(now));
+    }
+    if value < 0 {
+        return Ok(Some(now.saturating_add(value.unsigned_abs())));
+    }
+    let remaining = (value as u64).saturating_sub(state.clock.now_filetime());
+    Ok(Some(now.saturating_add(remaining)))
+}
+
+/// `NtWaitForAlertByThreadId`: park until this thread's sticky alert bit is
+/// set by `NtAlertThreadByThreadId`, or until the timeout. `address` is a wait
+/// key for diagnostics only; the alert state is per thread.
+pub(super) fn wait_for_alert_by_thread_id(
+    state: &ServicesState,
+    memory: &GuestMemory,
+    teb: u64,
+    address: u64,
+    timeout: u64,
+) -> Result<u64, ExitReason> {
+    let _ = address;
+    {
+        let mut table = state.threads.lock().expect("guest thread table");
+        let id = state.thread_id_locked(&table, teb);
+        if table.alerted.remove(&id) {
+            table.waits.remove(&teb);
+            return Ok(STATUS_ALERTED);
+        }
+        if let Some(Pending::Alert { deadline, .. }) = table.waits.get(&teb) {
+            if deadline.is_some_and(|deadline| state.clock.performance_count() >= deadline) {
+                table.waits.remove(&teb);
+                return Ok(STATUS_TIMEOUT);
+            }
+            return Err(ExitReason::GuestBlocked);
+        }
+    }
+    let deadline = nt_deadline(state, memory, timeout)?;
+    if deadline.is_some_and(|deadline| state.clock.performance_count() >= deadline) {
+        return Ok(STATUS_TIMEOUT);
+    }
+    if !state.hooks.is_attached() {
+        return Ok(STATUS_NOT_SUPPORTED);
+    }
+    let mut table = state.threads.lock().expect("guest thread table");
+    let id = state.thread_id_locked(&table, teb);
+    // An alert landing between the first check and this insert must still be
+    // consumed: `set_alert` publishes under this same table lock.
+    if table.alerted.remove(&id) {
+        return Ok(STATUS_ALERTED);
+    }
+    table.waits.insert(
+        teb,
+        Pending::Alert {
+            deadline,
+            woken: false,
+        },
+    );
+    Err(ExitReason::GuestBlocked)
+}
+
+/// `NtAlertThreadByThreadId`: set the target thread's sticky alert bit.
+pub(super) fn alert_thread_by_thread_id(state: &ServicesState, id: u32) -> u64 {
+    if state.set_alert(id) {
+        0
+    } else {
+        STATUS_INVALID_CID
+    }
+}
+
 pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     let s = Arc::clone(state);
     registry.register(KERNEL32, "CreateThread", move |args, cpu, memory| {
@@ -2818,6 +3062,49 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         registry.alias(PROCESS_THREADS_V1, KERNEL32, symbol);
         registry.set_status(KERNEL32, symbol, ServiceStatus::Partial);
     }
+
+    // Alert-by-thread-id: the address-keyed user futex wait used by
+    // RtlWaitOnAddress. It is not a classic alertable wait: APCs and
+    // NtAlertThread do not interrupt it, and it does not deliver APCs.
+    let s = Arc::clone(state);
+    registry.register_with_status(
+        "ntdll.dll",
+        "NtAlertThreadByThreadId",
+        ServiceStatus::Partial,
+        move |a, _, _| Ok(alert_thread_by_thread_id(&s, a.rcx as u32)),
+    );
+    let s = Arc::clone(state);
+    registry.register_with_status(
+        "ntdll.dll",
+        "NtWaitForAlertByThreadId",
+        ServiceStatus::Partial,
+        move |a, cpu, m| wait_for_alert_by_thread_id(&s, m, cpu.gs_base, a.rcx, a.rdx),
+    );
+    // Alertable waits run queued user APCs. The callback start is the engine
+    // dispatch path; the plain handlers above stay for direct unit probes.
+    let s = Arc::clone(state);
+    registry.attach_phoenix_callback(KERNEL32, "WaitForSingleObjectEx", move |a, teb, m, _| {
+        super::events::start_wait_single(&s, m, teb, a.rcx, a.rdx as u32, a.r8 as u32, true)
+    });
+    let s = Arc::clone(state);
+    registry.attach_phoenix_callback(KERNEL32, "WaitForMultipleObjectsEx", move |a, teb, m, _| {
+        super::events::start_wait_multiple(
+            &s,
+            m,
+            teb,
+            a.rcx as u32,
+            a.rdx,
+            a.r8 as u32,
+            a.r9 as u32,
+            a.get(4, m).map_err(ExitReason::MemoryFault)? as u32,
+            true,
+        )
+    });
+    let s = Arc::clone(state);
+    registry.attach_phoenix_callback(KERNEL32, "SignalObjectAndWait", move |a, teb, _, _| {
+        super::events::start_signal_and_wait(&s, teb, a.rcx, a.rdx, a.r8 as u32, a.r9 as u32)
+    });
+
     const _: () = assert!(THREAD_ALL_ACCESS & SYNCHRONIZE != 0);
 }
 
@@ -4771,5 +5058,92 @@ mod phoenix_cix_tests {
             (snapshot.ready, snapshot.queues.as_slice()),
             (2, &[(0x7ff, 2)][..])
         );
+    }
+}
+
+#[cfg(test)]
+mod alert_by_thread_id_tests {
+    use super::*;
+    use crate::services::Clock;
+    use crate::services::MockClock;
+
+    const TEB: u64 = 0x3000;
+
+    fn attached() -> (Arc<ServicesState>, Arc<MockClock>, GuestMemory, u32) {
+        let clock = Arc::new(MockClock::new(0));
+        let state = Arc::new(ServicesState::new(Arc::clone(&clock) as Arc<dyn Clock>));
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x1000, 0x1000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        // Zero timeout (nonblocking) and a relative 1 ms timeout.
+        memory.write_u64(0x1000, 0).unwrap();
+        memory.write_u64(0x1008, (-10_000i64) as u64).unwrap();
+        let mut main = CpuState::new(0x100, 0x200);
+        main.gs_base = TEB;
+        let id = state.attach_scheduler(&main, &memory).unwrap();
+        (state, clock, memory, id)
+    }
+
+    #[test]
+    fn alert_is_sticky_coalesces_and_is_consumed_by_the_wait() {
+        let (state, _, memory, id) = attached();
+        assert_eq!(alert_thread_by_thread_id(&state, 0), STATUS_INVALID_CID);
+        assert_eq!(
+            alert_thread_by_thread_id(&state, 0xdead_beef),
+            STATUS_INVALID_CID
+        );
+        // An alert with no waiter stays pending and satisfies the next wait.
+        assert_eq!(alert_thread_by_thread_id(&state, id), 0);
+        assert_eq!(
+            wait_for_alert_by_thread_id(&state, &memory, TEB, 0x123, 0x1000).unwrap(),
+            STATUS_ALERTED
+        );
+        // Consumed: the same wait now times out immediately.
+        assert_eq!(
+            wait_for_alert_by_thread_id(&state, &memory, TEB, 0x123, 0x1000).unwrap(),
+            STATUS_TIMEOUT
+        );
+        // Several alerts coalesce into one bit, as the Wine tests observe.
+        assert_eq!(alert_thread_by_thread_id(&state, id), 0);
+        assert_eq!(alert_thread_by_thread_id(&state, id), 0);
+        assert_eq!(
+            wait_for_alert_by_thread_id(&state, &memory, TEB, 0x123, 0x1000).unwrap(),
+            STATUS_ALERTED
+        );
+        assert_eq!(
+            wait_for_alert_by_thread_id(&state, &memory, TEB, 0x123, 0x1000).unwrap(),
+            STATUS_TIMEOUT
+        );
+    }
+
+    #[test]
+    fn parked_alert_wait_wakes_on_alert_and_times_out_by_deadline() {
+        let (state, clock, memory, id) = attached();
+        assert!(matches!(
+            wait_for_alert_by_thread_id(&state, &memory, TEB, 0x123, 0x1008),
+            Err(ExitReason::GuestBlocked)
+        ));
+        assert!(matches!(
+            state.threads.lock().unwrap().waits.get(&TEB),
+            Some(Pending::Alert { .. })
+        ));
+        clock.advance(10_000);
+        assert_eq!(
+            wait_for_alert_by_thread_id(&state, &memory, TEB, 0x123, 0x1008).unwrap(),
+            STATUS_TIMEOUT
+        );
+        assert!(!state.threads.lock().unwrap().waits.contains_key(&TEB));
+        // Parked again, then woken by the alert service itself.
+        assert!(matches!(
+            wait_for_alert_by_thread_id(&state, &memory, TEB, 0x123, 0),
+            Err(ExitReason::GuestBlocked)
+        ));
+        assert_eq!(alert_thread_by_thread_id(&state, id), 0);
+        assert_eq!(
+            wait_for_alert_by_thread_id(&state, &memory, TEB, 0x123, 0).unwrap(),
+            STATUS_ALERTED
+        );
+        assert!(!state.threads.lock().unwrap().waits.contains_key(&TEB));
     }
 }

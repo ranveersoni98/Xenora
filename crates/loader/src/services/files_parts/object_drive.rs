@@ -569,6 +569,14 @@ impl super::ObjectState {
     /// the components before it. `None` when the chain cycles past the
     /// reparse recursion limit Windows enforces.
     pub(super) fn drive_follow(&self, path: &str, follow_final: bool) -> Option<String> {
+        // With no symlink on the drive nothing can substitute: the loop
+        // below would split the path, rebuild its prefixes and probe an
+        // empty map only to return the path unchanged. This is the common
+        // shape on the read/write path (every CRT transfer resolves its
+        // path here), so answer it without the per-component work.
+        if self.symlinks.is_empty() {
+            return Some(path.to_owned());
+        }
         let mut resolved = path.to_owned();
         // Each iteration performs at most one substitution; forty of them
         // cap the cyclic chains, standing in for the reparse recursion

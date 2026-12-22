@@ -885,7 +885,6 @@ impl WatchRipSnapshot {
 struct BlockEntryHooks {
     predicate_trace: bool,
     bink_writeback_watch: bool,
-    intro_splash_force: bool,
     /// Opt-in A/B diagnostic (`XENORA_FORCE_FREE_LOCK`), see
     /// [`crate::cpu::force_free_lock_before_block`].
     force_free_lock: bool,
@@ -904,7 +903,6 @@ impl BlockEntryHooks {
         Self {
             predicate_trace: phoenix_predicate_trace_enabled(),
             bink_writeback_watch: crate::cpu::bink_writeback_watch_enabled(),
-            intro_splash_force: crate::cpu::intro_splash_force_armed(),
             force_free_lock: crate::cpu::force_free_lock_armed(),
             node_trace: node_trace_rip(),
             dep_trace: dep_trace_rip(),
@@ -1210,6 +1208,34 @@ mod select_block_hit_timing {
     }
 }
 
+/// Code pages of every translation cached by one engine family, shared by
+/// all its per-guest-thread engines.
+///
+/// The block cache, code arena and link arena are shared, so an engine can
+/// execute a block translated by a sibling without ever translating it
+/// itself. Store detection (`note_store`) must therefore ask about the
+/// family's pages, not only the pages this engine happened to translate.
+/// `version` is bumped (release) after every inserted run and sampled
+/// (acquire) by each engine at block entry; the mutex guard supplies the
+/// actual happens-before for the runs themselves.
+struct FamilyCodePages {
+    pages: std::sync::Mutex<CodePages>,
+    /// Starts at 1 so a sibling's zero-initialized mirror always refreshes
+    /// on its first block entry.
+    version: std::sync::atomic::AtomicU64,
+}
+
+impl FamilyCodePages {
+    fn record(&self, start: u64, len: u64) {
+        self.pages
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(start, len);
+        self.version
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
 /// Dynamic Binary Translator and native execution runtime.
 ///
 /// # Direct block linking
@@ -1254,6 +1280,16 @@ mod select_block_hit_timing {
 /// block without re-comparing its source bytes, the same proof a followed
 /// link relies on. Only a stale-epoch hit pays the byte comparison.
 pub struct DbtEngine {
+    /// The code pages of every translation in the family's shared block
+    /// caches, when this engine has siblings. Store detection is a safety
+    /// property of the *shared* cache: an engine may execute a block it
+    /// never translated, and a store from this engine must still end the
+    /// chain when it touches that block's page. A lone engine owns its
+    /// `code_pages` outright and never pays the version check.
+    family_code_pages: Option<std::sync::Arc<FamilyCodePages>>,
+    /// The `FamilyCodePages::version` the local `code_pages` snapshot
+    /// mirrors; refreshed at block entry when a sibling registered a page.
+    code_pages_version: u64,
     jit: SharedCodeArena,
     recycle_jit_on_exhaustion: bool,
     jit_recycles: u64,
@@ -1367,7 +1403,7 @@ impl DbtEngine {
     /// with JIT reclamation disabled, because both reclamation paths
     /// discard the shared code arena that siblings may still point into
     /// (see `disable_shared_jit_reclamation`).
-    pub(crate) fn sibling(&self) -> Self {
+    pub(crate) fn sibling(&mut self) -> Self {
         use std::sync::atomic::Ordering;
         self.epoch_shared.store(true, Ordering::Relaxed);
         // A lone engine advances its epoch locally without touching the
@@ -1376,6 +1412,24 @@ impl DbtEngine {
         // must never mint an epoch number this engine has already verified
         // blocks under.
         self.epoch_source.fetch_max(self.epoch, Ordering::AcqRel);
+        // Store detection follows the shared caches: a sibling may execute a
+        // block this engine translated, so both must see the same code
+        // pages. The first sibling seeds the family from the parent's pages
+        // and the parent joins it, so later translations from either side
+        // reach every engine at its next block entry.
+        let family = match &self.family_code_pages {
+            Some(family) => std::sync::Arc::clone(family),
+            None => {
+                let family = std::sync::Arc::new(FamilyCodePages {
+                    pages: std::sync::Mutex::new(CodePages {
+                        runs: self.code_pages.runs.clone(),
+                    }),
+                    version: std::sync::atomic::AtomicU64::new(1),
+                });
+                self.family_code_pages = Some(std::sync::Arc::clone(&family));
+                family
+            }
+        };
         let mut sibling = Self::with_parts(
             self.jit.clone(),
             self.links.clone(),
@@ -1384,6 +1438,7 @@ impl DbtEngine {
         );
         sibling.epoch_source = std::sync::Arc::clone(&self.epoch_source);
         sibling.epoch_shared = std::sync::Arc::clone(&self.epoch_shared);
+        sibling.family_code_pages = Some(family);
         sibling.services = self.services.clone();
         sibling.import_registry = self.import_registry.clone();
         sibling.linking = self.linking;
@@ -1438,6 +1493,8 @@ impl DbtEngine {
             code_start: u64::MAX,
             code_end: 0,
             code_pages: CodePages::default(),
+            family_code_pages: None,
+            code_pages_version: 0,
             linking: true,
             native_branch_publication: false,
             native_branch_publications: 0,
@@ -1775,7 +1832,12 @@ impl DbtEngine {
 
         self.code_start = self.code_start.min(start_rip);
         self.code_end = self.code_end.max(rip);
-        self.code_pages.insert(start_rip, source.len() as u64);
+        Self::note_code_pages(
+            &mut self.code_pages,
+            self.family_code_pages.as_deref(),
+            start_rip,
+            source.len() as u64,
+        );
         if !links.is_null() {
             // SAFETY: owned by `self.links`; the emitted code is not running.
             unsafe {
@@ -1803,6 +1865,9 @@ impl DbtEngine {
         self.links = SharedLinkArena::new();
         self.decoded_blocks.clear();
         self.code_pages = CodePages::default();
+        // Force the next block entry to re-adopt the family's set (which is
+        // never cleared here: a sibling may still execute its blocks).
+        self.code_pages_version = 0;
         self.code_start = u64::MAX;
         self.code_end = 0;
         self.jit_recycles = self.jit_recycles.saturating_add(1);
@@ -2124,6 +2189,58 @@ impl DbtEngine {
         }
     }
 
+    /// Record one translation in the local code-page snapshot and, when the
+    /// engine has siblings, in the family's set. Kept as an associated
+    /// function over the two fields because the callers hold `&mut` on the
+    /// assembler across it.
+    fn note_code_pages(
+        code_pages: &mut CodePages,
+        family: Option<&FamilyCodePages>,
+        start: u64,
+        len: u64,
+    ) {
+        code_pages.insert(start, len);
+        if let Some(family) = family {
+            family.record(start, len);
+        }
+    }
+
+    /// Adopt the family's code pages before a block call, so the store test
+    /// in translated code covers translations made by siblings. A lone
+    /// engine returns after one `Option` test. The snapshot is taken at
+    /// block entry, the same granularity as the shared-epoch observation: a
+    /// page a sibling registers while this block runs is seen at the next
+    /// entry.
+    fn refresh_code_pages(&mut self) {
+        let Some(family) = &self.family_code_pages else {
+            return;
+        };
+        let version = family.version.load(std::sync::atomic::Ordering::Acquire);
+        if version == self.code_pages_version {
+            return;
+        }
+        let runs = family
+            .pages
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .runs
+            .clone();
+        self.code_pages.runs = runs;
+        // Page-rounded bounds: a superset of the exact hull, which is all
+        // the store prefilter needs.
+        self.code_start = self
+            .code_pages
+            .runs
+            .first()
+            .map_or(u64::MAX, |&(first, _)| first << CODE_PAGE_SHIFT);
+        self.code_end = self
+            .code_pages
+            .runs
+            .last()
+            .map_or(0, |&(_, end)| end << CODE_PAGE_SHIFT);
+        self.code_pages_version = version;
+    }
+
     /// Attach an import registry for automatic IAT trampoline dispatch.
     pub fn set_import_registry(&mut self, registry: crate::imports::ImportRegistry) {
         self.import_registry = Some(std::sync::Arc::new(registry));
@@ -2375,23 +2492,12 @@ impl DbtEngine {
             // (diagnostic, see `sing_trace_before_block`).
             sing_trace_before_block(cpu, access.read(), hooks.sing_trace);
 
-            // Intro-splash forcing at the driver block entry, gated only
-            // by its own env switch (see `intro_splash_force_armed`):
-            // tying it to the diagnostic watch list meant emptying
-            // `XENORA_WATCH_RIPS` for the fast cycle silently disabled
-            // forcing and the guest took its skip branch (black window).
-            if hooks.intro_splash_force {
-                // A forcing diagnostic: with no exclusive window (a shared
-                // slice) it is skipped rather than failing the slice.
-                access.with_exclusive(|memory| {
-                    crate::cpu::force_intro_splash_before_block(memory, cpu.rip)
-                });
-            }
-
             // Lock-force A/B (`XENORA_FORCE_FREE_LOCK`, see
-            // `cpu::force_free_lock_before_block`): same exclusive-window
-            // rule as the forcing diagnostic above. It writes once, then the
-            // latched bool makes it a no-op.
+            // `cpu::force_free_lock_before_block`): a forcing diagnostic,
+            // so it takes an exclusive window like the service calls above
+            // and is skipped rather than failing the slice when none is
+            // available. It writes once, then the latched bool makes it a
+            // no-op.
             if hooks.force_free_lock {
                 access.with_exclusive(crate::cpu::force_free_lock_before_block);
             }
@@ -2412,9 +2518,6 @@ impl DbtEngine {
                     if cpu.rip == *rip {
                         let n = counter.fetch_add(1, Relaxed);
                         crate::module_store::note_bink_real_open_hit(*rip);
-                        access.with_exclusive(|memory| {
-                            crate::cpu::force_intro_splash_before_block(memory, *rip)
-                        });
                         if n == 0 || n % 1000 == 999 {
                             eprintln!("[watch-rip] rip={rip:#x} hits={}", n + 1);
                         }
@@ -2599,6 +2702,9 @@ impl DbtEngine {
                 headroom = headroom.min(next_pressure_poll.saturating_sub(instructions_count));
             }
             let headroom = headroom as u64;
+            // A sibling may have translated a block since this engine's
+            // last entry; the store test must cover its page too.
+            self.refresh_code_pages();
             let mut ctx = BlockContext {
                 memory_ptr: access.read() as *const GuestMemory as *mut GuestMemory,
                 shared: u64::from(matches!(*access, GuestAccess::Shared { .. })),
@@ -3058,7 +3164,12 @@ impl DbtEngine {
                     self.code_end = self
                         .code_end
                         .max(start_rip.wrapping_add(source.len() as u64));
-                    self.code_pages.insert(start_rip, source.len() as u64);
+                    Self::note_code_pages(
+                        &mut self.code_pages,
+                        self.family_code_pages.as_deref(),
+                        start_rip,
+                        source.len() as u64,
+                    );
                     return Ok(CachedBlock {
                         code: emitted,
                         start: start_rip,
@@ -3175,7 +3286,12 @@ impl DbtEngine {
         // Stores into these bytes must end a chain from now on.
         self.code_start = self.code_start.min(start_rip);
         self.code_end = self.code_end.max(rip);
-        self.code_pages.insert(start_rip, source.len() as u64);
+        Self::note_code_pages(
+            &mut self.code_pages,
+            self.family_code_pages.as_deref(),
+            start_rip,
+            source.len() as u64,
+        );
         if !links.is_null() {
             // SAFETY: owned by `self.links`; the emitted code is not running.
             unsafe {
@@ -3238,6 +3354,49 @@ mod tests {
 
     include!("dbt_parts/tests.rs");
     include!("dbt_parts/shared_tests.rs");
+
+    /// A sibling executes translations made by another engine, so its store
+    /// test must know those blocks' code pages, not only the pages it
+    /// translated itself. The second engine below runs entirely from the
+    /// first engine's cache; before the family shared its code-page set, its
+    /// page set stayed empty and a store into that code would not have ended
+    /// its chain (the epoch would not advance, so the stale block stayed
+    /// trusted).
+    #[test]
+    fn a_sibling_registers_code_pages_of_shared_translations() {
+        let code = mov_eax(1);
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(ENTRY, 0x1000, MemoryPermissions::READ_EXECUTE, &code)
+            .unwrap();
+        let mut first = DbtEngine::new(64 * 1024).unwrap();
+        first
+            .select_block(ENTRY, &memory, MAX_BLOCK_INSTRUCTIONS)
+            .unwrap();
+        let mut second = first.sibling();
+        let mut cpu = CpuState::new(ENTRY, 0);
+        // A full-block budget keeps the cache key equal to the one the first
+        // engine published (a shorter budget would select a limited block).
+        let result = second.run(&mut cpu, &mut memory, MAX_BLOCK_INSTRUCTIONS);
+        assert_eq!(result.exit_reason, ExitReason::Halt);
+        assert_eq!(
+            second.metrics.blocks_compiled, 0,
+            "the sibling must execute the shared translation instead of translating again"
+        );
+        assert!(
+            CodePages::touches(&second.code_pages.runs, ENTRY, code.len() as u64),
+            "a store into a shared block's page must end the sibling's chain"
+        );
+        assert!(second.code_start <= ENTRY);
+        assert!(second.code_end >= ENTRY + code.len() as u64);
+        // The parent's own set is unchanged: sharing adds a view, it does
+        // not move the pages out of the engine that translated them.
+        assert!(CodePages::touches(
+            &first.code_pages.runs,
+            ENTRY,
+            code.len() as u64
+        ));
+    }
 }
 
 /// Diagnose a transfer to NULL without changing guest state. A stack word

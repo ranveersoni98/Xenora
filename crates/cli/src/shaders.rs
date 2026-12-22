@@ -11,6 +11,10 @@ use xenora_isa::meta::{self, EncodingFamily, FORMS, identify};
 const USAGE: &str = "usage: xenora shaders <coverage [--json] | inspect <gfx1030.bin>>";
 const MAX_SHADER_BYTES: usize = 1024 * 1024;
 const TOO_LARGE: &str = "shader file exceeds the 1 MiB inspection limit";
+/// Width of the word column in an `inspect` row.
+const WORDS_WIDTH: usize = 26;
+/// Enough for the longest row, so building one never reallocates.
+const ROW_CAPACITY: usize = 160;
 
 pub fn command(args: &[String]) -> ExitCode {
     match args {
@@ -192,35 +196,54 @@ fn listing(bytes: &[u8]) -> Listing {
         .last()
         .map_or(0, |&(offset, found)| offset + found.len);
     for &(offset, found) in &forms {
+        use std::borrow::Cow;
+        use std::fmt::Write as _;
+
         let instruction = &bytes[offset..offset + found.len];
-        let words: Vec<String> = instruction
-            .chunks(4)
-            .map(|chunk| format!("{:08x}", u32::from_le_bytes(chunk.try_into().unwrap())))
-            .collect();
-        let status = match decode_at(Architecture::Gfx1030, &bytes[..offset + found.len], offset) {
-            Ok(decoded) => match decoded.branch_target() {
-                Some(target) if listing.failure.is_some() && target >= identified => {
-                    format!("branch target {target:#04x} unverified: stream not identified there")
+        let status: Cow<'_, str> =
+            match decode_at(Architecture::Gfx1030, &bytes[..offset + found.len], offset) {
+                Ok(decoded) => match decoded.branch_target() {
+                    Some(target) if listing.failure.is_some() && target >= identified => {
+                        Cow::Owned(format!(
+                            "branch target {target:#04x} unverified: stream not identified there"
+                        ))
+                    }
+                    Some(target) if !boundary(target) => {
+                        Cow::Owned(format!("invalid branch target {target:#04x}"))
+                    }
+                    _ => Cow::Borrowed("semantic"),
+                },
+                Err(error) if SEMANTIC_FORMS.contains(&(found.form.name, found.form.family)) => {
+                    Cow::Owned(format!("unsupported operands: {error}"))
                 }
-                Some(target) if !boundary(target) => {
-                    format!("invalid branch target {target:#04x}")
-                }
-                _ => "semantic".to_owned(),
-            },
-            Err(error) if SEMANTIC_FORMS.contains(&(found.form.name, found.form.family)) => {
-                format!("unsupported operands: {error}")
-            }
-            Err(_) => "unsupported instruction semantics".to_owned(),
-        };
+                Err(_) => Cow::Borrowed("unsupported instruction semantics"),
+            };
         if status != "semantic" {
             listing.unsupported += 1;
         }
-        listing.rows.push(format!(
-            "{offset:#06x}  {:<8} {:<28} {:<26} {status}",
+        // The row is the only value kept, so write it once: formatting each
+        // word into its own string and joining them allocates per word.
+        let mut row = String::with_capacity(ROW_CAPACITY);
+        write!(
+            row,
+            "{offset:#06x}  {:<8} {:<28} ",
             found.form.family.name(),
-            found.form.name.to_ascii_lowercase(),
-            words.join(" ")
-        ));
+            found.form.name.to_ascii_lowercase()
+        )
+        .unwrap();
+        let words = row.len();
+        for (index, chunk) in instruction.chunks(4).enumerate() {
+            if index > 0 {
+                row.push(' ');
+            }
+            write!(row, "{:08x}", u32::from_le_bytes(chunk.try_into().unwrap())).unwrap();
+        }
+        for _ in row.len() - words..WORDS_WIDTH {
+            row.push(' ');
+        }
+        row.push(' ');
+        row.push_str(&status);
+        listing.rows.push(row);
     }
     listing
 }
@@ -344,5 +367,63 @@ mod tests {
             listing.rows[1]
         );
         assert_eq!(listing.unsupported, 1);
+    }
+
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    thread_local! {
+        static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Counts allocations on the calling thread, so tests running in parallel
+    /// do not disturb a measurement.
+    struct CountingAllocator;
+
+    unsafe impl GlobalAlloc for CountingAllocator {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            let _ = ALLOCATIONS.try_with(|count| count.set(count.get() + 1));
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            unsafe { System.dealloc(ptr, layout) }
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            let _ = ALLOCATIONS.try_with(|count| count.set(count.get() + 1));
+            unsafe { System.realloc(ptr, layout, new_size) }
+        }
+    }
+
+    #[global_allocator]
+    static GLOBAL: CountingAllocator = CountingAllocator;
+
+    fn allocations(during: impl FnOnce()) -> usize {
+        let before = ALLOCATIONS.with(Cell::get);
+        during();
+        ALLOCATIONS.with(Cell::get) - before
+    }
+
+    #[test]
+    fn a_row_costs_the_same_however_many_words_it_lists() {
+        // Eight one-word s_endpgm instructions against eight two-word
+        // v_mov_b32 literal pairs: the same number of rows, twice the words.
+        // Formatting each word into its own string allocates once more per
+        // extra word; writing into one row buffer allocates the same for both.
+        let one_word = program(&[0xbf81_0000; 8]);
+        let two_word: Vec<u8> = (0..8)
+            .flat_map(|_| program(&[0x7e04_02ff, 0x00ff_00ff]))
+            .collect();
+        let short = allocations(|| {
+            let _ = listing(&one_word);
+        });
+        let long = allocations(|| {
+            let _ = listing(&two_word);
+        });
+        assert_eq!(
+            long, short,
+            "two-word rows allocated {long} times, one-word rows {short}"
+        );
     }
 }

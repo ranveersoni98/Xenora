@@ -9,6 +9,7 @@ use std::process::{Command, ExitStatus};
 use std::sync::{Arc, Mutex};
 
 use xenora::worker_endpoint::{adopt_endpoint, inherit_endpoint};
+use xenora_loader::session_report::redact_diagnostic_text;
 use xenora_loader::startup::StartupEvent;
 use xenora_loader::{
     SessionCompatibilityInput, SessionOutcome as LoaderSessionOutcome, SessionOutcomeKind,
@@ -172,7 +173,13 @@ impl Reporter {
     }
 
     pub(super) fn failed(&self, phase: FailurePhase, error: impl fmt::Display) {
-        if self.0.is_none() {
+        let Some(writer) = &self.0 else {
+            return;
+        };
+        // A terminal record ends the stream: `send` would discard this one, so
+        // do not even format the message for it. The lock is released before
+        // formatting; `send` re-checks the flag under its own hold.
+        if writer.lock().map_or(true, |writer| writer.terminal) {
             return;
         }
         let mut message = BoundedMessage::default();
@@ -590,8 +597,12 @@ impl Report {
 }
 
 fn append_message(json: &mut String, message: &str, truncated: bool) {
+    // Every exported message is an arbitrary error rendering that may quote a
+    // host path or a credential. Redact at this single emission point so both
+    // the failure and supervisor-error arms get the same treatment.
+    let message = redact_diagnostic_text(message);
     json.push_str(",\"message\":");
-    json_string(json, message);
+    json_string(json, &message);
     let _ = write!(json, ",\"message_truncated\":{truncated}");
 }
 
@@ -894,5 +905,53 @@ mod tests {
         let mut expected = vec![FAILURE, 5, 0, FailurePhase::Admission as u8, 0];
         expected.extend_from_slice(b"bad");
         assert_eq!(bytes, expected);
+    }
+
+    #[test]
+    fn exported_json_message_redacts_the_home_directory_and_keeps_the_error() {
+        let home = std::env::var("HOME").expect("HOME is set on the test host");
+        let mut json = String::new();
+        append_message(
+            &mut json,
+            &format!("cannot open {home}/Documents/Xenora/state.json: permission denied"),
+            false,
+        );
+        assert!(!json.contains(&home), "{json}");
+        assert!(json.contains("~/Documents/Xenora/state.json"), "{json}");
+        assert!(json.contains("cannot open"), "{json}");
+        assert!(json.contains("permission denied"), "{json}");
+    }
+
+    #[test]
+    fn exported_json_message_redacts_other_homes_and_credentials() {
+        for (message, expected, secret) in [
+            ("at /Users/other/Library/Cache", "at <home>/Library/Cache", "other"),
+            ("at /home/x/.cache/xenora", "at <home>/.cache/xenora", "/home/x"),
+            ("request failed: token=abc", "request failed: token=<redacted>", "abc"),
+            ("auth password: hunter2", "auth password: <redacted>", "hunter2"),
+            ("header Bearer abc", "header Bearer <redacted>", "abc"),
+        ] {
+            let mut json = String::new();
+            append_message(&mut json, message, false);
+            assert!(json.contains(expected), "{message} -> {json}");
+            assert!(!json.contains(secret), "{message} leaked {secret}: {json}");
+        }
+    }
+
+    #[test]
+    fn exported_json_mixed_message_redacts_only_the_sensitive_parts() {
+        let mut json = String::new();
+        append_message(
+            &mut json,
+            "open /home/x/.config failed: token=abc password: x Bearer abc; retry",
+            true,
+        );
+        assert!(json.contains("open <home>/.config failed:"), "{json}");
+        assert!(json.contains("token=<redacted>"), "{json}");
+        assert!(json.contains("password: <redacted>"), "{json}");
+        assert!(json.contains("Bearer <redacted>"), "{json}");
+        assert!(json.contains("; retry"), "{json}");
+        assert!(json.contains(r#""message_truncated":true"#), "{json}");
+        assert!(!json.contains("abc") && !json.contains(" x "), "{json}");
     }
 }

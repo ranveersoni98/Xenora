@@ -1067,6 +1067,7 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
                     }
                     0xd4 if modifiers_valid
                         && hi & 2 != 0
+                        && src2 == 128
                         && matches!(
                             op,
                             128..=135 | 137..=142 | 160..=167 | 169..=174 | 192..=199 | 224..=231
@@ -1099,21 +1100,28 @@ pub fn decode(code: &[u8]) -> Result<Vec<DecodedInstruction>, ReferenceError> {
                             8,
                         )
                     }
-                    0xd4 if modifiers_valid && hi & 2 != 0 && float && *dst <= 106 => (
-                        Op::CompareVop3 {
-                            dst: *dst,
-                            comparison: Comparison {
-                                offset: *op,
-                                signed: false,
+                    0xd4 if modifiers_valid
+                        && hi & 2 != 0
+                        && src2 == 128
+                        && float
+                        && *dst <= 106 =>
+                    {
+                        (
+                            Op::CompareVop3 {
+                                dst: *dst,
+                                comparison: Comparison {
+                                    offset: *op,
+                                    signed: false,
+                                },
+                                width: CompareWidth::Binary32,
+                                src0,
+                                src1,
+                                abs,
+                                neg,
                             },
-                            width: CompareWidth::Binary32,
-                            src0,
-                            src1,
-                            abs,
-                            neg,
-                        },
-                        8,
-                    ),
+                            8,
+                        )
+                    }
                     0xd5..=0xd7
                         if int3_valid && VectorIntegerTernary::from_opcode(opcode).is_some() =>
                     {

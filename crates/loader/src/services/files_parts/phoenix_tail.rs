@@ -126,6 +126,42 @@ mod phoenix_cxi_tests {
         assert_eq!(read_write_file_typed(&state, 0, &mut mem, h, 0x2000, 4096, 0x1100, ov, false), Ok(0));
         assert_eq!(state.last_error(0), ERROR_NOT_SUPPORTED);
     }
+
+    /// An overlapped read with no IOCP association completes immediately
+    /// instead of returning ERROR_NOT_SUPPORTED forever. The guest's
+    /// synchronous wrapper (0x140314200) retries every error except
+    /// ERROR_INVALID_HANDLE/EOF/INVALID_PARAMETER with Sleep(1), so the old
+    /// refusal parked it indefinitely while it held the mapping lock.
+    #[test]
+    fn cxi_overlapped_read_without_completion_completes_immediately() {
+        const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let mut mem = GuestMemory::new();
+        mem.map_region(0x1000, 0x4000, MemoryPermissions::READ_WRITE).unwrap();
+        let bytes: Vec<u8> = (0..8880).map(|i| (i % 251) as u8).collect();
+        state.provision_fixture_data("authored.txt", &bytes).unwrap();
+        let name: Vec<u8> = "C:\\authored.txt\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        mem.write_bytes(0x1000, &name).unwrap();
+        let h = create_file_typed(
+            &state, 0, &mut mem, 0x1000, READ, 1, 0, 3, FILE_FLAG_OVERLAPPED, 0, false,
+        ).unwrap();
+        assert_ne!(h, INVALID_HANDLE);
+        let ov = 0x1200;
+        mem.write_bytes(ov, &[0; 32]).unwrap();
+        mem.write_u64(ov + 16, 4096).unwrap();
+        assert_eq!(
+            read_write_file_typed(&state, 0, &mut mem, h, 0x2000, 64, 0x1100, ov, false),
+            Ok(1)
+        );
+        assert_eq!(mem.read_u32(0x1100).unwrap(), 64);
+        assert_eq!(mem.read_u64(ov).unwrap(), 0);
+        assert_eq!(mem.read_u64(ov + 8).unwrap(), 64);
+        // An overlapped operation keeps its caller-owned offset.
+        assert_eq!(mem.read_u64(ov + 16).unwrap(), 4096);
+        let mut actual = vec![0; 64];
+        mem.read_bytes(0x2000, &mut actual).unwrap();
+        assert_eq!(&actual[..], &bytes[4096..4160]);
+    }
 }
 
 

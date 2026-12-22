@@ -10,10 +10,11 @@
 //!
 //! The interpreter runs a REP form one element per step and stays on the
 //! instruction until RCX is zero, so a repeat can never outrun the step
-//! budget; the tests keep checking that rule through the interpreter step
-//! counts. The DBT instead completes the whole repeat in one block dispatch
-//! (one shared-semantics helper call, see `execute_rep_string`), and its step
-//! counts are checked against that rule.
+//! budget. The DBT runs the repeat in one shared-semantics helper call (see
+//! `execute_rep_string`), retires one step per element to match the
+//! interpreter, and stops at a chunk boundary when the slice budget is spent
+//! so the next dispatch resumes the completed prefix. Both engines' step
+//! counts are checked against the interpreter's rule.
 
 use std::collections::BTreeSet;
 use xenora_loader::cpu::{CpuState, ExecutionResult, ExitReason, Interpreter, RFlags};
@@ -218,15 +219,10 @@ fn every_form_matches_a_byte_array_model() {
                             assert_eq!(run.result.exit_reason, ExitReason::Halt, "{what}");
                             assert_eq!(run.result.final_state, wanted, "{what}");
                             assert!(bytes(&run.memory) == wanted_data, "{what}: memory");
-                            // The interpreter takes one step per element (one
-                            // for a REP with a zero count) plus the HLT. The
-                            // DBT completes the whole repeat in one dispatch,
-                            // then halts: two steps, whatever the count.
-                            let steps = if run.name == "interpreter" {
-                                elements.max(1) as usize + 1
-                            } else {
-                                2
-                            };
+                            // Both engines retire one step per element (one
+                            // for a REP with a zero count) plus the HLT: the
+                            // DBT's bulk helper records the extra elements.
+                            let steps = elements.max(1) as usize + 1;
                             assert_eq!(run.result.instructions_executed, steps, "{what}");
                         }
                     }
@@ -246,25 +242,10 @@ fn step_budget_stops_a_repeat_part_way_and_it_resumes() {
     cpu.gpr[RCX] = 100;
     cpu.gpr[RDI] = DATA + 0x200;
     for run in both(&cpu, &memory, 10) {
-        if run.name == "DBT" {
-            // The DBT completes the whole repeat in one dispatch, inside
-            // the ten-instruction budget, then halts on the next block.
-            assert_eq!(run.result.exit_reason, ExitReason::Halt, "{}", run.name);
-            assert_eq!(run.result.instructions_executed, 2, "{}", run.name);
-            let state = &run.result.final_state;
-            assert_eq!(state.gpr[RCX], 0, "{}", run.name);
-            assert_eq!(state.gpr[RDI], DATA + 0x264, "{}", run.name);
-            assert_eq!(
-                bytes(&run.memory)[0x200..0x264],
-                [0x5A; 100],
-                "{}",
-                run.name
-            );
-            assert_eq!(run.helpers, 1, "{}", run.name);
-            continue;
-        }
-        // Ten interpreter steps store ten bytes and leave RIP on the
-        // instruction.
+        // Ten steps store ten bytes and leave RIP on the instruction in both
+        // engines: the DBT's bulk helper stops at the chunk boundary when the
+        // slice budget is spent, and the dispatcher reports the exhausted
+        // slice exactly as the interpreter does.
         assert_eq!(
             run.result.exit_reason,
             ExitReason::StepLimitExceeded,
@@ -282,6 +263,10 @@ fn step_budget_stops_a_repeat_part_way_and_it_resumes() {
         let written = bytes(&run.memory);
         assert_eq!(written[0x200..0x20A], [0x5A; 10], "{}", run.name);
         assert_eq!(written[0x20A..0x264], [0; 90], "{}", run.name);
+        if run.name == "DBT" {
+            // The whole partial repeat still ran as one bulk helper call.
+            assert_eq!(run.helpers, 1, "{}", run.name);
+        }
 
         // Resuming from that state finishes the remaining ninety and halts.
         let [rest, _] = both(state, &run.memory, 1000);
@@ -304,43 +289,30 @@ fn the_count_is_all_of_rcx() {
     let mut cpu = CpuState::new(ENTRY, 0);
     cpu.gpr[RCX] = 0x0000_0001_0000_0001;
     cpu.gpr[RDI] = DATA;
-    for run in both(&cpu, &memory, 2) {
-        if run.name == "DBT" {
-            // One dispatch writes the whole mapped page and faults on the
-            // next byte: the 33-bit count was consumed, not just ECX.
-            assert_eq!(
-                run.result.exit_reason,
-                ExitReason::MemoryFault(MemoryError::UnmappedAddress(DATA + PAGE as u64)),
-                "{}",
-                run.name
-            );
-            assert_eq!(
-                run.result.final_state.gpr[RCX], 0x0000_0000_FFFF_F001,
-                "{}",
-                run.name
-            );
-            assert_eq!(
-                run.result.final_state.gpr[RDI],
-                DATA + PAGE as u64,
-                "{}",
-                run.name
-            );
-            assert_eq!(run.result.final_state.rip, ENTRY, "{}", run.name);
-            continue;
-        }
-        // Two interpreter steps take exactly two off the 64-bit count.
+    // One element of budget past the page: the repeat fills the page and then
+    // faults on the next byte, so both engines must have consumed 0x1000 from
+    // the 64-bit count (the interpreter by stepping, the DBT in its bulk
+    // helper), not merely from ECX.
+    for run in both(&cpu, &memory, PAGE + 1) {
         assert_eq!(
             run.result.exit_reason,
-            ExitReason::StepLimitExceeded,
+            ExitReason::MemoryFault(MemoryError::UnmappedAddress(DATA + PAGE as u64)),
             "{}",
             run.name
         );
         assert_eq!(
-            run.result.final_state.gpr[RCX], 0x0000_0000_FFFF_FFFF,
+            run.result.final_state.gpr[RCX], 0x0000_0000_FFFF_F001,
+            "{}",
+            run.name
+        );
+        assert_eq!(
+            run.result.final_state.gpr[RDI],
+            DATA + PAGE as u64,
             "{}",
             run.name
         );
         assert_eq!(run.result.final_state.rip, ENTRY, "{}", run.name);
+        assert_eq!(run.result.instructions_executed, PAGE, "{}", run.name);
     }
 }
 
@@ -409,15 +381,10 @@ fn a_fault_keeps_the_elements_already_done() {
             );
             assert_eq!(run.result.final_state, wanted, "{what}");
             assert!(bytes(&run.memory) == wanted_data, "{what}: memory");
-            // The interpreter retires each completed element; the DBT runs
-            // the whole repeat as one dispatch, so none of it retires when
-            // the dispatch faults.
-            let steps = if run.name == "interpreter" {
-                done as usize
-            } else {
-                0
-            };
-            assert_eq!(run.result.instructions_executed, steps, "{what}");
+            // Both engines retire each completed element and neither retires
+            // the faulting one: the DBT's bulk helper records the completed
+            // prefix before the fault.
+            assert_eq!(run.result.instructions_executed, done as usize, "{what}");
         }
     }
 }
@@ -548,4 +515,76 @@ fn exactly_the_declared_string_forms_decode() {
             assert!(bytes(&run.memory) == vec![0; PAGE], "{code:02X?}");
         }
     }
+}
+
+/// Retirement is architectural, so the DBT's bulk helper must report exactly
+/// the steps the interpreter takes: at the chunk boundaries (63/64/65 and
+/// 127/128/129), for every element width and direction, and for a repeat that
+/// faults part way. The other tests check state and memory; this one checks
+/// the instruction count they do not.
+#[test]
+fn retirement_matches_the_interpreter_across_counts_and_a_fault() {
+    let counts = [0u64, 1, 63, 64, 65, 127, 128, 129];
+    for kind in [Kind::Movs, Kind::Stos] {
+        for size in [1u64, 2, 4, 8] {
+            for backward in [false, true] {
+                for count in counts {
+                    let mut code = encode(kind, size, true);
+                    code.push(0xF4); // hlt
+                    let memory = image(&code, &[0x11; PAGE]);
+                    let mut cpu = CpuState::new(ENTRY, 0);
+                    cpu.gpr[RAX] = 0x8877_6655_4433_2211;
+                    cpu.gpr[RCX] = count;
+                    cpu.gpr[RSI] = DATA + 0x400;
+                    cpu.gpr[RDI] = DATA + 0x800;
+                    cpu.df = backward;
+                    // A count of 129 elements of 8 bytes is 1032 bytes, well
+                    // inside the page from either pointer.
+                    let [interpreted, translated] = both(&cpu, &memory, 10_000);
+                    let what =
+                        format!("{kind:?} size {size} backward={backward} count={count}");
+                    assert_eq!(
+                        interpreted.result.exit_reason, translated.result.exit_reason,
+                        "{what}"
+                    );
+                    assert_eq!(
+                        interpreted.result.instructions_executed,
+                        translated.result.instructions_executed,
+                        "{what}"
+                    );
+                    assert_eq!(
+                        interpreted.result.final_state, translated.result.final_state,
+                        "{what}"
+                    );
+                }
+            }
+        }
+    }
+
+    // A mid-operation fault: the destination leaves the page after four
+    // qwords, and both engines retire those four, never the faulting one.
+    let code = [0xF3, 0x48, 0xA5, 0xF4]; // rep movsq; hlt
+    let memory = image(&code, &[0x22; PAGE]);
+    let mut cpu = CpuState::new(ENTRY, 0);
+    cpu.gpr[RCX] = 129;
+    cpu.gpr[RSI] = DATA;
+    cpu.gpr[RDI] = END - 4 * 8;
+    let [interpreted, translated] = both(&cpu, &memory, 10_000);
+    assert!(
+        matches!(interpreted.result.exit_reason, ExitReason::MemoryFault(_)),
+        "{:?}",
+        interpreted.result.exit_reason
+    );
+    assert_eq!(
+        interpreted.result.exit_reason,
+        translated.result.exit_reason
+    );
+    assert_eq!(
+        interpreted.result.instructions_executed,
+        translated.result.instructions_executed
+    );
+    assert_eq!(
+        interpreted.result.final_state,
+        translated.result.final_state
+    );
 }

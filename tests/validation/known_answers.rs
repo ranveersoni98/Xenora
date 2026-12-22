@@ -2201,8 +2201,8 @@ mod review {
             ref other => panic!("{other:?}"),
         };
         assert_eq!(at, offset, "{error:?}");
-        let reference = xenora_ref::execute(code, input)
-            .expect_err(&format!("compiler rejected {error:?}"));
+        let reference =
+            xenora_ref::execute(code, input).expect_err(&format!("compiler rejected {error:?}"));
         assert_eq!(reference.offset, offset);
         let independent = independent_ref::execute(code, input).unwrap_err();
         assert!(

@@ -51,7 +51,7 @@ fn allocate_deferred_pipeline(
     device: u64,
     out: u64,
     m: &mut GuestMemory,
-    reason: &str,
+    reason: &'static str,
 ) -> Result<u64, ExitReason> {
     let allocated = {
         let mut o = objects.lock().map_err(|_| FAULT)?;
@@ -2060,7 +2060,13 @@ fn slot86_snapshot_dedup_key(snapshot: &Slot86DeferredRetrySnapshot) -> Option<&
 }
 
 struct Slot86DeferredRetryEntry {
-    reason: String,
+    /// Why this handle was recorded. Every production reason is a string
+    /// literal, so the entry stores the static slice instead of a heap
+    /// `String`: registration runs once per deferred creation (tens of
+    /// thousands per boot), and the refused placeholder is immediately
+    /// upgraded to the retry entry, which used to allocate a second
+    /// `String` and drop the first.
+    reason: &'static str,
     /// Terminal compile refusal (wave-two): a deterministic refusal
     /// (or the attempt cap, see `slot86_terminal_refusal_for`) was
     /// already recorded for this pipeline handle, with its error
@@ -2398,7 +2404,7 @@ fn slot86_remember_graphics(
     }
 }
 
-fn slot86_register_deferred_refused(objects: &Mutex<Objects>, pipeline: u64, reason: &str) {
+fn slot86_register_deferred_refused(objects: &Mutex<Objects>, pipeline: u64, reason: &'static str) {
     let orphaned = {
         let Ok(mut retries) = SLOT86_DEFERRED_RETRIES.lock() else {
             return;
@@ -2409,7 +2415,7 @@ fn slot86_register_deferred_refused(objects: &Mutex<Objects>, pipeline: u64, rea
                 .insert(
                     key,
                     Slot86DeferredRetryEntry {
-                        reason: reason.to_owned(),
+                        reason,
                         terminal_refusal: None,
                         snapshot: None,
                         last_failure: None,
@@ -2693,7 +2699,7 @@ fn slot86_register_deferred_retry(
     objects: &Mutex<Objects>,
     pipeline: u64,
     parts: &Slot86SnapshotParts<'_>,
-    reason: &str,
+    reason: &'static str,
     graphics: &Arc<Mutex<crate::graphics::GraphicsContext>>,
     // Terminal refusal already determined for this handle (the
     // native-failure creation site passes a deterministic creation
@@ -2788,7 +2794,7 @@ fn slot86_register_deferred_retry(
                 .insert(
                     key,
                     Slot86DeferredRetryEntry {
-                        reason: reason.to_owned(),
+                        reason,
                         terminal_refusal,
                         snapshot: Some(value),
                         last_failure: None,
@@ -4321,10 +4327,24 @@ fn slot86_compile_with_graphics_inner(
     snapshot: &Slot86DeferredRetrySnapshot,
 ) -> Result<GraphicsHandle, GraphicsError> {
     let numeric = &snapshot.numeric;
+    let v36 = numeric.len() == 2 && numeric.iter().any(|p| !p.record.wave32);
+    let v27 = !v36 && numeric.len() == 2 && numeric.iter().any(|p| !p.record.roots.is_empty());
+    if !v36 && !v27 {
+        // SLOT86_OFF_LOCK_COMPILE: the common native path snapshots under the
+        // context lock, compiles and prepares on the owned snapshot, then
+        // re-acquires to publish (see `create_rdna2_pipeline_off_lock`).
+        return crate::graphics::GraphicsContext::create_rdna2_pipeline_off_lock(
+            graphics,
+            snapshot.dev_handle,
+            &snapshot.vertex_code,
+            &snapshot.pixel_code,
+            &snapshot.spec.abi,
+        );
+    }
     let mut g = graphics
         .lock()
         .map_err(|_| GraphicsError::Unsupported("graphics lock poisoned"))?;
-    let result = if numeric.len() == 2 && numeric.iter().any(|p| !p.record.wave32) {
+    let result = if v36 {
         if !std::env::var_os("XENORA_PHOENIX_V36_GRAPHICS").is_some_and(|v| v == "1")
             || numeric.iter().any(|p| p.record.wave32)
         {
@@ -4353,7 +4373,7 @@ fn slot86_compile_with_graphics_inner(
                 "V36 direct root signature missing",
             ))
         }
-    } else if numeric.len() == 2 && numeric.iter().any(|p| !p.record.roots.is_empty()) {
+    } else {
         g.phoenix_v27_create_direct_pipeline(
             snapshot.dev_handle,
             &snapshot.vertex_code,
@@ -4362,20 +4382,14 @@ fn slot86_compile_with_graphics_inner(
             &numeric[1].record,
             &snapshot.spec.abi,
         )
-    } else {
-        g.create_rdna2_pipeline_from_native(
-            snapshot.dev_handle,
-            &snapshot.vertex_code,
-            &snapshot.pixel_code,
-            &snapshot.spec.abi,
-        )
     };
     // SLOT86_PREPARE_ON_WORKER: build the prepared state here, on the prewarm
     // worker and under the graphics lock this compile already holds, so the
     // first draw consumes it instead of paying the Metal pipeline build on the
-    // draw thread. Fail-open: a prepare error leaves the handle exactly as
-    // uncompiled as before -- the draw path re-prepares from the same stored
-    // descriptor and reports the error there.
+    // draw thread. (The native path above prepares off-lock inside
+    // `create_rdna2_pipeline_off_lock`.) Fail-open: a prepare error leaves the
+    // handle exactly as uncompiled as before -- the draw path re-prepares from
+    // the same stored descriptor and reports the error there.
     if let Ok(handle) = &result
         && let Err(error) = g.prepare_rdna2_pipeline(*handle)
         && std::env::var_os("XENORA_SLOT86_TRACE").is_some()
@@ -4477,7 +4491,7 @@ fn slot86_retry_deferred_on_bind(
             return Slot86RetryOutcome::RefusedPermanent("no retry snapshot recorded".into());
         };
         let Some(snapshot) = entry.snapshot.clone() else {
-            return Slot86RetryOutcome::RefusedPermanent(entry.reason.clone());
+            return Slot86RetryOutcome::RefusedPermanent(entry.reason.to_owned());
         };
         if snapshot.device_ptr != device_ptr {
             return Slot86RetryOutcome::RefusedPermanent(
@@ -5691,12 +5705,18 @@ fn slot86_create_pipeline_state(
     // SLOT86_DEFERRED_REUSE: this exact pipeline content was already
     // handed out as a deferred COM object (a different guest stream can
     // derive the same pipeline key). Reuse it -- the deferred analogue of
-    // the exact pipeline cache above -- instead of paying another native
-    // compile attempt and COM allocation during the boot enumeration.
+    // the exact pipeline cache above -- instead of paying another COM
+    // allocation during the boot enumeration. Only the lazy branch reuses
+    // before compiling: in synchronous mode a compiler installed after the
+    // deferred attempt must still turn this attempt into an executable
+    // pipeline, so the reuse happens on the compile-failure path instead
+    // (below) and a successful compile always wins.
     // The helper validates that the object is still an uncompiled
     // `DxilPipeline` on this device and that its retry entry still owns
     // this content's snapshot, so the bind/retry path is unchanged.
-    if slot86_reuse_deferred_pipeline(objects, a.rcx, pipeline_cache_key.as_ref(), m, a.r9)? {
+    if slot86_lazy_pso_compile()
+        && slot86_reuse_deferred_pipeline(objects, a.rcx, pipeline_cache_key.as_ref(), m, a.r9)?
+    {
         SLOT86_DEFERRED_REUSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         slot86_live_milestone();
         return Ok(0);
@@ -5905,6 +5925,19 @@ fn slot86_create_pipeline_state(
                     vertex_code.len(),
                     pixel_code.len()
                 );
+            }
+            // SLOT86_DEFERRED_REUSE (synchronous mode): the compile above
+            // failed, so this content cannot become executable right now.
+            // If an earlier attempt already handed out a deferred object for
+            // the same pipeline content, AddRef it instead of allocating
+            // another one. This is deliberately after the compile attempt:
+            // a compiler installed since that attempt gets its chance first
+            // (see the pre-lazy reuse block above).
+            if slot86_reuse_deferred_pipeline(objects, a.rcx, pipeline_cache_key.as_ref(), m, a.r9)?
+            {
+                SLOT86_DEFERRED_REUSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                slot86_live_milestone();
+                return Ok(0);
             }
             // The graphics lock was dropped with the compile block above,
             // so recording the deferred handle here cannot nest locks.
@@ -8207,6 +8240,93 @@ mod pso_tests {
         }
     }
 
+    /// Measurement guard for the prewarm compile path: the context lock is
+    /// released around the compiler callback (see
+    /// `create_rdna2_pipeline_off_lock`), so compiles overlap up to the
+    /// bounded PSO compile semaphore instead of serializing on the lock.
+    /// Eight simultaneous compile calls are counted through the backend
+    /// callback to pin the peak.
+    #[test]
+    fn pso_prewarm_compiles_overlap_bounded_by_the_compile_semaphore() {
+        let (state, registry, objects, mut m, device) = device_setup();
+        write_vs_ps_stream(&mut m);
+        m.write_u64(0x20920, 0xdead_beef).unwrap();
+        assert_eq!(slot86(&registry, &mut m, device, 0x20900, 0x20920), 0);
+        let deferred = m.read_u64(0x20920).unwrap();
+        wait_prewarm_settled(&objects, deferred);
+        let snapshot = {
+            let key = slot86_deferred_retry_key(&objects, deferred);
+            let retries = SLOT86_DEFERRED_RETRIES.lock().unwrap();
+            Arc::clone(
+                retries
+                    .get(&key)
+                    .expect("retry entry recorded")
+                    .snapshot
+                    .as_ref()
+                    .expect("retryable snapshot"),
+            )
+        };
+        let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let peak = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (active_probe, peak_probe, calls_probe) =
+            (Arc::clone(&active), Arc::clone(&peak), Arc::clone(&calls));
+        state
+            .graphics
+            .lock()
+            .unwrap()
+            .set_rdna2_abi_pipeline_backend(
+                move |vs, ps, abi: &GraphicsAbi| {
+                    calls_probe.fetch_add(1, Ordering::SeqCst);
+                    let now = active_probe.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak_probe.fetch_max(now, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(20));
+                    active_probe.fetch_sub(1, Ordering::SeqCst);
+                    let compiled = xenora_shader::compile_graphics_with_abi(
+                        Architecture::Gfx1030,
+                        vs,
+                        ps,
+                        abi,
+                    )
+                    .map_err(|error| GraphicsError::BackendError(error.to_string()))?;
+                    Ok(CompiledRdna2Pipeline {
+                        uses_textures: false,
+                        msl: compiled.msl.into(),
+                        prepared: None,
+                        prepared_desc: None,
+                    })
+                },
+                |_| Err(GraphicsError::Unsupported("test renderer")),
+            );
+        let start = Arc::new(std::sync::Barrier::new(8));
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let graphics = Arc::clone(&state.graphics);
+                let snapshot = Arc::clone(&snapshot);
+                let start = Arc::clone(&start);
+                std::thread::spawn(move || {
+                    start.wait();
+                    let _ = slot86_compile_with_graphics(&graphics, &snapshot);
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        let peak = peak.load(Ordering::SeqCst);
+        let calls = calls.load(Ordering::SeqCst);
+        println!("prewarm-compile-concurrency: threads=8 calls={calls} peak={peak}");
+        assert_eq!(calls, 8, "every spawned compile reached the backend");
+        assert!(
+            peak > 1,
+            "compiles must overlap once the context lock is released: peak={peak}"
+        );
+        assert!(
+            peak <= 6,
+            "the bounded PSO compile semaphore caps overlap: peak={peak}"
+        );
+    }
+
     #[test]
     fn pso_prewarm_priority_lane_pops_first_and_promotion_moves_jobs() {
         // Worker count: min(parallelism - 2, 6), floored at 2.
@@ -8740,6 +8860,68 @@ mod pso_tests {
             *slot86_snapshot_dedup_key(&snapshot).expect("dedup key present"),
             *first,
             "memoized on reuse"
+        );
+    }
+
+    #[test]
+    fn pso_deferred_retry_reason_is_static_and_upgraded() {
+        // Every production registration reason is a literal, so the retry
+        // entry stores a `&'static str`: the refused placeholder written by
+        // `allocate_deferred_pipeline` and the retry upgrade that replaces it
+        // cost no heap `String` each. The binding is a compile-time pin (a
+        // `String` field fails to compile here), and the value check proves
+        // the later registration replaces the placeholder reason.
+        let (state, registry, objects, mut m, device) = device_setup();
+        write_vs_ps_stream(&mut m);
+        m.write_u64(0x20920, 0xdead_beef).unwrap();
+        assert_eq!(slot86(&registry, &mut m, device, 0x20900, 0x20920), 0);
+        let deferred = m.read_u64(0x20920).unwrap();
+        let snapshot = {
+            let key = slot86_deferred_retry_key(&objects, deferred);
+            let retries = SLOT86_DEFERRED_RETRIES.lock().unwrap();
+            let entry = retries.get(&key).expect("retry entry recorded");
+            let reason: &'static str = entry.reason;
+            assert_eq!(reason, "native pipeline preparation failed or unsupported");
+            Arc::clone(entry.snapshot.as_ref().expect("retryable snapshot"))
+        };
+        let vertex_digest = slot86_code_digest(&snapshot.vertex_code);
+        let pixel_digest = slot86_code_digest(&snapshot.pixel_code);
+        let spec_bytes = slot86_pso_cache_spec_bytes(&snapshot.spec);
+        let records_bytes = slot86_pso_cache_records_bytes(&snapshot.numeric);
+        let parts = Slot86SnapshotParts {
+            device_ptr: snapshot.device_ptr,
+            dev_handle: snapshot.dev_handle,
+            vertex_code: &snapshot.vertex_code,
+            pixel_code: &snapshot.pixel_code,
+            spec: &snapshot.spec,
+            numeric: &snapshot.numeric,
+            v36_root: snapshot.v36_root,
+            depth_stencil: snapshot.depth_stencil,
+            spec_bytes: &spec_bytes,
+            records_bytes: &records_bytes,
+            cache_key: snapshot.cache_key.as_ref(),
+            state_token: snapshot.state_token,
+            screen: snapshot.screen,
+            is_compute_descriptor: false,
+            pixel_container: &snapshot.pixel_code,
+            pixel_digest: snapshot.lasting_key.as_deref(),
+            vertex_code_digest: &vertex_digest,
+            pixel_code_digest: &pixel_digest,
+        };
+        slot86_register_deferred_retry(
+            &objects,
+            deferred,
+            &parts,
+            "static reason probe",
+            &state.graphics,
+            None,
+        );
+        let key = slot86_deferred_retry_key(&objects, deferred);
+        let retries = SLOT86_DEFERRED_RETRIES.lock().unwrap();
+        let reason: &'static str = retries.get(&key).expect("entry recorded").reason;
+        assert_eq!(
+            reason, "static reason probe",
+            "the retry registration replaces the refused placeholder reason"
         );
     }
 

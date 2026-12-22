@@ -1460,9 +1460,18 @@ struct WordPark {
 /// Bounded ULW slice: long enough to catch a real release, short enough that
 /// a token-serialized executor is not held indefinitely when the release
 /// cannot run. A slice that ends without a change falls back to the
-/// cooperative retry (`GuestBlocked`); under the concurrent executor the
-/// waiter keeps parking instead.
+/// cooperative retry (`GuestBlocked`); even under the concurrent executor the
+/// park is bounded (see [`ADDRESS_WORD_PERSISTENT_SLICES`]), so a parked slice
+/// cannot hold its wave.
 const ADDRESS_WORD_SLICE: Duration = Duration::from_millis(100);
+
+/// How many bounded ULW slices a persistent address park may spend before it
+/// hands the wait back to the scheduler. A wave waits for every started
+/// slice, so a slice that keeps parking holds the wave and the guest thread
+/// that would store its word is never dispatched; two slices (200 ms) keep
+/// the Mach wait for a release that lands during the park without letting a
+/// parked slice hold its wave indefinitely.
+const ADDRESS_WORD_PERSISTENT_SLICES: u32 = 2;
 
 /// `WaitOnAddress` on a dense 1/2/4-byte word: park through Mach ULW on the
 /// containing 4-byte host word and re-check the guest wait state after every
@@ -1491,6 +1500,13 @@ fn park_and_recheck_address(
     // A slice that ends without a wake or a value change hands the wait back
     // to the scheduler unless another guest thread can run during the park.
     let persistent = crate::scheduler::concurrent_execution();
+    // A slice parked on a guest word must not hold its wave: the wave waits
+    // for every started slice to complete, and the guest thread that would
+    // store the word is only dispatched after this one returns. Bound the
+    // persistent park; the woken flag and the word are still re-checked above
+    // after every slice, so a release that lands during the park is never
+    // lost - it only ends the wait one scheduler round-trip later.
+    let mut slices = 0u32;
     loop {
         let (deadline, woken) = {
             let table = state.threads.lock().expect("guest thread table");
@@ -1567,7 +1583,8 @@ fn park_and_recheck_address(
             drop(old);
         }
         drop(table);
-        if !persistent {
+        slices += 1;
+        if !persistent || slices >= ADDRESS_WORD_PERSISTENT_SLICES {
             return Err(ExitReason::GuestBlocked);
         }
     }
@@ -1772,7 +1789,29 @@ fn resume_address_wait(
     {
         return Some(Err(ExitReason::GuestBlocked));
     }
+    // The reads above (the pending copy, the watched word, the clock) are not
+    // taken under the thread-table hold, so a wake or a store can land between
+    // them and this timeout decision. Re-check both under the same hold
+    // `wake_address` takes before it marks a waiter: a wake flag set there was
+    // issued before the deadline (`wake_address` never marks an expired
+    // waiter) and a changed word completes the wait, so neither may be
+    // silently turned into a timeout.
     let mut table = state.threads.lock().expect("guest thread table");
+    let wait = match table.waits.get(&teb) {
+        Some(Pending::Address(wait)) => *wait,
+        // Another path already consumed the entry; its outcome stands.
+        _ => return Some(Ok(1)),
+    };
+    let width = wait.size as usize;
+    let mut current = [0u8; 8];
+    if let Err(error) = memory.read_bytes(wait.address, &mut current[..width]) {
+        table.waits.remove(&teb);
+        return Some(Err(fault(error)));
+    }
+    if wait.woken || current[..width] != wait.compare[..width] {
+        table.waits.remove(&teb);
+        return Some(Ok(1));
+    }
     table.waits.remove(&teb);
     drop(table);
     if futex_trace_wanted(FUTEX_TRACE_TIMEOUT, wait.address) {
@@ -3422,8 +3461,9 @@ mod concurrent_sync_tests {
     use super::*;
     use crate::cpu::CpuState;
     use crate::memory::MemoryPermissions;
-    use crate::services::MockClock;
-    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use crate::services::{Clock, MockClock};
+    use std::sync::Condvar;
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
     const LOCK: u64 = 0x10000;
@@ -3433,6 +3473,14 @@ mod concurrent_sync_tests {
     const ONCE: u64 = 0x13000;
     const PENDING_BASE: u64 = 0x13010;
     const CONTEXT: u64 = 0x13020;
+    /// Word and compare addresses private to
+    /// [`address_wait_dense_u32_store_wakes_the_parked_waiter_by_default`].
+    /// The word registry is process-global and keyed by guest address, so a
+    /// dense-word park on a constant the other address-wait tests also use
+    /// can be ended by their stores and wakes, which run against a different
+    /// memory window for the same address.
+    const DENSE_WORD: u64 = 0x12100;
+    const DENSE_COMPARE: u64 = 0x12108;
 
     /// One memory window per host thread, as the concurrent executor gives
     /// each guest thread its own window: the state under test is shared
@@ -4126,27 +4174,49 @@ mod concurrent_sync_tests {
     /// store through the shared window wakes it. The old cooperative path
     /// returned `GuestBlocked` before any store, so this fails without the
     /// park; a store that lands before the kernel wait is seen by ULW's
-    /// atomic compare.
+    /// atomic compare. It parks on [`DENSE_WORD`] rather than the shared
+    /// [`WORD`] so no other test's store or wake can end the park.
     #[test]
     fn address_wait_dense_u32_store_wakes_the_parked_waiter_by_default() {
         let (state, mut memory, main, _worker, _) = attached_two_thread_state();
-        memory.write_u32(WORD, 0x2a).unwrap();
-        memory.write_u32(COMPARE, 0x2a).unwrap();
+        memory.write_u32(DENSE_WORD, 0x2a).unwrap();
+        memory.write_u32(DENSE_COMPARE, 0x2a).unwrap();
         let outcome = std::thread::scope(|scope| {
-            let waiter =
-                scope.spawn(|| wait_on_address(&state, &memory, main, WORD, COMPARE, 4, u32::MAX));
+            let waiter = scope.spawn(|| {
+                wait_on_address(
+                    &state,
+                    &memory,
+                    main,
+                    DENSE_WORD,
+                    DENSE_COMPARE,
+                    4,
+                    u32::MAX,
+                )
+            });
             let deadline = Instant::now() + Duration::from_secs(2);
-            while woken_waiters(&state, WORD).is_empty() {
+            while woken_waiters(&state, DENSE_WORD).is_empty() {
                 assert!(Instant::now() < deadline, "waiter never registered");
                 std::thread::yield_now();
             }
             crate::memory::SharedMemory::new(&memory)
-                .write_u32(WORD, 0x2b)
+                .write_u32(DENSE_WORD, 0x2b)
                 .unwrap();
             waiter.join().unwrap()
         });
         assert_eq!(outcome, Ok(true), "the store did not wake the ULW park");
         assert!(state.threads.lock().unwrap().waits.is_empty());
+    }
+
+    /// The word registry is shared by every test in this process and keyed by
+    /// guest address, so a dense-word park must not use an address another
+    /// address-wait test stores to or wakes. This is the guard for the
+    /// interference that made the dense-word test fail only in parallel runs.
+    #[test]
+    fn address_wait_dense_word_is_private_to_its_test() {
+        assert_ne!(DENSE_WORD & !3, WORD & !3);
+        assert_ne!(DENSE_WORD & !3, COMPARE & !3);
+        assert_ne!(DENSE_COMPARE & !3, WORD & !3);
+        assert_ne!(DENSE_COMPARE & !3, COMPARE & !3);
     }
 
     /// Deterministic form of the wake-before-park window: the pending entry
@@ -4194,5 +4264,161 @@ mod concurrent_sync_tests {
             "a wake set before the kernel wait was turned into a slice timeout"
         );
         assert!(state.threads.lock().unwrap().waits.is_empty());
+    }
+
+    /// A clock whose `performance_count` can be made to block once and then
+    /// answer a later reading on that one call, so a test can interleave a
+    /// waker between a waiter's predicate read and its timeout decision. The
+    /// waker still reads the early value (as a real wake issued just before
+    /// the deadline would), while the resumed waiter reads the late one (as a
+    /// retry that runs just after it would).
+    struct GatedClock {
+        now: AtomicU64,
+        late: AtomicU64,
+        gate: AtomicBool,
+        entered: (Mutex<bool>, Condvar),
+        release: (Mutex<bool>, Condvar),
+    }
+
+    impl GatedClock {
+        fn new() -> Self {
+            Self {
+                now: AtomicU64::new(0),
+                late: AtomicU64::new(0),
+                gate: AtomicBool::new(false),
+                entered: (Mutex::new(false), Condvar::new()),
+                release: (Mutex::new(false), Condvar::new()),
+            }
+        }
+
+        /// Block the next `performance_count` call and answer `late` once
+        /// released.
+        fn hold_next_read(&self, late: u64) {
+            self.late.store(late, Ordering::SeqCst);
+            self.gate.store(true, Ordering::SeqCst);
+        }
+
+        fn wait_until_held(&self) {
+            let mut entered = self.entered.0.lock().unwrap();
+            while !*entered {
+                entered = self.entered.1.wait(entered).unwrap();
+            }
+        }
+
+        fn release(&self) {
+            *self.release.0.lock().unwrap() = true;
+            self.release.1.notify_all();
+        }
+    }
+
+    impl Clock for GatedClock {
+        fn now_filetime(&self) -> u64 {
+            self.now.load(Ordering::SeqCst)
+        }
+
+        fn performance_count(&self) -> u64 {
+            if self.gate.swap(false, Ordering::SeqCst) {
+                *self.entered.0.lock().unwrap() = true;
+                self.entered.1.notify_all();
+                let mut released = self.release.0.lock().unwrap();
+                while !*released {
+                    released = self.release.1.wait(released).unwrap();
+                }
+                return self.late.load(Ordering::SeqCst);
+            }
+            self.now.load(Ordering::SeqCst)
+        }
+    }
+
+    /// A wake issued before a bounded address wait's deadline must not be
+    /// turned into a timeout by the retry that consumes the pending entry.
+    /// The retry copies the waiter, re-reads the word and reads the clock
+    /// without the thread-table hold, so a wake can land after that copy and
+    /// before the timeout removal; the removal must re-check under the hold.
+    /// [`GatedClock`] forces exactly that order: the waker reads the clock
+    /// before the deadline, the blocked retry reads it after.
+    #[test]
+    fn address_wait_timeout_does_not_consume_a_pre_deadline_wake() {
+        let clock = Arc::new(GatedClock::new());
+        let state = Arc::new(ServicesState::new(clock.clone()));
+        let mut memory = thread_memory();
+        let mut main = CpuState::new(0x1000, 0x2000);
+        main.gs_base = 1;
+        state.attach_scheduler(&main, &memory).unwrap();
+        memory.write_u64(WORD, 0).unwrap();
+        memory.write_u64(COMPARE, 0).unwrap();
+        // Park with a 10 ms deadline at clock 0 (deadline 100_000 ticks).
+        assert_eq!(
+            wait_on_address(&state, &memory, main.gs_base, WORD, COMPARE, 8, 10),
+            Err(ExitReason::GuestBlocked)
+        );
+        // The waker will read 50_000 (before the deadline); the blocked retry
+        // is made to read 200_000 (after it) on the same call.
+        clock.now.store(50_000, Ordering::SeqCst);
+        clock.hold_next_read(200_000);
+        std::thread::scope(|scope| {
+            let state = &state;
+            let memory = &memory;
+            let clock = &clock;
+            let waiter = scope
+                .spawn(move || wait_on_address(state, memory, main.gs_base, WORD, COMPARE, 8, 10));
+            clock.wait_until_held();
+            // Issued while the clock still reads before the deadline.
+            wake_by_address(state, WORD, false);
+            clock.release();
+            assert_eq!(
+                waiter.join().unwrap(),
+                Ok(true),
+                "a wake issued before the deadline was consumed as a timeout"
+            );
+        });
+        assert!(state.threads.lock().unwrap().waits.is_empty());
+        state.detach_scheduler(&mut memory, None);
+    }
+
+    /// A slice parked on a guest word must not hold its wave indefinitely.
+    /// Under the concurrent executor the persistent park is bounded: after
+    /// two ULW slices with no wake and no value change it hands the wait back
+    /// as `GuestBlocked`, so the wave can complete and the scheduler can
+    /// dispatch the guest thread that would store the word. Without the bound
+    /// the waiter keeps parking and the receive below times out.
+    #[test]
+    fn address_wait_hands_back_after_a_bounded_park_under_concurrent_execution() {
+        // Private words: the registry is process-global and keyed by guest
+        // address, so another test parking on the same word could wake us.
+        const BOUNDED_WORD: u64 = 0x12200;
+        const BOUNDED_COMPARE: u64 = 0x12208;
+        let (state, mut memory, main, _worker, _) = attached_two_thread_state();
+        memory.write_u32(BOUNDED_WORD, 0x2a).unwrap();
+        memory.write_u32(BOUNDED_COMPARE, 0x2a).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let state = &state;
+            let memory = &memory;
+            let waiter = scope.spawn(move || {
+                let _concurrent = crate::scheduler::ConcurrentOverride::set(true);
+                let result = wait_on_address(
+                    state,
+                    memory,
+                    main,
+                    BOUNDED_WORD,
+                    BOUNDED_COMPARE,
+                    4,
+                    u32::MAX,
+                );
+                let _ = tx.send(result);
+            });
+            let result = match rx.recv_timeout(Duration::from_secs(2)) {
+                Ok(result) => result,
+                Err(error) => {
+                    // Still parked: wake it so the scope can join, then fail.
+                    wake_by_address(state, BOUNDED_WORD, false);
+                    panic!("the parked slice never released its wave: {error}");
+                }
+            };
+            assert_eq!(result, Err(ExitReason::GuestBlocked));
+            waiter.join().unwrap();
+        });
+        state.detach_scheduler(&mut memory, None);
     }
 }

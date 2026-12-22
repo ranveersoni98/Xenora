@@ -18,10 +18,10 @@ use objc2_metal::{
     MTL4Compiler, MTL4CompilerDescriptor, MTLBarrierScope, MTLBuffer, MTLCommandBuffer,
     MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue, MTLCompileOptions,
     MTLComputeCommandEncoder, MTLComputePipelineState, MTLCreateSystemDefaultDevice, MTLDevice,
-    MTLFunction, MTLGPUFamily, MTLLibrary, MTLMathFloatingPointFunctions, MTLMathMode, MTLOrigin,
-    MTLPixelFormat, MTLRegion, MTLResidencySet, MTLResourceOptions, MTLSamplerState,
-    MTLShaderValidation, MTLSharedEvent, MTLSize, MTLStorageMode, MTLTexture, MTLTextureDescriptor,
-    MTLTextureUsage,
+    MTLDispatchType, MTLFunction, MTLGPUFamily, MTLLibrary, MTLMathFloatingPointFunctions,
+    MTLMathMode, MTLOrigin, MTLPixelFormat, MTLRegion, MTLResidencySet, MTLResourceOptions,
+    MTLSamplerState, MTLShaderValidation, MTLSharedEvent, MTLSize, MTLStorageMode, MTLTexture,
+    MTLTextureDescriptor, MTLTextureUsage,
 };
 use xenora_texture::{
     AddressMode, Bc1Upload, BcAlphaFormat, BcAlphaUpload, BcChannelFormat, BcChannelUpload,
@@ -390,6 +390,11 @@ pub struct RunProfile {
     /// Host pipeline creation time, or zero when reusing a compute pipeline.
     pub pipeline_seconds: f64,
     pub gpu_seconds: f64,
+    /// Host seconds from committing the command buffer to the GPU starting it.
+    /// Zero unless `XENORA_GPU_IDLE_PROFILE=1` and Metal published a start
+    /// timestamp; the commit instant is sampled on the same mach host clock as
+    /// `GPUStartTime`, never from an `Instant`.
+    pub gpu_start_delay_seconds: f64,
     /// Host wall time from the start of setup until wait observes completion.
     pub host_seconds: f64,
     /// Host time to acquire and initialize the input and output shared buffers,
@@ -453,9 +458,9 @@ pub struct NativeCompute {
             Retained<ProtocolObject<dyn objc2_metal::MTLDepthStencilState>>,
         >,
     >,
-    // Bounded sampler cache (FIFO, 64 entries, mirroring frame.rs); see
+    // Bounded sampler cache keyed by canonical sampler state; see
     // `cached_sampler` in render_parts/depth.rs.
-    cached_samplers: Mutex<Vec<crate::sampler::MetalSampler>>,
+    cached_samplers: crate::resources::MetalSamplerCache,
     // Compiled libraries keyed by full MSL + compile-option state, so identical
     // MSL under different pipeline-state permutations is compiled once per
     // device. Bounded by MAX_CACHED_LIBRARIES; insertion stops there.
@@ -511,6 +516,9 @@ pub struct NativeCompute {
     fail_on_binary_archive_miss: std::sync::atomic::AtomicBool,
     // Number of buffer barriers encoded by the most recent successful batch.
     batch_barriers: AtomicUsize,
+    // Number of dispatches the most recent successful batch encoded under
+    // MTLDispatchType::Concurrent (0 when the runtime reported serial).
+    batch_concurrent_dispatches: AtomicUsize,
     // Prepared-batch encode counters (see `render_prepared_batch` in
     // render_parts/prepared_impl.rs): same-pass groups executed, command
     // buffers committed, completion waits performed. One group commits one
@@ -608,6 +616,10 @@ struct SubmissionEntry {
     resources: Option<InFlightResources>,
     result: Result<SubmissionResult, MetalError>,
     host_start: Instant,
+    /// Host-clock seconds (mach absolute time, the domain of Metal's
+    /// `GPUStartTime`) sampled when the command buffer was committed; zero
+    /// when GPU-idle profiling is disabled.
+    committed_host_seconds: f64,
     command_count: usize,
     abandoned: bool,
     waiting: bool,
@@ -668,7 +680,18 @@ impl SubmissionEntry {
             });
         }
         if let Ok(result) = &mut self.result {
-            let gpu_seconds = resources.command.GPUEndTime() - resources.command.GPUStartTime();
+            let gpu_start = resources.command.GPUStartTime();
+            let gpu_seconds = resources.command.GPUEndTime() - gpu_start;
+            let gpu_start_delay_seconds = if gpu_start > 0.0 && self.committed_host_seconds > 0.0 {
+                let delay = gpu_start - self.committed_host_seconds;
+                if delay.is_finite() && delay >= 0.0 {
+                    delay
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
             let host_seconds = self.host_start.elapsed().as_secs_f64();
             let readback_start = Instant::now();
             match result {
@@ -680,6 +703,7 @@ impl SubmissionEntry {
                         &mut profile.output,
                     );
                     profile.gpu_seconds = gpu_seconds;
+                    profile.gpu_start_delay_seconds = gpu_start_delay_seconds;
                     profile.host_seconds = host_seconds;
                     profile.readback_seconds = readback_start.elapsed().as_secs_f64();
                 }
@@ -691,6 +715,7 @@ impl SubmissionEntry {
                             *slot,
                             &mut command.output,
                         );
+                        command.gpu_start_delay_seconds = gpu_start_delay_seconds;
                     }
                     batch.gpu_seconds = gpu_seconds;
                     batch.host_seconds = host_seconds;
@@ -735,28 +760,60 @@ fn copy_slot_output(
     }
 }
 
+/// What teardown does with one still-listed submission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TeardownPlan {
+    /// Signal the submission's shared event. An abandoned token must not
+    /// leave its command waiting at an event nobody will open.
+    open_gate: bool,
+    /// Release the command buffer and its buffers. False means Metal has not
+    /// reported a terminal state, so the resources are leaked on purpose.
+    release: bool,
+}
+
+/// Classify one submission for teardown. `has_gate` says whether it carries a
+/// shared event; `status` is the command-buffer status. Completed and Error
+/// are terminal; any other status means the wait returned early and the
+/// resources must be leaked rather than released out from under the driver.
+fn teardown_plan(has_gate: bool, status: MTLCommandBufferStatus) -> TeardownPlan {
+    TeardownPlan {
+        open_gate: has_gate,
+        release: is_terminal(status),
+    }
+}
+
 impl Drop for NativeCompute {
     fn drop(&mut self) {
+        // Detach the entries before waiting. The wait below then runs with no
+        // borrow of the submissions table, and no other thread can observe a
+        // half-drained table.
+        let entries: Vec<SubmissionEntry> = {
+            let table = self
+                .submissions
+                .get_mut()
+                .unwrap_or_else(PoisonError::into_inner);
+            std::mem::take(&mut table.entries).into_values().collect()
+        };
         // Tokens can be abandoned (or forgotten) while their work is pending.
         // Open all remaining gates before draining the queue.
-        let table = self
-            .submissions
-            .get_mut()
-            .unwrap_or_else(PoisonError::into_inner);
-        for resources in table
-            .entries
-            .values()
-            .filter_map(|entry| entry.resources.as_ref())
-        {
-            if let Some(gate) = &resources.gate {
+        for entry in &entries {
+            if let Some(resources) = &entry.resources
+                && teardown_plan(resources.gate.is_some(), resources.command.status()).open_gate
+                && let Some(gate) = &resources.gate
+            {
                 gate.setSignaledValue(1);
             }
         }
-        for (_, entry) in std::mem::take(&mut table.entries) {
+        for entry in entries {
             if let Some(resources) = entry.resources {
                 resources.command.waitUntilCompleted();
-                if !is_terminal(resources.command.status()) {
-                    // Preserve the resources if Metal unexpectedly returns before completion.
+                if !teardown_plan(resources.gate.is_some(), resources.command.status()).release {
+                    // Metal returned before reporting a terminal state
+                    // (Completed or Error). The driver may still reference the
+                    // command buffer and its buffers, so releasing them here
+                    // would be a use-after-free. Leaking them is intentional:
+                    // this context is being torn down and the outstanding
+                    // command is left to finish.
                     std::mem::forget(resources);
                 }
             }
@@ -808,6 +865,7 @@ impl NativeCompute {
             let queue = device
                 .newCommandQueue()
                 .ok_or_else(|| MetalError::new("newCommandQueue", "queue creation failed"))?;
+            let cached_samplers = crate::resources::MetalSamplerCache::new(&device);
             Ok(Self {
                 device,
                 queue,
@@ -819,7 +877,7 @@ impl NativeCompute {
                 prepared_cache_misses: AtomicUsize::new(0),
                 prepared_cache_evictions: AtomicUsize::new(0),
                 depth_stencil_states: Mutex::default(),
-                cached_samplers: Mutex::default(),
+                cached_samplers,
                 libraries: Mutex::default(),
                 library_in_flight: Mutex::default(),
                 compute_pipeline_in_flight: Mutex::default(),
@@ -832,6 +890,7 @@ impl NativeCompute {
                 drawn_manifest: Mutex::default(),
                 fail_on_binary_archive_miss: std::sync::atomic::AtomicBool::new(false),
                 batch_barriers: AtomicUsize::new(0),
+                batch_concurrent_dispatches: AtomicUsize::new(0),
                 batch_groups: AtomicUsize::new(0),
                 batch_command_buffers: AtomicUsize::new(0),
                 batch_waits: AtomicUsize::new(0),
@@ -941,6 +1000,11 @@ impl NativeCompute {
     #[doc(hidden)]
     pub fn last_batch_barriers(&self) -> usize {
         self.batch_barriers.load(Ordering::Relaxed)
+    }
+
+    #[doc(hidden)]
+    pub fn last_batch_concurrent_dispatches(&self) -> usize {
+        self.batch_concurrent_dispatches.load(Ordering::Relaxed)
     }
 
     #[doc(hidden)]
@@ -2141,5 +2205,46 @@ impl NativeCompute {
             }
             Ok(output)
         })
+    }
+}
+
+#[cfg(test)]
+mod teardown_tests {
+    use super::*;
+
+    #[test]
+    fn teardown_plan_classifies_entries() {
+        use MTLCommandBufferStatus as S;
+        // Terminal statuses may release the resources.
+        assert_eq!(
+            teardown_plan(true, S::Completed),
+            TeardownPlan {
+                open_gate: true,
+                release: true
+            }
+        );
+        assert_eq!(
+            teardown_plan(false, S::Error),
+            TeardownPlan {
+                open_gate: false,
+                release: true
+            }
+        );
+        // Every non-terminal status keeps the gate open and leaks the
+        // resources: Metal has not finished with them.
+        for pending in [S::NotEnqueued, S::Enqueued, S::Committed, S::Scheduled] {
+            assert_eq!(
+                teardown_plan(true, pending),
+                TeardownPlan {
+                    open_gate: true,
+                    release: false
+                },
+                "must leak on {pending:?}"
+            );
+        }
+        // A submission without a gate is never signaled, whatever its status.
+        for status in [S::Scheduled, S::Completed, S::Error] {
+            assert!(!teardown_plan(false, status).open_gate);
+        }
     }
 }

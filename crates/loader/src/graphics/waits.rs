@@ -39,7 +39,15 @@ impl GraphicsContext {
         {
             return Err(GraphicsError::ResourceLifetimeViolation);
         }
-        self.fence_events.retain(|entry| entry.fence != fence);
+        // A pending Win32-event registration is a live reference to the
+        // fence: a guest thread may be parked in WaitForSingleObject on
+        // that event, and dropping the registration here would strand it
+        // forever because nothing can signal the event once the fence is
+        // gone. Treat it exactly like a queue wait or a frame signal
+        // instead of silently retaining the registration away.
+        if self.fence_events.iter().any(|entry| entry.fence == fence) {
+            return Err(GraphicsError::ResourceLifetimeViolation);
+        }
         self.fences.remove(&fence);
         Ok(())
     }
@@ -201,18 +209,32 @@ impl GraphicsContext {
             let _ = self.drain_pending_signals(queue);
         }
         let mut ready = Vec::new();
+        let mut signaled = Vec::new();
         let mut remaining = Vec::with_capacity(self.fence_events.len());
         let now = monotonic_nanos();
+        let mut deferred_error = None;
         for entry in std::mem::take(&mut self.fence_events) {
             let Some(fence) = self.fences.get_mut(&entry.fence) else {
                 continue;
             };
-            let completed = fence.completed_value()?;
-            if completed >= entry.value {
-                fence.completed_ns = Some(now);
-                ready.push(entry.event);
-            } else {
-                remaining.push(entry);
+            match fence.completed_value() {
+                Ok(completed) if completed >= entry.value => {
+                    fence.completed_ns = Some(now);
+                    ready.push(entry.event);
+                    signaled.push(entry);
+                }
+                Ok(_) => remaining.push(entry),
+                // A native query failure is transient, and dropping the
+                // registration here would strand every guest waiting on
+                // the event with no way to re-register it. Keep it (and
+                // any event already found ready) for the next poll and
+                // report the error afterwards.
+                Err(error) => {
+                    if deferred_error.is_none() {
+                        deferred_error = Some(error);
+                    }
+                    remaining.push(entry);
+                }
             }
         }
         self.fence_events = remaining;
@@ -222,17 +244,28 @@ impl GraphicsContext {
         // no longer exists can never retire, so its registrations are
         // dropped rather than left to stall.
         let mut remaining_completions = Vec::with_capacity(self.queue_completion_events.len());
+        let mut signaled_completions = Vec::new();
         for entry in std::mem::take(&mut self.queue_completion_events) {
             let Some(queue) = self.queues.get(&entry.queue) else {
                 continue;
             };
             if queue.retired_submissions >= entry.target {
                 ready.push(entry.event);
+                signaled_completions.push(entry);
             } else {
                 remaining_completions.push(entry);
             }
         }
         self.queue_completion_events = remaining_completions;
+        if let Some(error) = deferred_error {
+            // The caller discards a poll's ready list when it errors, so
+            // restore the entries behind those events instead of losing
+            // them; the next poll reports them again.
+            self.fence_events.append(&mut signaled);
+            self.queue_completion_events
+                .append(&mut signaled_completions);
+            return Err(error);
+        }
         Ok(ready)
     }
 
@@ -1151,5 +1184,106 @@ mod wait_promptness_tests {
         assert!(g.queues[&queue].pending_signals.is_empty());
         g.destroy_fence(out).unwrap();
         g.destroy_fence(gate).unwrap();
+    }
+
+    /// Poll-time registration loss: a transient native `CompletedValue`
+    /// query failure used to drop every pending Win32 event registration,
+    /// because the list was taken before the `?`. That strands guests that
+    /// wait on those events forever. Metal completion is only observable by
+    /// querying the shared event
+    /// (https://developer.apple.com/documentation/metal/mtlsharedevent),
+    /// and a D3D12 event notification is a one-shot registration per
+    /// `SetEventOnCompletion`
+    /// (https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12fence-seteventoncompletion),
+    /// so a dropped registration cannot be recovered by the guest. A failed
+    /// registration must be retried, and an event already found ready in
+    /// the same poll must not be lost either.
+    #[test]
+    fn poll_ready_fence_events_keeps_registrations_when_completed_value_fails() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        let fail = Arc::new(AtomicBool::new(false));
+        let fail_factory = fail.clone();
+        let mut g = GraphicsContext::new();
+        g.backend_id = GraphicsBackendId::MetalNative;
+        g.set_native_fence_factory(move |initial_value| {
+            let completed = Arc::new(AtomicU64::new(initial_value));
+            // Only the fence created at 0 fails, so the other fence's
+            // event can be found ready in the same errored poll.
+            let fail_this_fence = initial_value == 0;
+            let fail = fail_factory.clone();
+            Ok(Box::new(move |operation| match operation {
+                FenceOperation::CompletedValue => {
+                    if fail_this_fence && fail.load(Ordering::SeqCst) {
+                        Err(GraphicsError::Unsupported(
+                            "injected completed value failure",
+                        ))
+                    } else {
+                        Ok(completed.load(Ordering::SeqCst))
+                    }
+                }
+                FenceOperation::Signal(value) => {
+                    completed.store(value, Ordering::SeqCst);
+                    Ok(value)
+                }
+                FenceOperation::QueueWait { .. } | FenceOperation::HostWait { .. } => {
+                    Ok(completed.load(Ordering::SeqCst))
+                }
+            }))
+        })
+        .unwrap();
+        let device = g.create_device().unwrap();
+        let ready_fence = g.create_fence(device, 100).unwrap();
+        let failing_fence = g.create_fence(device, 0).unwrap();
+        // Registered first, so the poll finds it ready before reaching the
+        // failing fence.
+        assert!(!g
+            .set_fence_event_on_completion(ready_fence, 150, 0x111)
+            .unwrap());
+        assert!(!g
+            .set_fence_event_on_completion(failing_fence, 5, 0x222)
+            .unwrap());
+        g.fence_signal(ready_fence, 150).unwrap();
+
+        fail.store(true, Ordering::SeqCst);
+        assert!(g.poll_ready_fence_events().is_err());
+        // Neither registration was dropped: the ready event was not handed
+        // out (the poll errored) and the failed query is retried.
+        assert_eq!(g.fence_events.len(), 2);
+
+        fail.store(false, Ordering::SeqCst);
+        g.fence_signal(failing_fence, 5).unwrap();
+        let mut delivered = g.poll_ready_fence_events().unwrap();
+        delivered.sort_unstable();
+        assert_eq!(delivered, vec![0x111, 0x222]);
+        assert!(g.fence_events.is_empty());
+    }
+
+    /// Lifetime: a Win32 event registered on a fence is a live reference.
+    /// `destroy_fence` used to `retain` the registration away, so a guest
+    /// parked in `WaitForSingleObject` on that event was never signalled,
+    /// and a one-shot `SetEventOnCompletion` notification cannot be
+    /// re-registered by the guest. The registration must keep the fence
+    /// alive (refusal) until it is delivered.
+    #[test]
+    fn destroy_fence_refuses_while_event_registration_is_pending() {
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        let fence = g.create_fence(device, 0).unwrap();
+        assert!(!g
+            .set_fence_event_on_completion(fence, 1, 0x515)
+            .unwrap());
+
+        assert_eq!(
+            g.destroy_fence(fence),
+            Err(GraphicsError::ResourceLifetimeViolation),
+            "a pending event registration must keep the fence alive"
+        );
+        // Not silently dropped: the registration is still tracked and is
+        // delivered once the fence reaches the requested value.
+        assert_eq!(g.pending_fence_event_summary().len(), 1);
+        g.fence_signal(fence, 1).unwrap();
+        assert_eq!(g.poll_ready_fence_events().unwrap(), vec![0x515]);
+        assert!(g.fence_events.is_empty());
+        g.destroy_fence(fence).unwrap();
     }
 }

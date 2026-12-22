@@ -724,6 +724,42 @@ enum BlockProbe {
     Stale { links: *mut BlockLinks },
 }
 
+/// Stamp a link target's epoch after a probe re-verified its source.
+///
+/// The exit stub reads this word with an ordinary load while it may run on a
+/// sibling thread, and the dispatcher retires it (`RETIRED_EPOCH`) with a
+/// release store before rewriting the body, so the stamp goes through the
+/// same atomic word. It must never resurrect a retired target or lower a
+/// newer epoch: a plain store could put a live epoch back after a retirement,
+/// letting a stub follow a body that is being rewritten for another epoch.
+///
+/// A release store orders the source verification before the epoch becomes
+/// visible. Reference: <https://doc.rust-lang.org/std/sync/atomic/enum.Ordering.html>;
+/// AArch64 memory model: <https://developer.arm.com/documentation/100941/latest/>.
+fn stamp_link_epoch(target: *mut LinkTarget, epoch: u64) {
+    let word = DbtEngine::link_word(DbtEngine::link_epoch_word(target));
+    let mut current = DbtEngine::load_link_epoch(target);
+    loop {
+        if current == RETIRED_EPOCH || current >= epoch {
+            return;
+        }
+        // SAFETY: `word` is the target's 8-byte aligned epoch field in the
+        // link arena, which outlives every engine that can reach it; all
+        // Rust-side accesses go through `AtomicU64`.
+        match unsafe {
+            (*word).compare_exchange(
+                current,
+                epoch,
+                std::sync::atomic::Ordering::Release,
+                std::sync::atomic::Ordering::Acquire,
+            )
+        } {
+            Ok(_) => return,
+            Err(observed) => current = observed,
+        }
+    }
+}
+
 /// Probe `key` in `cache` for the dispatcher.
 ///
 /// The entry is looked up under a short lock, its source is compared
@@ -762,10 +798,11 @@ fn probe_block<K: BlockCacheKey>(
                 }
                 if !entry.links.is_null() {
                     // SAFETY: the link record belongs to the shared arena and
-                    // this entry is still published. The dispatcher is the
-                    // only writer of a target's epoch while no translated code
-                    // for it runs, as before this probe.
-                    unsafe { (*entry.links).target.verified_epoch = epoch };
+                    // this entry is still published. The stamp is an atomic
+                    // release publication that never resurrects a retired
+                    // target, so a concurrent retire or republish wins.
+                    let target = unsafe { std::ptr::addr_of_mut!((*entry.links).target) };
+                    stamp_link_epoch(target, epoch);
                 }
             }
             true
@@ -893,6 +930,53 @@ mod shared_block_cache_tests {
         let cached = cache.get(&0x1000).unwrap();
         assert_eq!(cached.verified_epoch, 7);
         assert_eq!(cached.last_used, 13);
+    }
+
+    #[test]
+    fn probe_never_resurrects_a_retired_link_epoch() {
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(
+                0x3000,
+                2,
+                MemoryPermissions::READ_WRITE_EXECUTE,
+                &[0x90, 0xF4],
+            )
+            .unwrap();
+        let arena = SharedLinkArena::new();
+        let links = arena.allocate(0x3000, false);
+        let cache: SharedBlockCache<u64, CachedBlock> = SharedBlockCache::new();
+        let mut block = cached_block(0x3000, &[0x90, 0xF4]);
+        block.links = links;
+        cache.insert(0x3000, block);
+        // SAFETY: `arena` outlives every access below.
+        let target = unsafe { std::ptr::addr_of_mut!((*links).target) };
+
+        // A target retired by the dispatcher before the stub could follow it:
+        // the retiring engine may now rewrite the body for another epoch.
+        DbtEngine::publish_link_target(target, 0xabc, 1);
+        DbtEngine::store_link_word(DbtEngine::link_epoch_word(target), RETIRED_EPOCH);
+        assert!(matches!(
+            probe_block(&cache, &0x3000, &memory, 7, 1),
+            Some(BlockProbe::Hit { .. })
+        ));
+        assert_eq!(
+            DbtEngine::load_link_epoch(target),
+            RETIRED_EPOCH,
+            "a probe must not stamp a live epoch onto a retired target"
+        );
+        assert_eq!(
+            DbtEngine::load_link_word(DbtEngine::link_body_word(target)),
+            0xabc
+        );
+
+        // A live target is never stamped backwards either.
+        DbtEngine::publish_link_target(target, 0xdef, 9);
+        assert!(matches!(
+            probe_block(&cache, &0x3000, &memory, 7, 2),
+            Some(BlockProbe::Hit { .. })
+        ));
+        assert_eq!(DbtEngine::load_link_epoch(target), 9);
     }
 
     #[test]

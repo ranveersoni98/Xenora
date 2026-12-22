@@ -3415,6 +3415,128 @@ impl GraphicsContext {
         Ok(handle)
     }
 
+    /// [`Self::create_rdna2_pipeline_from_native`] with the context lock
+    /// released around the expensive compile and Metal prepare.
+    ///
+    /// The old shape held `graphics: &Mutex<GraphicsContext>` for the whole
+    /// compile, so every prewarm worker serialized on one mutex (measured
+    /// peak concurrency 1 over eight simultaneous compiles). Here:
+    /// 1. under the lock: validate the device, the shader codes and the ABI,
+    ///    and snapshot the compiler and prepare callbacks;
+    /// 2. without the lock: run the bounded compile and, when the compiler
+    ///    left a reconstructible descriptor, the prepare callback;
+    /// 3. under the lock again: re-validate the device and compiler, then
+    ///    publish the handle (or redo under the lock if the backend changed).
+    ///
+    /// Failures are never published: a compile error returns before phase 3,
+    /// and a prepare error is fail-open exactly as `prepare_rdna2_pipeline`
+    /// was at its caller (the pipeline stays re-preparable at draw time).
+    pub(crate) fn create_rdna2_pipeline_off_lock(
+        graphics: &Mutex<GraphicsContext>,
+        device: GraphicsHandle,
+        vertex_code: &[u8],
+        pixel_code: &[u8],
+        abi: &GraphicsAbi,
+    ) -> Result<GraphicsHandle, GraphicsError> {
+        // Phase 1: validate and snapshot under the lock.
+        let (compiler, prepare) = {
+            let g = graphics
+                .lock()
+                .map_err(|_| GraphicsError::Unsupported("graphics lock poisoned"))?;
+            if !g.devices.contains_key(&device) {
+                return Err(GraphicsError::InvalidDeviceHandle);
+            }
+            if vertex_code.is_empty()
+                || pixel_code.is_empty()
+                || !vertex_code.len().is_multiple_of(4)
+                || !pixel_code.len().is_multiple_of(4)
+            {
+                return Err(GraphicsError::Unsupported(
+                    "native shader code is empty or not four-byte aligned",
+                ));
+            }
+            xenora_shader::validate_graphics_abi(abi)
+                .map_err(|error| GraphicsError::BackendError(format!("graphics ABI: {error}")))?;
+            let compiler = g
+                .rdna2_abi_compiler
+                .clone()
+                .ok_or(GraphicsError::Unsupported(
+                    "no explicit-ABI RDNA2 pipeline compiler is configured",
+                ))?;
+            (compiler, g.pipeline_prepare.clone())
+        };
+        // Phase 2: compile and prepare without the context lock. The
+        // compile keeps its own bounded permit; the prepare callback is
+        // `Send + Sync` and takes only the owned descriptor.
+        let compiled = with_bounded_pso_compile(|| compiler(vertex_code, pixel_code, abi))?;
+        let prepared = match (&prepare, &compiled.prepared_desc) {
+            (Some(prepare), Some(descriptor)) if compiled.prepared.is_none() => {
+                // Fail-open, as `prepare_rdna2_pipeline` was at its caller: a
+                // prepare error leaves the entry re-preparable at draw time.
+                prepare(descriptor).ok()
+            }
+            _ => None,
+        };
+        // Phase 3: re-acquire, re-validate, publish.
+        let mut g = graphics
+            .lock()
+            .map_err(|_| GraphicsError::Unsupported("graphics lock poisoned"))?;
+        if !g.devices.contains_key(&device) {
+            // Handles are monotonic (`next_id` never reuses an id), so a
+            // missing device is a released one, not a reused handle.
+            return Err(GraphicsError::InvalidDeviceHandle);
+        }
+        let compiler_unchanged = g
+            .rdna2_abi_compiler
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, &compiler));
+        if !compiler_unchanged {
+            // The backend was replaced while compiling: redo under the lock
+            // so the published pipeline comes from the current compiler.
+            let handle =
+                g.create_rdna2_pipeline_from_native(device, vertex_code, pixel_code, abi)?;
+            let _ = g.prepare_rdna2_pipeline(handle);
+            return Ok(handle);
+        }
+        let prepare_unchanged = match (&prepare, &g.pipeline_prepare) {
+            (Some(before), Some(current)) => Arc::ptr_eq(before, current),
+            (None, None) => true,
+            _ => false,
+        };
+        // Publication mirrors the old insert-then-prepare order exactly: the
+        // registry charges the entry without `prepared` (as `insert` did
+        // before the caller prepared it), then the prepared state is attached
+        // in place without a second charge or version bump.
+        let prepared = if prepare_unchanged { prepared } else { None };
+        let handle = g.allocate_handle();
+        g.rdna2_pipelines.insert(
+            handle,
+            Rdna2PipelineEntry {
+                phoenix_v44: None,
+                device,
+                compiled: Some(compiled),
+                abi: Some(abi.clone()),
+                phoenix_v27_roots: None,
+                phoenix_v36_graphics: None,
+            },
+        );
+        g.bump_rdna2_pipelines_version();
+        g.milestone_pipelines_created = g.milestone_pipelines_created.saturating_add(1);
+        // Attach after the bump, in the same order the old caller did
+        // (create returned, then `prepare_rdna2_pipeline` ran under the same
+        // lock): the bump's retention pass never sees the new prepared state.
+        if let Some(prepared) = prepared
+            && let Some(entry) = g.rdna2_pipelines.get_mut(&handle)
+            && let Some(compiled) = entry.compiled.as_mut()
+        {
+            let compiled = Arc::make_mut(compiled);
+            if compiled.prepared.is_none() {
+                compiled.prepared = Some(prepared);
+            }
+        }
+        Ok(handle)
+    }
+
     /// Construct a bounded graphics ABI for fixed-offset direct CBV/SRV
     /// loads. Only the compiler's supported Wave32 graphics forms are
     /// admitted. Table roots, heap roots, dynamic pointer chasing and

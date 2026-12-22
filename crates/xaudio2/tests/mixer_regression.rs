@@ -19,6 +19,7 @@
 //! ```
 
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
@@ -35,25 +36,36 @@ struct CountingAllocator;
 static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
 static ALLOCATED_BYTES: AtomicUsize = AtomicUsize::new(0);
 
+thread_local! {
+    /// Allocations made by this thread. Tests of one binary run in parallel,
+    /// so a per-thread count is the only one a test can assert on without
+    /// being disturbed by its neighbours. Const initialization does no
+    /// allocation of its own, so recording here cannot recurse.
+    static THREAD_ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
+}
+
+fn record(layout_size: usize) {
+    ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+    ALLOCATED_BYTES.fetch_add(layout_size, Ordering::Relaxed);
+    THREAD_ALLOCATIONS.with(|count| count.set(count.get() + 1));
+}
+
 // SAFETY: every method forwards its arguments unchanged to the system
 // allocator, which is a valid `GlobalAlloc`, and adds only relaxed counter
 // updates that touch no allocation state.
 unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
-        ALLOCATED_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
+        record(layout.size());
         unsafe { System.alloc(layout) }
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
-        ALLOCATED_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
+        record(layout.size());
         unsafe { System.alloc_zeroed(layout) }
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
-        ALLOCATED_BYTES.fetch_add(new_size, Ordering::Relaxed);
+        record(new_size);
         unsafe { System.realloc(ptr, layout, new_size) }
     }
 
@@ -344,6 +356,34 @@ fn randomized_graph_output_is_bit_identical_to_the_recorded_baseline() {
             61_440
         ),
         "cubic interpolation baseline changed"
+    );
+}
+
+#[test]
+fn a_steady_state_block_reuses_every_internal_buffer() {
+    let mut scene = build_scene(0x5EED_2026, Interpolation::Linear);
+    // Warm-up: buses, source scratch, decoded-span caches and the event
+    // high-water capacity grow here.
+    for _ in 0..8 {
+        let memory = &scene.memory;
+        render_block(&mut scene.runtime, scene.engine, memory);
+    }
+    const MEASURED_BLOCKS: usize = 16;
+    let before = THREAD_ALLOCATIONS.with(Cell::get);
+    for _ in 0..MEASURED_BLOCKS {
+        let memory = &scene.memory;
+        render_block(&mut scene.runtime, scene.engine, memory);
+    }
+    let allocations = THREAD_ALLOCATIONS.with(Cell::get) - before;
+    // Only the two buffers handed to the caller are fresh per block: the
+    // interleaved device PCM and the playback event list. Every internal
+    // buffer is reused, so the count does not grow with the 32 sources or
+    // with the number of events they reach. Regrowing the event list per
+    // source (the pre-fix shape) measured more than seven per block here.
+    assert_eq!(
+        allocations,
+        MEASURED_BLOCKS * 2,
+        "a steady-state block must allocate only its two returned buffers"
     );
 }
 

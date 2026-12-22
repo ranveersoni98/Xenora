@@ -304,6 +304,16 @@ struct Slot {
 
 static SESSIONS: Mutex<Vec<Slot>> = Mutex::new(Vec::new());
 
+/// Lock the process-global session table, recovering from poisoning.
+///
+/// A panic while the lock is held poisons it. Recovering here means one faulty
+/// session cannot permanently disable every other session in the process.
+fn sessions() -> std::sync::MutexGuard<'static, Vec<Slot>> {
+    SESSIONS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 fn guarded(f: impl FnOnce() -> i32) -> i32 {
     catch_unwind(AssertUnwindSafe(f)).unwrap_or(XENORA_INTERNAL_ERROR)
 }

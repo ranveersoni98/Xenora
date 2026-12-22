@@ -15,7 +15,7 @@
 //! function in plain words.
 
 use crate::frame_loop::{XINPUT_FEATURE_VIBRATION, XInputBattery, XInputSnapshot};
-use crate::{SESSIONS, guarded, is_live, split};
+use crate::{guarded, is_live, sessions, split};
 use xenora_input::PadState;
 use xenora_input::controller::{Family, RawController};
 use xenora_input::profile::Profile;
@@ -172,9 +172,7 @@ impl InputHost {
 
 /// Drives the input router of a live session, with the session table locked.
 fn with_host(session: u64, body: impl FnOnce(&mut InputHost) -> i32) -> i32 {
-    let Ok(mut slots) = SESSIONS.lock() else {
-        return crate::XENORA_INTERNAL_ERROR;
-    };
+    let mut slots = sessions();
     if !is_live(&slots, session) {
         return crate::XENORA_INVALID_HANDLE;
     }
@@ -508,9 +506,7 @@ pub unsafe extern "C" fn xenora_session_input_snapshot(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn xenora_session_input_publish(session: u64, time_ms: u64) -> i32 {
     guarded(|| {
-        let Ok(slots) = SESSIONS.lock() else {
-            return crate::XENORA_INTERNAL_ERROR;
-        };
+        let slots = sessions();
         if !is_live(&slots, session) {
             return crate::XENORA_INVALID_HANDLE;
         }

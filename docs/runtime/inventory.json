@@ -6964,6 +6964,36 @@
       "api_set": true,
       "canonical_kind": "name",
       "canonical_library": "ucrtbase.dll",
+      "canonical_symbol": "_aligned_free",
+      "kind": "name",
+      "library": "api-ms-win-crt-heap-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "_aligned_free"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "ucrtbase.dll",
+      "canonical_symbol": "_aligned_malloc",
+      "kind": "name",
+      "library": "api-ms-win-crt-heap-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "_aligned_malloc"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "ucrtbase.dll",
+      "canonical_symbol": "_aligned_realloc",
+      "kind": "name",
+      "library": "api-ms-win-crt-heap-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "_aligned_realloc"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "ucrtbase.dll",
       "canonical_symbol": "_expand",
       "kind": "name",
       "library": "api-ms-win-crt-heap-l1-1-0.dll",
@@ -6979,6 +7009,16 @@
       "library": "api-ms-win-crt-heap-l1-1-0.dll",
       "status": "partial",
       "symbol": "_set_new_mode"
+    },
+    {
+      "api_set": true,
+      "canonical_kind": "name",
+      "canonical_library": "ucrtbase.dll",
+      "canonical_symbol": "aligned_alloc",
+      "kind": "name",
+      "library": "api-ms-win-crt-heap-l1-1-0.dll",
+      "status": "partial",
+      "symbol": "aligned_alloc"
     },
     {
       "api_set": true,
@@ -11304,6 +11344,36 @@
       "api_set": false,
       "canonical_kind": "name",
       "canonical_library": "ucrtbase.dll",
+      "canonical_symbol": "_aligned_free",
+      "kind": "name",
+      "library": "msvcrt.dll",
+      "status": "partial",
+      "symbol": "_aligned_free"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "ucrtbase.dll",
+      "canonical_symbol": "_aligned_malloc",
+      "kind": "name",
+      "library": "msvcrt.dll",
+      "status": "partial",
+      "symbol": "_aligned_malloc"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "ucrtbase.dll",
+      "canonical_symbol": "_aligned_realloc",
+      "kind": "name",
+      "library": "msvcrt.dll",
+      "status": "partial",
+      "symbol": "_aligned_realloc"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "ucrtbase.dll",
       "canonical_symbol": "_cexit",
       "kind": "name",
       "library": "msvcrt.dll",
@@ -11839,6 +11909,16 @@
       "library": "msvcrt.dll",
       "status": "partial",
       "symbol": "abort"
+    },
+    {
+      "api_set": false,
+      "canonical_kind": "name",
+      "canonical_library": "ucrtbase.dll",
+      "canonical_symbol": "aligned_alloc",
+      "kind": "name",
+      "library": "msvcrt.dll",
+      "status": "partial",
+      "symbol": "aligned_alloc"
     },
     {
       "api_set": false,
@@ -27289,6 +27369,16 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "NtAlertThreadByThreadId"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "ntdll.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "NtQueryInformationProcess"
     },
     {
@@ -27310,6 +27400,26 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "NtQueryWnfStateData"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "ntdll.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "NtQueueApcThread"
+    },
+    {
+      "data_import": false,
+      "family": "other",
+      "kind": "name",
+      "library": "ntdll.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "NtWaitForAlertByThreadId"
     },
     {
       "data_import": false,
@@ -28230,6 +28340,36 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "_access"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "ucrtbase.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_aligned_free"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "ucrtbase.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_aligned_malloc"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "ucrtbase.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "_aligned_realloc"
     },
     {
       "data_import": false,
@@ -29480,6 +29620,16 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "acosf"
+    },
+    {
+      "data_import": false,
+      "family": "c-runtime",
+      "kind": "name",
+      "library": "ucrtbase.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "aligned_alloc"
     },
     {
       "data_import": false,
@@ -35169,6 +35319,26 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "PhoenixV364PresentX"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "PhoenixV365QueueMarker"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "PhoenixV371StencilRef"
     },
     {
@@ -35190,6 +35360,16 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "QueryInterface"
+    },
+    {
+      "data_import": false,
+      "family": "xenora-fixture",
+      "kind": "name",
+      "library": "xenora_d3d12_com.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "QueueCopyPageMappingsX"
     },
     {
       "data_import": false,
@@ -40849,6 +41029,16 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "XGameRuntimeIsFeatureAvailable"
+    },
+    {
+      "data_import": false,
+      "family": "xbox-gaming",
+      "kind": "name",
+      "library": "xgameruntime.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "XGameSaveCloseContainer"
     },
     {
@@ -41156,6 +41346,16 @@
       "family": "xbox-gaming",
       "kind": "name",
       "library": "xgameruntime.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "XSystemGetDeviceType"
+    },
+    {
+      "data_import": false,
+      "family": "xbox-gaming",
+      "kind": "name",
+      "library": "xgameruntime.dll",
       "source": "typed",
       "status": "implemented",
       "status_explicit": true,
@@ -41409,6 +41609,16 @@
       "source": "manual",
       "status": "partial",
       "status_explicit": true,
+      "symbol": "XUserFindForDevice"
+    },
+    {
+      "data_import": false,
+      "family": "xbox-gaming",
+      "kind": "name",
+      "library": "xgameruntime.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
       "symbol": "XUserFindUserById"
     },
     {
@@ -41580,6 +41790,46 @@
       "status": "partial",
       "status_explicit": true,
       "symbol": "XUserRegisterForDeviceAssociationChanged"
+    },
+    {
+      "data_import": false,
+      "family": "xbox-gaming",
+      "kind": "name",
+      "library": "xgameruntime.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "XUserResolveIssueWithUiAsync"
+    },
+    {
+      "data_import": false,
+      "family": "xbox-gaming",
+      "kind": "name",
+      "library": "xgameruntime.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "XUserResolveIssueWithUiResult"
+    },
+    {
+      "data_import": false,
+      "family": "xbox-gaming",
+      "kind": "name",
+      "library": "xgameruntime.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "XUserResolveIssueWithUiUtf16Async"
+    },
+    {
+      "data_import": false,
+      "family": "xbox-gaming",
+      "kind": "name",
+      "library": "xgameruntime.dll",
+      "source": "manual",
+      "status": "partial",
+      "status_explicit": true,
+      "symbol": "XUserResolveIssueWithUiUtf16Result"
     },
     {
       "data_import": false,
@@ -42043,17 +42293,17 @@
     }
   ],
   "summary": {
-    "aliases": 1351,
-    "api_set_aliases": 1059,
-    "canonical_services": 2733,
+    "aliases": 1359,
+    "api_set_aliases": 1063,
+    "canonical_services": 2750,
     "data_import_services": 25,
     "duplicate_registrations": 0,
     "implemented": 451,
     "implicit_status_services": 19,
     "libraries": 123,
-    "manual_services": 1546,
+    "manual_services": 1563,
     "ordinal_aliases": 48,
-    "partial": 2172,
+    "partial": 2189,
     "structural_consistency_findings": 150,
     "stub": 110,
     "typed_registry_entries": 1187,

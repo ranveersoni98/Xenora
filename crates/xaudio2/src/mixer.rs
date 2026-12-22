@@ -9,6 +9,7 @@ use crate::hresult::Error;
 use crate::runtime::Runtime;
 use crate::voice::{
     MAX_PLAYBACK_EVENTS, QueuedBuffer, SourceState, Voice, VoiceId, VoiceKind, advance_bounded,
+    advance_bounded_into,
 };
 use crate::{EngineId, WaveFormat};
 
@@ -419,16 +420,16 @@ where
             } else {
                 source.previous_frame = None;
             }
-            let playback = advance_bounded(source, step, budget - events.len())?;
+            let event_base = events.len();
+            advance_bounded_into(source, step, budget - events.len(), events)?;
             if predecessor.is_some() && !source.queue.is_empty() {
                 source.previous_frame = predecessor;
             }
-            if source.callbacks_enabled && !playback.is_empty() && index + 1 != frames {
+            if source.callbacks_enabled && events.len() != event_base && index + 1 != frames {
                 return Err(
                     Error::InvalidCall("the render segment crosses a callback boundary").into(),
                 );
             }
-            events.extend(playback);
             if source.callbacks_enabled {
                 source.pending_advance = consumed - step;
             }
@@ -748,6 +749,24 @@ pub(crate) struct RenderScratch {
     mix: Vec<f64>,
     /// Playback events of this block, handed to the caller.
     events: Vec<(VoiceId, ProcessingEvent)>,
+    /// High-water mark of `events`, so the next block reserves once instead
+    /// of regrowing from empty after the buffer is handed to the caller.
+    event_capacity: usize,
+}
+
+impl RenderScratch {
+    /// Start a block's event list, reserving the known high-water capacity
+    /// in one allocation.
+    fn begin_events(&mut self) {
+        self.events.clear();
+        self.events.reserve(self.event_capacity);
+    }
+
+    /// Keep the high-water mark before the event buffer is handed out.
+    fn end_events(&mut self) -> Vec<(VoiceId, ProcessingEvent)> {
+        self.event_capacity = self.event_capacity.max(self.events.len());
+        std::mem::take(&mut self.events)
+    }
 }
 
 /// Copy a source's state into reused staging storage. The queue keeps the
@@ -1016,7 +1035,7 @@ impl Runtime {
                 .expect("live engine")
                 .sources,
         );
-        scratch.events.clear();
+        scratch.begin_events();
         scratch.staged_indices.clear();
         if scratch.staged.len() < scratch.sources.len() {
             scratch.staged.resize_with(scratch.sources.len(), || None);
@@ -1083,7 +1102,7 @@ impl Runtime {
             };
             std::mem::swap(current, staged);
         }
-        Ok(std::mem::take(&mut scratch.events))
+        Ok(scratch.end_events())
     }
 
     /// Return the largest device-frame span up to the requested maximum that
@@ -1246,7 +1265,7 @@ impl Runtime {
         let mastering = self.mastering_voice(engine)?;
         // A failed block leaves its partial events behind; the next block
         // starts clean while keeping the allocation.
-        scratch.events.clear();
+        scratch.begin_events();
         {
             let state = self
                 .engines
@@ -1437,7 +1456,7 @@ impl Runtime {
             .get_mut(engine.slot(), engine.generation())
             .expect("live engine")
             .rendered_frames = end;
-        Ok((device, std::mem::take(&mut scratch.events)))
+        Ok((device, scratch.end_events()))
     }
 }
 

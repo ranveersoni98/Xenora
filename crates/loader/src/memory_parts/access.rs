@@ -759,13 +759,20 @@ impl GuestMemory {
     /// following region) — returns `None` and the caller fetches bytewise
     /// through [`Self::fetch_instruction_byte`], preserving its region
     /// selection and faults exactly.
+    ///
+    /// A writable region also returns `None`. The returned span is used after
+    /// [`DenseRegion::span`]'s read guard is dropped, so it is only sound while
+    /// no one can mutate the bytes: a concurrent [`SharedMemory`] slice writes
+    /// a dense region under its write lock, which an unlocked raw read
+    /// bypasses, so writable code must take the bytewise path whose
+    /// [`DenseRegion::read`] holds the read lock for each copy.
     pub(crate) fn instruction_bytes(&self, address: u64) -> Option<(*const u8, usize)> {
         address.checked_add(1)?;
         let region = self
             .first_ending_after(address)
             .map(|(_, region)| region)
             .filter(|region| region.base <= address)?;
-        if region.guard || !region.permissions.execute {
+        if region.guard || !region.permissions.execute || region.permissions.write {
             return None;
         }
         let RegionData::Dense(bytes) = &region.data else {
@@ -1829,6 +1836,39 @@ mod shared_memory_tests {
                 });
             }
         });
+    }
+
+    /// The decoder's raw instruction span outlives its region read guard, so
+    /// it must not be handed out for a region a shared slice can write through
+    /// the region's write lock. Writable executable code falls back to the
+    /// locked per-byte fetch; read-only executable code keeps the span.
+    #[test]
+    fn shared_writer_never_shares_a_region_with_an_unlocked_instruction_span() {
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(
+                0x8000,
+                0x20,
+                MemoryPermissions::READ_WRITE_EXECUTE,
+                &[0x90; 0x20],
+            )
+            .unwrap();
+        memory
+            .map_region_with_data(0x9000, 0x20, MemoryPermissions::READ_EXECUTE, &[0x90; 0x20])
+            .unwrap();
+        let shared = SharedMemory::new(&memory);
+        // The shared handle writes the first region under its lock; the
+        // unlocked span would read the same bytes without that lock.
+        shared.write_bytes(0x8000, &[0xcc; 8]).unwrap();
+        assert_eq!(shared.read_u32(0x8000).unwrap(), 0xcccc_cccc);
+        assert!(
+            memory.instruction_bytes(0x8000).is_none(),
+            "a raw instruction span over writable backing races a shared writer"
+        );
+        // The read-only region cannot be written through the shared handle,
+        // so its span stays sound and the fast decode path keeps it.
+        assert!(shared.write_bytes(0x9000, &[0xcc]).is_err());
+        assert!(memory.instruction_bytes(0x9000).is_some());
     }
 
     /// Two host threads write disjoint halves of one dense region while both

@@ -121,6 +121,7 @@ final class LiveGuestProcess: @unchecked Sendable {
     private let process: Process
     private let exitSemaphore = DispatchSemaphore(value: 0)
     private let stderrGroup = DispatchGroup()
+    private let readerGroup = DispatchGroup()
     private let shutdownGrace: TimeInterval
 
     init(
@@ -183,22 +184,31 @@ final class LiveGuestProcess: @unchecked Sendable {
         let output = stdout.fileHandleForReading
         let errors = stderr.fileHandleForReading
 
+        // The reader closures own the state, process and semaphores they use
+        // instead of retaining self. That lets this object deinitialize (and
+        // cancel the readers) even while a pipe is still draining.
+        let stderrGroup = self.stderrGroup
+        let readerGroup = self.readerGroup
         stderrGroup.enter()
+        readerGroup.enter()
         DispatchQueue.global(qos: .userInitiated).async {
+            defer { readerGroup.leave() }
             state.storeDiagnostics(Self.collectDiagnostics(errors, state: state))
             try? errors.close()
-            self.stderrGroup.leave()
+            stderrGroup.leave()
         }
 
+        readerGroup.enter()
         DispatchQueue.global(qos: .userInitiated).async {
+            defer { readerGroup.leave() }
             let (problem, abandonInput) = Self.readFrames(output, state: state, emit: emit)
             state.disconnectOutput(output, abandonInput: abandonInput)
             let deadline = state.deadline ?? .now() + shutdownGrace
             let exitProblem = Self.awaitExit(process, semaphore: exitSemaphore, deadline: deadline)
                 ?? authoredSessionExitProblem(observedAt: state.observedExitTime, deadline: deadline)
-            if self.stderrGroup.wait(timeout: .now() + .milliseconds(250)) == .timedOut {
+            if stderrGroup.wait(timeout: .now() + .milliseconds(250)) == .timedOut {
                 state.stopDiagnostics()
-                _ = self.stderrGroup.wait(timeout: .now() + .milliseconds(250))
+                _ = stderrGroup.wait(timeout: .now() + .milliseconds(250))
             }
             emit(.exit(LiveGuestExit(
                 status: state.exitStatus,
@@ -226,6 +236,10 @@ final class LiveGuestProcess: @unchecked Sendable {
 
     deinit {
         state.cancel()
+        // The readers no longer retain self, so a bounded join here is safe:
+        // a normal exit has already left the group, and a stuck pipe cannot
+        // block teardown indefinitely.
+        _ = readerGroup.wait(timeout: .now() + .milliseconds(250))
     }
 
     private nonisolated static func readFrames(

@@ -107,7 +107,7 @@ final class VideoMediaPlaybackModel {
 
     func close() {
         generation += 1
-        worker?.cancel()
+        retireWorker()
         releaseFrame()
         url = nil
         selection = nil
@@ -298,10 +298,25 @@ final class VideoMediaPlaybackModel {
     }
 
     private func fail(_ error: Error) {
-        worker?.cancel()
+        retireWorker()
         releaseFrame()
         self.error = error.localizedDescription
         phase = .failed
+    }
+
+    /// Cancels the current worker and keeps a join task in `worker` so the next
+    /// worker cannot start until the cancelled one has released its decoder.
+    /// The join clears itself only when no later operation replaced it.
+    private func retireWorker() {
+        let previous = worker
+        previous?.cancel()
+        guard previous != nil else { return }
+        let generation = self.generation
+        worker = Task { @MainActor [weak self] in
+            await previous?.value
+            guard let self, self.generation == generation else { return }
+            self.worker = nil
+        }
     }
 }
 

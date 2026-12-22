@@ -206,9 +206,17 @@ pub(crate) fn check_command_status(
     status: MTLCommandBufferStatus,
 ) -> Result<(), MetalError> {
     if status != MTLCommandBufferStatus::Completed {
+        let limits = crate::encoder_status::ReportLimits::default();
         let error = command.error().map_or_else(
             || format!("unexpected command status {status:?}"),
-            |error| error.localizedDescription().to_string(),
+            |error| {
+                let failure = crate::encoder_status::command_buffer_failure(command, &limits);
+                crate::encoder_status::failure_summary(
+                    failure.as_ref(),
+                    &error.localizedDescription().to_string(),
+                    &limits,
+                )
+            },
         );
         return Err(MetalError::new("waitUntilCompleted", error));
     }
@@ -240,6 +248,176 @@ fn size(width: usize) -> MTLSize {
         width,
         height: 1,
         depth: 1,
+    }
+}
+
+/// Hard upper bound on the threadgroups one dispatch record may ask for.
+///
+/// The bound applies to the product of the record's three axes, not to each
+/// axis separately: a garbage indirect record can keep every axis inside
+/// 32 bits and still multiply past it. The product is formed in `u128`, so a
+/// record whose axes multiply past the bound is rejected instead of wrapping
+/// back into a small dispatch.
+pub const MAX_DISPATCH_THREADGROUPS: u128 = 1 << 22;
+
+/// Hard upper bound on instances in one draw record.
+pub const MAX_DISPATCH_INSTANCES: u128 = 1 << 20;
+
+/// Hard upper bound on the vertices one draw record may fetch, counted as
+/// vertices per instance times instances.
+pub const MAX_DISPATCH_VERTICES: u128 = 1 << 26;
+
+/// Hard upper bound on the indices one indexed draw record may read, counted
+/// as indices per instance times instances.
+pub const MAX_DISPATCH_INDICES: u128 = 1 << 26;
+
+impl NativeCompute {
+    /// Check one dispatch or draw record's counts against the hard caps
+    /// before any count reaches an encoder.
+    ///
+    /// Covers both direct records, whose counts the host computed, and
+    /// indirect records, whose counts are read from guest memory and may be
+    /// garbage. Every product is formed in `u128`. A record over a cap is
+    /// rejected with an error; counts are never clamped, so no work is
+    /// encoded for it.
+    ///
+    /// A zero threadgroup axis makes the product zero and passes: a dispatch
+    /// with no threadgroups asks for no work, whatever the other axes say.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error naming the count and its limit when the threadgroup
+    /// product exceeds `MAX_DISPATCH_THREADGROUPS`, the instance count
+    /// exceeds `MAX_DISPATCH_INSTANCES`, or `vertices * instances` /
+    /// `indices * instances` exceed `MAX_DISPATCH_VERTICES` /
+    /// `MAX_DISPATCH_INDICES`.
+    pub fn validate_dispatch_counts(
+        threadgroups: [u32; 3],
+        instances: u32,
+        vertices: u32,
+        indices: u32,
+    ) -> Result<(), MetalError> {
+        let groups = threadgroups.into_iter().map(u128::from).product::<u128>();
+        if groups > MAX_DISPATCH_THREADGROUPS {
+            return Err(MetalError::new(
+                "dispatch counts",
+                format!("threadgroups {groups} exceed the limit {MAX_DISPATCH_THREADGROUPS}"),
+            ));
+        }
+        let instances = u128::from(instances);
+        if instances > MAX_DISPATCH_INSTANCES {
+            return Err(MetalError::new(
+                "dispatch counts",
+                format!("instances {instances} exceed the limit {MAX_DISPATCH_INSTANCES}"),
+            ));
+        }
+        let vertices = u128::from(vertices) * instances;
+        if vertices > MAX_DISPATCH_VERTICES {
+            return Err(MetalError::new(
+                "dispatch counts",
+                format!("vertices {vertices} exceed the limit {MAX_DISPATCH_VERTICES}"),
+            ));
+        }
+        let indices = u128::from(indices) * instances;
+        if indices > MAX_DISPATCH_INDICES {
+            return Err(MetalError::new(
+                "dispatch counts",
+                format!("indices {indices} exceed the limit {MAX_DISPATCH_INDICES}"),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod dispatch_count_tests {
+    use super::*;
+
+    fn check(
+        threadgroups: [u32; 3],
+        instances: u32,
+        vertices: u32,
+        indices: u32,
+    ) -> Result<(), MetalError> {
+        NativeCompute::validate_dispatch_counts(threadgroups, instances, vertices, indices)
+    }
+
+    fn rejected(result: Result<(), MetalError>) -> MetalError {
+        result.expect_err("counts over a cap must be rejected")
+    }
+
+    #[test]
+    fn threadgroup_cap_is_a_hard_bound() {
+        let cap = MAX_DISPATCH_THREADGROUPS as u32;
+        assert!(check([cap - 1, 1, 1], 0, 0, 0).is_ok());
+        assert!(check([cap, 1, 1], 0, 0, 0).is_ok());
+        let error = rejected(check([cap + 1, 1, 1], 0, 0, 0));
+        assert_eq!(error.operation, "dispatch counts");
+        assert!(error.detail.contains("threadgroups"), "{error}");
+    }
+
+    #[test]
+    fn threadgroup_cap_bounds_the_128_bit_product() {
+        // 2^16 * 2^16 = 2^32, which is zero when the product wraps in 32 bits.
+        let error = rejected(check([1 << 16, 1 << 16, 1], 0, 0, 0));
+        assert!(error.detail.contains("threadgroups"), "{error}");
+        // Exactly at the cap when multiplied across axes.
+        assert!(check([1 << 11, 1 << 11, 1], 0, 0, 0).is_ok());
+        let error = rejected(check([1 << 11, (1 << 11) + 1, 1], 0, 0, 0));
+        assert!(error.detail.contains("threadgroups"), "{error}");
+        // Every axis at its u32 maximum cannot wrap below the cap.
+        let error = rejected(check([u32::MAX; 3], 0, 0, 0));
+        assert!(error.detail.contains("threadgroups"), "{error}");
+    }
+
+    #[test]
+    fn instance_cap_is_a_hard_bound() {
+        let cap = MAX_DISPATCH_INSTANCES as u32;
+        assert!(check([1, 1, 1], cap - 1, 0, 0).is_ok());
+        assert!(check([1, 1, 1], cap, 0, 0).is_ok());
+        let error = rejected(check([1, 1, 1], cap + 1, 0, 0));
+        assert_eq!(error.operation, "dispatch counts");
+        assert!(error.detail.contains("instances"), "{error}");
+    }
+
+    #[test]
+    fn vertex_cap_bounds_vertices_times_instances() {
+        let cap = MAX_DISPATCH_VERTICES as u32;
+        assert!(check([1, 1, 1], 1, cap - 1, 0).is_ok());
+        assert!(check([1, 1, 1], 1, cap, 0).is_ok());
+        let error = rejected(check([1, 1, 1], 1, cap + 1, 0));
+        assert_eq!(error.operation, "dispatch counts");
+        assert!(error.detail.contains("vertices"), "{error}");
+        // Two instances at half the cap land exactly on it.
+        assert!(check([1, 1, 1], 2, cap / 2, 0).is_ok());
+        let error = rejected(check([1, 1, 1], 2, cap / 2 + 1, 0));
+        assert!(error.detail.contains("vertices"), "{error}");
+        // The largest admitted instance count times every possible vertex
+        // count is rejected instead of wrapping.
+        let error = rejected(check([1, 1, 1], MAX_DISPATCH_INSTANCES as u32, u32::MAX, 0));
+        assert!(error.detail.contains("vertices"), "{error}");
+    }
+
+    #[test]
+    fn index_cap_bounds_indices_times_instances() {
+        let cap = MAX_DISPATCH_INDICES as u32;
+        assert!(check([1, 1, 1], 1, 0, cap - 1).is_ok());
+        assert!(check([1, 1, 1], 1, 0, cap).is_ok());
+        let error = rejected(check([1, 1, 1], 1, 0, cap + 1));
+        assert_eq!(error.operation, "dispatch counts");
+        assert!(error.detail.contains("indices"), "{error}");
+        assert!(check([1, 1, 1], 2, 0, cap / 2).is_ok());
+        let error = rejected(check([1, 1, 1], 2, 0, cap / 2 + 1));
+        assert!(error.detail.contains("indices"), "{error}");
+        let error = rejected(check([1, 1, 1], MAX_DISPATCH_INSTANCES as u32, 0, u32::MAX));
+        assert!(error.detail.contains("indices"), "{error}");
+    }
+
+    #[test]
+    fn zero_work_records_pass() {
+        // A zero threadgroup axis asks for no work whatever the other axes are.
+        assert!(check([0, u32::MAX, u32::MAX], 0, 0, 0).is_ok());
+        assert!(check([1, 1, 1], 0, u32::MAX, u32::MAX).is_ok());
     }
 }
 

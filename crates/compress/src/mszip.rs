@@ -204,9 +204,23 @@ fn copy_match(out: &mut Vec<u8>, expected: usize, distance: usize, length: usize
     if distance == 0 || distance > out.len() || length > expected - out.len() {
         return Err(CompressError::Corrupt);
     }
-    for _ in 0..length {
-        let byte = out[out.len() - distance];
-        out.push(byte);
+    let from = out.len() - distance;
+    if distance >= length {
+        out.extend_from_within(from..from + length);
+    } else if distance == 1 {
+        let byte = out[from];
+        out.resize(out.len() + length, byte);
+    } else {
+        // An overlapping match repeats the pattern starting at `from`. Each
+        // chunk doubles the already-written prefix that the next one may read,
+        // so a long run costs a handful of memmoves instead of one push per
+        // byte.
+        let mut remaining = length;
+        while remaining > 0 {
+            let count = remaining.min(out.len() - from);
+            out.extend_from_within(from..from + count);
+            remaining -= count;
+        }
     }
     Ok(())
 }
@@ -386,6 +400,30 @@ mod tests {
         let input = b"abcabcabcabc";
         let compressed = compress(input).unwrap();
         assert_eq!(decompress(&compressed, input.len(), b"").unwrap(), input);
+    }
+
+    /// The original byte-at-a-time match copy, kept as the independent
+    /// reference the chunked implementation must agree with exactly.
+    fn copy_match_byte_at_a_time(out: &mut Vec<u8>, distance: usize, length: usize) {
+        for _ in 0..length {
+            let byte = out[out.len() - distance];
+            out.push(byte);
+        }
+    }
+
+    #[test]
+    fn match_copy_is_byte_identical_for_every_distance_and_length() {
+        for distance in 1..=64 {
+            for length in 1..=300 {
+                let seed: Vec<u8> = (0..200u32).map(|index| (index * 7 + 3) as u8).collect();
+                let mut chunked = seed.clone();
+                let mut reference = seed;
+                let expected = chunked.len() + length;
+                super::copy_match(&mut chunked, expected, distance, length).unwrap();
+                copy_match_byte_at_a_time(&mut reference, distance, length);
+                assert_eq!(chunked, reference, "distance {distance} length {length}");
+            }
+        }
     }
 
     #[test]

@@ -459,16 +459,24 @@ fn register_resolution(registry: &mut ImportRegistry, state: &Arc<ServicesState>
             let bytes = (args.rcx as u32).to_le_bytes();
             let text = format!("{}.{}.{}.{}", bytes[0], bytes[1], bytes[2], bytes[3]);
             // The static buffer is allocated once and reused, matching the
-            // CRT contract of storage overwritten by each call.
-            static mut NTOA_BASE: u64 = 0;
-            let base = unsafe {
-                if NTOA_BASE == 0 {
+            // CRT contract of storage overwritten by each call. Guest threads
+            // share it, so the one-time allocation and the write into it are
+            // serialized: concurrent first calls must not each allocate (all
+            // but one block would leak) or interleave their text in the one
+            // buffer.
+            static NTOA_BASE: std::sync::Mutex<Option<u64>> = std::sync::Mutex::new(None);
+            let mut slot = NTOA_BASE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let base = match *slot {
+                Some(base) => base,
+                None => {
                     let Ok(base) = memory.map_heap_allocation(PROCESS_HEAP, 16) else {
                         return Ok(0);
                     };
-                    NTOA_BASE = base;
+                    *slot = Some(base);
+                    base
                 }
-                NTOA_BASE
             };
             memory
                 .write_bytes(base, text.as_bytes())
@@ -478,6 +486,85 @@ fn register_resolution(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                 .map_err(ExitReason::MemoryFault)?;
             Ok(base)
         },
+    );
+}
+
+// The inet_ntoa static buffer is initialized once per process, so the
+// concurrent first-call race can only be observed in a process where no
+// earlier test has already called inet_ntoa. The test re-runs itself alone
+// in a child process to get that fresh static.
+#[cfg(test)]
+#[test]
+fn concurrent_first_inet_ntoa_calls_share_one_static_buffer() {
+    use crate::cpu::{CpuState, Register};
+    use crate::import_table::ImportName;
+    use crate::imports::Win64Args;
+    use crate::memory::MemoryPermissions;
+    use crate::services::MockClock;
+    use std::sync::Barrier;
+
+    const CHILD: &str = "XENORA_INET_NTOA_RACE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let exe = std::env::current_exe().expect("test binary path");
+        let status = std::process::Command::new(exe)
+            .arg("concurrent_first_inet_ntoa_calls_share_one_static_buffer")
+            .arg("--nocapture")
+            .env(CHILD, "1")
+            .status()
+            .expect("spawn the isolated inet_ntoa race");
+        assert!(status.success(), "the isolated inet_ntoa race failed");
+        return;
+    }
+
+    let mut registry = ImportRegistry::new();
+    let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+    register(&mut registry, &state);
+    let handler = registry
+        .resolve(MODULE, &ImportName::Name("inet_ntoa".to_owned()))
+        .expect("inet_ntoa is registered")
+        .handler
+        .clone();
+
+    const CALLERS: usize = 8;
+    let barrier = Arc::new(Barrier::new(CALLERS));
+    let bases: Vec<u64> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..CALLERS)
+            .map(|index| {
+                let barrier = Arc::clone(&barrier);
+                let handler = Arc::clone(&handler);
+                scope.spawn(move || {
+                    // A distinct mapped span per caller makes the per-caller
+                    // heap allocation addresses distinct, so a first call
+                    // that allocates its own buffer instead of reusing the
+                    // shared one shows up as another distinct base.
+                    let mut memory = GuestMemory::new();
+                    memory
+                        .map_region(
+                            0x0000_0003_0000_0000,
+                            0x2_0000 + 0x1_0000 * (index + 1),
+                            MemoryPermissions::READ_WRITE,
+                        )
+                        .expect("map caller memory");
+                    let mut cpu = CpuState::default();
+                    cpu.set(Register::Rcx, u64::from(u32::from_le_bytes([127, 0, 0, 1])));
+                    barrier.wait();
+                    handler(&Win64Args::new(&cpu), &mut cpu, &mut memory).ok()
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .filter_map(|handle| handle.join().expect("caller thread"))
+            .collect()
+    });
+
+    let mut distinct = bases.clone();
+    distinct.sort_unstable();
+    distinct.dedup();
+    assert!(
+        distinct.len() <= 1,
+        "concurrent first inet_ntoa calls returned {distinct:?}; \
+         the CRT static buffer must be allocated once and shared"
     );
 }
 

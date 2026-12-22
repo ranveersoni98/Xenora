@@ -353,6 +353,10 @@ final class ToolProcessRunner: @unchecked Sendable {
         let deadline = timeout.map { Date().addingTimeInterval($0) }
         while true {
             if done.wait(timeout: .now() + .milliseconds(50)) == .success { break }
+            // A cancelled detached task must still tear its child down: cancel
+            // is cooperative, so translate it into the process cancellation the
+            // loop already waits on.
+            if Task.isCancelled { cancel() }
             let lockedCancelled = { lock.lock(); defer { lock.unlock() }; return cancelled }()
             if lockedCancelled {
                 if !p.isRunning { break }

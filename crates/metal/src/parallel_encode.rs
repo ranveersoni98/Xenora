@@ -72,6 +72,7 @@
 //!   because no encoder state is ever shared or carried over.
 
 use std::ffi::OsStr;
+use std::ops::Range;
 
 use objc2::msg_send;
 use objc2::rc::{Retained, autoreleasepool};
@@ -548,13 +549,48 @@ pub fn segments_cover_in_order(segments: &[Segment], len: usize) -> bool {
     expected_start == len
 }
 
-/// Wrapper that moves one child encoder reference to its segment thread.
+/// Split `segment_count` segments across at most `max_workers` encoding
+/// workers, returning one contiguous, non-empty index range per worker.
+///
+/// Runs are assigned in segment order, cover `0..segment_count` exactly,
+/// and their sizes differ by at most one. Contiguity is what preserves
+/// per-encoder ordering: each worker encodes its run front to back on one
+/// thread, so a child encoder is still touched by exactly one thread and
+/// segment `i` is never encoded after segment `j > i` on the same worker.
+/// Different workers still run concurrently, exactly as separate segment
+/// threads did before; only the thread count changes.
+///
+/// This is the spawn-cost lever for [`encode_parallel_segments`]: one
+/// thread per worker instead of one per segment, so a pass creates at
+/// most `min(segment_count, max_workers)` threads no matter how many
+/// segments it has.
+#[must_use]
+pub fn plan_segment_workers(segment_count: usize, max_workers: usize) -> Vec<Range<usize>> {
+    if segment_count == 0 {
+        return Vec::new();
+    }
+    let workers = segment_count.min(max_workers.max(1));
+    let base = segment_count / workers;
+    let remainder = segment_count % workers;
+    let mut chunks = Vec::with_capacity(workers);
+    let mut start = 0;
+    for index in 0..workers {
+        let size = base + usize::from(index < remainder);
+        chunks.push(start..start + size);
+        start += size;
+    }
+    chunks
+}
+
+/// Wrapper that moves one child encoder reference to its encoding worker
+/// thread.
 ///
 /// SAFETY: `MTLParallelRenderCommandEncoder.h` documents that a child
 /// encoder returned by `renderCommandEncoder` "may be used to encode on a
 /// different thread", and this helper touches each child from exactly one
-/// thread for the whole scope. The child object itself is only referenced
-/// (never mutated through shared state) by that thread.
+/// thread for the whole scope (one worker owns a contiguous run of child
+/// encoders and visits them in order). The child object itself is only
+/// referenced (never mutated through shared state) by that thread.
 struct SendChild<'a>(&'a ProtocolObject<dyn MTLRenderCommandEncoder>);
 
 impl SendChild<'_> {
@@ -573,10 +609,12 @@ unsafe impl Send for SendChild<'_> {}
 ///
 /// Creates the parallel encoder from `pass`, creates one child encoder
 /// per segment **in segment order**, then runs `encode_segment(segment,
-/// child)` for each segment — each on a freshly spawned thread when
-/// there is more than one segment, inline on the calling thread for a
-/// single segment — and ends each child encoder (on its encoding thread,
-/// after the closure returns) before ending the parallel encoder.
+/// child)` for each segment. Segments are distributed over at most
+/// `min(segments, available cores)` worker threads by
+/// [`plan_segment_workers`] (one contiguous run of segments per worker,
+/// encoded front to back), or inline on the calling thread for a single
+/// segment. Each child encoder is ended (on its encoding thread, after
+/// the closure returns) before the parallel encoder is ended.
 ///
 /// `encode_segment` owns all replay state for its segment: it must set
 /// every piece of per-draw state on `child` for every draw (see the
@@ -659,20 +697,37 @@ where
         encode_segment(&segments[0], &children[0]);
         children[0].endEncoding();
     } else {
+        // One thread per worker, not per segment: each worker encodes a
+        // contiguous run of segments in order (see plan_segment_workers),
+        // so the thread count is bounded by the cores available to this
+        // process while every child encoder stays confined to one thread.
+        let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+        let workers = plan_segment_workers(segments.len(), cores);
         std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(segments.len());
-            for (segment, child) in segments.iter().zip(&children) {
-                let child = SendChild(child);
+            let mut handles = Vec::with_capacity(workers.len());
+            for worker in &workers {
+                let worker_segments = &segments[worker.clone()];
+                // Move the child encoders for this worker into the closure as
+                // Send wrappers; the slice itself is not Send because the
+                // retained protocol object is not Sync.
+                let worker_children: Vec<SendChild<'_>> = children[worker.clone()]
+                    .iter()
+                    .map(|child| SendChild(child))
+                    .collect();
                 let encode_segment = &encode_segment;
                 handles.push(scope.spawn(move || {
-                    let encoder = child.encoder();
-                    // Each encoding thread gets its own autoreleasepool:
-                    // temporaries the closure creates (buffers, retained
-                    // objects) must not drain on the creating thread.
-                    autoreleasepool(|_| {
-                        encode_segment(segment, encoder);
-                        encoder.endEncoding();
-                    });
+                    for (segment, child) in worker_segments.iter().zip(&worker_children) {
+                        let encoder = child.encoder();
+                        // Each encoding thread gets its own autoreleasepool
+                        // per segment: temporaries the closure creates
+                        // (buffers, retained objects) must not drain on the
+                        // creating thread, and must be released before the
+                        // next segment's encode starts on this worker.
+                        autoreleasepool(|_| {
+                            encode_segment(segment, encoder);
+                            encoder.endEncoding();
+                        });
+                    }
                 }));
             }
             for handle in handles {
@@ -1090,5 +1145,54 @@ mod tests {
             5
         ));
         assert!(!segments_cover_in_order(&[Segment { start: 0, end: 4 }], 5));
+    }
+
+    #[test]
+    fn worker_plan_is_bounded_ordered_and_balanced() {
+        for n in 1..=32usize {
+            for max in 1..=8usize {
+                let workers = plan_segment_workers(n, max);
+                // At most N workers, and never more workers than segments.
+                assert!(
+                    workers.len() <= max.min(n),
+                    "n={n} max={max}: too many workers {workers:?}"
+                );
+                assert_eq!(workers.len(), max.min(n), "n={n} max={max}: {workers:?}");
+                // Exact cover in segment order: every segment is encoded
+                // once, and no worker's run starts before the previous
+                // worker's run ended.
+                let mut expected = 0;
+                for worker in &workers {
+                    assert!(!worker.is_empty(), "n={n} max={max}: empty run");
+                    assert_eq!(worker.start, expected, "n={n} max={max}: {workers:?}");
+                    expected = worker.end;
+                }
+                assert_eq!(expected, n, "n={n} max={max}: incomplete cover");
+                // Balanced run sizes.
+                let sizes: Vec<usize> = workers
+                    .iter()
+                    .map(|worker| worker.end - worker.start)
+                    .collect();
+                let spread = sizes.iter().max().unwrap() - sizes.iter().min().unwrap();
+                assert!(spread <= 1, "n={n} max={max}: unbalanced {sizes:?}");
+                // Per encoder (worker), segment order is preserved: each
+                // run is contiguous and strictly increasing.
+                for worker in &workers {
+                    let indices: Vec<usize> = worker.clone().collect();
+                    assert!(
+                        indices.windows(2).all(|pair| pair[1] == pair[0] + 1),
+                        "n={n} max={max}: order broken in {worker:?}"
+                    );
+                }
+            }
+        }
+        // No segments, no workers.
+        assert!(plan_segment_workers(0, 8).is_empty());
+        // A zero worker budget still makes progress with one worker.
+        assert_eq!(plan_segment_workers(3, 0), vec![0..3]);
+        // One segment stays on one worker even with many cores.
+        assert_eq!(plan_segment_workers(1, 8), vec![0..1]);
+        // Eight segments on four cores: two ordered segments per worker.
+        assert_eq!(plan_segment_workers(8, 4), vec![0..2, 2..4, 4..6, 6..8]);
     }
 }

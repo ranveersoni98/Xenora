@@ -1825,6 +1825,58 @@ stopped. It still spends its time in the same guest futex spin. So the
 forced-splash flag is not required, and the per-thread mount-state theory
 gained no support from this run; the wait wedge remains the blocker.
 
+### Release codegen profile experiment (2026-12-22, evidence class L)
+
+Seven variants of LTO (fat/thin/none) x codegen-units (1/16) x target-cpu
+(generic/apple-m1/apple-m5) were built from a frozen HEAD archive and benchmarked
+on `dbt_bench` with rotated interleaved rounds (69 per variant, 483 runs, all
+passing the in-process guest-output checks). Keep fat LTO + CGU 1: every
+alternative was within +-10% on cold DBT and ~4% on warm DBT, none was consistent
+across add-chain, frame-loop and checked-memory, and the committed profile had
+the best add-chain cold median and the smallest binary (max RSS 8.8 MiB for all).
+CGU 16 is the build-time lever (~3.4x faster builds) at ~7% cold cost and no warm
+cost - a CI policy choice, not a default. `target-cpu` tuning showed no gain and
+would break the one-build-runs-on-M1-M5 rule, so none is committed. One build per
+variant, on a loaded host: build-time comparisons are not ranked.
+
+### PGO experiment (2026-12-22, evidence class L)
+
+A detached-worktree PGO run (training on dbt_bench add-chain and frame-loop plus
+one software `reference` run; evaluation on the six other workloads, 201 samples,
+5 order-alternated pairs) improved held-out runtime by median paired change:
+interpreter 23-31%, cold DBT 6-21%, warm DBT 1-21%, with p99 also improving on
+every held-out workload (the documented warm-p99 regression did not reproduce;
+it came from a different dbt-only profile). Binary sizes: `xenora` CLI -1.34%,
+`dbt_bench` +2.29%. Cost: ~3x build wall and CPU, ~1.5x peak compiler RSS, no
+runtime RSS change. The graphics `reference` workload was +3.9% slower in median
+(15/20 pairs), so PGO is justified for the CPU/DBT path, not the graphics path.
+Synthetic workloads on one shared host; this is not game execution.
+
+### 1:1 host threads: documentation reconciled with the code (2026-12-22)
+
+Evidence class S (source and committed tests read; no new run).
+
+`docs/executor-design.md` was reconciled with the executor as it stands.
+Implemented: host threads under one execution token (`XENORA_THREADS=host`),
+Mach ULW waits on addressable guest words with `WordWatch` waking from the
+guest's own store (default), per-guest-thread engines over shared code and
+link arenas and block caches (`XENORA_THREADS=concurrent`, still one slice at
+a time), and the region-locked `GuestAccess::Shared` path with its quiescence
+gate for exclusive windows. Opt-in: the token-free host executor
+(`XENORA_HOST_FREE_THREADS=1`, default off because memory windows and HLE
+state are not per-thread), overlapping waves (`XENORA_CONCURRENT_PAIR=1`,
+width `XENORA_CONCURRENT_SLICES` default 2), and preemptive waits
+(`XENORA_PREEMPTIVE_WAITS=1`). The default is the cooperative scheduler.
+
+The v94 wedge remains the main unexplained invariant: a width-10 paired run
+wedged at qpc ~0.49e9 with an empty ready queue and Ready threads whose CPUs
+were absent from the thread table, so nothing could dispatch them. The CIX
+bookkeeping diagnostic now names such threads, and the synthetic 1:1
+semaphore-ring and event ping-pong fixtures complete heavy paired runs, but
+neither explains the wedge. Default 1:1 also still needs per-thread memory and
+HLE state, parked slices counted out of the wave width, and a fix for the
+title's job-graph stall, which is present without overlap as well.
+
 ## Remaining work
 
 The proposed 32-byte Xbox descriptor heap layout remains unverified (evidence

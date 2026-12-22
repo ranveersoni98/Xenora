@@ -4,9 +4,6 @@ const MAX_DEPTH_DRAWS: usize = 16;
 /// `cached_depth_state`); the same 64-entry bound as the frame backend's
 /// sampler cache.
 const MAX_CACHED_DEPTH_STATES: usize = 64;
-/// Bound on the per-device sampler cache (see `cached_sampler`); mirrors
-/// `frame.rs`'s `MAX_CACHED_SAMPLERS`.
-const MAX_CACHED_SAMPLERS: usize = 64;
 
 const DEPTH_SOURCE: &str = r"
 #include <metal_stdlib>
@@ -163,22 +160,34 @@ impl NativeCompute {
         autoreleasepool(|_| {
             let options = compile_options()?;
             let library = self.compile_library(DEPTH_SOURCE, &options)?;
-            let vertex = find_function(&library, "depth_vertex")?;
+            let identity = library_identity(DEPTH_SOURCE, &options);
+            let library_id = match &identity {
+                LibraryIdentity::Hashed(id) => Some(*id),
+                LibraryIdentity::Text(_) => None,
+            };
+            let vertex = self.function_for_library(&library, library_id, "depth_vertex")?;
             let depth_format = if pass.clear_depth.is_some() {
                 DEPTH_FORMAT
             } else {
                 MTLPixelFormat::Invalid
             };
-            let flat = self.depth_pipeline(
-                &vertex,
-                &*find_function(&library, "depth_flat")?,
-                depth_format,
-            )?;
-            let textured = self.depth_pipeline(
-                &vertex,
-                &*find_function(&library, "depth_textured")?,
-                depth_format,
-            )?;
+            // Build only the fragment variants this pass actually draws, once
+            // each, before encoding starts; the shared pipeline cache reuses
+            // them across passes. A failed build is not stored, so the next
+            // request retries it.
+            let mut pipelines = PassMemo::default();
+            for draw in pass.draws {
+                let variant = FillVariant::of(draw.fill);
+                pipelines.get_or_try_insert_with(variant, || {
+                    self.depth_pipeline(
+                        &vertex,
+                        &*self.function_for_library(&library, library_id, variant.function())?,
+                        ["depth_vertex", variant.function()],
+                        &identity,
+                        depth_format,
+                    )
+                })?;
+            }
             // Reuse a pooled Shared colour target when one of this extent
             // is idle: the pass clears it on load and the readback below
             // runs only after completion, so a recycled texture is
@@ -283,7 +292,11 @@ impl NativeCompute {
                     encoder.setVertexBuffer_offset_atIndex(positions.as_deref(), index * 48, 0);
                     match draw.fill {
                         DepthFill::Flat(rgba) => {
-                            encoder.setRenderPipelineState(&flat);
+                            encoder.setRenderPipelineState(
+                                pipelines
+                                    .get(&FillVariant::Flat)
+                                    .expect("variant requested above"),
+                            );
                             let rgba = rgba.map(|value| f32::from(value) / 255.0);
                             encoder.setFragmentBytes_length_atIndex(
                                 NonNull::from(&rgba).cast(),
@@ -292,7 +305,11 @@ impl NativeCompute {
                             );
                         }
                         DepthFill::Bc1Texture => {
-                            encoder.setRenderPipelineState(&textured);
+                            encoder.setRenderPipelineState(
+                                pipelines
+                                    .get(&FillVariant::Textured)
+                                    .expect("variant requested above"),
+                            );
                             encoder.setFragmentTexture_atIndex(bc1.as_deref(), 0);
                             encoder.setFragmentBytes_length_atIndex(
                                 NonNull::from(&extent).cast(),
@@ -350,6 +367,8 @@ impl NativeCompute {
         &self,
         vertex: &ProtocolObject<dyn MTLFunction>,
         fragment: &ProtocolObject<dyn MTLFunction>,
+        entries: [&str; 2],
+        library: &LibraryIdentity,
         depth_format: MTLPixelFormat,
     ) -> Result<Retained<ProtocolObject<dyn MTLRenderPipelineState>>, MetalError> {
         let descriptor = MTLRenderPipelineDescriptor::new();
@@ -359,15 +378,17 @@ impl NativeCompute {
         unsafe { descriptor.colorAttachments().objectAtIndexedSubscript(0) }
             .setPixelFormat(PIXEL_FORMAT);
         descriptor.setDepthAttachmentPixelFormat(depth_format);
-        let pipeline = self
-            .device
-            .newRenderPipelineStateWithDescriptor_error(&descriptor)
-            .map_err(|error| {
-                MetalError::new(
-                    "newRenderPipelineStateWithDescriptor",
-                    error.localizedDescription().to_string(),
-                )
-            })?;
+        // The shared cache keys on every descriptor input (functions, formats,
+        // sample count, blend and write mask), so identical pipelines are
+        // created once per process and device, also across passes.
+        let key = SimplePipelineKey::from_descriptor(
+            self.device.registryID(),
+            library.clone(),
+            entries,
+            &descriptor,
+            1,
+        );
+        let (pipeline, _reflection) = self.cached_render_pipeline(&descriptor, key)?;
         verify_render_validation(&pipeline)?;
         Ok(pipeline)
     }
@@ -389,6 +410,12 @@ impl NativeCompute {
     /// and are never cached; eviction at the bound drops an arbitrary
     /// entry (callers hold their own retain, so this is
     /// correctness-neutral).
+    ///
+    /// The build runs outside the lock, so two concurrent requests for one
+    /// key can both build; the re-check after building stores one and the
+    /// loser's state is dropped. That duplicate is bounded and
+    /// correctness-neutral (the states are interchangeable), so the
+    /// re-check is the only coordination today.
     fn cached_depth_state(
         &self,
         state: DepthState,
@@ -462,10 +489,9 @@ impl NativeCompute {
         Ok(built)
     }
 
-    /// Sampler for `desc`, memoized in the bounded (64-entry, FIFO)
+    /// Sampler for `desc`, memoized in the bounded canonical-key
     /// `cached_samplers` cache on this device context instead of creating
-    /// a fresh `MTLSamplerState` per draw -- the same policy as the frame
-    /// backend's sampler cache (`frame.rs`). Callers that currently call
+    /// a fresh `MTLSamplerState` per draw. Callers that currently call
     /// `MetalSampler::new` per draw (e.g. the CLI runner's sampler sites)
     /// can switch to this one method; the returned sampler is owned, so
     /// encoded commands retain it exactly as a fresh one.
@@ -473,28 +499,7 @@ impl NativeCompute {
         &self,
         desc: xenora_texture::SamplerDesc,
     ) -> Result<crate::sampler::MetalSampler, MetalError> {
-        {
-            let cache = self
-                .cached_samplers
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(hit) = cache.iter().find(|held| *held.desc() == desc) {
-                return Ok(hit.clone());
-            }
-        }
-        let sampler = crate::sampler::MetalSampler::new(&self.device, desc)?;
-        let mut cache = self
-            .cached_samplers
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(hit) = cache.iter().find(|held| held.desc() == sampler.desc()) {
-            return Ok(hit.clone());
-        }
-        if cache.len() >= MAX_CACHED_SAMPLERS {
-            cache.remove(0);
-        }
-        cache.push(sampler.clone());
-        Ok(sampler)
+        self.cached_samplers.get_or_create(&self.device, desc)
     }
 
     fn new_target(

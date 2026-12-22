@@ -267,6 +267,76 @@ extern "C" fn watch_inline_store(_ctx: *mut BlockContext, ea: u64, value: u64, s
     watch_access("store", ea, &value.to_le_bytes()[..size as usize]);
 }
 
+/// Latch for the opt-in guest word watch in the DBT: unprobed until the first
+/// translated access, then permanently disabled or armed. A run with the
+/// diagnostic off pays one atomic load per sampled helper call.
+const GUEST_WORD_UNPROBED: u8 = 0;
+const GUEST_WORD_DISABLED: u8 = 1;
+const GUEST_WORD_ARMED: u8 = 2;
+static GUEST_WORD_WATCH: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(GUEST_WORD_UNPROBED);
+
+thread_local! {
+    /// Guest RIP and TEB (`GS` base) of the instruction whose runtime helper
+    /// runs on this thread. The store helpers have no CPU parameter of their
+    /// own, so a sample they take is attributed through this entry, installed
+    /// by a helper that does have the CPU (the shared-semantics executor).
+    /// Native translated stores call no such helper, so no entry means no
+    /// sample.
+    static GUEST_WORD_AT: std::cell::Cell<Option<(u64, u64)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// One runtime helper's guest RIP and TEB, restored when it returns.
+struct GuestWordAt(Option<(u64, u64)>);
+
+impl GuestWordAt {
+    fn enter(rip: u64, teb: u64) -> Self {
+        Self(GUEST_WORD_AT.replace(Some((rip, teb))))
+    }
+}
+
+impl Drop for GuestWordAt {
+    fn drop(&mut self) {
+        GUEST_WORD_AT.set(self.0);
+    }
+}
+
+/// Whether the guest word watch is armed, latching the answer on first use.
+/// The first armed call records the baseline before the access it precedes,
+/// so that access's change is reported instead of becoming the baseline.
+#[inline]
+fn guest_word_watch_armed(memory: &GuestMemory) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    match GUEST_WORD_WATCH.load(Relaxed) {
+        GUEST_WORD_ARMED => true,
+        GUEST_WORD_UNPROBED => {
+            if !crate::guest_word_watch::enabled() {
+                GUEST_WORD_WATCH.store(GUEST_WORD_DISABLED, Relaxed);
+                return false;
+            }
+            crate::guest_word_watch::note_baseline(memory);
+            GUEST_WORD_WATCH.store(GUEST_WORD_ARMED, Relaxed);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Sample after a store helper that has no CPU parameter, using the guest
+/// context installed by the enclosing runtime helper (if one is running).
+/// With the diagnostic off this is one atomic load and a branch.
+#[inline]
+fn sample_guest_word_here(ctx: *mut BlockContext) {
+    let memory = unsafe { &*(*ctx).memory_ptr };
+    if !guest_word_watch_armed(memory) {
+        return;
+    }
+    if let Some((rip, teb)) = GUEST_WORD_AT.get() {
+        crate::guest_word_watch::poll(memory, rip, teb);
+    }
+}
+
 /// Number of fallback instruction classes in the opt-in histogram below.
 pub const FALLBACK_HISTOGRAM_CLASSES: usize = 15;
 
@@ -557,13 +627,24 @@ struct BlockContext {
     /// 1 when this native call runs for a shared slice (concurrent executor):
     /// translated-code helpers then serve guest accesses through
     /// [`SharedMemory`] (each region's own lock) instead of an unchecked
-    /// `&mut GuestMemory`. 0 is the unchanged exclusive path. Last so the
-    /// ABI-visible offsets of the words before it do not move.
+    /// `&mut GuestMemory`. 0 is the unchanged exclusive path. Kept after the
+    /// ABI-stable words so their offsets do not move.
     shared: u64,
     /// 1 when a helper needed an exclusive view it could not take mid-block:
     /// the block stops and the dispatcher re-executes the instruction at
     /// `cpu.rip` under an exclusive window before resuming.
     pending_exclusive: u64,
+    /// Guest instructions a bulk REP MOVS/STOS completed beyond the one the
+    /// block itself retires for the instruction. The interpreter steps once
+    /// per element, so the dispatcher adds this to the block's count to keep
+    /// the two engines' retirement equal. A fault contributes every element
+    /// done before it, since neither engine retires the faulting element.
+    rep_retired: u64,
+    /// Instructions left in this slice when the block was dispatched. A bulk
+    /// REP MOVS/STOS stops at a chunk boundary once it is spent, leaving the
+    /// completed prefix for the next dispatch instead of running the whole
+    /// repeat in one block.
+    budget: u64,
 }
 
 const BLOCK_CTX_VECTOR_SCRATCH_OFFSET: u32 =
@@ -692,6 +773,7 @@ extern "C" fn write_u64_helper(ctx: *mut BlockContext, addr: u64, val: u64) {
             report_write_error(ctx, e);
         } else {
             watch_access("store", addr, &val.to_le_bytes());
+            sample_guest_word_here(ctx);
         }
     }
 }
@@ -809,6 +891,7 @@ extern "C" fn write_u128_helper(ctx: *mut BlockContext, addr: u64, value: u128) 
         report_write_error(ctx, error);
     } else {
         watch_access("store", addr, &written);
+        sample_guest_word_here(ctx);
     }
 }
 
@@ -875,6 +958,7 @@ extern "C" fn write_u256_helper(ctx: *mut BlockContext, addr: u64) {
         report_write_error(ctx, error);
     } else {
         watch_access("store", addr, &bytes);
+        sample_guest_word_here(ctx);
     }
 }
 
@@ -1234,6 +1318,8 @@ fn move_string_element(
 /// so overlapping ranges keep their element-by-element propagation (in both
 /// directions) instead of behaving like memmove.
 fn execute_rep_string(
+    ctx: *mut BlockContext,
+    budget: u64,
     cpu: &mut CpuState,
     memory: &mut GuestMemory,
     insn: &Insn,
@@ -1251,10 +1337,44 @@ fn execute_rep_string(
     {
         return None;
     }
-    Some(move_rep_string(cpu, memory, insn))
+    Some(move_rep_string(ctx, budget, cpu, memory, insn))
+}
+
+/// Records the elements a bulk REP MOVS/STOS completed into
+/// [`BlockContext::rep_retired`] when it goes out of scope, whether the
+/// repeat finished or faulted.
+///
+/// The interpreter retires one step per element, while the block retires the
+/// whole instruction once. A completed repeat therefore records `elements`-
+/// one extra retirements; a fault records every element done, because
+/// neither engine retires the faulting element.
+struct RepRetirement {
+    ctx: *mut BlockContext,
+    elements: u64,
+    completed: bool,
+}
+
+impl RepRetirement {
+    fn element(&mut self, elements: u64) {
+        self.elements += elements;
+    }
+
+    fn complete(&mut self) {
+        self.completed = true;
+    }
+}
+
+impl Drop for RepRetirement {
+    fn drop(&mut self) {
+        let extra = self.elements.saturating_sub(u64::from(self.completed));
+        // SAFETY: the context outlives every call to the helper that owns it.
+        unsafe { (*self.ctx).rep_retired += extra };
+    }
 }
 
 fn move_rep_string(
+    ctx: *mut BlockContext,
+    budget: u64,
     cpu: &mut CpuState,
     memory: &mut GuestMemory,
     insn: &Insn,
@@ -1280,10 +1400,28 @@ fn move_rep_string(
     // bytes of zeroing; even a full MOVSQ chunk paid it on top of the copy).
     let mut buffer =
         [std::mem::MaybeUninit::<u8>::uninit(); REP_STRING_CHUNK_ELEMENTS as usize * 8];
+    let mut retirement = RepRetirement {
+        ctx,
+        elements: 0,
+        completed: false,
+    };
+    let mut remaining = budget;
     while cpu.gpr[Register::Rcx as usize] != 0 {
+        if remaining == 0 {
+            // The slice budget is spent mid-repeat. Keep the completed
+            // prefix and stop the block at this instruction: the fault guard
+            // returns to the dispatcher with RIP on the repeat, which the
+            // next dispatch resumes. The instruction itself is not retired,
+            // so `RepRetirement` records every element done.
+            // SAFETY: the context outlives this helper call.
+            unsafe { (*ctx).faulted = 1 };
+            return Ok(());
+        }
         let source = cpu.gpr[Register::Rsi as usize].wrapping_add(segment);
         let destination = cpu.gpr[Register::Rdi as usize];
-        let mut elements = cpu.gpr[Register::Rcx as usize].min(REP_STRING_CHUNK_ELEMENTS);
+        let mut elements = cpu.gpr[Register::Rcx as usize]
+            .min(REP_STRING_CHUNK_ELEMENTS)
+            .min(remaining);
         if insn.op == Op::Movs {
             // No element of a chunk may read a byte another element of the
             // same chunk writes: cap the chunk at the byte distance between
@@ -1307,6 +1445,8 @@ fn move_rep_string(
                 || (canonical_span(source_at, bytes) && memory.can_read(source_at, bytes)));
         if !accessible {
             move_string_element(cpu, memory, insn, stored)?;
+            remaining -= 1;
+            retirement.element(1);
             continue;
         }
         // SAFETY: `bytes` never exceeds the buffer length, and both branches
@@ -1339,8 +1479,11 @@ fn move_rep_string(
         }
         cpu.gpr[Register::Rdi as usize] = cpu.gpr[Register::Rdi as usize].wrapping_add(delta);
         cpu.gpr[Register::Rcx as usize] -= elements;
+        remaining -= elements;
+        retirement.element(elements);
     }
     cpu.rip = insn.next_rip();
+    retirement.complete();
     Ok(())
 }
 
@@ -1383,16 +1526,33 @@ extern "C" fn execute_helper<const PRESERVE_EPOCH: bool>(
             fault(ctx, ExitReason::GuestYield);
             return;
         }
+        let guest_rip = (*cpu).rip;
+        let guest_teb = (*cpu).gs_base;
+        let guest_word = guest_word_watch_armed(&*(*ctx).memory_ptr);
+        let _guest_word_at = guest_word.then(|| GuestWordAt::enter(guest_rip, guest_teb));
         let outcome = {
             let _fallback = DbtFallbackScope::enter();
             // A repeated MOVS/STOS completes here in one dispatch; every
             // other form keeps the shared semantics' per-instruction step.
-            let bulk = execute_rep_string(&mut *cpu, &mut *(*ctx).memory_ptr, &*insn);
+            // The slice budget bounds a bulk repeat. Blocks linked earlier in
+            // this native call are not in `budget` (stamped at dispatch), but
+            // their lengths were charged against `headroom`; charging a
+            // linked dispatch against the headroom is conservative, never an
+            // overshoot of more than one block.
+            let budget = if (*ctx).links_followed == 0 {
+                (*ctx).budget
+            } else {
+                (*ctx)
+                    .budget
+                    .min((*ctx).headroom.saturating_add(MAX_BLOCK_INSTRUCTIONS as u64))
+            };
+            let bulk = execute_rep_string(ctx, budget, &mut *cpu, &mut *(*ctx).memory_ptr, &*insn);
             match bulk {
                 Some(outcome) => outcome.map(|()| None),
                 None => x86_exec::execute(&mut *cpu, &mut *(*ctx).memory_ptr, &*insn),
             }
         };
+        let completed = outcome.is_ok();
         match outcome {
             Ok(None) => {
                 // A Pause/Mwaitx that reached the shared semantics (they
@@ -1405,6 +1565,9 @@ extern "C" fn execute_helper<const PRESERVE_EPOCH: bool>(
             }
             Ok(Some(reason)) => record_exit(ctx, reason),
             Err(reason) => fault(ctx, reason),
+        }
+        if guest_word && completed {
+            crate::guest_word_watch::poll(&*(*ctx).memory_ptr, guest_rip, guest_teb);
         }
     }
 }
@@ -1438,6 +1601,7 @@ extern "C" fn write_u16_helper(ctx: *mut BlockContext, addr: u64, val: u64) {
             report_write_error(ctx, e);
         } else {
             watch_access("store", addr, &(val as u16).to_le_bytes());
+            sample_guest_word_here(ctx);
         }
     }
 }
@@ -1461,6 +1625,7 @@ extern "C" fn write_u32_helper(ctx: *mut BlockContext, addr: u64, val: u64) {
             report_write_error(ctx, e);
         } else {
             watch_access("store", addr, &(val as u32).to_le_bytes());
+            sample_guest_word_here(ctx);
         }
     }
 }
@@ -1610,6 +1775,7 @@ extern "C" fn write_u8_helper(ctx: *mut BlockContext, addr: u64, val: u64) {
             report_write_error(ctx, e);
         } else {
             watch_access("store", addr, &(val as u8).to_le_bytes());
+            sample_guest_word_here(ctx);
         }
     }
 }
@@ -1986,7 +2152,10 @@ fn shared_probe_store(ctx: *mut BlockContext, address: u64, value: u64, size: u6
     let memory = unsafe { &*(*ctx).memory_ptr };
     let shared = SharedMemory::new(memory);
     match shared.write_bytes(address, &value.to_le_bytes()[..size as usize]) {
-        Ok(()) => watch_inline_store(ctx, address, value, size),
+        Ok(()) => {
+            watch_inline_store(ctx, address, value, size);
+            sample_guest_word_here(ctx);
+        }
         Err(error) => report_write_error(ctx, error),
     }
 }
@@ -2076,6 +2245,7 @@ extern "C" fn fast_store_probe(ctx: *mut BlockContext, address: u64, value: u64,
             // in-place write bypasses them, so report it here.
             crate::graphics::note_cpu_store(mem, address, size as usize);
             watch_inline_store(ctx, address, value, size);
+            sample_guest_word_here(ctx);
             return;
         }
         // Not one dense writable span (unmapped, read-only, guard, sparse,
@@ -2089,7 +2259,10 @@ extern "C" fn fast_store_probe(ctx: *mut BlockContext, address: u64, value: u64,
             _ => mem.guest_write_u64(address, value),
         };
         match result {
-            Ok(()) => watch_inline_store(ctx, address, value, size),
+            Ok(()) => {
+                watch_inline_store(ctx, address, value, size);
+                sample_guest_word_here(ctx);
+            }
             Err(e) => fault(ctx, ExitReason::MemoryFault(e)),
         }
     }
@@ -2140,6 +2313,8 @@ mod fast_load_probe_tests {
             wait_hint: 0,
             fallback_hist: [0; FALLBACK_HISTOGRAM_CLASSES],
             fallback_hist_enabled: false,
+            rep_retired: 0,
+            budget: u64::MAX,
         }
     }
 
@@ -2920,6 +3095,60 @@ mod fast_load_probe_tests {
         assert_eq!(memory.read_u64(0x3008).unwrap(), 0xdead);
     }
 
+    #[test]
+    fn guest_word_watch_samples_a_dbt_store_with_rip_and_teb() {
+        const CHILD: &str = "XENORA_GUEST_WORD_WATCH_TEST_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            // Interpreter construction records the baseline; the DBT path has
+            // no construction hook, so the test records it before the store.
+            let mut memory = GuestMemory::new();
+            memory
+                .map_region_with_data(
+                    0x2000,
+                    8,
+                    MemoryPermissions::READ_WRITE,
+                    &2u64.to_le_bytes(),
+                )
+                .unwrap();
+            crate::guest_word_watch::note_baseline(&memory);
+            let mut ctx = ctx_for(&mut memory);
+            let _at = GuestWordAt::enter(0x1a2b3c4, 0x7ff6c000);
+            write_u64_helper(&mut ctx, 0x2000, 0);
+            assert_eq!(ctx.exit_reason, None);
+            return;
+        }
+
+        let child = "dbt::fast_load_probe_tests::guest_word_watch_samples_a_dbt_store_with_rip_and_teb";
+        let run = |armed: bool| {
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command.args(["--exact", child, "--nocapture"]).env(CHILD, "1");
+            if armed {
+                command.env("XENORA_GUEST_WORD_WATCH", "0x2000:u64");
+            } else {
+                command.env_remove("XENORA_GUEST_WORD_WATCH");
+            }
+            let output = command.output().unwrap();
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            eprint!("{stderr}");
+            assert!(output.status.success(), "{stderr}");
+            stderr
+        };
+
+        let armed = run(true);
+        assert_eq!(
+            armed
+                .lines()
+                .filter(|line| line.starts_with("[guest-word] va=0x2000"))
+                .collect::<Vec<_>>(),
+            vec![
+                "[guest-word] va=0x2000 old=0x2 new=0x0 teb=0x7ff6c000 rip=0x1a2b3c4"
+            ]
+        );
+
+        let disabled = run(false);
+        assert!(!disabled.contains("[guest-word]"), "{disabled}");
+    }
+
     /// In concurrent mode the probes cache no inline span proof: the mirror
     /// stays cold (so every emitted inline check misses) while the access is
     /// still served correctly through the region-locked shared handle.
@@ -3005,7 +3234,8 @@ mod fast_load_probe_tests {
                     cpu.gpr[Register::Rsi as usize] = 0x10_0000;
                     cpu.gpr[Register::Rdi as usize] = 0x30_0000;
                     cpu.gpr[Register::Rcx as usize] = LEN / size;
-                    move_rep_string(&mut cpu, &mut memory, &insn).unwrap();
+                    let mut ctx = ctx_for(&mut memory);
+                    move_rep_string(&mut ctx, u64::MAX, &mut cpu, &mut memory, &insn).unwrap();
                     assert_eq!(cpu.gpr[Register::Rcx as usize], 0);
                     assert_eq!(memory.read_u64(0x30_0000).unwrap(), 0x0123_4567_89AB_CDEF);
                     black_box(&memory);
@@ -3025,7 +3255,8 @@ mod fast_load_probe_tests {
                 cpu.gpr[Register::Rax as usize] = 0xA5A5_A5A5_A5A5_A5A5;
                 cpu.gpr[Register::Rdi as usize] = 0x30_0000;
                 cpu.gpr[Register::Rcx as usize] = LEN / 8;
-                move_rep_string(&mut cpu, &mut memory, &insn).unwrap();
+                let mut ctx = ctx_for(&mut memory);
+                move_rep_string(&mut ctx, u64::MAX, &mut cpu, &mut memory, &insn).unwrap();
                 assert_eq!(cpu.gpr[Register::Rcx as usize], 0);
                 assert_eq!(memory.read_u64(0x30_0000).unwrap(), 0xA5A5_A5A5_A5A5_A5A5);
                 black_box(&memory);

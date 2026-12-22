@@ -8,3 +8,7 @@ rust-version.workspace = true
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+# The session integration test drives XAudio2 mixing into the output ring.
+xenora-xaudio2 = { path = "../xaudio2" }

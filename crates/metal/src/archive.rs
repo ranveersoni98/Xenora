@@ -19,7 +19,7 @@ use std::time::{Duration, Instant, SystemTime};
 use objc2::Message;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::ProtocolObject;
-use objc2_foundation::{NSArray, NSString, NSURL};
+use objc2_foundation::{NSArray, NSError, NSProcessInfo, NSString, NSURL};
 use objc2_metal::{
     MTLBinaryArchive, MTLBinaryArchiveDescriptor, MTLCompileOptions, MTLComputePipelineDescriptor,
     MTLComputePipelineState, MTLDevice, MTLFunction, MTLFunctionType, MTLLibrary,
@@ -39,6 +39,16 @@ pub const MAX_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024;
 /// unbounded shard fan-out (and the per-pipeline-build lookup cost that
 /// grows with shard count) while leaving ample headroom over current shard
 /// counts.
+///
+/// Generation chaining -- keeping superseded generations of a shard file and
+/// attaching them all -- is deliberately not implemented. Every attached
+/// archive is searched on every pipeline build, so chaining multiplies that
+/// per-build search cost by the generation count (it counts against this
+/// bound too), while the fixed shard set plus the
+/// [`DEFAULT_ARCHIVE_DIR_MAX_BYTES`] ceiling already bound total cache size.
+/// No measurement justified that cost: compaction of a shard (rewriting one
+/// file from its generations) would recover space without touching the build
+/// path, and is the cheaper alternative if generation loss is ever observed.
 pub const MAX_ATTACHED_BINARY_ARCHIVES: usize = 64;
 
 /// Default total size ceiling for one binary-archive directory (the
@@ -69,6 +79,124 @@ const ARCHIVE_DIR_RECENT_GRACE: Duration = Duration::from_secs(60);
 const ARCHIVE_CEILING_SCAN_EVERY_SAVES: u64 = 64;
 
 static ARCHIVE_CEILING_SAVE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Process-wide archive telemetry. Per-shard counters live in
+/// [`BinaryArchiveStats`]; these are facts that span every shard and device
+/// context and therefore cannot be attributed to one. Read through
+/// [`archive_runtime_stats`].
+struct RuntimeCounters {
+    /// Pipeline builds that ran the archive-hit probe
+    /// (`FailOnBinaryArchiveMiss`).
+    probes: AtomicU64,
+    /// Probes that loaded the pipeline from an archive (no source compile).
+    cache_hits: AtomicU64,
+    /// Pipeline creations that fell through to a full source compile.
+    source_compiles: AtomicU64,
+    /// Async save requests that coalesced into an already queued/running
+    /// save of the same shard object (duplicate-save suppression).
+    coalesced_saves: AtomicU64,
+    /// Corrupt shards quarantined (renamed aside).
+    corrupt_recoveries: AtomicU64,
+    /// Bytes preserved under quarantine names.
+    quarantined_bytes: AtomicU64,
+    /// Cache files evicted by the directory ceiling.
+    evictions: AtomicU64,
+    /// Resident `MTLBinaryArchive` objects right now (lazy shards are not
+    /// resident until materialized).
+    resident_archives: AtomicU64,
+    /// High-water mark of `resident_archives`.
+    peak_resident_archives: AtomicU64,
+    /// Accounted cache bytes at the last directory scan (shards, libraries,
+    /// quarantine copies).
+    disk_footprint_bytes: AtomicU64,
+}
+
+static RUNTIME_COUNTERS: RuntimeCounters = RuntimeCounters {
+    probes: AtomicU64::new(0),
+    cache_hits: AtomicU64::new(0),
+    source_compiles: AtomicU64::new(0),
+    coalesced_saves: AtomicU64::new(0),
+    corrupt_recoveries: AtomicU64::new(0),
+    quarantined_bytes: AtomicU64::new(0),
+    evictions: AtomicU64::new(0),
+    resident_archives: AtomicU64::new(0),
+    peak_resident_archives: AtomicU64::new(0),
+    disk_footprint_bytes: AtomicU64::new(0),
+};
+
+/// One snapshot of the process-wide archive counters (see
+/// [`RuntimeCounters`]). Diagnostic only: nothing in the cache's correctness
+/// depends on them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ArchiveRuntimeStats {
+    pub probes: u64,
+    pub cache_hits: u64,
+    pub source_compiles: u64,
+    pub coalesced_saves: u64,
+    pub corrupt_recoveries: u64,
+    pub quarantined_bytes: u64,
+    pub evictions: u64,
+    pub resident_archives: u64,
+    pub peak_resident_archives: u64,
+    pub disk_footprint_bytes: u64,
+}
+
+/// Snapshot of the process-wide archive counters.
+#[must_use]
+pub fn archive_runtime_stats() -> ArchiveRuntimeStats {
+    ArchiveRuntimeStats {
+        probes: RUNTIME_COUNTERS.probes.load(Ordering::Relaxed),
+        cache_hits: RUNTIME_COUNTERS.cache_hits.load(Ordering::Relaxed),
+        source_compiles: RUNTIME_COUNTERS.source_compiles.load(Ordering::Relaxed),
+        coalesced_saves: RUNTIME_COUNTERS.coalesced_saves.load(Ordering::Relaxed),
+        corrupt_recoveries: RUNTIME_COUNTERS.corrupt_recoveries.load(Ordering::Relaxed),
+        quarantined_bytes: RUNTIME_COUNTERS.quarantined_bytes.load(Ordering::Relaxed),
+        evictions: RUNTIME_COUNTERS.evictions.load(Ordering::Relaxed),
+        resident_archives: RUNTIME_COUNTERS.resident_archives.load(Ordering::Relaxed),
+        peak_resident_archives: RUNTIME_COUNTERS
+            .peak_resident_archives
+            .load(Ordering::Relaxed),
+        disk_footprint_bytes: RUNTIME_COUNTERS
+            .disk_footprint_bytes
+            .load(Ordering::Relaxed),
+    }
+}
+
+/// Updates the resident-object gauge and its high-water mark. Called when a
+/// shard installs or drops its `MTLBinaryArchive` object.
+fn note_archive_residency(resident: bool) {
+    let current = if resident {
+        RUNTIME_COUNTERS
+            .resident_archives
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1)
+    } else {
+        // Saturating compare-exchange loop instead of the deprecated
+        // `fetch_update`: a mismatched install/drop pair must never wrap the
+        // gauge to `u64::MAX`.
+        let mut current = RUNTIME_COUNTERS.resident_archives.load(Ordering::Relaxed);
+        loop {
+            let next = current.saturating_sub(1);
+            match RUNTIME_COUNTERS.resident_archives.compare_exchange_weak(
+                current,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break next,
+                Err(observed) => current = observed,
+            }
+        }
+    };
+    RUNTIME_COUNTERS
+        .peak_resident_archives
+        .fetch_max(current, Ordering::Relaxed);
+}
+
+/// Saturating wall-clock nanoseconds of one measured interval.
+fn elapsed_nanos(duration: Duration) -> u64 {
+    u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
+}
 
 /// Pure parse of `XENORA_BINARY_ARCHIVE_DIR_MAX_BYTES`: unset or
 /// unparseable yields [`DEFAULT_ARCHIVE_DIR_MAX_BYTES`], `"0"` yields
@@ -224,10 +352,17 @@ fn scan_archive_cache_dir(root: &Path) -> Vec<ArchiveCacheCandidate> {
             };
             let temp_pid = stale_temp_pid(&name);
             let uuid = !in_libraries && is_uuid_metallib_name(&name);
+            // Quarantined corrupt shards (see `quarantine_corrupt_shard`)
+            // are kept for diagnosis but still count toward the
+            // directory ceiling, so a burst of corruptions can never grow
+            // the cache without bound. They are never treated as stale
+            // (the evidence is kept until the ceiling evicts it).
+            let quarantine = !in_libraries && is_quarantined_shard_name(&name);
             let library_metallib =
                 in_libraries && is_library_cache_name(&name) && name.ends_with(".metallib");
             let recognized = temp_pid.is_some()
                 || uuid
+                || quarantine
                 || if in_libraries {
                     is_library_cache_name(&name)
                 } else {
@@ -331,6 +466,15 @@ fn cleanup_archive_dir_inner(
         }
     }
     stats.remaining_bytes = remaining_bytes;
+    // Observability: the footprint is the accounted cache total of the last
+    // scanned root (one archive root per device identity in practice), and
+    // evictions accumulate across every pass.
+    RUNTIME_COUNTERS
+        .disk_footprint_bytes
+        .store(remaining_bytes, Ordering::Relaxed);
+    RUNTIME_COUNTERS
+        .evictions
+        .fetch_add(stats.evicted_files, Ordering::Relaxed);
     stats
 }
 
@@ -364,6 +508,422 @@ pub fn cleanup_archive_dir(dir: &Path) -> ArchiveDirCleanupStats {
         );
     }
     stats
+}
+
+// ---- Corrupt-shard quarantine -------------------------------------------
+//
+// A shard whose `MTLBinaryArchive` open fails is latched unloaded for the
+// session (`ArchiveState::lazy_open_failed`). Without a quarantine that latch
+// dies with the process: every restart retries the same bad file. The helpers
+// below classify the failure so only a *confirmed* bad file is renamed aside
+// (a permission, I/O or resource failure must never cost a healthy shard),
+// rename it under `{name}.corrupt-{unix-seconds}`, and persist a failure
+// count beside the shard so an unclassifiable failure also converges after
+// [`OPEN_FAILURE_QUARANTINE_THRESHOLD`] restarts instead of retrying forever.
+
+/// Marker inserted before the timestamp of a quarantined archive file:
+/// `shard-NN.metallib.corrupt-<unix-seconds>` (a `-<n>` suffix on collision
+/// within one second).
+const QUARANTINE_MARKER: &str = ".corrupt-";
+
+/// Newest quarantined copies kept per archive file name when a new one is
+/// installed (local policy, like the directory ceiling). Older copies are
+/// pruned; every surviving copy also counts toward
+/// [`DEFAULT_ARCHIVE_DIR_MAX_BYTES`], so quarantine storage stays bounded.
+const MAX_QUARANTINED_COPIES: usize = 4;
+
+/// Persisted unclassified open failures after which a shard is treated as
+/// confirmed corrupt. Only failures that carry neither an explicit
+/// transient-I/O signal nor an explicit corruption signal are counted (see
+/// [`OpenFailureKind`]); the count lives beside the shard so repeated
+/// restarts cannot retry an unopenable file forever.
+const OPEN_FAILURE_QUARANTINE_THRESHOLD: u32 = 3;
+
+/// Whether `name` is a quarantined shard this crate installed:
+/// `shard-<digits>.metallib.corrupt-<stamp>[-<n>]`.
+fn is_quarantined_shard_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("shard-") else {
+        return false;
+    };
+    let Some((digits, tail)) = rest.split_once(".metallib") else {
+        return false;
+    };
+    !digits.is_empty()
+        && digits.bytes().all(|byte| byte.is_ascii_digit())
+        && tail.starts_with(QUARANTINE_MARKER)
+        && tail.len() > QUARANTINE_MARKER.len()
+}
+
+/// Classification of one binary-archive open failure, used only to decide
+/// whether the shard may be quarantined.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OpenFailureKind {
+    /// The file itself was reported bad, or is structurally impossible
+    /// (zero length: this crate never installs one, see
+    /// [`validate_serialized_archive_len`]). Quarantined immediately.
+    Corrupt,
+    /// A permission, I/O or resource failure. The file may be perfectly
+    /// healthy and the environment is not: never quarantined, no matter how
+    /// often it repeats.
+    Transient,
+    /// Metal refused the file without a recognizable reason. Kept until
+    /// [`OPEN_FAILURE_QUARANTINE_THRESHOLD`] such failures accumulate across
+    /// restarts.
+    Unclassified,
+}
+
+/// Lowercase substrings of a Metal/NSError description that name an
+/// environment problem rather than a bad file. Checked before corruption
+/// wording because a permission or disk error says nothing about contents.
+const TRANSIENT_OPEN_MARKERS: &[&str] = &[
+    "permission",
+    "not permitted",
+    "operation not permitted",
+    "i/o error",
+    "input/output",
+    "no space",
+    "out of memory",
+    "cannot allocate",
+    "too many open files",
+    "temporarily unavailable",
+    "resource busy",
+    "device busy",
+    "interrupted",
+    "timed out",
+    "timeout",
+    "device not configured",
+    "read-only",
+    "quota",
+    "no such file",
+    "file not found",
+    "does not exist",
+    "doesn't exist",
+];
+
+/// Lowercase substrings of a Metal/NSError description that name a bad file.
+const CORRUPT_OPEN_MARKERS: &[&str] = &[
+    "invalid",
+    "corrupt",
+    "malformed",
+    "truncat",
+    "unrecognized",
+    "unsupported",
+    "not a valid",
+    "bad magic",
+    "deserializ",
+    "could not be parsed",
+    "cannot be parsed",
+    "parse error",
+    "failed to parse",
+];
+
+fn contains_any(haystack: &str, needles: &[&str]) -> bool {
+    needles.iter().any(|needle| haystack.contains(needle))
+}
+
+/// Darwin `errno` values (`sys/errno.h`) that describe an environment or
+/// resource problem rather than a bad file. Spelled as numbers with their
+/// names because this crate has no libc dependency.
+fn posix_errno_is_transient(code: i32) -> bool {
+    matches!(
+        code,
+        1 /* EPERM */
+            | 4 /* EINTR */
+            | 5 /* EIO */
+            | 6 /* ENXIO */
+            | 11 /* EDEADLK */
+            | 12 /* ENOMEM */
+            | 13 /* EACCES */
+            | 16 /* EBUSY */
+            | 19 /* ENODEV */
+            | 23 /* ENFILE */
+            | 24 /* EMFILE */
+            | 28 /* ENOSPC */
+            | 30 /* EROFS */
+            | 35 /* EAGAIN */
+            | 60 /* ETIMEDOUT */
+            | 69 /* EDQUOT */
+            | 70 /* ESTALE */
+    )
+}
+
+/// `errno` values a reader reports for a malformed file once the path
+/// itself has been validated: `EINVAL` (invalid argument) and `ENOEXEC`
+/// (exec format error). Deliberately narrow -- anything else stays
+/// unclassified.
+fn posix_errno_indicates_bad_file(code: i32) -> bool {
+    matches!(code, 22 /* EINVAL */ | 8 /* ENOEXEC */)
+}
+
+/// Classifies one open failure from the evidence gathered so far. Order
+/// matters: an explicit transient signal always wins, then a zero-length
+/// existing file (definitively not an archive this crate wrote), then
+/// explicit corruption wording, then a POSIX errno.
+fn archive_open_failure_kind(
+    existing_len: Option<u64>,
+    message: &str,
+    posix_code: Option<i32>,
+) -> OpenFailureKind {
+    if posix_code.is_some_and(posix_errno_is_transient) {
+        return OpenFailureKind::Transient;
+    }
+    let lower = message.to_ascii_lowercase();
+    if contains_any(&lower, TRANSIENT_OPEN_MARKERS) {
+        return OpenFailureKind::Transient;
+    }
+    if existing_len == Some(0) {
+        return OpenFailureKind::Corrupt;
+    }
+    if contains_any(&lower, CORRUPT_OPEN_MARKERS) {
+        return OpenFailureKind::Corrupt;
+    }
+    if posix_code.is_some_and(posix_errno_indicates_bad_file) {
+        return OpenFailureKind::Corrupt;
+    }
+    OpenFailureKind::Unclassified
+}
+
+/// Classifies a filesystem error encountered while inspecting a shard.
+fn classify_io_error(error: &std::io::Error) -> OpenFailureKind {
+    use std::io::ErrorKind;
+    match error.kind() {
+        ErrorKind::NotFound => OpenFailureKind::Transient,
+        ErrorKind::PermissionDenied
+        | ErrorKind::Interrupted
+        | ErrorKind::WouldBlock
+        | ErrorKind::TimedOut => OpenFailureKind::Transient,
+        _ => match error.raw_os_error() {
+            Some(code) if posix_errno_is_transient(code) => OpenFailureKind::Transient,
+            Some(code) if posix_errno_indicates_bad_file(code) => OpenFailureKind::Corrupt,
+            _ => OpenFailureKind::Unclassified,
+        },
+    }
+}
+
+/// One failed shard open with its quarantine classification.
+struct ArchiveOpenFailure {
+    error: MetalError,
+    kind: OpenFailureKind,
+}
+
+impl ArchiveOpenFailure {
+    /// Classifies a failure from the shard path inspection. The file is
+    /// re-inspected only on this error path: a missing, symlinked or
+    /// non-regular path is a configuration or race problem (never evidence
+    /// the contents are bad), an unreadable one keeps its I/O kind, and an
+    /// existing regular file is classified from its length plus the error.
+    fn from_path_error(path: &Path, error: MetalError) -> Self {
+        let kind = match fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_file() => {
+                archive_open_failure_kind(Some(meta.len()), &error.detail, None)
+            }
+            Ok(_) => OpenFailureKind::Transient,
+            Err(io_error) => classify_io_error(&io_error),
+        };
+        Self { error, kind }
+    }
+
+    /// Classifies a failed `newBinaryArchiveWithDescriptor` call. The
+    /// NSError's POSIX domain code is used as an errno when present.
+    fn from_metal_error(error: &NSError, existing_len: Option<u64>) -> Self {
+        let message = error.localizedDescription().to_string();
+        let domain = error.domain().to_string();
+        let posix_code = if domain == "NSPOSIXErrorDomain" {
+            i32::try_from(error.code()).ok()
+        } else {
+            None
+        };
+        Self {
+            kind: archive_open_failure_kind(existing_len, &message, posix_code),
+            error: MetalError::new("newBinaryArchiveWithDescriptor", message),
+        }
+    }
+}
+
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0)
+}
+
+/// Parses `{secs}[-{seq}]` after the quarantine marker into a sortable
+/// stamp. `None` for anything else, which pruning never deletes.
+fn quarantine_stamp(tail: &str) -> Option<(u64, u64)> {
+    let mut parts = tail.split('-');
+    let secs = parts.next()?.parse().ok()?;
+    let seq = match parts.next() {
+        Some(seq) => seq.parse().ok()?,
+        None => 0,
+    };
+    parts.next().is_none().then_some((secs, seq))
+}
+
+/// Removes the oldest quarantined copies of `path` beyond `keep`.
+/// Best-effort: only names that parse as this crate's quarantine stamps are
+/// ever deleted, and a failed removal is ignored (the ceiling can evict
+/// them later).
+fn prune_quarantined_copies(path: &Path, keep: usize) {
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return;
+    };
+    let prefix = format!("{name}{QUARANTINE_MARKER}");
+    let Ok(entries) = fs::read_dir(parent) else {
+        return;
+    };
+    let mut copies: Vec<((u64, u64), PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let file_name = entry.file_name();
+            let file_name = file_name.to_str()?;
+            let stamp = quarantine_stamp(file_name.strip_prefix(&prefix)?)?;
+            Some((stamp, entry.path()))
+        })
+        .collect();
+    if copies.len() <= keep {
+        return;
+    }
+    // Newest first; delete everything past the retention window.
+    copies.sort_by_key(|(stamp, _)| std::cmp::Reverse(*stamp));
+    for (_, copy) in copies.into_iter().skip(keep) {
+        let _ = fs::remove_file(copy);
+    }
+}
+
+/// Renames `path` aside as `{name}.corrupt-{stamp_secs}` (a `-{n}` suffix on
+/// collision), prunes old copies, and returns the installed path. The
+/// rename preserves the file's inode and bytes exactly as found for later
+/// diagnosis, and leaves `path` absent so the next open creates a fresh
+/// archive instead of retrying the corrupt one.
+fn quarantine_corrupt_shard(path: &Path, stamp_secs: u64) -> std::io::Result<PathBuf> {
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.file_type().is_file() {
+        return Err(std::io::Error::other(
+            "quarantine target is not a regular file",
+        ));
+    }
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| std::io::Error::other("archive file name must be valid UTF-8"))?;
+    let mut candidate = path.with_file_name(format!("{name}{QUARANTINE_MARKER}{stamp_secs}"));
+    let mut seq = 0u32;
+    while fs::symlink_metadata(&candidate).is_ok() {
+        seq = seq.saturating_add(1);
+        candidate = path.with_file_name(format!("{name}{QUARANTINE_MARKER}{stamp_secs}-{seq}"));
+    }
+    fs::rename(path, &candidate)?;
+    prune_quarantined_copies(path, MAX_QUARANTINED_COPIES);
+    Ok(candidate)
+}
+
+/// Sibling counter of consecutive unclassified open failures for `path`:
+/// `.{name}.open-failures`, a decimal count. Hidden and not a recognized
+/// cache pattern, so directory cleanup never evicts it. Removed on a
+/// successful open and after quarantine.
+fn open_failure_count_path(path: &Path) -> PathBuf {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("archive");
+    path.with_file_name(format!(".{name}.open-failures"))
+}
+
+fn read_open_failure_count(path: &Path) -> u32 {
+    fs::read_to_string(open_failure_count_path(path))
+        .ok()
+        .and_then(|text| text.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+/// Stores the failure count (`0` removes the sidecar). A plain write, not the
+/// temp+rename discipline: this is a diagnostic counter, and a torn file
+/// parses as zero, which only means one extra retry.
+fn write_open_failure_count(path: &Path, count: u32) {
+    let counter = open_failure_count_path(path);
+    if count == 0 {
+        let _ = fs::remove_file(counter);
+    } else if let Err(error) = fs::write(&counter, format!("{count}\n")) {
+        eprintln!(
+            "xenora-metal: failed to record binary archive open-failure count at {}: {error}",
+            counter.display()
+        );
+    }
+}
+
+/// Decides and performs quarantine after one failed open of `path` at `now`.
+/// `Corrupt` quarantines immediately, `Unclassified` only once
+/// [`OPEN_FAILURE_QUARANTINE_THRESHOLD`] persisted failures accumulated, and
+/// `Transient` never does. A shard modified within [`ARCHIVE_DIR_RECENT_GRACE`]
+/// is left alone (a concurrent live run may own it; the next run retries),
+/// matching the directory cleanup's live-run protection. Returns whether the
+/// file was quarantined, in which case the caller may install a fresh empty
+/// shard to rebuild from source on demand.
+fn maybe_quarantine_after_open_failure(
+    path: &Path,
+    kind: OpenFailureKind,
+    now: SystemTime,
+) -> bool {
+    match kind {
+        OpenFailureKind::Transient => return false,
+        OpenFailureKind::Corrupt => {}
+        OpenFailureKind::Unclassified => {
+            let attempts = read_open_failure_count(path).saturating_add(1);
+            write_open_failure_count(path, attempts);
+            if attempts < OPEN_FAILURE_QUARANTINE_THRESHOLD {
+                eprintln!(
+                    "xenora-metal: binary archive {} failed to open \
+                     ({attempts}/{OPEN_FAILURE_QUARANTINE_THRESHOLD} unclassified failures \
+                     across restarts; keeping the file)",
+                    path.display()
+                );
+                return false;
+            }
+        }
+    }
+    let meta = fs::symlink_metadata(path).ok();
+    if archive_file_is_recent(
+        meta.as_ref().and_then(|meta| meta.modified().ok()),
+        now,
+        ARCHIVE_DIR_RECENT_GRACE,
+    ) {
+        eprintln!(
+            "xenora-metal: binary archive {} failed to open but was modified recently; \
+             deferring quarantine (a concurrent run may own it)",
+            path.display()
+        );
+        return false;
+    }
+    let bytes = meta.map(|meta| meta.len()).unwrap_or(0);
+    match quarantine_corrupt_shard(path, unix_now_secs()) {
+        Ok(quarantined) => {
+            write_open_failure_count(path, 0);
+            RUNTIME_COUNTERS
+                .corrupt_recoveries
+                .fetch_add(1, Ordering::Relaxed);
+            RUNTIME_COUNTERS
+                .quarantined_bytes
+                .fetch_add(bytes, Ordering::Relaxed);
+            eprintln!(
+                "xenora-metal: quarantined corrupt binary archive {} as {} \
+                 ({bytes} bytes); the shard is rebuilt from source on demand",
+                path.display(),
+                quarantined.display()
+            );
+            true
+        }
+        Err(error) => {
+            eprintln!(
+                "xenora-metal: failed to quarantine binary archive {}: {error} \
+                 (shard stays unloaded this session)",
+                path.display()
+            );
+            false
+        }
+    }
 }
 
 /// Archive root whose ceiling a save into `parent` should enforce:
@@ -1044,6 +1604,13 @@ impl Sha256 {
 /// metallib persisted under one validation mode is never served under the
 /// other even when both share one cache directory). 32 bytes replace the
 /// full source text in every hashed-path key and file name.
+///
+/// This id carries no device identity: persisted metallibs are scoped to one
+/// GPU only by the archive root directory they live under (see
+/// [`binary_archive_identity_dir`]). Under the `XENORA_BINARY_ARCHIVE_DIR`
+/// override that root is shared, so a metallib compiled for another GPU can
+/// be loaded -- the override is documented there as an unsafe shared
+/// namespace.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct LibraryCacheId([u8; 32]);
 
@@ -1138,6 +1705,11 @@ pub(crate) struct LibraryCacheStats {
     /// Persist attempts that failed; the compiled library was still
     /// returned and memoized in memory, so this loses persistence only.
     pub disk_store_failures: u64,
+    /// In-memory entries evicted by the LRU when it was at
+    /// [`MAX_HASHED_LIBRARIES`] and a new library was stored. An evicted
+    /// library is not lost: it is either still a verified disk entry or
+    /// recompiles on its next use.
+    pub memory_evictions: u64,
 }
 
 struct LibraryCacheCounters {
@@ -1147,6 +1719,7 @@ struct LibraryCacheCounters {
     disk_invalid: AtomicU64,
     disk_stores: AtomicU64,
     disk_store_failures: AtomicU64,
+    memory_evictions: AtomicU64,
 }
 
 static LIBRARY_CACHE_COUNTERS: LibraryCacheCounters = LibraryCacheCounters {
@@ -1156,6 +1729,7 @@ static LIBRARY_CACHE_COUNTERS: LibraryCacheCounters = LibraryCacheCounters {
     disk_invalid: AtomicU64::new(0),
     disk_stores: AtomicU64::new(0),
     disk_store_failures: AtomicU64::new(0),
+    memory_evictions: AtomicU64::new(0),
 };
 
 pub(crate) fn library_cache_stats() -> LibraryCacheStats {
@@ -1167,6 +1741,9 @@ pub(crate) fn library_cache_stats() -> LibraryCacheStats {
         disk_stores: LIBRARY_CACHE_COUNTERS.disk_stores.load(Ordering::Relaxed),
         disk_store_failures: LIBRARY_CACHE_COUNTERS
             .disk_store_failures
+            .load(Ordering::Relaxed),
+        memory_evictions: LIBRARY_CACHE_COUNTERS
+            .memory_evictions
             .load(Ordering::Relaxed),
     }
 }
@@ -1332,7 +1909,14 @@ pub(crate) fn store_hashed_library(
     let mut cache = hashed_libraries()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    cache.insert((device_registry_id, *id), Retained::clone(library));
+    if cache
+        .insert((device_registry_id, *id), Retained::clone(library))
+        .is_some()
+    {
+        LIBRARY_CACHE_COUNTERS
+            .memory_evictions
+            .fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// Subdirectory name, under the binary-archive root, holding persisted
@@ -1800,6 +2384,11 @@ fn apply_measured_bytes_per_add_estimate(state: &mut ArchiveState, measured_len:
         recorded_functions,
     );
     if recorded_functions > 0 {
+        // Observability: what this save wrote per newly harvested pipeline.
+        state.stats.measured_bytes_per_harvest = measured_len
+            .saturating_sub(state.base_len)
+            .checked_div(recorded_functions)
+            .unwrap_or(0);
         state.bytes_per_add_measured = true;
     }
 }
@@ -2147,6 +2736,57 @@ pub struct BinaryArchiveStats {
     /// no harvested functions -- the shard object stays unserialized and
     /// the next autosave interval retries -- it only defers persistence.
     pub dropped_saves: u64,
+    /// Total bytes installed by successful saves (the sum of the written
+    /// file lengths). With `recorded_functions` this gives the average
+    /// bytes written per harvested pipeline.
+    pub bytes_written: u64,
+    /// Last measured serialized bytes per newly harvested pipeline:
+    /// `(written_len - base) / adds since the previous save`, taken on the
+    /// save that measured it. Zero until a save with adds has measured one.
+    pub measured_bytes_per_harvest: u64,
+    /// Cumulative wall time spent inside `serializeToURL` calls (autosave
+    /// and inline finish-time saves alike).
+    pub serialize_nanos: u64,
+    /// Cumulative time spent waiting for this shard's lock in the save
+    /// path: the persistence lock-contention figure.
+    pub save_lock_wait_nanos: u64,
+    /// Cumulative wall time of `MTLBinaryArchive` opens (lazy
+    /// materialization and eager attach): archive load latency.
+    pub load_nanos: u64,
+    /// Number of archive opens measured in [`Self::load_nanos`].
+    pub load_count: u64,
+    /// Finish-time saves that skipped rewriting a shard whose file on disk
+    /// already holds every harvested function: the unchanged-shard
+    /// write-amplification figure.
+    pub unchanged_save_skips: u64,
+}
+
+/// Adds every cumulative counter of `from` into `into`, OR-ing the
+/// opened-from-disk latch. `queued_saves`/`dropped_saves` are excluded:
+/// they are cumulative atomics on the inner, never folded (see
+/// [`ArchiveState::stats_base`]).
+fn merge_archive_stats(into: &mut BinaryArchiveStats, from: BinaryArchiveStats) {
+    into.opened_existing |= from.opened_existing;
+    into.archive_lookups = into.archive_lookups.saturating_add(from.archive_lookups);
+    into.render_lookups = into.render_lookups.saturating_add(from.render_lookups);
+    into.recorded_functions = into
+        .recorded_functions
+        .saturating_add(from.recorded_functions);
+    into.skipped_harvests = into.skipped_harvests.saturating_add(from.skipped_harvests);
+    into.save_count = into.save_count.saturating_add(from.save_count);
+    into.bytes_written = into.bytes_written.saturating_add(from.bytes_written);
+    into.measured_bytes_per_harvest = into
+        .measured_bytes_per_harvest
+        .max(from.measured_bytes_per_harvest);
+    into.serialize_nanos = into.serialize_nanos.saturating_add(from.serialize_nanos);
+    into.save_lock_wait_nanos = into
+        .save_lock_wait_nanos
+        .saturating_add(from.save_lock_wait_nanos);
+    into.load_nanos = into.load_nanos.saturating_add(from.load_nanos);
+    into.load_count = into.load_count.saturating_add(from.load_count);
+    into.unchanged_save_skips = into
+        .unchanged_save_skips
+        .saturating_add(from.unchanged_save_skips);
 }
 
 /// Outcome of one finished asynchronous save, recorded on the shard by the
@@ -2199,6 +2839,28 @@ fn clone_archive_object(
         .clone()
 }
 
+/// Installs (`Some`) or drops (`None`) the shard's live archive object,
+/// keeping the process-wide residency gauge in step with the slot. Every
+/// mutation of [`ArchiveInner::archive`] goes through here (or is the
+/// construction site), so the gauge counts resident `MTLBinaryArchive`
+/// objects exactly.
+fn install_archive_object(
+    inner: &ArchiveInner,
+    value: Option<Retained<ProtocolObject<dyn MTLBinaryArchive>>>,
+) {
+    let mut slot = inner
+        .archive
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let was = slot.is_some();
+    let is = value.is_some();
+    *slot = value;
+    drop(slot);
+    if was != is {
+        note_archive_residency(is);
+    }
+}
+
 /// Result of [`open_or_create_archive_object`]: the archive object,
 /// whether an existing file was loaded, and that file's length (zero
 /// when none was loaded) for the caller's size-estimate base.
@@ -2208,40 +2870,47 @@ type OpenedArchiveObject = (Retained<ProtocolObject<dyn MTLBinaryArchive>>, bool
 /// `MTLBinaryArchive` object, returning it, whether an existing file was
 /// loaded, and that file's length (zero when none was loaded) for the
 /// caller's size-estimate base. Same leaf/size validation as
-/// [`PipelineBinaryArchive::open`].
+/// [`PipelineBinaryArchive::open`]. A failure carries the quarantine
+/// classification derived from the same evidence (see
+/// [`ArchiveOpenFailure`]).
 fn open_or_create_archive_object(
     device: &ProtocolObject<dyn MTLDevice>,
     path: Option<&Path>,
-) -> Result<OpenedArchiveObject, MetalError> {
+) -> Result<OpenedArchiveObject, ArchiveOpenFailure> {
     let mut opened_existing = false;
     let mut base_len = 0u64;
     autoreleasepool(|_| {
         let descriptor = MTLBinaryArchiveDescriptor::new();
-        if let Some(archive_path) = path
-            && let Some(meta) = inspect_leaf_path(archive_path, "open_or_create_archive")?
-        {
-            if meta.len() > MAX_ARCHIVE_BYTES {
-                return Err(MetalError::new(
-                    "open_or_create_archive",
-                    format!(
-                        "archive file ({} bytes) exceeds {}-byte bound",
-                        meta.len(),
-                        MAX_ARCHIVE_BYTES
-                    ),
-                ));
+        if let Some(archive_path) = path {
+            let meta = inspect_leaf_path(archive_path, "open_or_create_archive")
+                .map_err(|error| ArchiveOpenFailure::from_path_error(archive_path, error))?;
+            if let Some(meta) = meta {
+                if meta.len() > MAX_ARCHIVE_BYTES {
+                    return Err(ArchiveOpenFailure {
+                        error: MetalError::new(
+                            "open_or_create_archive",
+                            format!(
+                                "archive file ({} bytes) exceeds {}-byte bound",
+                                meta.len(),
+                                MAX_ARCHIVE_BYTES
+                            ),
+                        ),
+                        // Oversize is a policy refusal, not proof of
+                        // corruption: never quarantined.
+                        kind: OpenFailureKind::Unclassified,
+                    });
+                }
+                let url = path_to_file_url(archive_path, "open_or_create_archive")
+                    .map_err(|error| ArchiveOpenFailure::from_path_error(archive_path, error))?;
+                descriptor.setUrl(Some(&url));
+                opened_existing = true;
+                base_len = meta.len();
             }
-            let url = path_to_file_url(archive_path, "open_or_create_archive")?;
-            descriptor.setUrl(Some(&url));
-            opened_existing = true;
-            base_len = meta.len();
         }
         let archive = device
             .newBinaryArchiveWithDescriptor_error(&descriptor)
             .map_err(|error| {
-                MetalError::new(
-                    "newBinaryArchiveWithDescriptor",
-                    error.localizedDescription().to_string(),
-                )
+                ArchiveOpenFailure::from_metal_error(&error, opened_existing.then_some(base_len))
             })?;
         Ok((archive, opened_existing, base_len))
     })
@@ -2256,6 +2925,13 @@ fn open_or_create_archive_object(
 /// `apply_completed_periodic_save`. Failures latch `lazy_open_failed` (one
 /// log line, no per-build retry) and leave the shard unloaded; searches
 /// then miss on this shard and compile from source.
+///
+/// A failure classified as corruption (or an unclassifiable one that
+/// already repeated [`OPEN_FAILURE_QUARANTINE_THRESHOLD`] times across
+/// restarts) quarantines the shard file instead of only latching: the file
+/// is renamed aside, a fresh empty archive is installed, and the original
+/// path stays the save target so functions compiled on demand are harvested
+/// into a rebuilt shard. A transient I/O failure never quarantines.
 fn ensure_archive_object(inner: &ArchiveInner, state: &mut ArchiveState) -> bool {
     state.last_search = Instant::now();
     if inner
@@ -2274,25 +2950,55 @@ fn ensure_archive_object(inner: &ArchiveInner, state: &mut ArchiveState) -> bool
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
-    match open_or_create_archive_object(&inner.device, source.as_deref()) {
+    let started = Instant::now();
+    let opened = open_or_create_archive_object(&inner.device, source.as_deref());
+    state.stats.load_nanos = state
+        .stats
+        .load_nanos
+        .saturating_add(elapsed_nanos(started.elapsed()));
+    state.stats.load_count = state.stats.load_count.saturating_add(1);
+    match opened {
         Ok((archive, opened_existing, base_len)) => {
+            if let Some(path) = source.as_deref() {
+                // A shard that opens is healthy again: forget any earlier
+                // unclassified failure count so it cannot cause a later
+                // quarantine.
+                write_open_failure_count(path, 0);
+            }
             state.stats.opened_existing |= opened_existing;
             state.base_len = base_len;
-            *inner
-                .archive
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(archive);
+            install_archive_object(inner, Some(archive));
             true
         }
-        Err(error) => {
+        Err(failure) => {
             eprintln!(
-                "xenora-metal: lazy binary archive open failed for {}: {error} \
-                 (shard stays unloaded this session; builds miss on it and compile from source)",
+                "xenora-metal: lazy binary archive open failed for {}: {} ({})",
                 source
                     .as_ref()
                     .map(|p| p.display().to_string())
-                    .unwrap_or_else(|| "<empty archive>".to_string())
+                    .unwrap_or_else(|| "<empty archive>".to_string()),
+                failure.error,
+                match failure.kind {
+                    OpenFailureKind::Transient =>
+                        "transient I/O failure; shard stays unloaded this session, file kept",
+                    OpenFailureKind::Corrupt => "confirmed corrupt",
+                    OpenFailureKind::Unclassified => "unclassified failure",
+                }
             );
+            let quarantined = source.as_deref().is_some_and(|path| {
+                maybe_quarantine_after_open_failure(path, failure.kind, SystemTime::now())
+            });
+            if quarantined && let Some(fresh) = create_empty_archive_object(&inner.device) {
+                install_archive_object(inner, Some(fresh));
+                *inner
+                    .source_path
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = source;
+                state.base_len = 0;
+                state.serialized = false;
+                state.lazy_open_failed = false;
+                return true;
+            }
             state.lazy_open_failed = true;
             false
         }
@@ -2305,28 +3011,7 @@ fn ensure_archive_object(inner: &ArchiveInner, state: &mut ArchiveState) -> bool
 /// monotonic. The queued/dropped counters are not folded: they are
 /// cumulative atomics on the inner (see [`ArchiveState::stats_base`]).
 fn fold_stats_for_replacement(state: &mut ArchiveState) {
-    let outgoing = state.stats;
-    state.stats_base.opened_existing |= outgoing.opened_existing;
-    state.stats_base.archive_lookups = state
-        .stats_base
-        .archive_lookups
-        .saturating_add(outgoing.archive_lookups);
-    state.stats_base.render_lookups = state
-        .stats_base
-        .render_lookups
-        .saturating_add(outgoing.render_lookups);
-    state.stats_base.recorded_functions = state
-        .stats_base
-        .recorded_functions
-        .saturating_add(outgoing.recorded_functions);
-    state.stats_base.skipped_harvests = state
-        .stats_base
-        .skipped_harvests
-        .saturating_add(outgoing.skipped_harvests);
-    state.stats_base.save_count = state
-        .stats_base
-        .save_count
-        .saturating_add(outgoing.save_count);
+    merge_archive_stats(&mut state.stats_base, state.stats);
     state.stats = BinaryArchiveStats {
         opened_existing: true,
         ..BinaryArchiveStats::default()
@@ -2424,10 +3109,7 @@ fn apply_completed_periodic_save(inner: &ArchiveInner, state: &mut ArchiveState)
                 fold_stats_for_replacement(state);
                 state.serialized = false;
                 state.base_len = replacement_base_len;
-                *inner
-                    .archive
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(fresh);
+                install_archive_object(inner, Some(fresh));
                 *inner
                     .source_path
                     .lock()
@@ -2461,10 +3143,7 @@ fn apply_completed_periodic_save(inner: &ArchiveInner, state: &mut ArchiveState)
                 fold_stats_for_replacement(state);
                 state.serialized = false;
                 state.base_len = 0;
-                *inner
-                    .archive
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = obj;
+                install_archive_object(inner, obj);
                 *inner
                     .source_path
                     .lock()
@@ -2532,10 +3211,7 @@ fn apply_completed_save_on_writer(inner: &ArchiveInner) {
             fold_stats_for_replacement(&mut state);
             state.serialized = false;
             state.base_len = base_len;
-            *inner
-                .archive
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(fresh);
+            install_archive_object(inner, Some(fresh));
             *inner
                 .source_path
                 .lock()
@@ -2710,6 +3386,32 @@ struct ArchiveInner {
 // shard, instead of one global mutex held across lookup+create+harvest.
 unsafe impl Send for ArchiveInner {}
 unsafe impl Sync for ArchiveInner {}
+
+impl Drop for ArchiveInner {
+    fn drop(&mut self) {
+        // Keep the process-wide residency gauge balanced for a shard that
+        // is dropped while still holding its archive object (the attached
+        // set being torn down without an explicit detach).
+        let resident = self
+            .archive
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some();
+        if resident {
+            note_archive_residency(false);
+        }
+    }
+}
+
+/// Counts one coalesced save request (a duplicate save suppressed by the
+/// already queued/running save of the same shard object) and returns the
+/// shared outcome value.
+fn coalesced_save() -> ArchiveSaveEnqueue {
+    RUNTIME_COUNTERS
+        .coalesced_saves
+        .fetch_add(1, Ordering::Relaxed);
+    ArchiveSaveEnqueue::Coalesced
+}
 
 /// Result of offering one save to [`AsyncSaveQueue`] (or, by extension, to
 /// [`PipelineBinaryArchive::enqueue_save_to_path`]).
@@ -3151,79 +3853,64 @@ impl PipelineBinaryArchive {
     }
 
     /// Opens an existing archive at `path` if present, or creates an empty archive if absent.
+    ///
+    /// On failure nothing is attached and the error is returned. When the
+    /// failure is a confirmed corruption of an existing shard (or an
+    /// unclassifiable one that already repeated across restarts) the file
+    /// is quarantined first (see [`ensure_archive_object`]), so the next
+    /// run starts from a fresh shard instead of retrying the bad one; this
+    /// call still fails, it never silently falls back to an empty archive.
     pub fn open_or_create(
         device: &ProtocolObject<dyn MTLDevice>,
         path: Option<&Path>,
     ) -> Result<Self, MetalError> {
         let _signpost = SignpostInterval::begin(c"archive_create");
         let shader_validation = current_shader_validation();
-        let mut opened_existing = false;
-        let mut base_len = 0u64;
-        autoreleasepool(|_| {
-            let descriptor = MTLBinaryArchiveDescriptor::new();
-            if let Some(archive_path) = path
-                && let Some(meta) = inspect_leaf_path(archive_path, "open_or_create_archive")?
-            {
-                if meta.len() > MAX_ARCHIVE_BYTES {
-                    return Err(MetalError::new(
-                        "open_or_create_archive",
-                        format!(
-                            "archive file ({} bytes) exceeds {}-byte bound",
-                            meta.len(),
-                            MAX_ARCHIVE_BYTES
-                        ),
-                    ));
+        let started = Instant::now();
+        let (archive, opened_existing, base_len) = match open_or_create_archive_object(device, path)
+        {
+            Ok(opened) => opened,
+            Err(failure) => {
+                if let Some(path) = path {
+                    maybe_quarantine_after_open_failure(path, failure.kind, SystemTime::now());
                 }
-                let url = path_to_file_url(archive_path, "open_or_create_archive")?;
-                descriptor.setUrl(Some(&url));
-                opened_existing = true;
-                base_len = meta.len();
+                return Err(failure.error);
             }
-
-            let archive = device
-                .newBinaryArchiveWithDescriptor_error(&descriptor)
-                .map_err(|error| {
-                    MetalError::new(
-                        "newBinaryArchiveWithDescriptor",
-                        error.localizedDescription().to_string(),
-                    )
-                })?;
-
-            Ok(Self {
-                inner: std::sync::Arc::new(ArchiveInner {
-                    archive: std::sync::Mutex::new(Some(archive)),
-                    source_path: std::sync::Mutex::new(path.map(|p| p.to_path_buf())),
-                    device: device.retain(),
-                    periodic_save_path: std::sync::Mutex::new(None),
-                    shader_validation,
-                    state: std::sync::Mutex::new(ArchiveState {
-                        last_search: Instant::now(),
-                        stats: BinaryArchiveStats {
-                            opened_existing,
-                            archive_lookups: 0,
-                            render_lookups: 0,
-                            recorded_functions: 0,
-                            skipped_harvests: 0,
-                            save_count: 0,
-                            queued_saves: 0,
-                            dropped_saves: 0,
-                        },
-                        stats_base: BinaryArchiveStats::default(),
-                        autosave_failed: false,
-                        serialized: false,
-                        completed_save: None,
-                        applied_save: None,
-                        lazy_open_failed: false,
-                        base_len,
-                        bytes_per_add_estimate: DEFAULT_BYTES_PER_ADD_ESTIMATE,
-                        bytes_per_add_measured: false,
-                    }),
-                    save_pending: AtomicBool::new(false),
-                    queued_saves: AtomicU64::new(0),
-                    dropped_saves: AtomicU64::new(0),
-                    last_periodic_save_enqueue_ms: AtomicU64::new(0),
-                }),
-            })
+        };
+        let load_nanos = elapsed_nanos(started.elapsed());
+        let inner = ArchiveInner {
+            archive: std::sync::Mutex::new(Some(archive)),
+            source_path: std::sync::Mutex::new(path.map(|p| p.to_path_buf())),
+            device: device.retain(),
+            periodic_save_path: std::sync::Mutex::new(None),
+            shader_validation,
+            state: std::sync::Mutex::new(ArchiveState {
+                last_search: Instant::now(),
+                stats: BinaryArchiveStats {
+                    opened_existing,
+                    load_nanos,
+                    load_count: 1,
+                    ..BinaryArchiveStats::default()
+                },
+                stats_base: BinaryArchiveStats::default(),
+                autosave_failed: false,
+                serialized: false,
+                completed_save: None,
+                applied_save: None,
+                lazy_open_failed: false,
+                base_len,
+                bytes_per_add_estimate: DEFAULT_BYTES_PER_ADD_ESTIMATE,
+                bytes_per_add_measured: false,
+            }),
+            save_pending: AtomicBool::new(false),
+            queued_saves: AtomicU64::new(0),
+            dropped_saves: AtomicU64::new(0),
+            last_periodic_save_enqueue_ms: AtomicU64::new(0),
+        };
+        // The object is resident from construction until the inner drops.
+        note_archive_residency(true);
+        Ok(Self {
+            inner: std::sync::Arc::new(inner),
         })
     }
 
@@ -3337,11 +4024,7 @@ impl PipelineBinaryArchive {
             .source_path
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(path);
-        self.inner
-            .archive
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
+        install_archive_object(&self.inner, None);
     }
 
     /// Detaches the resident archive object, keeping `path` as the source
@@ -3363,11 +4046,7 @@ impl PipelineBinaryArchive {
             .source_path
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(path.to_path_buf());
-        *self
-            .inner
-            .archive
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        install_archive_object(&self.inner, None);
         state.lazy_open_failed = false;
     }
 
@@ -3382,20 +4061,7 @@ impl PipelineBinaryArchive {
     pub fn stats(&self) -> BinaryArchiveStats {
         let state = self.lock_state();
         let mut stats = state.stats;
-        stats.opened_existing |= state.stats_base.opened_existing;
-        stats.archive_lookups = stats
-            .archive_lookups
-            .saturating_add(state.stats_base.archive_lookups);
-        stats.render_lookups = stats
-            .render_lookups
-            .saturating_add(state.stats_base.render_lookups);
-        stats.recorded_functions = stats
-            .recorded_functions
-            .saturating_add(state.stats_base.recorded_functions);
-        stats.skipped_harvests = stats
-            .skipped_harvests
-            .saturating_add(state.stats_base.skipped_harvests);
-        stats.save_count = stats.save_count.saturating_add(state.stats_base.save_count);
+        merge_archive_stats(&mut stats, state.stats_base);
         drop(state);
         stats.queued_saves = self.inner.queued_saves.load(Ordering::Relaxed);
         stats.dropped_saves = self.inner.dropped_saves.load(Ordering::Relaxed);
@@ -3747,12 +4413,26 @@ impl PipelineBinaryArchive {
                     })
             };
             let created = if guards.is_empty() {
+                // No shard could be searched: this creation compiles from
+                // source by definition.
+                RUNTIME_COUNTERS
+                    .source_compiles
+                    .fetch_add(1, Ordering::Relaxed);
                 let _miss_permit = acquire_miss_build_permit();
                 create_compute(MTLPipelineOption::None)
             } else {
+                RUNTIME_COUNTERS.probes.fetch_add(1, Ordering::Relaxed);
                 match create_compute(MTLPipelineOption::FailOnBinaryArchiveMiss) {
-                    Ok(pipeline) => Ok(pipeline),
+                    Ok(pipeline) => {
+                        RUNTIME_COUNTERS.cache_hits.fetch_add(1, Ordering::Relaxed);
+                        Ok(pipeline)
+                    }
                     Err(_) => {
+                        // The probe is the hit/miss discriminator: a probe
+                        // error is treated as a miss and rebuilt from source.
+                        RUNTIME_COUNTERS
+                            .source_compiles
+                            .fetch_add(1, Ordering::Relaxed);
                         let _miss_permit = acquire_miss_build_permit();
                         create_compute(MTLPipelineOption::None)
                     }
@@ -3808,14 +4488,26 @@ impl PipelineBinaryArchive {
                     })
             };
             let created = match archives {
-                Some(_) => match create_compute(MTLPipelineOption::FailOnBinaryArchiveMiss) {
-                    Ok(pipeline) => Ok(pipeline),
-                    Err(_) => {
-                        let _miss_permit = acquire_miss_build_permit();
-                        create_compute(MTLPipelineOption::None)
+                Some(_) => {
+                    RUNTIME_COUNTERS.probes.fetch_add(1, Ordering::Relaxed);
+                    match create_compute(MTLPipelineOption::FailOnBinaryArchiveMiss) {
+                        Ok(pipeline) => {
+                            RUNTIME_COUNTERS.cache_hits.fetch_add(1, Ordering::Relaxed);
+                            Ok(pipeline)
+                        }
+                        Err(_) => {
+                            RUNTIME_COUNTERS
+                                .source_compiles
+                                .fetch_add(1, Ordering::Relaxed);
+                            let _miss_permit = acquire_miss_build_permit();
+                            create_compute(MTLPipelineOption::None)
+                        }
                     }
-                },
+                }
                 None => {
+                    RUNTIME_COUNTERS
+                        .source_compiles
+                        .fetch_add(1, Ordering::Relaxed);
                     let _miss_permit = acquire_miss_build_permit();
                     create_compute(MTLPipelineOption::None)
                 }
@@ -3897,7 +4589,7 @@ impl PipelineBinaryArchive {
         // so the check below would otherwise report an error for work that
         // this pending save already covers.
         if self.save_pending() {
-            return Ok(ArchiveSaveEnqueue::Coalesced);
+            return Ok(coalesced_save());
         }
         // Best-effort synchronous short-circuits when the shard lock is
         // free: an already-recorded completion covers this request, and
@@ -3908,7 +4600,7 @@ impl PipelineBinaryArchive {
         // outcome is collected through the completion record.
         if let Ok(state) = self.inner.state.try_lock() {
             if state.completed_save.is_some() {
-                return Ok(ArchiveSaveEnqueue::Coalesced);
+                return Ok(coalesced_save());
             }
             ensure_not_serialized(state.serialized)?;
         }
@@ -3918,7 +4610,7 @@ impl PipelineBinaryArchive {
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
-            return Ok(ArchiveSaveEnqueue::Coalesced);
+            return Ok(coalesced_save());
         }
         let inner = std::sync::Arc::clone(&self.inner);
         let job_path = path.to_path_buf();
@@ -3957,7 +4649,7 @@ impl PipelineBinaryArchive {
                 // flag CAS normally makes this unreachable); the dropped
                 // closure recorded nothing, so clear the flag we set.
                 self.inner.save_pending.store(false, Ordering::Release);
-                Ok(ArchiveSaveEnqueue::Coalesced)
+                Ok(coalesced_save())
             }
             ArchiveSaveEnqueue::DroppedFull => {
                 self.inner.save_pending.store(false, Ordering::Release);
@@ -4013,6 +4705,13 @@ impl PipelineBinaryArchive {
     /// when it targeted the same `path`, so finish-time saves complete
     /// pending writes instead of racing or skipping them.
     ///
+    /// Dirty-generation tracking: when nothing was harvested since the
+    /// last successful save and `path` still holds exactly the file this
+    /// object was opened from (or last saved to), a rewrite would install
+    /// byte-identical content. That save is skipped, counted in
+    /// [`BinaryArchiveStats::unchanged_save_skips`], and reports the
+    /// already-persisted length.
+    ///
     /// Serialized-once: each archive object may be serialized at most
     /// once. `serialized` is latched immediately before the
     /// `serializeToURL` call (after all pre-serialize checks, so a call
@@ -4029,8 +4728,45 @@ impl PipelineBinaryArchive {
         if let Some(flushed) = self.flush_completed_save_for(path) {
             return flushed;
         }
+        {
+            let mut state = self.lock_state();
+            let source = self
+                .inner
+                .source_path
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            let path_len = fs::symlink_metadata(path)
+                .ok()
+                .filter(|meta| meta.file_type().is_file())
+                .map(|meta| meta.len());
+            if save_is_redundant(&state, source.as_deref(), path, path_len) {
+                state.stats.unchanged_save_skips =
+                    state.stats.unchanged_save_skips.saturating_add(1);
+                return Ok(state.base_len);
+            }
+        }
         serialize_shard_to_path(&self.inner, path)
     }
+}
+
+/// Whether saving `state`'s object to `path` would rewrite byte-identical
+/// content: the object was opened from (or last saved to) exactly `path`,
+/// the file there is still `base_len` bytes, nothing was harvested since,
+/// and no save is pending, completed, or latched serialized. Pure so the
+/// skip decision is testable without a device.
+fn save_is_redundant(
+    state: &ArchiveState,
+    source_path: Option<&Path>,
+    path: &Path,
+    path_len: Option<u64>,
+) -> bool {
+    !state.serialized
+        && state.completed_save.is_none()
+        && state.stats.recorded_functions == 0
+        && state.base_len > 0
+        && source_path == Some(path)
+        && path_len == Some(state.base_len)
 }
 
 /// Synchronous save-target checks shared by the inline save, the async
@@ -4093,10 +4829,18 @@ fn serialize_shard_to_path(inner: &ArchiveInner, path: &Path) -> Result<u64, Met
     // Hold only this shard's lock across the whole save: no concurrent
     // add/search on this shard can interleave with `serializeToURL`,
     // while other shards stay usable.
+    let lock_started = Instant::now();
     let mut state = inner
         .state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Persistence lock contention: time this save spent waiting for the
+    // shard lock (a creation search, a harvest, or another save on the same
+    // shard).
+    state.stats.save_lock_wait_nanos = state
+        .stats
+        .save_lock_wait_nanos
+        .saturating_add(elapsed_nanos(lock_started.elapsed()));
     // A deferred/detached shard (e.g. finish-time save of a never-used
     // shard) materializes from its source path under this same lock.
     ensure_archive_object(inner, &mut state);
@@ -4172,11 +4916,18 @@ fn serialize_shard_to_path(inner: &ArchiveInner, path: &Path) -> Result<u64, Met
     // never be serialized again, even if serialization succeeds but
     // a later validation/sync/rename step fails.
     state.serialized = true;
+    let serialize_started = Instant::now();
     let serialize_result = autoreleasepool(|_| {
         archive_obj.serializeToURL_error(&url).map_err(|error| {
             MetalError::new("serializeToURL", error.localizedDescription().to_string())
         })
     });
+    // Autosave serialization duration: the Metal call itself, recorded even
+    // when it fails (the time was still spent).
+    state.stats.serialize_nanos = state
+        .stats
+        .serialize_nanos
+        .saturating_add(elapsed_nanos(serialize_started.elapsed()));
     trace.set_outcome(if serialize_result.is_ok() {
         "ok"
     } else {
@@ -4254,6 +5005,7 @@ fn serialize_shard_to_path(inner: &ArchiveInner, path: &Path) -> Result<u64, Met
     apply_measured_bytes_per_add_estimate(&mut state, written_len);
     state.base_len = written_len;
     state.stats.save_count = state.stats.save_count.saturating_add(1);
+    state.stats.bytes_written = state.stats.bytes_written.saturating_add(written_len);
     drop(state);
     // Bound the whole archive directory (shards + libraries), not just
     // this shard: library metallibs otherwise only ever accumulate.
@@ -4380,32 +5132,115 @@ pub fn sanitize_device_slug(name: &str) -> String {
 /// entry names, and the pipeline descriptor are matched by Metal, so a
 /// translator change that alters the emitted MSL already misses in the
 /// archive. What Metal does *not* see in that identity is this crate's
-/// `MTLCompileOptions` (see `compile_options` in `compute_parts`, currently
-/// Safe math mode with Precise floating-point functions): harvesting under
-/// one set of options and hitting under another would silently reuse a
-/// binary compiled with the old options. Bump together with
-/// [`BINARY_ARCHIVE_COMPILER_OPTIONS_FINGERPRINT`] on any such change.
-pub const BINARY_ARCHIVE_LAYOUT_VERSION: u32 = 1;
+/// `MTLCompileOptions` (see `compile_options` in `compute_parts`), whose
+/// scalar fields are folded in by `compile_options_fingerprint`:
+/// harvesting under one set of options and hitting under another would
+/// silently reuse a binary compiled with the old options.
+///
+/// The namespace is deliberately *not* keyed by the Xenora package
+/// version: a release with no archive-visible change keeps its cache
+/// instead of orphaning it. That makes this bump (and
+/// [`BINARY_ARCHIVE_ROUTING_VERSION`]) the only protection against
+/// stale reuse, so a release that changes archive-visible behavior must
+/// bump one of them.
+pub const BINARY_ARCHIVE_LAYOUT_VERSION: u32 = 2;
 
-/// Fingerprint of the compile options every archive-harvested pipeline is
-/// compiled with (Safe math mode, Precise floating-point functions; see
-/// [`BINARY_ARCHIVE_LAYOUT_VERSION`]). Bump -- and bump the layout version
-/// -- when `compile_options` changes any option that can affect generated
-/// code; a label-only edit here is not a substitute for the bump.
-const BINARY_ARCHIVE_COMPILER_OPTIONS_FINGERPRINT: &str = "safe-precise";
+/// Version of the shard routing and naming rules (`shard_index`'s modulo
+/// mapping, `shard_file_names`). Folded into the identity namespace beside
+/// the layout version so a routing change cannot silently re-route entries
+/// filed under the old mapping.
+///
+/// The shard *count* is a caller topology constant (`BINARY_ARCHIVE_SHARDS`
+/// in the CLI runner) that this module cannot observe; changing it also
+/// re-routes every entry, so it must bump this version too.
+pub const BINARY_ARCHIVE_ROUTING_VERSION: u32 = 1;
+
+/// Fingerprint of the scalar `MTLCompileOptions` fields that can affect
+/// generated code, read from the options object this crate actually
+/// compiles with (`compile_options` in `compute_parts`) instead of a
+/// hand-written label. Any change -- a Xenora edit or an Apple default shift
+/// on a field this crate does not set -- changes the cache namespace on its
+/// own. The deprecated `fastMathEnabled` is not read (its replacement
+/// `mathMode` is); the non-scalar `preprocessorMacros`/`installName` are not
+/// part of the fingerprint because the library cache only accepts the
+/// in-tree option shape, where they are nil.
+fn compile_options_fingerprint() -> String {
+    match crate::compute::compile_options() {
+        Ok(options) => format!(
+            "lv{}-mm{}-fp{}-opt{}-lt{}-pi{}",
+            options.languageVersion().0,
+            options.mathMode().0,
+            options.mathFloatingPointFunctions().0,
+            options.optimizationLevel().0,
+            options.libraryType().0,
+            u8::from(options.preserveInvariance()),
+        ),
+        Err(error) => format!("unavailable-{}", error.operation),
+    }
+}
+
+/// The OS build string (`kern.osversion` equivalent, e.g. `23f79`) taken
+/// from `NSProcessInfo.operatingSystemVersionString` ("Version 14.5 (Build
+/// 23F79)"): macOS major.minor.patch is only a proxy for the Metal compiler
+/// generation, while a driver-only update changes the build and keeps the
+/// version. Falls back to the sanitized whole string when no build token is
+/// present, and to `unknown` when nothing alphanumeric remains.
+fn os_build_slug() -> String {
+    build_slug_from_version_string(
+        &NSProcessInfo::processInfo()
+            .operatingSystemVersionString()
+            .to_string(),
+    )
+}
+
+/// Pure parse behind [`os_build_slug`]: the `Build <token>` part of an
+/// `operatingSystemVersionString` when present, else the whole text;
+/// lowercased ASCII alphanumerics, capped at 16 characters, `unknown` when
+/// nothing remains.
+fn build_slug_from_version_string(text: &str) -> String {
+    let build = text
+        .split_once("Build ")
+        .map(|(_, tail)| tail.trim_end_matches(')'))
+        .unwrap_or(text);
+    let slug: String = build
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .map(|ch| ch.to_ascii_lowercase())
+        .take(16)
+        .collect();
+    if slug.is_empty() {
+        String::from("unknown")
+    } else {
+        slug
+    }
+}
 
 /// Directory name identifying one binary-archive cache namespace: the
 /// sanitized device slug, the low 32 bits of the FNV-1a 64-bit hash of the
 /// full device name as eight hex digits, the GPU family (`0` when unknown),
-/// the macOS version (the available proxy for the OS-bundled Metal driver
-/// generation), the shader-validation mode, and a Xenora fingerprint
-/// segment (archive layout version, this crate's package version, and the
-/// compile-options fingerprint). Two devices whose names sanitize alike
-/// still differ here unless their full names also collide in the low 32
-/// hash bits. This is a cache namespace label, not a claim about the
-/// devices involved. A fingerprint-segment change deliberately orphans the
-/// previous namespace (its files are left in place, unsearched) rather
-/// than risk serving entries harvested under different rules.
+/// the macOS version *and OS build* (`-macos{major}.{minor}.{patch}-b{build}`)
+/// as the best available proxy for the OS-bundled Metal compiler generation,
+/// the shader-validation mode, and a Xenora fingerprint segment (archive
+/// layout version, routing version, and the compile-options fingerprint).
+/// Two devices whose names sanitize alike still differ here unless their full
+/// names also collide in the low 32 hash bits. This is a cache namespace
+/// label, not a claim about the devices involved. A fingerprint-segment
+/// change deliberately orphans the previous namespace (its files are left in
+/// place, unsearched) rather than risk serving entries harvested under
+/// different rules.
+///
+/// # `XENORA_BINARY_ARCHIVE_DIR` override
+///
+/// The CLI runner can replace this whole namespace with the directory named
+/// by `XENORA_BINARY_ARCHIVE_DIR`. That override is an *unsafe shared
+/// namespace*: every segment computed here -- device, GPU family, OS
+/// version/build, validation mode -- is discarded, so several devices or OS
+/// builds can share one cache root. Shard entries are still matched by
+/// Metal against the pipeline identity, but the persisted `libraries/`
+/// metallibs are named by `LibraryCacheId`, which carries no device
+/// identity (device scoping comes only from this directory name): under the
+/// override a metallib compiled for another GPU can be loaded. Use the
+/// override only for a directory private to one device and OS build.
 pub fn binary_archive_identity_dir(
     device_name: &str,
     os: (isize, isize, isize),
@@ -4416,12 +5251,13 @@ pub fn binary_archive_identity_dir(
     let fnv8 = fnv1a_64(&[device_name.as_bytes()]) as u32;
     let (major, minor, patch) = os;
     format!(
-        "{slug}-{fnv8:08x}-f{}-macos{major}.{minor}.{patch}-val{}-xv{}-pkg{}-cc{}",
+        "{slug}-{fnv8:08x}-f{}-macos{major}.{minor}.{patch}-b{}-val{}-xv{}.r{}-cc{}",
         family.unwrap_or(0),
+        os_build_slug(),
         u8::from(shader_validation),
         BINARY_ARCHIVE_LAYOUT_VERSION,
-        env!("CARGO_PKG_VERSION"),
-        BINARY_ARCHIVE_COMPILER_OPTIONS_FINGERPRINT,
+        BINARY_ARCHIVE_ROUTING_VERSION,
+        compile_options_fingerprint(),
     )
 }
 
@@ -4495,29 +5331,33 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        ArchiveSaveEnqueue, ArchiveState, AsyncSaveQueue,
-        BINARY_ARCHIVE_COMPILER_OPTIONS_FINGERPRINT, BINARY_ARCHIVE_LAYOUT_VERSION,
-        BinaryArchiveStats, CachedLibraryLoad, CompletedArchiveSave, CountingSemaphore,
-        DEFAULT_ARCHIVE_DIR_MAX_BYTES, DEFAULT_BYTES_PER_ADD_ESTIMATE,
-        DEFAULT_LIBRARY_COMPILE_PARALLELISM, DEFAULT_MISS_BUILD_PARALLELISM,
-        HARVEST_SIZE_BUDGET_BYTES, HarvestAdmission, LIBRARY_CACHE_DIR_NAME, LruCache,
-        MAX_ARCHIVE_BYTES, MAX_ATTACHED_BINARY_ARCHIVES, MAX_BYTES_PER_ADD_ESTIMATE,
-        MAX_HARVESTED_FUNCTIONS_PER_SHARD, MAX_MISS_BUILD_PARALLELISM, MIN_BYTES_PER_ADD_ESTIMATE,
+        ArchiveSaveEnqueue, ArchiveState, AsyncSaveQueue, BINARY_ARCHIVE_LAYOUT_VERSION,
+        BINARY_ARCHIVE_ROUTING_VERSION, BinaryArchiveStats, CachedLibraryLoad,
+        CompletedArchiveSave, CountingSemaphore, DEFAULT_ARCHIVE_DIR_MAX_BYTES,
+        DEFAULT_BYTES_PER_ADD_ESTIMATE, DEFAULT_LIBRARY_COMPILE_PARALLELISM,
+        DEFAULT_MISS_BUILD_PARALLELISM, HARVEST_SIZE_BUDGET_BYTES, HarvestAdmission,
+        LIBRARY_CACHE_DIR_NAME, LruCache, MAX_ARCHIVE_BYTES, MAX_ATTACHED_BINARY_ARCHIVES,
+        MAX_BYTES_PER_ADD_ESTIMATE, MAX_HARVESTED_FUNCTIONS_PER_SHARD, MAX_MISS_BUILD_PARALLELISM,
+        MIN_BYTES_PER_ADD_ESTIMATE, OPEN_FAILURE_QUARANTINE_THRESHOLD, OpenFailureKind,
         RENDER_ARCHIVE_AUTOSAVE_EVERY_ADDS, RENDER_ARCHIVE_AUTOSAVE_MIN_INTERVAL_MS,
         RENDER_ARCHIVE_UNMEASURED_AUTOSAVE_EVERY_ADDS, Sha256,
         apply_measured_bytes_per_add_estimate, archive_dir_max_bytes_from,
-        archive_writer_qos_keeping_from, binary_archive_identity_dir, cleanup_archive_dir_inner,
-        ensure_not_serialized, fnv1a_64, fold_stats_for_replacement, harvest_admission,
-        is_uuid_metallib_name, library_cache_dir_from_save_path, library_cache_id,
-        library_cache_id_from_hasher, library_compile_permits, library_compile_permits_for,
-        library_manifest_matches, library_manifest_path, library_metallib_path,
-        library_options_cache_eligible, load_cached_library, miss_build_permits_for,
-        msl_content_hasher, msl_content_id_cached, periodic_save_debounce_due,
-        persist_library_metallib, record_completed_save, render_autosave_due, sanitize_device_slug,
-        serialized_size_estimate, shard_file_names, shard_index, sorted_library_function_names,
-        stale_temp_pid, take_flushable_save, updated_bytes_per_add_estimate,
-        validate_attached_archive_count, validate_serialized_archive_len,
-        with_serial_library_compile, write_library_manifest,
+        archive_open_failure_kind, archive_writer_qos_keeping_from, binary_archive_identity_dir,
+        build_slug_from_version_string, classify_io_error, cleanup_archive_dir_inner,
+        compile_options_fingerprint, ensure_not_serialized, fnv1a_64, fold_stats_for_replacement,
+        harvest_admission, is_quarantined_shard_name, is_uuid_metallib_name,
+        library_cache_dir_from_save_path, library_cache_id, library_cache_id_from_hasher,
+        library_compile_permits, library_compile_permits_for, library_manifest_matches,
+        library_manifest_path, library_metallib_path, library_options_cache_eligible,
+        load_cached_library, maybe_quarantine_after_open_failure, miss_build_permits_for,
+        msl_content_hasher, msl_content_id_cached, open_failure_count_path, os_build_slug,
+        periodic_save_debounce_due, persist_library_metallib, prune_quarantined_copies,
+        quarantine_corrupt_shard, read_open_failure_count, record_completed_save,
+        render_autosave_due, sanitize_device_slug, save_is_redundant, serialized_size_estimate,
+        shard_file_names, shard_index, sorted_library_function_names, stale_temp_pid,
+        take_flushable_save, updated_bytes_per_add_estimate, validate_attached_archive_count,
+        validate_serialized_archive_len, with_serial_library_compile, write_library_manifest,
+        write_open_failure_count,
     };
 
     #[test]
@@ -4853,6 +5693,7 @@ mod tests {
                 save_count: 1,
                 queued_saves: 9,
                 dropped_saves: 2,
+                ..BinaryArchiveStats::default()
             },
             stats_base: BinaryArchiveStats::default(),
             autosave_failed: false,
@@ -5178,10 +6019,11 @@ mod tests {
         assert_eq!(
             first,
             format!(
-                "apple-m4-{fnv8:08x}-f9-macos26.3.1-val1-xv{}-pkg{}-cc{}",
+                "apple-m4-{fnv8:08x}-f9-macos26.3.1-b{}-val1-xv{}.r{}-cc{}",
+                os_build_slug(),
                 BINARY_ARCHIVE_LAYOUT_VERSION,
-                env!("CARGO_PKG_VERSION"),
-                BINARY_ARCHIVE_COMPILER_OPTIONS_FINGERPRINT,
+                BINARY_ARCHIVE_ROUTING_VERSION,
+                compile_options_fingerprint(),
             )
         );
         // Distinct devices differ even when their slugs would collide.
@@ -5196,13 +6038,46 @@ mod tests {
         // Unknown family and validation-off encodings (the Xenora
         // fingerprint segment still trails the validation component).
         assert!(
-            binary_archive_identity_dir("Apple M4", os, None, false)
-                .contains("-f0-macos26.3.1-val0-xv")
+            binary_archive_identity_dir("Apple M4", os, None, false).contains("-f0-macos26.3.1-")
         );
+        assert!(binary_archive_identity_dir("Apple M4", os, None, false).contains("-val0-xv"));
         assert!(
             binary_archive_identity_dir("???", (0, 0, 0), Some(7), false)
                 .starts_with("unknown-device-")
         );
+    }
+
+    #[test]
+    fn identity_namespace_tracks_compile_options_and_os_build() {
+        // The compile-options segment is read from the options object this
+        // crate actually compiles with, so a future option change cannot
+        // silently reuse stale caches: recompute it and require the namespace
+        // to carry exactly that segment.
+        let dir = binary_archive_identity_dir("Apple M4", (26, 3, 1), Some(9), true);
+        assert!(
+            dir.contains(&format!("-cc{}", compile_options_fingerprint())),
+            "compile-options namespace component must match the current options: {dir}"
+        );
+        // The OS build string (not just major.minor.patch) is part of the
+        // identity, so a driver-only OS update orphans the cache.
+        assert!(
+            dir.contains(&format!("-b{}-", os_build_slug())),
+            "OS build string must be part of the identity: {dir}"
+        );
+        // The package version is deliberately absent (pure invalidation
+        // cost); the layout/routing/options segments carry correctness.
+        assert!(!dir.contains("-pkg"), "{dir}");
+    }
+
+    #[test]
+    fn os_build_slug_prefers_the_build_token() {
+        assert_eq!(
+            build_slug_from_version_string("Version 14.5 (Build 23F79)"),
+            "23f79"
+        );
+        // No build token: the whole string is sanitized rather than lost.
+        assert_eq!(build_slug_from_version_string("Version 14.5"), "version145");
+        assert_eq!(build_slug_from_version_string(""), "unknown");
     }
 
     #[test]
@@ -6179,5 +7054,515 @@ mod tests {
         assert!(protected.exists(), "protected shard survives");
         assert!(user_file.exists(), "user file never evicted");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// End-to-end corruption recovery: a garbage shard file is quarantined
+    /// when the lazy shard first opens, the session keeps running by
+    /// recompiling from source into a rebuilt shard, and the rebuilt shard
+    /// serves a cold context afterwards.
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    #[test]
+    fn corrupt_shard_is_quarantined_and_rebuilt_on_device() {
+        use crate::compute::NativeCompute;
+
+        let dir = std::env::temp_dir().join(format!(
+            "xenora-corrupt-shard-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock after epoch")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("shard-00.metallib");
+        std::fs::write(&path, b"this is not a metal binary archive").expect("seed corrupt shard");
+        // Backdate past the recent-file grace, otherwise the live-run guard
+        // deliberately defers the quarantine to a later run.
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("open shard");
+        file.set_modified(std::time::SystemTime::now() - Duration::from_secs(3600))
+            .expect("backdate shard");
+        drop(file);
+
+        let inputs = [7u32];
+        let expected = vec![7u32 ^ 0x5a5a_5a5a];
+        let kernel = "#include <metal_stdlib>\nusing namespace metal;\n\
+             kernel void k0(device const uint *input [[buffer(0)]], \
+             device uint *output [[buffer(1)]], \
+             uint index [[thread_position_in_grid]]) \
+             { output[index] = input[index] ^ 0x5a5a5a5au; }";
+
+        let ctx = NativeCompute::new().expect("Metal context should open");
+        ctx.attach_binary_archives_from_paths(std::slice::from_ref(&path))
+            .expect("attach corrupt shard path");
+        assert_eq!(
+            ctx.run_words(kernel, "k0", &inputs)
+                .expect("the session rebuilds from source instead of failing"),
+            expected
+        );
+        assert!(
+            !path.exists(),
+            "the corrupt shard was renamed aside, not retried"
+        );
+        assert!(
+            std::fs::read_dir(&dir)
+                .expect("dir readable")
+                .flatten()
+                .any(|entry| entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(is_quarantined_shard_name)),
+            "a quarantined copy is preserved"
+        );
+
+        let saved = ctx
+            .save_binary_archives(std::slice::from_ref(&path))
+            .expect("the rebuilt shard saves");
+        assert_eq!(saved.len(), 1);
+        assert!(saved[0] > 0, "rebuilt shard is non-empty");
+        assert!(path.exists(), "the rebuilt shard is installed again");
+
+        let cold = NativeCompute::new().expect("second Metal context should open");
+        cold.attach_binary_archives_from_paths(std::slice::from_ref(&path))
+            .expect("cold attach from rebuilt shard");
+        assert_eq!(
+            cold.run_words(kernel, "k0", &inputs)
+                .expect("cold kernel runs from the rebuilt shard"),
+            expected
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Write-amplification regression: a shard attached from a valid file and
+    /// never used is not rewritten at shutdown. Before dirty-generation
+    /// tracking, the finish-time save loaded the whole shard and serialized
+    /// identical bytes back over it (a full-file write per untouched shard);
+    /// now the save is skipped and reports the already-persisted length.
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    #[test]
+    fn unchanged_shard_is_not_rewritten_at_shutdown_on_device() {
+        use crate::compute::NativeCompute;
+
+        let dir = std::env::temp_dir().join(format!(
+            "xenora-unchanged-shard-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock after epoch")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("shard-00.metallib");
+        let inputs = [3u32];
+        let kernel = "#include <metal_stdlib>\nusing namespace metal;\n\
+             kernel void k0(device const uint *input [[buffer(0)]], \
+             device uint *output [[buffer(1)]], \
+             uint index [[thread_position_in_grid]]) \
+             { output[index] = input[index] ^ 0x5a5a5a5au; }";
+
+        // Produce a real shard first.
+        let warm = NativeCompute::new().expect("Metal context should open");
+        warm.attach_binary_archives_from_paths(std::slice::from_ref(&path))
+            .expect("attach");
+        warm.run_words(kernel, "k0", &inputs).expect("harvest k0");
+        let written = warm
+            .save_binary_archives(std::slice::from_ref(&path))
+            .expect("first save writes the shard");
+        assert!(written[0] > 0, "the harvested shard is non-empty");
+        drop(warm);
+
+        let before = std::fs::metadata(&path).expect("shard exists");
+        let before_len = before.len();
+        let before_modified = before.modified().expect("mtime");
+        assert_eq!(before_len, written[0]);
+
+        // Cold attach, no pipeline work at all: the shutdown save has
+        // nothing new to persist.
+        let cold = NativeCompute::new().expect("second Metal context should open");
+        cold.attach_binary_archives_from_paths(std::slice::from_ref(&path))
+            .expect("cold attach");
+        let saved = cold
+            .save_binary_archives(std::slice::from_ref(&path))
+            .expect("unchanged save succeeds");
+        assert_eq!(
+            saved,
+            vec![before_len],
+            "the unchanged save reports the persisted length"
+        );
+        let after = std::fs::metadata(&path).expect("shard still exists");
+        assert_eq!(
+            after.modified().expect("mtime"),
+            before_modified,
+            "the unchanged shard file was not rewritten ({before_len} bytes kept)"
+        );
+        assert_eq!(after.len(), before_len);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_failure_classification_separates_corruption_from_transient_errors() {
+        use OpenFailureKind::{Corrupt, Transient, Unclassified};
+
+        // Explicit corruption wording on an existing file: quarantine.
+        assert_eq!(
+            archive_open_failure_kind(Some(4096), "Invalid binary archive", None),
+            Corrupt
+        );
+        assert_eq!(
+            archive_open_failure_kind(Some(4096), "The archive is truncated", None),
+            Corrupt
+        );
+        assert_eq!(
+            archive_open_failure_kind(Some(4096), "unsupported archive version", None),
+            Corrupt
+        );
+        // A zero-length existing file can never be an archive this crate
+        // wrote (zero-length output is refused on save): confirmed corrupt.
+        assert_eq!(archive_open_failure_kind(Some(0), "opaque", None), Corrupt);
+        // ... but an explicit transient signal still wins over the length.
+        assert_eq!(
+            archive_open_failure_kind(Some(0), "permission denied", Some(13)),
+            Transient
+        );
+
+        // Transient errno and wording: never quarantine.
+        for code in [
+            1,  /* EPERM */
+            5,  /* EIO */
+            13, /* EACCES */
+            28, /* ENOSPC */
+            12, /* ENOMEM */
+        ] {
+            assert_eq!(
+                archive_open_failure_kind(Some(4096), "opaque", Some(code)),
+                Transient,
+                "errno {code} is an environment failure"
+            );
+        }
+        assert_eq!(
+            archive_open_failure_kind(Some(4096), "Input/output error", None),
+            Transient
+        );
+        assert_eq!(
+            archive_open_failure_kind(Some(4096), "No space left on device", None),
+            Transient
+        );
+        assert_eq!(
+            archive_open_failure_kind(None, "The file does not exist", None),
+            Transient
+        );
+
+        // Nothing recognizable: retried, counted, quarantined only after
+        // the threshold.
+        assert_eq!(
+            archive_open_failure_kind(Some(4096), "MTLCompilerErrorDomain Code=1", None),
+            Unclassified
+        );
+        // EINVAL on an already-validated path points at the contents.
+        assert_eq!(
+            archive_open_failure_kind(Some(4096), "opaque", Some(22)),
+            Corrupt
+        );
+
+        // Filesystem errors use the same split.
+        assert_eq!(
+            classify_io_error(&std::io::Error::from_raw_os_error(13)),
+            Transient
+        );
+        assert_eq!(
+            classify_io_error(&std::io::Error::from_raw_os_error(28)),
+            Transient
+        );
+        assert_eq!(
+            classify_io_error(&std::io::Error::from_raw_os_error(5)),
+            Transient
+        );
+        assert_eq!(
+            classify_io_error(&std::io::Error::from_raw_os_error(2)),
+            Transient,
+            "a vanished file is not a corrupt one"
+        );
+        assert_eq!(
+            classify_io_error(&std::io::Error::from_raw_os_error(22)),
+            Corrupt
+        );
+        assert_eq!(
+            classify_io_error(&std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+            Transient
+        );
+    }
+
+    #[test]
+    fn quarantine_renames_only_the_corrupt_shard_and_preserves_healthy_ones() {
+        let dir = archive_cleanup_test_dir("quarantine");
+        let corrupt = dir.join("shard-00.metallib");
+        let healthy = dir.join("shard-01.metallib");
+        let second = dir.join("shard-02.metallib");
+        std::fs::write(&corrupt, b"definitely not a metallib").expect("seed corrupt shard");
+        std::fs::write(&healthy, b"healthy shard bytes").expect("seed healthy shard");
+        std::fs::write(&second, b"another healthy shard").expect("seed second shard");
+
+        let quarantined = quarantine_corrupt_shard(&corrupt, 1_700_000_000).expect("quarantine");
+        assert_eq!(
+            quarantined.file_name().and_then(|n| n.to_str()),
+            Some("shard-00.metallib.corrupt-1700000000")
+        );
+        assert!(!corrupt.exists(), "the corrupt shard path is now absent");
+        assert_eq!(
+            std::fs::read(&quarantined).expect("quarantined bytes"),
+            b"definitely not a metallib",
+            "quarantine preserves the bytes exactly"
+        );
+        assert_eq!(
+            std::fs::read(&healthy).expect("healthy shard"),
+            b"healthy shard bytes",
+            "a healthy shard is untouched"
+        );
+        assert_eq!(
+            std::fs::read(&second).expect("second shard"),
+            b"another healthy shard"
+        );
+        assert!(is_quarantined_shard_name(
+            "shard-00.metallib.corrupt-1700000000"
+        ));
+        assert!(!is_quarantined_shard_name("shard-01.metallib"));
+
+        // A second corruption within the same second gets a unique name.
+        std::fs::write(&corrupt, b"corrupt again").expect("reseed corrupt shard");
+        let again = quarantine_corrupt_shard(&corrupt, 1_700_000_000).expect("second quarantine");
+        assert_eq!(
+            again.file_name().and_then(|n| n.to_str()),
+            Some("shard-00.metallib.corrupt-1700000000-1")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zero_length_truncated_shard_is_confirmed_corrupt_and_quarantined() {
+        let dir = archive_cleanup_test_dir("truncated");
+        let truncated = dir.join("shard-03.metallib");
+        std::fs::write(&truncated, b"").expect("seed truncated shard");
+        assert_eq!(
+            archive_open_failure_kind(Some(0), "unreadable", None),
+            OpenFailureKind::Corrupt,
+            "a zero-length shard is structurally impossible"
+        );
+        let quarantined = quarantine_corrupt_shard(&truncated, 42).expect("quarantine truncated");
+        assert!(!truncated.exists());
+        assert_eq!(
+            std::fs::metadata(&quarantined)
+                .expect("quarantined exists")
+                .len(),
+            0
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quarantine_prunes_oldest_copies_beyond_retention() {
+        let dir = archive_cleanup_test_dir("prune");
+        let shard = dir.join("shard-00.metallib");
+        for stamp in 1..=6u64 {
+            std::fs::write(dir.join(format!("shard-00.metallib.corrupt-{stamp}")), b"x")
+                .expect("seed quarantine copy");
+        }
+        // Unrelated files are never pruned.
+        let unrelated = dir.join("shard-00.metallib.backup");
+        std::fs::write(&unrelated, b"keep").expect("seed unrelated");
+        prune_quarantined_copies(&shard, 4);
+        for stamp in 1..=2u64 {
+            assert!(
+                !dir.join(format!("shard-00.metallib.corrupt-{stamp}"))
+                    .exists(),
+                "oldest copy {stamp} pruned"
+            );
+        }
+        for stamp in 3..=6u64 {
+            assert!(
+                dir.join(format!("shard-00.metallib.corrupt-{stamp}"))
+                    .exists(),
+                "newest copies kept ({stamp})"
+            );
+        }
+        assert!(unrelated.exists(), "non-quarantine names are never pruned");
+
+        // Quarantine copies count toward the directory ceiling: a one-byte
+        // ceiling evicts the oldest copies first (the four copies are one
+        // byte each), so corruption evidence can never grow the cache
+        // without bound.
+        let stats = cleanup_archive_dir_inner(
+            &dir,
+            Some(1),
+            Duration::ZERO,
+            &[],
+            std::time::SystemTime::now(),
+        );
+        assert_eq!(stats.evicted_files, 3, "{stats:?}");
+        assert!(stats.remaining_bytes <= 1);
+        assert!(dir.join("shard-00.metallib.corrupt-6").exists());
+        assert!(unrelated.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn interrupted_write_temp_is_cleaned_and_shard_untouched() {
+        let dir = archive_cleanup_test_dir("interrupted");
+        let shard = dir.join("shard-00.metallib");
+        std::fs::write(&shard, b"healthy archive").expect("seed shard");
+        // A killed run's stranded temp: our own shape, another pid.
+        let stranded = dir.join(".shard-00.metallib.tmp.999999.4");
+        std::fs::write(&stranded, b"partial write").expect("seed stranded temp");
+        // A live run's temp (own pid) must be kept.
+        let live = dir.join(format!(".shard-00.metallib.tmp.{}.5", std::process::id()));
+        std::fs::write(&live, b"in flight").expect("seed live temp");
+
+        let stats = cleanup_archive_dir_inner(
+            &dir,
+            None,
+            Duration::ZERO,
+            &[],
+            std::time::SystemTime::now(),
+        );
+        assert_eq!(stats.stale_files_removed, 1);
+        assert!(!stranded.exists(), "interrupted write is removed");
+        assert!(live.exists(), "a live run's temp is kept");
+        assert_eq!(
+            std::fs::read(&shard).expect("shard survives"),
+            b"healthy archive",
+            "the healthy shard is untouched by cleanup"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unclassified_open_failures_quarantine_after_threshold() {
+        let dir = archive_cleanup_test_dir("threshold");
+        let shard = dir.join("shard-05.metallib");
+        std::fs::write(&shard, b"mystery bytes").expect("seed shard");
+        // Past the recent-file grace, so quarantine is not deferred.
+        let now = std::time::SystemTime::now() + Duration::from_secs(3600);
+
+        // A transient failure never quarantines and never counts.
+        assert!(!maybe_quarantine_after_open_failure(
+            &shard,
+            OpenFailureKind::Transient,
+            now
+        ));
+        assert_eq!(read_open_failure_count(&shard), 0);
+        assert!(shard.exists());
+
+        // Unclassified failures accumulate across "restarts" (the sidecar
+        // is the cross-process state) and quarantine on the threshold-th.
+        for attempt in 1..OPEN_FAILURE_QUARANTINE_THRESHOLD {
+            assert!(
+                !maybe_quarantine_after_open_failure(&shard, OpenFailureKind::Unclassified, now),
+                "attempt {attempt} below threshold"
+            );
+            assert_eq!(read_open_failure_count(&shard), attempt);
+            assert!(shard.exists());
+        }
+        assert!(maybe_quarantine_after_open_failure(
+            &shard,
+            OpenFailureKind::Unclassified,
+            now
+        ));
+        assert!(!shard.exists(), "quarantined at the threshold");
+        assert_eq!(
+            read_open_failure_count(&shard),
+            0,
+            "the failure count is cleared after quarantine"
+        );
+        assert!(
+            std::fs::read_dir(&dir)
+                .expect("dir readable")
+                .flatten()
+                .any(|entry| entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(is_quarantined_shard_name)),
+            "the shard was renamed aside"
+        );
+
+        // Confirmed corruption quarantines on the first failure, but never
+        // a file a concurrent run may still own (recent mtime).
+        let other = dir.join("shard-06.metallib");
+        std::fs::write(&other, b"bad").expect("seed other shard");
+        assert!(!maybe_quarantine_after_open_failure(
+            &other,
+            OpenFailureKind::Corrupt,
+            std::time::SystemTime::now()
+        ));
+        assert!(other.exists(), "recent shard is left to the next run");
+        assert!(maybe_quarantine_after_open_failure(
+            &other,
+            OpenFailureKind::Corrupt,
+            now
+        ));
+        assert!(!other.exists());
+
+        // A successful open clears a stale count.
+        let third = dir.join("shard-07.metallib");
+        write_open_failure_count(&third, 2);
+        assert_eq!(read_open_failure_count(&third), 2);
+        write_open_failure_count(&third, 0);
+        assert_eq!(read_open_failure_count(&third), 0);
+        assert!(!open_failure_count_path(&third).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_is_redundant_only_for_unchanged_persisted_shard() {
+        let path = PathBuf::from("/tmp/shard-00.metallib");
+        // A clean shard object opened from a 100-byte file at `path`.
+        let clean_state = || ArchiveState {
+            last_search: Instant::now(),
+            stats: BinaryArchiveStats::default(),
+            stats_base: BinaryArchiveStats::default(),
+            autosave_failed: false,
+            serialized: false,
+            completed_save: None,
+            applied_save: None,
+            lazy_open_failed: false,
+            base_len: 100,
+            bytes_per_add_estimate: DEFAULT_BYTES_PER_ADD_ESTIMATE,
+            bytes_per_add_measured: true,
+        };
+        assert!(save_is_redundant(
+            &clean_state(),
+            Some(&path),
+            &path,
+            Some(100)
+        ));
+        // Anything harvested since the last save makes the rewrite meaningful.
+        let mut dirty = clean_state();
+        dirty.stats.recorded_functions = 1;
+        assert!(!save_is_redundant(&dirty, Some(&path), &path, Some(100)));
+        // A serialized object must never be considered clean.
+        let mut latched = clean_state();
+        latched.serialized = true;
+        assert!(!save_is_redundant(&latched, Some(&path), &path, Some(100)));
+        // The file on disk must still be the recorded one.
+        assert!(!save_is_redundant(
+            &clean_state(),
+            Some(&path),
+            &path,
+            Some(99)
+        ));
+        assert!(!save_is_redundant(&clean_state(), Some(&path), &path, None));
+        // A different target, or none at all, is not redundant.
+        let other = PathBuf::from("/tmp/shard-01.metallib");
+        assert!(!save_is_redundant(
+            &clean_state(),
+            Some(&path),
+            &other,
+            Some(100)
+        ));
+        assert!(!save_is_redundant(&clean_state(), None, &path, Some(100)));
+        // An empty object has nothing persisted to keep.
+        let mut empty = clean_state();
+        empty.base_len = 0;
+        assert!(!save_is_redundant(&empty, Some(&path), &path, Some(0)));
     }
 }

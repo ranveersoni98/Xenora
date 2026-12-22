@@ -696,7 +696,7 @@ impl Emitter<'_> {
             // used to widen a 64-bit EOR is redundant for every consumer,
             // which reads X11 at the operand width only (32-bit TST for
             // ZF/SF, the low byte for PF/AF, and a 32-bit guest store).
-            (Op::Xor, false) => asm.eor_lsr_32(X11, X9, X10, 0),
+            (Op::Xor, false) => asm.eor_reg_32(X11, X9, X10),
             (_, true) => asm.subs_reg_64(X11, X9, X10),
             (_, false) => asm.subs_reg_32(X11, X9, X10),
         }
@@ -839,7 +839,7 @@ impl Emitter<'_> {
             self.asm.strb_uoff(X12, X19, SF);
         }
         if !logical && live & AF_BIT != 0 {
-            self.asm.eor_lsr_32(X12, X9, X10, 0);
+            self.asm.eor_reg_32(X12, X9, X10);
             self.asm.eor_lsr_32(X12, X12, X11, 0);
             self.asm.ubfx_bit_32(X12, X12, 4);
             self.asm.strb_uoff(X12, X19, AF);
@@ -2199,6 +2199,58 @@ impl Emitter<'_> {
                     self.clear_upper(reg);
                 }
             }
+            // Broadcasts replicate one element of the source; a memory
+            // operand is exactly that element, not a whole vector.
+            (
+                Op::Vpbroadcastb | Op::Vpbroadcastq | Op::Vbroadcastss | Op::Vbroadcastsd,
+                Encoding::XmmRm,
+                _,
+            ) => {
+                let lane = match insn.op {
+                    Op::Vpbroadcastb => 8,
+                    Op::Vpbroadcastq | Op::Vbroadcastsd => 64,
+                    _ => 32,
+                };
+                match insn.rm {
+                    Some(RmOperand::Reg(source)) => {
+                        self.asm.ldr_q_uoff(1, X19, xmm_offset(source.index));
+                    }
+                    Some(RmOperand::Mem(_)) => {
+                        self.load_rm(X9, insn, completed);
+                        self.asm.fmov_d_from_x(1, X9);
+                    }
+                    None => return,
+                }
+                self.asm.dup_element(0, 1, lane, 0);
+                self.asm.str_q_uoff(0, X19, xmm_offset(reg));
+                if wide {
+                    // Both halves of a 256-bit broadcast are the same splat.
+                    self.asm.str_q_uoff(0, X19, ymm_high_offset(reg));
+                } else {
+                    self.clear_upper(reg);
+                }
+            }
+            // VMOVQ XMM, r/m64: the scalar is zero-extended into the low half
+            // and the upper half of the destination is cleared.
+            (Op::Movd, Encoding::XmmGpr, _) => {
+                self.load_rm(X9, insn, completed);
+                if insn.size == 4 {
+                    self.asm.mov_reg_32(X9, X9);
+                }
+                self.store_halves(reg, X9, XZR);
+                self.clear_upper(reg);
+            }
+            (Op::Movq, Encoding::XmmRm, _) => {
+                match insn.rm {
+                    Some(RmOperand::Reg(source)) => {
+                        self.asm.ldr_uoff_64(X9, X19, xmm_offset(source.index));
+                    }
+                    Some(RmOperand::Mem(_)) => self.load_rm(X9, insn, completed),
+                    None => return,
+                }
+                self.store_halves(reg, X9, XZR);
+                self.clear_upper(reg);
+            }
             // Lane-wise operations: destination = op(VEX.vvvv, ModRM source).
             (op, _, _) => {
                 let (Some((base, swapped)), Some(first)) = (neon_operation(op), vex.source) else {
@@ -3387,15 +3439,26 @@ impl Emitter<'_> {
             Op::Bt => {
                 // BT sets the carry flag from the tested bit and leaves the
                 // other flags undefined (Intel SDM Volume 2B, "BT"). The bit
-                // index comes from the register operand and is masked to the
-                // operand width.
+                // index is masked to the operand width; it comes from the
+                // register operand in `0F A3`, and from the immediate in
+                // `0F BA /4` (register bit base only, see `is_native`).
                 self.load_rm(X9, insn, completed);
                 self.zero_extend(X9, insn.size);
-                self.load_reg(X10, insn.reg);
-                self.asm.load_imm_64(X13, u64::from(8 * insn.size - 1));
-                self.asm.and_reg_64(X10, X10, X13);
-                self.asm.load_imm_64(X11, 1);
-                self.asm.lslv_64(X11, X11, X10);
+                match insn.encoding {
+                    Encoding::RmImm => {
+                        // The index is a decode-time constant, so the mask
+                        // and the single-bit selector fold into one move.
+                        let bit = insn.imm & u64::from(8 * insn.size - 1);
+                        self.asm.load_imm_64(X11, 1u64 << bit);
+                    }
+                    _ => {
+                        self.load_reg(X10, insn.reg);
+                        self.asm.load_imm_64(X13, u64::from(8 * insn.size - 1));
+                        self.asm.and_reg_64(X10, X10, X13);
+                        self.asm.load_imm_64(X11, 1);
+                        self.asm.lslv_64(X11, X11, X10);
+                    }
+                }
                 self.asm.tst_reg_64(X9, X11);
                 if flags {
                     self.asm.cset_32(X12, Condition::Ne);
@@ -4796,6 +4859,40 @@ mod inline_load_tests {
         memory.read_bytes(0x2001, &mut bytes).unwrap();
         // Dword at 0x2001 was 0x00040302; two increments make it 0x00040304.
         assert_eq!(bytes, [0x04, 0x03, 0x04, 0x00]);
+    }
+
+    /// The VEX scalar broadcasts the shader code repeats: VBROADCASTSS and
+    /// VBROADCASTSD read one dword/quadword and replicate it into every lane
+    /// of each 128-bit half. Both run natively, so the shared semantics is
+    /// never reached, and the final vector state must match the interpreter.
+    #[test]
+    fn vex_scalar_broadcasts_lower_natively() {
+        // vbroadcastss xmm1, xmm2
+        let (cpu, _, fallbacks, _) = run_both(&[0xC4, 0xE2, 0x79, 0x18, 0xCA, 0xF4], 0, |cpu| {
+            cpu.xmm[2] = 0x1111_2222_3333_4444_5555_6666_7777_8899;
+        });
+        assert_eq!(fallbacks, 0);
+        assert_eq!(cpu.xmm[1], 0x7777_8899_7777_8899_7777_8899_7777_8899);
+        assert_eq!(cpu.ymm_high[1], 0);
+
+        // vbroadcastss ymm1, dword ptr [rbx]
+        let (cpu, _, fallbacks, _) =
+            run_both(&[0xC4, 0xE2, 0x7D, 0x18, 0x0B, 0xF4], 0xA1B2_C3D4, |cpu| {
+                cpu.set(Register::Rbx, 0x2000);
+            });
+        assert_eq!(fallbacks, 0);
+        let splat = 0xA1B2_C3D4_A1B2_C3D4_A1B2_C3D4_A1B2_C3D4;
+        assert_eq!(cpu.xmm[1], splat);
+        assert_eq!(cpu.ymm_high[1], splat);
+
+        // vbroadcastsd ymm1, xmm2
+        let (cpu, _, fallbacks, _) = run_both(&[0xC4, 0xE2, 0x7D, 0x19, 0xCA, 0xF4], 0, |cpu| {
+            cpu.xmm[2] = 0x0123_4567_89AB_CDEF_FEDC_BA98_7654_3210;
+        });
+        assert_eq!(fallbacks, 0);
+        let splat = 0xFEDC_BA98_7654_3210_FEDC_BA98_7654_3210;
+        assert_eq!(cpu.xmm[1], splat);
+        assert_eq!(cpu.ymm_high[1], splat);
     }
 
     #[test]

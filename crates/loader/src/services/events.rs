@@ -4,7 +4,7 @@
 //! resolve at once blocks the guest thread if a scheduler is attached, and is
 //! unsupported otherwise.
 
-use super::threads::{Pending, PendingWait};
+use super::threads::{Pending, PendingWait, ThreadTable};
 use super::{
     ERROR_ACCESS_DENIED, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_NOACCESS,
     ERROR_NOT_ENOUGH_MEMORY, ERROR_NOT_SUPPORTED, GuestObject, ObjectState, ServicesState,
@@ -1255,43 +1255,32 @@ pub(super) fn wait_for_objects(
 /// can never be blocked by a unit it could not have taken; the
 /// scheduler's oldest-first dispatch still favours it.
 ///
-/// The scan uses `try_lock`: callers may already hold the object table
-/// (the handle-based park path does), and a contended or poisoned
-/// thread table must degrade to the pre-reservation behavior rather
-/// than block or deadlock here. The reservation lifts by itself when
-/// the parked waiter's entry is removed (resume, deadline, or thread
-/// end through the scheduler's own cleanup of that entry).
+/// The caller passes the already-held thread table: `wait_for_resolved_objects`
+/// holds it across the reservation sample, the fresh check, the park insert
+/// and the post-insert re-evaluation, so no waiter can park in the window
+/// between the sample and the insert (a waiter that parked there would be
+/// invisible to the sample while the post-insert re-evaluation still used
+/// the stale flags, letting this wait barge the latch out from under it).
+/// A `try_lock` here would also silently drop every reservation whenever
+/// the table was contended, reopening exactly the lost-wake window this
+/// scan exists to close. The reservation lifts by itself when the parked
+/// waiter's entry is removed (resume, deadline, or thread end through the
+/// scheduler's own cleanup of that entry).
 fn parked_reservations(
-    state: &ServicesState,
+    table: &ThreadTable,
     teb: u64,
     waitables: &[&Arc<Mutex<Waitable>>],
+    now: u64,
 ) -> Vec<bool> {
     let mut reserved = vec![false; waitables.len()];
-    let Ok(table) = state.threads.try_lock() else {
-        return reserved;
-    };
-    // A suspended waiter cannot take anything (docs/runtime/threads.md:
-    // "A wait is not satisfied while its thread is suspended"), so it must
-    // not reserve a latch either: the permit stays available to running
-    // threads until the waiter is resumed. A wait with no thread entry (a
-    // restored or synthetic park) is not suspended. Collect the suspended
-    // TEBs once: scanning every thread for every waiter and object made the
-    // reservation quadratic in the blocked set (17 futex waiters x 17
-    // threads on every fresh park of the shared slot semaphore). A Vec
-    // (usually empty, hence no allocation) beats a set here: suspensions
-    // are rare and few, so the linear membership test is the cheaper one.
-    let suspended: Vec<u64> = table
-        .threads
-        .values()
-        .filter(|thread| thread.suspend != 0)
-        .map(|thread| thread.teb)
-        .collect();
+    let suspended = suspended_tebs(table);
     for (index, object) in waitables.iter().enumerate() {
         reserved[index] = table.waits.iter().any(|(&waiter, pending)| {
             !suspended.contains(&waiter)
                 && waiter != teb
                 && matches!(pending, Pending::Objects(wait)
-                    if (!wait.all || wait.objects.len() == 1)
+                    if wait.deadline.is_none_or(|deadline| now < deadline)
+                        && (!wait.all || wait.objects.len() == 1)
                         && wait.objects.iter().any(|parked| Arc::ptr_eq(parked, object)))
         });
     }
@@ -1318,6 +1307,40 @@ fn consumable_latch_present(waitable: &Waitable) -> bool {
         Waitable::Mutex { owner, .. } => owner.is_none(),
         Waitable::Thread { .. } => false,
     }
+}
+
+/// TEBs of suspended threads. A suspended waiter cannot take anything
+/// (docs/runtime/threads.md: "A wait is not satisfied while its thread is
+/// suspended"), so it neither reserves a latch nor holds one back from a
+/// reset. A wait with no thread entry (a restored or synthetic park) is not
+/// suspended. Collected once per scan: checking every thread for every
+/// waiter and object made the reservation quadratic in the blocked set (17
+/// futex waiters x 17 threads on every fresh park of the shared slot
+/// semaphore). A Vec (usually empty, hence no allocation) beats a set here:
+/// suspensions are rare and few, so the linear membership test is cheaper.
+fn suspended_tebs(table: &ThreadTable) -> Vec<u64> {
+    table
+        .threads
+        .values()
+        .filter(|thread| thread.suspend != 0)
+        .map(|thread| thread.teb)
+        .collect()
+}
+
+/// Whether a waiter that could actually consume a unit of `object` is parked
+/// on it: the same eligibility [`parked_reservations`] applies (live,
+/// unsuspended, unexpired, and able to take one member). Used by
+/// `ResetEvent` so it does not retract a release already assigned to such a
+/// waiter.
+fn parked_on_object(table: &ThreadTable, object: &Arc<Mutex<Waitable>>, now: u64) -> bool {
+    let suspended = suspended_tebs(table);
+    table.waits.iter().any(|(&waiter, pending)| {
+        !suspended.contains(&waiter)
+            && matches!(pending, Pending::Objects(wait)
+                if wait.deadline.is_none_or(|deadline| now < deadline)
+                    && (!wait.all || wait.objects.len() == 1)
+                    && wait.objects.iter().any(|parked| Arc::ptr_eq(parked, object)))
+    })
 }
 
 /// `PulseEvent` epochs aligned with `waitables`, taken before the wait
@@ -1422,14 +1445,29 @@ fn wait_for_resolved_objects(
     // parked yet is at or below every snapshot, so it never latches for
     // this wait; a pulse after this point advances past the snapshot.
     let pulse_epochs = pulse_snapshot(waitables);
-    // Anti-barging reservations (see `parked_reservations`), sampled
-    // before the fresh evaluation and reused for the post-insert
-    // re-evaluation below: both must leave a latch reserved for a
-    // waiter parked before this call untouched. Sampling before the
-    // insert is what makes the post-insert snapshot mean "parked
-    // before me" rather than merely "parked now" (which would include
-    // this wait itself).
-    let reserved = parked_reservations(state, teb, waitables);
+    // Keep the objects themselves: closing a handle or changing the guest's
+    // handle array does not change a wait already in progress.
+    let pending = Pending::Objects(PendingWait {
+        objects: waitables.iter().copied().map(Arc::clone).collect(),
+        pulse_epochs,
+        all,
+        deadline: state.deadline(timeout),
+    });
+    // One continuous hold of the thread table across the reservation
+    // sample, the fresh check, the park insert and the post-insert
+    // re-evaluation. Sampling reservations and then inserting under
+    // separate holds left a window: a waiter that parked in it was absent
+    // from the sample, so the re-evaluation below used stale flags and
+    // could consume the latch out from under that older waiter, which then
+    // re-parked with no signal left. Keeping the table means no waiter can
+    // park between the sample and the insert, so the sample is exactly
+    // "parked before me". Lock order is threads-then-waitables, already
+    // used by the re-evaluation and the abandonment path.
+    let mut table = state.threads.lock().expect("guest thread table");
+    // Anti-barging reservations (see `parked_reservations`), reused for the
+    // post-insert re-evaluation below: both must leave a latch reserved for
+    // a waiter parked before this call untouched.
+    let reserved = parked_reservations(&table, teb, waitables, state.clock.performance_count());
     // Check-and-park: the in-module release paths (SetEvent,
     // ReleaseSemaphore/Mutex, abandonment, SignalObjectAndWait) mutate
     // their waitable under its own lock, so a signal cannot land between
@@ -1452,14 +1490,6 @@ fn wait_for_resolved_objects(
     if !state.hooks.is_attached() {
         return state.fail(teb, ERROR_NOT_SUPPORTED, WAIT_FAILED);
     }
-    // Keep the objects themselves: closing a handle or changing the guest's
-    // handle array does not change a wait already in progress.
-    let pending = Pending::Objects(PendingWait {
-        objects: waitables.iter().copied().map(Arc::clone).collect(),
-        pulse_epochs,
-        all,
-        deadline: state.deadline(timeout),
-    });
     // Sampled park trace: first 200 parks per TEB, then every 10,000th;
     // the pointer list is only formatted when sampled.
     if event_trace_wanted(EVENT_TRACE_PARK, teb, || {
@@ -1481,12 +1511,7 @@ fn wait_for_resolved_objects(
             state.hooks.wake_generation()
         );
     }
-    state
-        .threads
-        .lock()
-        .expect("guest thread table")
-        .waits
-        .insert(teb, pending);
+    table.waits.insert(teb, pending);
     // Post-insert re-evaluation (see the check-and-park note above): a
     // signal that landed between the `try_satisfy` check and the insert
     // is visible now — as a latched auto-reset signal or an advanced
@@ -1495,12 +1520,14 @@ fn wait_for_resolved_objects(
     // nothing landed, this is the ordinary still-blocked outcome and the
     // pending entry (original snapshot and deadline) stays in place for
     // the scheduler's next retry. The re-evaluation carries the
-    // pre-insert reservations: a signal landing in the check-and-park
-    // window readies this waiter only when no older waiter was already
-    // parked on that latch — otherwise the latch stays for the older
-    // waiter and this call parks behind it. Pulse readiness still
-    // readies this waiter (and leaves the latch) either way.
-    if let Some(result) = resume_parked_wait_reserved(state, teb, Some(&reserved)) {
+    // reservations sampled under this same table hold: a signal landing
+    // in the check-and-park window readies this waiter only when no older
+    // waiter was already parked on that latch — otherwise the latch stays
+    // for the older waiter and this call parks behind it. Pulse readiness
+    // still readies this waiter (and leaves the latch) either way.
+    if let Some(result) =
+        resume_parked_wait_reserved_locked(state, &mut table, teb, Some(&reserved))
+    {
         return result;
     }
     Err(ExitReason::GuestBlocked)
@@ -1543,6 +1570,19 @@ fn resume_parked_wait_reserved(
     reserved: Option<&[bool]>,
 ) -> Option<Result<u64, ExitReason>> {
     let mut table = state.threads.lock().expect("guest thread table");
+    resume_parked_wait_reserved_locked(state, &mut table, teb, reserved)
+}
+
+/// [`resume_parked_wait_reserved`] under an already-held thread table, so a
+/// caller that must keep the table across its park insert and this
+/// re-evaluation (see `wait_for_resolved_objects`) can do so without
+/// dropping and re-taking it in between.
+fn resume_parked_wait_reserved_locked(
+    state: &ServicesState,
+    table: &mut ThreadTable,
+    teb: u64,
+    reserved: Option<&[bool]>,
+) -> Option<Result<u64, ExitReason>> {
     let Some(Pending::Objects(pending)) = table.waits.get(&teb) else {
         return None;
     };
@@ -1583,6 +1623,10 @@ fn resume_parked_wait_reserved(
     // change, or the scheduler's bounded futex recheck
     // (XENORA_FUTEX_RECHECK=1) decided the waiter has waited long enough.
     let word_woken = !pending.all && pending.objects.len() == 1 && state.take_word_woken(teb);
+    // A word wake is a hint to recheck, never a signal. It may complete an
+    // event wait (the guest re-reads the latch and re-parks harmlessly),
+    // but not a wait whose success has to correspond to a real state change:
+    //
     // A semaphore wait is a counting permit: the guest's wait wrapper
     // (PE 0x144e7f340) parks on the slot semaphore and unconditionally
     // unregisters its waiter slot (0x144e7f370) as soon as the wait
@@ -1591,17 +1635,25 @@ fn resume_parked_wait_reserved(
     // the next waiter on that word then gets `0x1455aa3b0 == false`
     // forever (that helper returns false for a slot whose byte has bit 7
     // set, i.e. a free slot), which is the observed livelock, and a pop
-    // can also run on an empty queue. Only a genuine semaphore signal
-    // completes such a wait; the release path already bumps the wake
-    // generation, so a real post retries the waiter. Event and mutex
-    // waits keep the recheck: they are latch/state objects whose waiter
-    // re-evaluates after a spurious return rather than balancing a count.
-    let counting_wait = pending.objects.len() == 1
-        && matches!(
+    // can also run on an empty queue.
+    //
+    // A mutex wait is ownership: returning success without taking the
+    // mutex hands the guest a lock it does not hold. Its later
+    // ReleaseMutex then fails with ERROR_NOT_OWNER (the guest owner word
+    // is left cleared with waiter bits set) while this thread re-enters
+    // the wait on a mutex Xenora still calls free, the observed spin. The
+    // futex helper's re-CAS cannot repair kernel-mutex ownership.
+    //
+    // Only a genuine release/post completes these waits; the release path
+    // already bumps the wake generation, so a real signal retries the
+    // waiter through `satisfied`.
+    let word_wake_completes = pending.objects.len() == 1
+        && !matches!(
             &*pending.objects[0].lock().expect("guest waitable state"),
-            Waitable::Semaphore { .. }
+            Waitable::Semaphore { .. } | Waitable::Mutex { .. }
         );
-    let result = satisfied.or_else(|| (!counting_wait && word_woken).then_some(Ok(WAIT_OBJECT_0)));
+    let result =
+        satisfied.or_else(|| (word_wake_completes && word_woken).then_some(Ok(WAIT_OBJECT_0)));
     // Correlated resume trace (sampled like park, or filtered to one
     // waitable): log completed waits with waiter TEB, inner identities
     // and the wake generation at resume.
@@ -1621,7 +1673,6 @@ fn resume_parked_wait_reserved(
     if result.is_some() {
         table.waits.remove(&teb);
     }
-    drop(table);
     if let Some(value) = resume_value
         && event_trace_wanted(EVENT_TRACE_RESUME, teb, || resume_ptrs.clone())
     {
@@ -2377,22 +2428,41 @@ pub(super) fn set_or_reset_event_typed(
     handle: u64,
     signaled: bool,
 ) -> Result<u64, ExitReason> {
-    let objects = state.objects.lock().expect("guest object state");
-    let Some(GuestObject::Waitable {
-        state: event,
-        access,
-    }) = objects.handles.get(&handle)
-    else {
-        return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+    // Resolve the object and its access grant, then let the object table go:
+    // the reset path below has to take the thread table before the waitable
+    // (the park's lock order), and the object table is never held across
+    // that. The `Arc` keeps the waitable alive, exactly as a wait does.
+    let (object, access) = {
+        let objects = state.objects.lock().expect("guest object state");
+        let Some(GuestObject::Waitable {
+            state: waitable,
+            access,
+        }) = objects.handles.get(&handle)
+        else {
+            return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+        };
+        (Arc::clone(waitable), *access)
     };
-    let event_ptr = Arc::as_ptr(event);
-    let mut event = event.lock().expect("guest waitable state");
+    let event_ptr = Arc::as_ptr(&object);
+    // A Set is remembered in the object itself, so the waitable lock is all
+    // it needs. A Reset must not retract a signal that already released a
+    // parked waiter -- Windows resets an auto-reset event at release time,
+    // and the released waiter has not retried yet -- so it takes the thread
+    // table first and decides under one hold of both locks. Lock order is
+    // threads-then-waitables, the same order the park and the abandonment
+    // path use; the Set path takes no thread table at all.
+    let table = if signaled {
+        None
+    } else {
+        Some(state.threads.lock().expect("guest thread table"))
+    };
+    let mut waitable = object.lock().expect("guest waitable state");
     let Waitable::Event {
         manual_reset,
         signaled: current,
         pending,
         ..
-    } = &mut *event
+    } = &mut *waitable
     else {
         return state.fail(teb, ERROR_INVALID_HANDLE, 0);
     };
@@ -2408,8 +2478,24 @@ pub(super) fn set_or_reset_event_typed(
             *current = true;
         }
     } else {
-        *current = false;
+        // The release a parked waiter was woken for is already its own: it
+        // was assigned when the event was set, exactly like the `pending`
+        // count a set burst leaves. Clearing the latch here would strand it
+        // on a wait that can never be retried satisfied. A waiter that
+        // cannot consume the latch (a multi-object wait-all) or that will
+        // never run (expired, suspended) does not hold the reset back, the
+        // same eligibility `parked_reservations` applies.
+        let released_to_waiter = !*manual_reset
+            && *current
+            && table.as_ref().is_some_and(|table| {
+                parked_on_object(table, &object, state.clock.performance_count())
+            });
+        if !released_to_waiter {
+            *current = false;
+        }
     }
+    drop(waitable);
+    drop(table);
     trace_handle_transition("set_or_reset", handle, teb, &format!("signaled={signaled}"));
     // Sampled set/reset trace: first 200 per kind (set vs reset), then
     // every 10,000th.
@@ -4321,6 +4407,80 @@ mod tests {
     }
 
     #[test]
+    fn waiter_parked_before_a_signal_is_not_barged_by_a_stale_reservation_sample() {
+        // A fresh wait samples the anti-barging reservations, then checks and
+        // parks. An older waiter that parks after that sample but before the
+        // insert is invisible to it, so the post-insert re-evaluation used
+        // stale flags and the fresh wait consumed the signal the older waiter
+        // had been woken for; the older waiter then re-parked with nothing
+        // left. Holding the thread table across sample, check, insert and
+        // re-evaluation closes that window (and a contended table no longer
+        // silently drops every reservation).
+        let (state, mut memory) = test_state();
+        attach_main(&state, &memory);
+        let event = create_event_typed(&state, TEST_TEB, 0, 0, 0, 0).unwrap();
+        let waitable = waitable_arc(&state, event);
+        let parked = TEST_TEB + 0x1000;
+        let fresh = TEST_TEB + 0x2000;
+        // Hold the event so the fresh wait queues at its pulse snapshot.
+        let event_guard = waitable.lock().unwrap();
+        let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let waiter_state = Arc::clone(&state);
+        let waiter_object = Arc::clone(&waitable);
+        let waiter_started = Arc::clone(&started);
+        let waiter = std::thread::spawn(move || {
+            waiter_started.store(true, std::sync::atomic::Ordering::SeqCst);
+            let result = wait_for_resolved_objects(
+                &waiter_state,
+                fresh,
+                &[&waiter_object],
+                &[],
+                false,
+                INFINITE,
+            );
+            let _ = sender.send(result);
+        });
+        while !started.load(std::sync::atomic::Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+        // Let the waiter pass the re-entry guard and block on the event.
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        // Now hold the thread table, park the older waiter and signal the
+        // event. The fresh wait has not sampled its reservations yet.
+        let mut table = state.threads.lock().unwrap();
+        table.waits.insert(
+            parked,
+            Pending::Objects(PendingWait {
+                objects: vec![Arc::clone(&waitable)],
+                pulse_epochs: vec![0],
+                all: false,
+                deadline: None,
+            }),
+        );
+        {
+            let mut event = event_guard;
+            if let Waitable::Event { signaled, .. } = &mut *event {
+                *signaled = true;
+            }
+        }
+        // Give the fresh wait time to reach the reservation scan: it blocks
+        // on the table instead of sampling an empty set.
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        drop(table);
+        let result = receiver
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("fresh wait returned");
+        waiter.join().unwrap();
+        assert!(
+            matches!(result, Err(ExitReason::GuestBlocked)),
+            "the fresh wait barged the signal: {result:?}"
+        );
+        assert_eq!(resume_wait(&state, parked), Some(Ok(WAIT_OBJECT_0)));
+        state.detach_scheduler(&mut memory, None);
+    }
+
+    #[test]
     fn alertable_waits_are_refused_instead_of_silently_blocking() {
         // The direct handler cannot run guest APC code, so it must fail
         // explicitly - even for an already-signaled object - instead of
@@ -4609,6 +4769,160 @@ mod tests {
         assert_eq!(mutex_owner_recursion(&waitable), (None, 0, false));
         assert_eq!(resume_wait(&state, worker), Some(Ok(WAIT_OBJECT_0)));
         assert_eq!(mutex_owner_recursion(&waitable), (Some(worker), 1, false));
+        state.detach_scheduler(&mut memory, None);
+    }
+
+    #[test]
+    fn reset_does_not_retract_a_signal_released_to_a_parked_waiter() {
+        // Windows resets an auto-reset event when it releases a waiter, so a
+        // ResetEvent that lands before the released waiter retries must not
+        // clear the release: the waiter would resume, find nothing, and
+        // re-park INFINITE with no signal left. Here the waiter is parked
+        // first, then the event is set and reset before its retry.
+        let (state, mut memory) = test_state();
+        attach_main(&state, &memory);
+        let event = create_event_typed(&state, TEST_TEB, 0, 0, 0, 0).unwrap();
+        let waiter = TEST_TEB + 0x1000;
+        park_wait(&state, waiter, vec![waitable_arc(&state, event)], false);
+        assert!(matches!(
+            resume_wait(&state, waiter),
+            Some(Err(ExitReason::GuestBlocked))
+        ));
+        assert_eq!(
+            set_or_reset_event_typed(&state, TEST_TEB, event, true).unwrap(),
+            1
+        );
+        assert_eq!(
+            set_or_reset_event_typed(&state, TEST_TEB, event, false).unwrap(),
+            1
+        );
+        assert_eq!(
+            resume_wait(&state, waiter),
+            Some(Ok(WAIT_OBJECT_0)),
+            "the reset retracted the set that released the parked waiter"
+        );
+        // The release was taken exactly once: the event is clear again.
+        assert_eq!(poll(&state, &mut memory, event), WAIT_TIMEOUT);
+
+        // Control: with no waiter parked, a set followed by a reset leaves
+        // the event nonsignaled, so the next wait blocks as Windows does.
+        let idle = create_event_typed(&state, TEST_TEB, 0, 0, 0, 0).unwrap();
+        set_or_reset_event_typed(&state, TEST_TEB, idle, true).unwrap();
+        set_or_reset_event_typed(&state, TEST_TEB, idle, false).unwrap();
+        assert_eq!(poll(&state, &mut memory, idle), WAIT_TIMEOUT);
+        state.detach_scheduler(&mut memory, None);
+    }
+
+    #[test]
+    fn expired_timed_waiter_does_not_reserve_a_mutex() {
+        // A timed waiter whose deadline has passed can only complete as
+        // WAIT_TIMEOUT (the resume path reports the timeout before taking
+        // anything). Reserving the mutex for it until it is dispatched would
+        // block a runnable thread behind a wait that can never consume the
+        // mutex; the reservation must lift at the deadline.
+        let (state, mut memory) = test_state();
+        attach_main(&state, &memory);
+        let mutex = create_mutex_typed(&state, &memory, TEST_TEB, 0, 1, 0, true).unwrap();
+        let waitable = waitable_arc(&state, mutex);
+        let expired = TEST_TEB + 0x1000;
+        let fresh = TEST_TEB + 0x2000;
+        state.threads.lock().unwrap().waits.insert(
+            expired,
+            Pending::Objects(PendingWait {
+                objects: vec![Arc::clone(&waitable)],
+                pulse_epochs: vec![0],
+                all: false,
+                deadline: Some(state.clock.performance_count()),
+            }),
+        );
+        assert_eq!(release_mutex_typed(&state, TEST_TEB, mutex).unwrap(), 1);
+        assert_eq!(mutex_owner_recursion(&waitable), (None, 0, false));
+        assert_eq!(
+            wait_for_single(&state, &mut memory, fresh, mutex, 0, 0, false).unwrap(),
+            WAIT_OBJECT_0 as u32,
+            "an expired waiter must not reserve the free mutex"
+        );
+        assert_eq!(mutex_owner_recursion(&waitable), (Some(fresh), 1, false));
+        assert_eq!(resume_wait(&state, expired), Some(Ok(WAIT_TIMEOUT)));
+        state.detach_scheduler(&mut memory, None);
+    }
+
+    #[test]
+    fn mutex_release_hands_ownership_to_the_waiter_parked_before_it() {
+        // Two threads: A owns the mutex, B parks INFINITE on it, A releases.
+        // The release must publish a wake and leave the mutex takeable, and
+        // B's retry must acquire it rather than merely observe it ready and
+        // re-park. Bounded: the retry loop gives up after a fixed number of
+        // attempts instead of spinning forever on a lost wake.
+        let (state, mut memory) = test_state();
+        attach_main(&state, &memory);
+        let owner = TEST_TEB;
+        let waiter = TEST_TEB + 0x1000;
+        let mutex = create_mutex_typed(&state, &memory, owner, 0, 1, 0, true).unwrap();
+        let waitable = waitable_arc(&state, mutex);
+        park_wait(&state, waiter, vec![Arc::clone(&waitable)], false);
+        assert!(matches!(
+            resume_wait(&state, waiter),
+            Some(Err(ExitReason::GuestBlocked))
+        ));
+        let generation = state.hooks.wake_generation();
+        assert_eq!(release_mutex_typed(&state, owner, mutex).unwrap(), 1);
+        assert!(
+            state.hooks.wake_generation() > generation,
+            "the release must publish a wake to the parked waiter"
+        );
+        assert_eq!(mutex_owner_recursion(&waitable), (None, 0, false));
+        let mut result = resume_wait(&state, waiter);
+        for _ in 0..8 {
+            if !matches!(result, Some(Err(ExitReason::GuestBlocked))) {
+                break;
+            }
+            result = resume_wait(&state, waiter);
+        }
+        assert_eq!(result, Some(Ok(WAIT_OBJECT_0)));
+        assert_eq!(mutex_owner_recursion(&waitable), (Some(waiter), 1, false));
+        assert_eq!(release_mutex_typed(&state, waiter, mutex).unwrap(), 1);
+        assert_eq!(mutex_owner_recursion(&waitable), (None, 0, false));
+        state.detach_scheduler(&mut memory, None);
+    }
+
+    #[test]
+    fn word_wake_does_not_complete_a_mutex_wait_without_ownership() {
+        // A word wake is a recheck hint, not a signal. With an older waiter
+        // parked on the free mutex, the reservation keeps a fresh waiter from
+        // taking it; a word wake must not then report WAIT_OBJECT_0 anyway,
+        // because that hands the guest a mutex Xenora still calls free (its
+        // ReleaseMutex later fails, leaving the guest owner word cleared with
+        // waiter bits set while it re-enters the wait forever). The older
+        // waiter is probe-ready on the free mutex, so the reservation is not
+        // permanent: it acquires on its retry, and its release wakes the
+        // newer waiter, which then really acquires.
+        let (state, mut memory) = test_state();
+        attach_main(&state, &memory);
+        let mutex = create_mutex_typed(&state, &memory, TEST_TEB, 0, 1, 0, true).unwrap();
+        let waitable = waitable_arc(&state, mutex);
+        let older = TEST_TEB + 0x1000;
+        let newer = TEST_TEB + 0x2000;
+        park_wait(&state, older, vec![Arc::clone(&waitable)], false);
+        assert_eq!(release_mutex_typed(&state, TEST_TEB, mutex).unwrap(), 1);
+        assert_eq!(mutex_owner_recursion(&waitable), (None, 0, false));
+        state.note_word_woken(newer);
+        let result = wait_for_resolved_objects(&state, newer, &[&waitable], &[], false, INFINITE);
+        assert!(
+            matches!(result, Err(ExitReason::GuestBlocked)),
+            "a word wake must not hand a mutex to a waiter that did not acquire it: {result:?}"
+        );
+        assert_eq!(mutex_owner_recursion(&waitable), (None, 0, false));
+        // The reserved waiter can always make progress: the mutex is free,
+        // so its probe is ready and its retry takes ownership.
+        assert_eq!(resume_wait(&state, older), Some(Ok(WAIT_OBJECT_0)));
+        assert_eq!(mutex_owner_recursion(&waitable), (Some(older), 1, false));
+        // Its release wakes the newer waiter, which acquires for real.
+        let generation = state.hooks.wake_generation();
+        assert_eq!(release_mutex_typed(&state, older, mutex).unwrap(), 1);
+        assert!(state.hooks.wake_generation() > generation);
+        assert_eq!(resume_wait(&state, newer), Some(Ok(WAIT_OBJECT_0)));
+        assert_eq!(mutex_owner_recursion(&waitable), (Some(newer), 1, false));
         state.detach_scheduler(&mut memory, None);
     }
 

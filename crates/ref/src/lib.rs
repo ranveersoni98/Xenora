@@ -214,12 +214,11 @@ mod tests {
                 .collect()
         }
         // (opcode, dst, SRC0, SRC1): a generic VOP3A integer shift, a generic
-        // float, a VOP3A integer compare, the legacy multiply, and the three
-        // binary16 forms, each with VGPR sources.
+        // float, the legacy multiply, and the three binary16 forms, each with
+        // VGPR sources.
         for (opcode, dst, src0, src1) in [
             (282, 2, 256, 257),
             (259, 2, 256, 257),
-            (128, 106, 256, 257),
             (263, 2, 256, 257),
             (306, 2, 256, 257),
             (785, 2, 256, 257),
@@ -240,6 +239,11 @@ mod tests {
                 "opcode {opcode} with SRC2 129 must be refused"
             );
         }
+        // Compares keep the documented inline-zero SRC2 requirement: the zero
+        // selector is not an alias for them (docs/shaders/vector-compare.md
+        // section 11).
+        assert!(decode(&vop3a(128, 106, 256, 257, 128)).is_ok());
+        assert!(decode(&vop3a(128, 106, 256, 257, 0)).is_err());
         // VOP3 unary: SRC1 and SRC2 are both unused and each may be 0 or 128.
         assert!(decode(&vop3a(389, 2, 256, 128, 128)).is_ok());
         for (src1, src2) in [(0, 128), (128, 0), (0, 0)] {

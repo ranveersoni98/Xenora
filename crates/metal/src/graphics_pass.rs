@@ -44,6 +44,9 @@ pub const MAX_GRAPHICS_CONSTANT_BUFFER_BYTES: usize = 4096;
 const DEPTH_FORMAT: MTLPixelFormat = MTLPixelFormat::Depth32Float;
 const VERTEX_POSITION_SLOT: usize = 0;
 const FIRST_VERTEX_CONSTANT_SLOT: usize = 1;
+/// Bytes between consecutive draws in the position buffer: three float4
+/// vertices.
+const DRAW_POSITION_BYTES: usize = 3 * std::mem::size_of::<[f32; 4]>();
 
 const DEPTH_READBACK: &str = r"
 #include <metal_stdlib>
@@ -297,6 +300,13 @@ impl NativeCompute {
                     encoder.setFragmentBuffer_offset_atIndex(Some(buffer), 0, binding.slot);
                 }
                 let mut bound_depth_state = None;
+                // The position buffer is the same Metal object for every
+                // draw; only its byte offset advances. Track the slot so a
+                // full rebind happens once and later draws update the offset.
+                let position_identity = positions
+                    .as_deref()
+                    .map_or(0, |buffer| std::ptr::from_ref(buffer).cast::<()>() as usize);
+                let mut position_binding = SlotBinding::default();
                 for index in 0..pass.draws.len() {
                     let state_index = draw_depth_states[index];
                     if let Some(depth_state) = depth_states.get(state_index) {
@@ -307,11 +317,18 @@ impl NativeCompute {
                             bound_depth_state = Some(state_index);
                         }
                     }
-                    encoder.setVertexBuffer_offset_atIndex(
-                        positions.as_deref(),
-                        index * 48,
-                        VERTEX_POSITION_SLOT,
-                    );
+                    let offset = index * DRAW_POSITION_BYTES;
+                    match position_binding.next(position_identity, offset) {
+                        BindAction::Bind => encoder.setVertexBuffer_offset_atIndex(
+                            positions.as_deref(),
+                            offset,
+                            VERTEX_POSITION_SLOT,
+                        ),
+                        BindAction::UpdateOffset => {
+                            encoder.setVertexBufferOffset_atIndex(offset, VERTEX_POSITION_SLOT);
+                        }
+                        BindAction::Skip => {}
+                    }
                     encoder.drawPrimitives_vertexStart_vertexCount(
                         MTLPrimitiveType::Triangle,
                         0,
@@ -708,6 +725,48 @@ fn depth_state_indices(draws: &[GraphicsPassDraw]) -> (Vec<usize>, Vec<DepthStat
     (indices, states)
 }
 
+/// The encoder call needed to make one binding slot current.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BindAction {
+    /// The slot is empty or holds a different resource: bind fully.
+    Bind,
+    /// The same resource is bound at another offset: update the offset only.
+    UpdateOffset,
+    /// The same resource is bound at the same offset: nothing to do.
+    Skip,
+}
+
+/// Last resource identity and byte offset bound to one encoder slot.
+///
+/// Resource identity is an opaque address; two equal identities must name
+/// the same Metal object. Equal identities and offsets mean the encoder
+/// already holds exactly the requested state, so the call can be skipped.
+#[derive(Clone, Copy, Debug, Default)]
+struct SlotBinding {
+    last: Option<(usize, usize)>,
+}
+
+impl SlotBinding {
+    /// Classifies the next binding and records it. A [`BindAction::Skip`]
+    /// leaves the recorded binding unchanged because it is already current.
+    fn next(&mut self, resource: usize, offset: usize) -> BindAction {
+        let action = match self.last {
+            Some((bound, bound_offset)) if bound == resource => {
+                if bound_offset == offset {
+                    BindAction::Skip
+                } else {
+                    BindAction::UpdateOffset
+                }
+            }
+            _ => BindAction::Bind,
+        };
+        if action != BindAction::Skip {
+            self.last = Some((resource, offset));
+        }
+        action
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -737,5 +796,65 @@ mod tests {
         assert_eq!(indices, [0, 0, 1, 0, 1]);
         assert_eq!(states, [less, DepthState::DISABLED]);
         assert_eq!(states.len(), 2, "five draws share two distinct states");
+    }
+
+    #[test]
+    fn repeated_identical_bindings_collapse_to_one_set() {
+        let mut slot = SlotBinding::default();
+        let actions: Vec<_> = (0..4).map(|_| slot.next(7, 0)).collect();
+        assert_eq!(
+            actions,
+            [
+                BindAction::Bind,
+                BindAction::Skip,
+                BindAction::Skip,
+                BindAction::Skip
+            ]
+        );
+        assert_eq!(
+            actions
+                .iter()
+                .filter(|action| **action != BindAction::Skip)
+                .count(),
+            1,
+            "four identical sets issue one encoder call"
+        );
+    }
+
+    #[test]
+    fn advancing_offset_updates_without_rebinding() {
+        let mut slot = SlotBinding::default();
+        let actions: Vec<_> = (0..4).map(|index| slot.next(7, index * 48)).collect();
+        assert_eq!(
+            actions,
+            [
+                BindAction::Bind,
+                BindAction::UpdateOffset,
+                BindAction::UpdateOffset,
+                BindAction::UpdateOffset
+            ]
+        );
+        assert_eq!(
+            actions
+                .iter()
+                .filter(|action| **action == BindAction::Bind)
+                .count(),
+            1,
+            "four draws need one full buffer bind"
+        );
+        assert!(
+            !actions.contains(&BindAction::Skip),
+            "a changed offset is never skipped"
+        );
+    }
+
+    #[test]
+    fn changed_resource_binds_every_time() {
+        let mut slot = SlotBinding::default();
+        let actions: Vec<_> = [7, 8, 7, 9]
+            .into_iter()
+            .map(|resource| slot.next(resource, 0))
+            .collect();
+        assert_eq!(actions, [BindAction::Bind; 4]);
     }
 }

@@ -266,6 +266,17 @@ impl Arm64Assembler {
         );
     }
 
+    /// EOR Wd, Wn, Wm (unshifted; the canonical LSL #0 encoding, unlike
+    /// [`Self::eor_lsr_32`] with a zero shift, which encodes the LSR form)
+    pub fn eor_reg_32(&mut self, wd: u8, wn: u8, wm: u8) {
+        self.emit(
+            0x4a00_0000
+                | ((u32::from(wm) & 0x1f) << 16)
+                | ((u32::from(wn) & 0x1f) << 5)
+                | (u32::from(wd) & 0x1f),
+        );
+    }
+
     /// ORR Wd, Wn, Wm
     pub fn orr_reg_32(&mut self, wd: u8, wn: u8, wm: u8) {
         self.emit(
@@ -470,6 +481,24 @@ impl Arm64Assembler {
             base | ((u32::from(vm) & 0x1f) << 16)
                 | ((u32::from(vn) & 0x1f) << 5)
                 | (u32::from(vd) & 0x1f),
+        );
+    }
+
+    /// DUP (element), 128-bit: every lane of Vd takes lane `index` of Vn. The
+    /// element size selects the lane field: imm5 is the index shifted past
+    /// the size bits, with one bit set for 8-bit lanes and 8 for 64-bit ones.
+    pub fn dup_element(&mut self, vd: u8, vn: u8, lane: u32, index: u32) {
+        let size = match lane {
+            8 => 1,
+            16 => 2,
+            32 => 4,
+            64 => 8,
+            _ => unreachable!("DUP lane width is 8, 16, 32 or 64"),
+        };
+        assert!(index < 128 / lane, "DUP lane index is outside the vector");
+        let imm5 = (index << lane.trailing_zeros()) | size;
+        self.emit(
+            0x4e00_0420 | (imm5 << 16) | ((u32::from(vn) & 0x1f) << 5) | (u32::from(vd) & 0x1f),
         );
     }
 

@@ -593,6 +593,7 @@ final class AuthoredPESessionModel {
     private let executable: URL?
     private let shutdownGrace: TimeInterval
     @ObservationIgnored private var process: AuthoredPESessionProcess?
+    @ObservationIgnored private var eventTask: Task<Void, Never>?
     @ObservationIgnored private var receivedDone = false
     @ObservationIgnored private var cancelled = false
     @ObservationIgnored private var failure: String?
@@ -637,9 +638,14 @@ final class AuthoredPESessionModel {
             self.process = process
             setPhase(.starting, "Starting session…")
             let events = process.events
-            Task { [weak self] in
+            // One consumer owns the stream for the process lifetime. Keeping
+            // the task lets the model cancel it when the session is replaced or
+            // torn down; the weak self capture avoids a task/model cycle.
+            eventTask?.cancel()
+            eventTask = Task { [weak self] in
                 for await event in events {
-                    self?.receive(event)
+                    guard let self else { return }
+                    self.receive(event)
                 }
             }
         } catch {
@@ -717,6 +723,7 @@ final class AuthoredPESessionModel {
             }
         case .exited(let reaped, let status, let problem, let diagnostics):
             process = nil
+            eventTask = nil
             if !reaped {
                 setPhase(.failed, problem ?? "The session launcher did not exit after shutdown.")
             } else if cancelled {

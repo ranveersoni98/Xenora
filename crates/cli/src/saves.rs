@@ -71,7 +71,17 @@ impl Options {
             _ => return Err("invalid options for save command"),
         };
         let root = match root {
-            Some(path) => PathBuf::from(path),
+            Some(path) => {
+                // The usage text promises an absolute root. Without this
+                // check a relative --root silently resolved against the
+                // current directory, while the same value through
+                // XENORA_SAVE_ROOT was rejected.
+                let path = PathBuf::from(path);
+                if !path.is_absolute() {
+                    return Err("--root must be an absolute path");
+                }
+                path
+            }
             None => {
                 let path = std::env::var_os("XENORA_SAVE_ROOT")
                     .map(PathBuf::from)
@@ -170,5 +180,23 @@ pub(super) fn command(mut args: impl Iterator<Item = OsString>) -> ExitCode {
             eprintln!("saves: {error}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Options, &'static str> {
+        Options::parse("list", args.iter().map(OsString::from))
+    }
+
+    #[test]
+    fn root_flag_must_be_absolute_like_the_environment_override() {
+        assert_eq!(
+            parse(&["--root", "relative-saves"]).err(),
+            Some("--root must be an absolute path")
+        );
+        assert!(parse(&["--root", "/tmp/xenora-saves"]).is_ok());
     }
 }

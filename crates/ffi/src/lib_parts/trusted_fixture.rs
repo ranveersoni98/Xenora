@@ -10,10 +10,8 @@ pub unsafe extern "C" fn xenora_session_inspect_trusted_fixture(
         if out_section_count.is_null() || out_entry_rva.is_null() {
             return XENORA_INVALID_ARGUMENT;
         }
-        match SESSIONS.lock() {
-            Ok(slots) if is_live(&slots, session) => {}
-            Ok(_) => return XENORA_INVALID_HANDLE,
-            Err(_) => return XENORA_INTERNAL_ERROR,
+        if !is_live(&sessions(), session) {
+            return XENORA_INVALID_HANDLE;
         }
         let Ok(pe) = ParsedPe::parse(FIXTURE) else {
             return XENORA_PE_ERROR;
@@ -134,10 +132,8 @@ pub unsafe extern "C" fn xenora_session_run_trusted_fixture(
         if out_rgba.is_null() || out_width.is_null() || out_height.is_null() {
             return XENORA_INVALID_ARGUMENT;
         }
-        match SESSIONS.lock() {
-            Ok(slots) if is_live(&slots, session) => {}
-            Ok(_) => return XENORA_INVALID_HANDLE,
-            Err(_) => return XENORA_INTERNAL_ERROR,
+        if !is_live(&sessions(), session) {
+            return XENORA_INVALID_HANDLE;
         }
         if capacity < FRAME_BYTES as u64 {
             return XENORA_BUFFER_TOO_SMALL;

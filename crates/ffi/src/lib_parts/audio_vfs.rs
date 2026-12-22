@@ -13,9 +13,7 @@ pub extern "C" fn xenora_session_audio_init(
         {
             return XENORA_INVALID_ARGUMENT;
         }
-        let Ok(mut slots) = SESSIONS.lock() else {
-            return XENORA_INTERNAL_ERROR;
-        };
+        let mut slots = sessions();
         if !is_live(&slots, session) {
             return XENORA_INVALID_HANDLE;
         }
@@ -43,9 +41,7 @@ pub unsafe extern "C" fn xenora_session_audio_submit(
         if pcm_bytes.is_null() || byte_count == 0 || byte_count > 16 * 1024 * 1024 {
             return XENORA_INVALID_ARGUMENT;
         }
-        let Ok(mut slots) = SESSIONS.lock() else {
-            return XENORA_INTERNAL_ERROR;
-        };
+        let mut slots = sessions();
         if !is_live(&slots, session) {
             return XENORA_INVALID_HANDLE;
         }
@@ -74,9 +70,7 @@ pub unsafe extern "C" fn xenora_session_audio_read(
         if out_pcm.is_null() || out_bytes_read.is_null() || capacity > isize::MAX as u64 {
             return XENORA_INVALID_ARGUMENT;
         }
-        let Ok(mut slots) = SESSIONS.lock() else {
-            return XENORA_INTERNAL_ERROR;
-        };
+        let mut slots = sessions();
         if !is_live(&slots, session) {
             return XENORA_INVALID_HANDLE;
         }
@@ -108,9 +102,7 @@ pub unsafe extern "C" fn xenora_session_audio_render(
         {
             return XENORA_INVALID_ARGUMENT;
         }
-        let Ok(mut slots) = SESSIONS.lock() else {
-            return XENORA_INTERNAL_ERROR;
-        };
+        let mut slots = sessions();
         if !is_live(&slots, session) {
             return XENORA_INVALID_HANDLE;
         }
@@ -138,9 +130,7 @@ pub unsafe extern "C" fn xenora_session_audio_status(
         if out_queued_bytes.is_null() || out_underruns.is_null() || out_total_submitted.is_null() {
             return XENORA_INVALID_ARGUMENT;
         }
-        let Ok(slots) = SESSIONS.lock() else {
-            return XENORA_INTERNAL_ERROR;
-        };
+        let slots = sessions();
         if !is_live(&slots, session) {
             return XENORA_INVALID_HANDLE;
         }
@@ -160,9 +150,7 @@ pub extern "C" fn xenora_session_audio_set_volume(session: u64, volume: f32, mut
         if !(0.0..=1.0).contains(&volume) || volume.is_nan() {
             return XENORA_INVALID_ARGUMENT;
         }
-        let Ok(mut slots) = SESSIONS.lock() else {
-            return XENORA_INTERNAL_ERROR;
-        };
+        let mut slots = sessions();
         if !is_live(&slots, session) {
             return XENORA_INVALID_HANDLE;
         }
@@ -192,9 +180,7 @@ pub unsafe extern "C" fn xenora_session_vfs_set_root(
         if !path.exists() {
             return XENORA_INVALID_ARGUMENT;
         }
-        let Ok(mut slots) = SESSIONS.lock() else {
-            return XENORA_INTERNAL_ERROR;
-        };
+        let mut slots = sessions();
         if !is_live(&slots, session) {
             return XENORA_INVALID_HANDLE;
         }
@@ -234,9 +220,7 @@ pub unsafe extern "C" fn xenora_session_vfs_open(
             return XENORA_INVALID_ARGUMENT;
         };
 
-        let Ok(mut slots) = SESSIONS.lock() else {
-            return XENORA_INTERNAL_ERROR;
-        };
+        let mut slots = sessions();
         if !is_live(&slots, session) {
             return XENORA_INVALID_HANDLE;
         }
@@ -298,9 +282,7 @@ pub unsafe extern "C" fn xenora_session_vfs_read(
         if out_buffer.is_null() || out_bytes_read.is_null() {
             return XENORA_INVALID_ARGUMENT;
         }
-        let Ok(mut slots) = SESSIONS.lock() else {
-            return XENORA_INTERNAL_ERROR;
-        };
+        let mut slots = sessions();
         if !is_live(&slots, session) {
             return XENORA_INVALID_HANDLE;
         }
@@ -342,9 +324,7 @@ pub unsafe extern "C" fn xenora_session_vfs_seek(
         if out_new_offset.is_null() {
             return XENORA_INVALID_ARGUMENT;
         }
-        let Ok(mut slots) = SESSIONS.lock() else {
-            return XENORA_INTERNAL_ERROR;
-        };
+        let mut slots = sessions();
         if !is_live(&slots, session) {
             return XENORA_INVALID_HANDLE;
         }
@@ -381,9 +361,7 @@ pub unsafe extern "C" fn xenora_session_vfs_seek(
 #[unsafe(no_mangle)]
 pub extern "C" fn xenora_session_vfs_close(session: u64, file: u64) -> i32 {
     guarded(|| {
-        let Ok(mut slots) = SESSIONS.lock() else {
-            return XENORA_INTERNAL_ERROR;
-        };
+        let mut slots = sessions();
         if !is_live(&slots, session) {
             return XENORA_INVALID_HANDLE;
         }
@@ -417,9 +395,7 @@ fn run_audio_vfs_fixture(session: u64) -> Result<(Vec<u8>, usize), String> {
     imports.register("xenora.dll", "vfs_read_asset", move |args, _, memory| {
         let _handle = args.get(0, memory).map_err(ExitReason::MemoryFault)?;
         let count = args.get(1, memory).map_err(ExitReason::MemoryFault)? as usize;
-        let Ok(mut slots) = SESSIONS.lock() else {
-            return Err(ExitReason::IllegalInstruction(0xfe));
-        };
+        let mut slots = sessions();
         if !is_live(&slots, session) {
             return Err(ExitReason::IllegalInstruction(0xfd));
         }
@@ -444,9 +420,7 @@ fn run_audio_vfs_fixture(session: u64) -> Result<(Vec<u8>, usize), String> {
     imports.register("xenora.dll", "audio_submit_pcm", move |args, _, memory| {
         let byte_count = args.get(0, memory).map_err(ExitReason::MemoryFault)? as usize;
         let pcm_data = {
-            let Ok(slots) = SESSIONS.lock() else {
-                return Err(ExitReason::IllegalInstruction(0xfb));
-            };
+            let slots = sessions();
             if !is_live(&slots, session) {
                 return Err(ExitReason::IllegalInstruction(0xfa));
             }
@@ -468,9 +442,7 @@ fn run_audio_vfs_fixture(session: u64) -> Result<(Vec<u8>, usize), String> {
     let sink = Arc::clone(&frame_sink);
     imports.register("xenora.dll", "frame_submit_textured", move |_, _, _| {
         let tex_data = {
-            let Ok(slots) = SESSIONS.lock() else {
-                return Err(ExitReason::IllegalInstruction(0xf7));
-            };
+            let slots = sessions();
             if !is_live(&slots, session) {
                 return Err(ExitReason::IllegalInstruction(0xf6));
             }
@@ -565,10 +537,8 @@ pub unsafe extern "C" fn xenora_session_run_audio_vfs_fixture(
         if capacity < 16 {
             return XENORA_BUFFER_TOO_SMALL;
         }
-        match SESSIONS.lock() {
-            Ok(slots) if is_live(&slots, session) => {}
-            Ok(_) => return XENORA_INVALID_HANDLE,
-            Err(_) => return XENORA_INTERNAL_ERROR,
+        if !is_live(&sessions(), session) {
+            return XENORA_INVALID_HANDLE;
         }
         let Ok((pixels, audio_samples)) = run_audio_vfs_fixture(session) else {
             return XENORA_EXECUTION_FAILED;

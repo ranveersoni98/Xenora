@@ -124,8 +124,9 @@ pub struct BlendPass<'a> {
 impl NativeCompute {
     /// Draw a blended, write-masked offscreen pass and read back its colour.
     ///
-    /// Blend state and write mask are pipeline state in Metal, so each draw
-    /// gets its own pipeline built from exactly the draw's settings.
+    /// Blend state and write mask are pipeline state in Metal, so a draw's
+    /// pipeline is built from exactly its settings. Draws that repeat a
+    /// (write mask, blend) pair share one pipeline.
     ///
     /// # Errors
     ///
@@ -155,13 +156,23 @@ impl NativeCompute {
         autoreleasepool(|_| {
             let options = compile_options()?;
             let library = self.compile_library(DEPTH_SOURCE, &options)?;
-            let vertex = find_function(&library, "depth_vertex")?;
-            let fragment = find_function(&library, "depth_flat")?;
-            let pipelines = pass
-                .draws
-                .iter()
-                .map(|draw| self.blend_pipeline(&vertex, &fragment, draw))
-                .collect::<Result<Vec<_>, _>>()?;
+            let identity = library_identity(DEPTH_SOURCE, &options);
+            let library_id = match &identity {
+                LibraryIdentity::Hashed(id) => Some(*id),
+                LibraryIdentity::Text(_) => None,
+            };
+            let vertex = self.function_for_library(&library, library_id, "depth_vertex")?;
+            let fragment = self.function_for_library(&library, library_id, "depth_flat")?;
+            // Blend state and write mask are pipeline state, so draws with the
+            // same (write mask, blend) share one pipeline. Build each distinct
+            // state once, before encoding starts; a failed build is not stored,
+            // so the next draw with that state retries it.
+            let mut pipelines = PassMemo::default();
+            for draw in pass.draws {
+                pipelines.get_or_try_insert_with((draw.write_mask, draw.blend), || {
+                    self.blend_pipeline(&vertex, &fragment, draw, &identity)
+                })?;
+            }
             // Reuse a pooled Shared target when one of this extent is idle:
             // the pass clears it on load and the readback below runs only
             // after completion, so a recycled texture is invisible here.
@@ -220,8 +231,12 @@ impl NativeCompute {
                 znear: 0.0,
                 zfar: 1.0,
             });
-            for (index, (draw, pipeline)) in pass.draws.iter().zip(&pipelines).enumerate() {
-                encoder.setRenderPipelineState(pipeline);
+            for (index, draw) in pass.draws.iter().enumerate() {
+                encoder.setRenderPipelineState(
+                    pipelines
+                        .get(&(draw.write_mask, draw.blend))
+                        .expect("state requested above"),
+                );
                 let rgba = draw.color.map(|value| f32::from(value) / 255.0);
                 // SAFETY: The position buffer holds three float4s per draw and
                 // the vertex stage reads only this draw's three. The fragment
@@ -270,6 +285,7 @@ impl NativeCompute {
         vertex: &ProtocolObject<dyn MTLFunction>,
         fragment: &ProtocolObject<dyn MTLFunction>,
         draw: &BlendDraw,
+        library: &LibraryIdentity,
     ) -> Result<Retained<ProtocolObject<dyn MTLRenderPipelineState>>, MetalError> {
         let descriptor = MTLRenderPipelineDescriptor::new();
         descriptor.setVertexFunction(Some(vertex));
@@ -287,16 +303,55 @@ impl NativeCompute {
             attachment.setDestinationAlphaBlendFactor(blend.destination_alpha.metal());
             attachment.setAlphaBlendOperation(blend.alpha_operation.metal());
         }
-        let pipeline = self
-            .device
-            .newRenderPipelineStateWithDescriptor_error(&descriptor)
-            .map_err(|error| {
-                MetalError::new(
-                    "newRenderPipelineStateWithDescriptor",
-                    error.localizedDescription().to_string(),
-                )
-            })?;
+        // The shared cache keys on every descriptor input (functions, formats,
+        // sample count, blend and write mask), so identical pipelines are
+        // created once per process and device, also across passes.
+        let key = SimplePipelineKey::from_descriptor(
+            self.device.registryID(),
+            library.clone(),
+            ["depth_vertex", "depth_flat"],
+            &descriptor,
+            1,
+        );
+        let (pipeline, _reflection) = self.cached_render_pipeline(&descriptor, key)?;
         verify_render_validation(&pipeline)?;
         Ok(pipeline)
+    }
+}
+
+#[cfg(test)]
+mod blend_pipeline_tests {
+    use super::*;
+
+    fn draw(color: [u8; 4]) -> BlendDraw {
+        BlendDraw {
+            positions: [
+                [-1.0, -1.0, 0.5, 1.0],
+                [3.0, -1.0, 0.5, 1.0],
+                [-1.0, 3.0, 0.5, 1.0],
+            ],
+            color,
+            blend: None,
+            write_mask: ColorWriteMask::ALL,
+        }
+    }
+
+    /// Opaque draws with the same pipeline state overwrite each other
+    /// completely, so sharing one pipeline must leave the image unchanged.
+    #[test]
+    #[ignore = "requires a native Metal device"]
+    fn repeated_states_render_the_same_image() {
+        let gpu = NativeCompute::new().expect("Metal device");
+        let once = [draw([200, 100, 50, 255])];
+        let twice = [once[0], once[0]];
+        let render = |draws: &[BlendDraw]| {
+            gpu.render_blend(&BlendPass {
+                extent: [8, 8],
+                clear_color: [0; 4],
+                draws,
+            })
+            .expect("native blend pass")
+        };
+        assert_eq!(render(&once), render(&twice));
     }
 }

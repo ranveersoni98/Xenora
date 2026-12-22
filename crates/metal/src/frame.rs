@@ -22,12 +22,13 @@ use objc2::runtime::ProtocolObject;
 use objc2_foundation::{NSRange, NSString};
 use objc2_metal::{
     MTLBlitCommandEncoder, MTLBlitOption, MTLBuffer, MTLClearColor, MTLCommandBuffer,
-    MTLCommandEncoder, MTLCompareFunction, MTLCullMode, MTLDepthStencilDescriptor,
-    MTLDepthStencilState, MTLDevice, MTLIndexType, MTLLibrary, MTLLoadAction, MTLOrigin,
-    MTLPixelFormat, MTLPrimitiveType, MTLRenderCommandEncoder, MTLRenderPassDescriptor,
-    MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLResourceOptions, MTLScissorRect,
-    MTLSize, MTLStencilDescriptor, MTLStencilOperation, MTLStorageMode, MTLStoreAction, MTLTexture,
-    MTLTextureDescriptor, MTLTextureType, MTLTextureUsage, MTLViewport, MTLWinding,
+    MTLCommandEncoder, MTLCompareFunction, MTLCompileOptions, MTLCullMode,
+    MTLDepthStencilDescriptor, MTLDepthStencilState, MTLDevice, MTLIndexType, MTLLibrary,
+    MTLLoadAction, MTLOrigin, MTLPixelFormat, MTLPrimitiveType, MTLRenderCommandEncoder,
+    MTLRenderPassDescriptor, MTLRenderPipelineDescriptor, MTLRenderPipelineState,
+    MTLResourceOptions, MTLScissorRect, MTLSize, MTLStencilDescriptor, MTLStencilOperation,
+    MTLStorageMode, MTLStoreAction, MTLTexture, MTLTextureDescriptor, MTLTextureType,
+    MTLTextureUsage, MTLViewport, MTLWinding,
 };
 use xenora_frame::{
     BackendKind, BufferSlice, CompareFunction, CullMode, DepthState, Draw, Elements, Format,
@@ -293,6 +294,55 @@ fn clip_rect(draw: &Draw, desc: TextureDesc) -> Option<MTLScissorRect> {
     })
 }
 
+/// Compiles one static MSL library through the process-wide hashed library
+/// cache, so a second backend or presenter in this process reuses the
+/// compiled `MTLLibrary` instead of recompiling identical source.
+///
+/// This is the warm-hit half of the existing `compile_library`
+/// (`compute_parts/core_dispatch.rs`): the same content id
+/// ([`crate::archive::library_cache_id`]) over the source and scalar compile
+/// options, the same device-scoped in-memory LRU, and the same bounded serial
+/// compile gate around a cold miss (with a re-check under the gate so a
+/// waiter adopts the leader's result). The persisted-metallib half is not
+/// reachable here because its directory is derived from the attached
+/// binary-archive save paths, which are private to the compute context.
+pub(crate) fn compile_static_library(
+    device: &ProtocolObject<dyn MTLDevice>,
+    source: &str,
+    options: &MTLCompileOptions,
+) -> Result<Retained<ProtocolObject<dyn MTLLibrary>>, MetalError> {
+    let id = crate::archive::library_options_cache_eligible(options)
+        .then(|| crate::archive::library_cache_id(source, options));
+    let device_registry_id = device.registryID();
+    if let Some(id) = &id
+        && let Some(library) = crate::archive::hashed_library_memory_hit(device_registry_id, id)
+    {
+        return Ok(library);
+    }
+    crate::archive::with_serial_library_compile(|| {
+        // Another thread may have compiled this content while this one
+        // waited for a compile permit; adopt its library instead of a
+        // duplicate compile.
+        if let Some(id) = &id
+            && let Some(library) = crate::archive::hashed_library_memory_hit(device_registry_id, id)
+        {
+            return Ok(library);
+        }
+        let library = device
+            .newLibraryWithSource_options_error(&NSString::from_str(source), Some(options))
+            .map_err(|error| {
+                MetalError::new(
+                    "newLibraryWithSource",
+                    error.localizedDescription().to_string(),
+                )
+            })?;
+        if let Some(id) = &id {
+            crate::archive::store_hashed_library(device_registry_id, id, &library);
+        }
+        Ok(library)
+    })
+}
+
 impl MetalFrameBackend {
     /// A backend on the device of `gpu`, with its own timeline scheduler.
     ///
@@ -304,14 +354,7 @@ impl MetalFrameBackend {
             let device = gpu.device().retain();
             let timeline = Arc::new(gpu.new_timeline_scheduler()?);
             let options = compile_options()?;
-            let library = device
-                .newLibraryWithSource_options_error(&NSString::from_str(PROGRAMS), Some(&options))
-                .map_err(|error| {
-                    MetalError::new(
-                        "newLibraryWithSource",
-                        error.localizedDescription().to_string(),
-                    )
-                })?;
+            let library = compile_static_library(&device, PROGRAMS, &options)?;
             Ok(Self {
                 device,
                 timeline,
@@ -1136,6 +1179,19 @@ impl AsRef<[u8]> for Staging {
     }
 }
 
+impl Staging {
+    /// The staging bytes for rewriting, once the command buffer that filled
+    /// them completed.
+    fn as_mut(&mut self) -> &mut [u8] {
+        // SAFETY: `&mut self` is exclusive access to the owned buffer, nothing
+        // else writes it after completion, and `len` is the length it was
+        // allocated with.
+        unsafe {
+            std::slice::from_raw_parts_mut(self.buffer.contents().cast::<u8>().as_ptr(), self.len)
+        }
+    }
+}
+
 /// A readback the command buffer is writing.
 enum Pending {
     Texels(Staging),
@@ -1146,24 +1202,57 @@ enum Pending {
     },
 }
 
+/// Pack the stencil plane into the depth words of a `D24S8` readback, in
+/// place: each four-byte depth texel becomes one little-endian word holding
+/// the 24-bit UNORM depth and the 8-bit stencil.
+///
+/// Overwriting the depth staging buffer replaces the separate combined vector
+/// the old `flat_map(..).collect()` allocated, and this operation itself
+/// allocates nothing.
+fn pack_depth_stencil(depths: &mut [u8], stencil: &[u8]) {
+    let (words, _) = depths.as_chunks_mut::<4>();
+    for (bytes, &stencil) in words.iter_mut().zip(stencil) {
+        let depth = f64::from(f32::from_le_bytes(*bytes).clamp(0.0, 1.0));
+        let unorm = (depth * 16_777_215.0).round() as u32;
+        *bytes = (unorm | u32::from(stencil) << 24).to_le_bytes();
+    }
+}
+
 impl Pending {
     fn finish(self) -> Readback {
         match self {
             Self::Texels(staging) => Box::new(staging),
-            Self::DepthStencil { depth, stencil } => {
-                let (depths, _) = depth.as_ref().as_chunks::<4>();
-                let combined: Vec<u8> = depths
-                    .iter()
-                    .zip(stencil.as_ref())
-                    .flat_map(|(&bytes, &stencil)| {
-                        let depth = f64::from(f32::from_le_bytes(bytes).clamp(0.0, 1.0));
-                        let unorm = (depth * 16_777_215.0).round() as u32;
-                        (unorm | u32::from(stencil) << 24).to_le_bytes()
-                    })
-                    .collect();
-                Box::new(combined)
+            Self::DepthStencil { mut depth, stencil } => {
+                pack_depth_stencil(depth.as_mut(), stencil.as_ref());
+                Box::new(depth)
             }
         }
+    }
+}
+
+/// How a newly created private texture is zeroed before its first use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InitialClear {
+    /// Clear the colour attachment of each mip level in a render pass.
+    ColorPass,
+    /// Clear the depth and stencil planes in a render pass.
+    DepthPass,
+    /// Upload zeroes through a staging buffer and a blit.
+    Upload,
+}
+
+/// The cheapest correct zero-fill for `desc`.
+///
+/// A render pass clears an attachment, so it needs render-target usage;
+/// sampled-only colour textures keep the zero upload. Depth-stencil textures
+/// are always render targets of exactly one mip level.
+fn initial_clear(desc: &TextureDesc) -> InitialClear {
+    if desc.depth_stencil {
+        InitialClear::DepthPass
+    } else if desc.render_target {
+        InitialClear::ColorPass
+    } else {
+        InitialClear::Upload
     }
 }
 
@@ -1259,16 +1348,25 @@ impl FrameBackend for MetalFrameBackend {
                 .ok_or_else(|| failed("newTextureWithDescriptor"))?;
             self.textures.insert(id, Texture { desc, texture });
             // Private storage starts undefined; the contract is zero texels.
-            let (_, ticket) = self.commit(|backend, command| {
-                if desc.depth_stencil {
+            // A clear render pass writes the attachment directly, so it costs
+            // one pass instead of a staging write plus a blit read and write.
+            let (_, ticket) = self.commit(|backend, command| match initial_clear(&desc) {
+                InitialClear::DepthPass => {
                     let stencil = desc.format.has_stencil().then_some(0);
                     Self::encode_clear_depth(command, backend.texture(id)?, Some(0.0), stencil)
-                } else {
-                    (0..desc.mip_levels).try_for_each(|level| {
-                        let zeros = vec![0; desc.level_bytes(level)];
-                        backend.encode_upload(command, id, Region::whole(&desc, level), &zeros)
-                    })
                 }
+                InitialClear::ColorPass => (0..desc.mip_levels).try_for_each(|level| {
+                    let target = backend.view(TextureBinding {
+                        id,
+                        first_level: level,
+                        levels: 1,
+                    })?;
+                    Self::encode_clear(command, &target, [0.0; 4])
+                }),
+                InitialClear::Upload => (0..desc.mip_levels).try_for_each(|level| {
+                    let zeros = vec![0; desc.level_bytes(level)];
+                    backend.encode_upload(command, id, Region::whole(&desc, level), &zeros)
+                }),
             })?;
             // Later submissions follow it on the timeline; waiting here only
             // surfaces a failure to the creation that caused it.
@@ -1486,5 +1584,135 @@ mod tests {
         assert_eq!(backend.last_render_encoder_count(), 2);
         backend.destroy_texture(DEPTH);
         backend.destroy_texture(TARGET);
+    }
+}
+
+#[cfg(test)]
+mod clear_tests {
+    use super::*;
+
+    fn texture(
+        mip_levels: u32,
+        format: Format,
+        render_target: bool,
+        depth_stencil: bool,
+    ) -> TextureDesc {
+        TextureDesc {
+            width: 8,
+            height: 8,
+            mip_levels,
+            format,
+            render_target,
+            depth_stencil,
+        }
+    }
+
+    /// A private colour render target is zeroed by clear passes, one per mip
+    /// level, not by the staging upload plus blit.
+    #[test]
+    fn color_render_targets_clear_in_a_pass() {
+        let target = texture(3, Format::Rgba8Unorm, true, false);
+        assert_eq!(initial_clear(&target), InitialClear::ColorPass);
+        assert_ne!(initial_clear(&target), InitialClear::Upload);
+    }
+
+    /// A sampled-only colour texture cannot be a render attachment, so it
+    /// keeps the upload path.
+    #[test]
+    fn sampled_only_color_textures_upload() {
+        let sampled = texture(1, Format::Rgba8Unorm, false, false);
+        assert_eq!(initial_clear(&sampled), InitialClear::Upload);
+    }
+
+    /// Depth-stencil textures keep the depth clear pass.
+    #[test]
+    fn depth_stencil_textures_clear_depth() {
+        let depth = texture(1, Format::D32Float, false, true);
+        assert_eq!(initial_clear(&depth), InitialClear::DepthPass);
+    }
+}
+
+#[cfg(test)]
+mod readback_allocation_tests {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+    use std::hint::black_box;
+
+    use super::*;
+
+    /// Counts heap allocations per thread, like the mixer regression guard.
+    struct CountingAllocator;
+
+    thread_local! {
+        static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    fn record() {
+        let _ = ALLOCATIONS.try_with(|count| count.set(count.get() + 1));
+    }
+
+    // SAFETY: every method forwards its arguments unchanged to the system
+    // allocator and adds only a per-thread counter update that allocates
+    // nothing, so recording cannot recurse.
+    unsafe impl GlobalAlloc for CountingAllocator {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            record();
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            record();
+            unsafe { System.alloc_zeroed(layout) }
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            record();
+            unsafe { System.realloc(ptr, layout, new_size) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            unsafe { System.dealloc(ptr, layout) }
+        }
+    }
+
+    #[global_allocator]
+    static GLOBAL: CountingAllocator = CountingAllocator;
+
+    fn counted(work: impl FnOnce()) -> usize {
+        ALLOCATIONS.with(|count| count.set(0));
+        work();
+        ALLOCATIONS.with(Cell::get)
+    }
+
+    /// The D24S8 readback pack is the recurring host work in the frame path
+    /// that can be measured without a GPU. It rewrites the depth staging
+    /// buffer in place, so it must not allocate at all, and it must produce
+    /// exactly the bytes the old separate combined vector held.
+    #[test]
+    fn frame_depth_stencil_pack_allocates_nothing() {
+        let texels = 16u32 * 16;
+        let mut depths: Vec<u8> = (0..texels)
+            .flat_map(|texel| (texel as f32 / 512.0).to_le_bytes())
+            .collect();
+        let stencil: Vec<u8> = (0..texels).map(|texel| texel as u8).collect();
+        // The bytes the removed `flat_map(..).collect()` produced.
+        let expected: Vec<u8> = depths
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(&stencil)
+            .flat_map(|(&bytes, &stencil)| {
+                let depth = f64::from(f32::from_le_bytes(bytes).clamp(0.0, 1.0));
+                let unorm = (depth * 16_777_215.0).round() as u32;
+                (unorm | u32::from(stencil) << 24).to_le_bytes()
+            })
+            .collect();
+
+        let measured = counted(|| {
+            pack_depth_stencil(black_box(&mut depths), black_box(&stencil));
+        });
+
+        assert_eq!(depths, expected);
+        assert_eq!(measured, 0, "the in-place pack must not allocate");
     }
 }

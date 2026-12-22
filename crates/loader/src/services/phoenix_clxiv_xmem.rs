@@ -13,6 +13,18 @@ const HOOK_NAME: &[u8] = b"__XMemAllocationHooks__\0";
 const MAX_EXPORTS: u32 = 65536;
 const MAX_LIVE: usize = 65536;
 
+/// XMem hook diagnostics are opt-in: `XENORA_CLXIV_XMEM_TRACE` (any value
+/// except `0`) enables them. Unset keeps the CLI's stderr free of loader
+/// traces, while `XENORA_CLXIV_XMEM_HOOKS` alone only decides whether the
+/// hook dispatch is installed.
+macro_rules! xmem_trace {
+    ($($arg:tt)*) => {
+        if trace_enabled() {
+            eprintln!($($arg)*);
+        }
+    };
+}
+
 // Resolve only a data export in the mapped main image, not a forwarded export.
 // Use relocated memory contents, never preferred-base pointers from disk.
 fn export_slot(m: &GuestMemory) -> Result<Option<u64>, ExitReason> {
@@ -194,7 +206,7 @@ impl CallbackTask for Pending {
             // A resume on the wrong thread is Xenora bookkeeping gone
             // wrong, not a guest fault: an allocation answers null and a
             // free answers the void success value.
-            eprintln!(
+            xmem_trace!(
                 "[CLXIV] XMem hook resume teb mismatch wanted={:#x} got={teb:#x}; returning null",
                 self.teb
             );
@@ -222,21 +234,21 @@ impl CallbackTask for Pending {
                         })
                         .unwrap_or(true);
                     if rejected {
-                        eprintln!(
+                        xmem_trace!(
                             "[CLXIV] XMemAlloc hook result unusable value={value:#x} size={bytes:#x}; returning null"
                         );
                         return Ok(CallbackStep::Return(0));
                     }
                     s.live.insert(value, Live { bytes, free });
                 }
-                eprintln!("[CLXIV] XMemAlloc hook returned={value:#x} size={bytes:#x}");
+                xmem_trace!("[CLXIV] XMemAlloc hook returned={value:#x} size={bytes:#x}");
                 Ok(CallbackStep::Return(value))
             }
             Action::Free { ptr } => {
                 if s.live.remove(&ptr).is_some() {
-                    eprintln!("[CLXIV] XMemFree hook completed ptr={ptr:#x}");
+                    xmem_trace!("[CLXIV] XMemFree hook completed ptr={ptr:#x}");
                 } else {
-                    eprintln!("[CLXIV] XMemFree hook untracked ptr={ptr:#x} ignored");
+                    xmem_trace!("[CLXIV] XMemFree hook untracked ptr={ptr:#x} ignored");
                 }
                 Ok(CallbackStep::Return(0))
             }
@@ -255,18 +267,43 @@ fn hooks_enabled(value: Option<&std::ffi::OsStr>) -> bool {
     value != Some(std::ffi::OsStr::new("0"))
 }
 
+/// Trace flag decoding: any present value except exactly `0` enables it.
+fn trace_enabled_value(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|value| value != std::ffi::OsStr::new("0"))
+}
+
+fn trace_enabled() -> bool {
+    // Under test the flag is read fresh so a test can set and clear it; in
+    // the dispatch path it is cached after the first probe.
+    #[cfg(test)]
+    {
+        trace_enabled_value(std::env::var_os("XENORA_CLXIV_XMEM_TRACE").as_deref())
+    }
+    #[cfg(not(test))]
+    {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ENABLED.get_or_init(|| {
+            trace_enabled_value(std::env::var_os("XENORA_CLXIV_XMEM_TRACE").as_deref())
+        })
+    }
+}
+
 pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
     if !hooks_enabled(std::env::var_os("XENORA_CLXIV_XMEM_HOOKS").as_deref()) {
-        eprintln!("[CLXIV] XMemAlloc/XMemFree hook dispatch disabled by XENORA_CLXIV_XMEM_HOOKS=0");
+        xmem_trace!(
+            "[CLXIV] XMemAlloc/XMemFree hook dispatch disabled by XENORA_CLXIV_XMEM_HOOKS=0"
+        );
         return;
     }
     if !registry.can_attach_phoenix_callback("xmem.dll", "XMemAlloc")
         || !registry.can_attach_phoenix_callback("xmem.dll", "XMemFree")
     {
-        eprintln!("[CLXIV] XMemAlloc/XMemFree plain handlers missing; hook dispatch not installed");
+        xmem_trace!(
+            "[CLXIV] XMemAlloc/XMemFree plain handlers missing; hook dispatch not installed"
+        );
         return;
     }
-    eprintln!("[CLXIV] installed XMemAlloc/XMemFree export dispatch");
+    xmem_trace!("[CLXIV] installed XMemAlloc/XMemFree export dispatch");
     let shared: Shared = Arc::default();
     let s = shared.clone();
     let host = state.clone();
@@ -281,7 +318,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         let hook_pair = match hooks(m) {
             Ok(pair) => pair,
             Err(error) => {
-                eprintln!(
+                xmem_trace!(
                     "[CLXIV] XMemAlloc hooks unusable error={error:?}; using default allocator"
                 );
                 None
@@ -315,15 +352,17 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
             Err(_) => true,
         };
         if hook_busy {
-            eprintln!(
+            xmem_trace!(
                 "[CLXIV] XMemAlloc hook unavailable size={:#x} attr={:#x}; using default allocator",
-                a.rcx, a.rdx
+                a.rcx,
+                a.rdx
             );
             return Ok(CallbackStart::Return(default_alloc(&host, m, a.rcx, a.rdx)));
         }
-        eprintln!(
+        xmem_trace!(
             "[CLXIV] XMemAlloc hook entry={entry:#x} size={:#x} attr={:#x} teb={teb:#x}",
-            a.rcx, a.rdx
+            a.rcx,
+            a.rdx
         );
         Ok(CallbackStart::Call {
             entry,
@@ -351,7 +390,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
             if m.release_xmem_allocation(ptr) {
                 return Ok(CallbackStart::Return(0));
             }
-            eprintln!("[CLXIV] XMemFree untracked ptr={ptr:#x} ignored");
+            xmem_trace!("[CLXIV] XMemFree untracked ptr={ptr:#x} ignored");
             return Ok(CallbackStart::Return(0));
         };
         if !st.busy.insert(teb) {
@@ -362,12 +401,13 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
             // that legitimately reuses the address look like an
             // overlap and be rejected with null.
             st.live.remove(&ptr);
-            eprintln!("[CLXIV] XMemFree hook busy ptr={ptr:#x} tracking dropped");
+            xmem_trace!("[CLXIV] XMemFree hook busy ptr={ptr:#x} tracking dropped");
             return Ok(CallbackStart::Return(0));
         }
-        eprintln!(
+        xmem_trace!(
             "[CLXIV] XMemFree hook entry={:#x} ptr={ptr:#x} attr={:#x}",
-            live.free, a.rdx
+            live.free,
+            a.rdx
         );
         Ok(CallbackStart::Call {
             entry: live.free,
@@ -608,25 +648,100 @@ mod tests {
         assert!(!hooks_enabled(Some(std::ffi::OsStr::new("0"))));
     }
 
-    /// Serialize the tests that set `XENORA_CLXIV_XMEM_HOOKS`: cargo runs
-    /// tests on several threads in one process, and a leaked value would
-    /// flip another test's install decision. The previous value is
-    /// restored before the guard drops.
-    fn with_xmem_hooks_env<T>(value: Option<&str>, body: impl FnOnce() -> T) -> T {
-        static ENV_LOCK: Mutex<()> = Mutex::new(());
-        let _guard = ENV_LOCK
+    #[test]
+    fn phoenix_clxiv_trace_is_opt_in() {
+        // Diagnostics stay off unless a trace value other than `0` is set.
+        assert!(!trace_enabled_value(None));
+        assert!(!trace_enabled_value(Some(std::ffi::OsStr::new("0"))));
+        assert!(trace_enabled_value(Some(std::ffi::OsStr::new("1"))));
+        assert!(trace_enabled_value(Some(std::ffi::OsStr::new("xmem"))));
+    }
+
+    #[test]
+    fn phoenix_clxiv_register_keeps_stderr_empty_by_default() {
+        // Installing the hook dispatch is a normal path, not a diagnostic:
+        // with no trace switch set it must not write to the CLI's stderr.
+        let _guard = env_lock();
+        let hooks = set_env("XENORA_CLXIV_XMEM_HOOKS", None);
+        let trace = set_env("XENORA_CLXIV_XMEM_TRACE", None);
+        let (mut registry, state) = plain_xmem_registry();
+        let stderr = capture_stderr(|| register(&mut registry, &state));
+        restore_env("XENORA_CLXIV_XMEM_TRACE", trace);
+        restore_env("XENORA_CLXIV_XMEM_HOOKS", hooks);
+        assert_eq!(stderr, "", "default XMem hook registration wrote stderr");
+        // Silent does not mean skipped: both callbacks are installed.
+        assert!(!registry.can_attach_phoenix_callback("xmem.dll", "XMemAlloc"));
+        assert!(!registry.can_attach_phoenix_callback("xmem.dll", "XMemFree"));
+    }
+
+    /// Serialize the tests that set XMem environment variables or redirect
+    /// stderr: cargo runs tests on several threads in one process, and a
+    /// leaked value or an interleaved write would flip another test's
+    /// observation. The previous value is restored before the guard drops.
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    fn env_lock() -> std::sync::MutexGuard<'static, ()> {
+        ENV_LOCK
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let previous = std::env::var_os("XENORA_CLXIV_XMEM_HOOKS");
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn set_env(name: &str, value: Option<&str>) -> Option<std::ffi::OsString> {
+        let previous = std::env::var_os(name);
         match value {
-            Some(v) => unsafe { std::env::set_var("XENORA_CLXIV_XMEM_HOOKS", v) },
-            None => unsafe { std::env::remove_var("XENORA_CLXIV_XMEM_HOOKS") },
+            Some(v) => unsafe { std::env::set_var(name, v) },
+            None => unsafe { std::env::remove_var(name) },
         }
-        let out = body();
+        previous
+    }
+
+    fn restore_env(name: &str, previous: Option<std::ffi::OsString>) {
         match previous {
-            Some(v) => unsafe { std::env::set_var("XENORA_CLXIV_XMEM_HOOKS", v) },
-            None => unsafe { std::env::remove_var("XENORA_CLXIV_XMEM_HOOKS") },
+            Some(v) => unsafe { std::env::set_var(name, v) },
+            None => unsafe { std::env::remove_var(name) },
         }
+    }
+
+    fn with_xmem_hooks_env<T>(value: Option<&str>, body: impl FnOnce() -> T) -> T {
+        let _guard = env_lock();
+        let previous = set_env("XENORA_CLXIV_XMEM_HOOKS", value);
+        let out = body();
+        restore_env("XENORA_CLXIV_XMEM_HOOKS", previous);
+        out
+    }
+
+    /// Run `body` with file descriptor 2 redirected into a temporary file and
+    /// return everything it wrote to stderr. Callers hold [`env_lock`] so no
+    /// other test writes while the descriptor is redirected.
+    fn capture_stderr(body: impl FnOnce()) -> String {
+        use std::io::Read;
+        use std::os::fd::AsRawFd;
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "xenora-clxiv-stderr-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap();
+        let saved = unsafe { libc::dup(2) };
+        assert!(saved >= 0, "dup of stderr failed");
+        assert_eq!(unsafe { libc::dup2(file.as_raw_fd(), 2) }, 2);
+        body();
+        assert_eq!(unsafe { libc::dup2(saved, 2) }, 2);
+        unsafe { libc::close(saved) };
+        drop(file);
+        let mut out = String::new();
+        std::fs::File::open(&path)
+            .unwrap()
+            .read_to_string(&mut out)
+            .unwrap();
+        let _ = std::fs::remove_file(&path);
         out
     }
 

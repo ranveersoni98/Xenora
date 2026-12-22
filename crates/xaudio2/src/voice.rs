@@ -204,8 +204,23 @@ pub(crate) fn advance_bounded(
     budget: usize,
 ) -> Result<Vec<Event>, Error> {
     let mut events = Vec::new();
+    advance_bounded_into(state, frames, budget, &mut events)?;
+    Ok(events)
+}
+
+/// Advance a staged source, appending reached events to a caller-owned
+/// buffer so the steady mixer path reuses one allocation per source instead
+/// of allocating a fresh vector every render block. `budget` bounds the
+/// number of events appended by this call.
+pub(crate) fn advance_bounded_into(
+    state: &mut SourceState,
+    frames: u32,
+    budget: usize,
+    events: &mut Vec<Event>,
+) -> Result<(), Error> {
+    let base = events.len();
     let mut record = |event| {
-        if events.len() == budget {
+        if events.len() - base == budget {
             Err(Error::OutOfMemory("the playback event budget is exhausted"))
         } else {
             events.push(event);
@@ -213,7 +228,7 @@ pub(crate) fn advance_bounded(
         }
     };
     if !state.started {
-        return Ok(events);
+        return Ok(());
     }
     let mut remaining = frames;
     while remaining > 0 {
@@ -257,5 +272,5 @@ pub(crate) fn advance_bounded(
         state.frame_remainder = 0;
         state.previous_frame = None;
     }
-    Ok(events)
+    Ok(())
 }

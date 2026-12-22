@@ -145,17 +145,20 @@ pub(super) fn read_write_file_typed(
     }
     // PHOENIX_CXI_SYNC_OFFSET: a synchronous handle can use a non-null
     // OVERLAPPED to specify a byte offset. It still completes before return.
-    // The same immediate completion serves a streamed overlapped read
-    // with no IOCP association (the Bink movie shape): the pread below
-    // is already position-independent, Internal/InternalHigh and the
-    // next offset are filled before return, and a nonzero hEvent is
-    // signaled on success. Every other overlapped shape keeps its
-    // explicit refusal below or the IOCP branch further down.
+    // An overlapped read with no IOCP association completes immediately too:
+    // its OVERLAPPED carries the offset, Internal/InternalHigh are filled
+    // before return, and a nonzero hEvent is signaled on success. A caller
+    // that polls the OVERLAPPED (or retries while ReadFile reports an
+    // unhandled error) must see a completion, never a permanent refusal:
+    // the guest's synchronous wrapper at 0x140314200 retries every error
+    // except ERROR_INVALID_HANDLE/EOF/INVALID_PARAMETER with Sleep(1), so a
+    // persistent ERROR_NOT_SUPPORTED parks it forever. The IOCP branch
+    // below still owns reads that have a completion port.
     if overlapped != 0
         && !writing
         && !is_nul_path(&file.path)
         && !file.reparse
-        && (!file.overlapped || (stream.is_some() && file.completion.is_none()))
+        && (!file.overlapped || file.completion.is_none())
     {
         if transferred_out != 0 {
             if memory.check_write(transferred_out, 4).is_err() {

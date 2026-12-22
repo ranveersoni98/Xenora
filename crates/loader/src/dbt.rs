@@ -1134,6 +1134,140 @@ mod mxcsr_fpcr_tests {
 }
 
 #[cfg(test)]
+mod link_publication_tests {
+    use super::{DbtEngine, LinkTarget, RETIRED_EPOCH, SharedLinkArena};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// The stub in `emit_link_exit` samples a slot target, then the
+    /// target's epoch, then its body. Publication must never pair a live
+    /// epoch with a body from another publication: the stub would branch
+    /// into code the dispatcher did not verify for that epoch. Every
+    /// publication here uses a unique epoch and a body derived from it,
+    /// so a pair is consistent exactly when the body matches the epoch.
+    #[test]
+    fn a_live_epoch_is_never_paired_with_another_publication_s_body() {
+        let arena = SharedLinkArena::new();
+        let links = arena.allocate(0x1000, false);
+        // SAFETY: the record is owned by `arena`, which outlives the writer
+        // thread (joined below).
+        let target = unsafe { std::ptr::addr_of_mut!((*links).target) };
+        fn body_for(epoch: u64) -> u64 {
+            epoch * 0x1000 + 0xabc
+        }
+        DbtEngine::publish_link_target(target, body_for(1), 1);
+        let writer_done = Arc::new(AtomicBool::new(false));
+        let done = Arc::clone(&writer_done);
+        let target_addr = target as usize;
+        let writer = std::thread::spawn(move || {
+            let target = target_addr as *mut LinkTarget;
+            for epoch in 2..200_000u64 {
+                DbtEngine::publish_link_target(target, body_for(epoch), epoch);
+            }
+            done.store(true, Ordering::Release);
+        });
+        let mut consistent = 0u64;
+        while !writer_done.load(Ordering::Acquire) {
+            let first = DbtEngine::load_link_epoch(target);
+            if first == RETIRED_EPOCH {
+                continue;
+            }
+            let body = DbtEngine::load_link_word(DbtEngine::link_body_word(target));
+            let second = DbtEngine::load_link_epoch(target);
+            // Only a sample whose epoch did not change across the body read
+            // can be judged: epochs are unique, so an unchanged epoch means
+            // no publication completed in between.
+            if first == second {
+                assert_eq!(
+                    body,
+                    body_for(first),
+                    "live epoch {first} paired with body {body:#x}"
+                );
+                consistent += 1;
+            }
+        }
+        writer.join().unwrap();
+        assert!(consistent > 0, "reader never sampled a stable live epoch");
+    }
+}
+
+#[cfg(test)]
+mod shared_reclamation_tests {
+    use super::*;
+    use crate::dbt_pressure::{CachePressure, Pressure, PressureSample};
+    use crate::memory::{GuestMemory, MemoryPermissions};
+    use std::time::Instant;
+
+    const CODE: u64 = 0x1000;
+
+    /// One translated block on an engine that has both reclamation paths
+    /// armed, so a missing guard would actually discard the arena.
+    fn engine_with_translation() -> DbtEngine {
+        let code = [0xB8, 0x01, 0x00, 0x00, 0x00, 0xF4]; // mov eax, 1; hlt
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(CODE, code.len(), MemoryPermissions::READ_EXECUTE, &code)
+            .unwrap();
+        let mut engine = DbtEngine::new(64 * 1024).unwrap();
+        engine.set_jit_recycling(true);
+        let mut cpu = CpuState::new(CODE, 0);
+        // A full block budget keeps the translation in the main block cache.
+        let result = engine.run(&mut cpu, &mut memory, MAX_BLOCK_INSTRUCTIONS);
+        assert_eq!(result.exit_reason, ExitReason::Halt);
+        // A pressure policy is installed only after the run, so the run
+        // itself never samples the real host pressure.
+        engine.cache_pressure = Some(CachePressure::new(PressureSample::default()));
+        assert!(engine.recycle_jit_on_exhaustion);
+        assert!(engine.cache_pressure.is_some());
+        assert!(engine.jit.used() > 0);
+        engine
+    }
+
+    /// Creating a sibling must disable reclamation on the parent as well,
+    /// and a later configuration call must not re-enable it: the shared
+    /// arena cannot be discarded while the family exists.
+    #[test]
+    fn minting_a_sibling_disables_reclamation_structurally() {
+        let mut engine = engine_with_translation();
+        let _sibling = engine.sibling();
+        assert!(!engine.recycle_jit_on_exhaustion);
+        assert!(engine.cache_pressure.is_none());
+        engine.set_jit_recycling(true);
+        assert!(
+            !engine.recycle_jit_on_exhaustion,
+            "reclamation was re-enabled after the family existed"
+        );
+        let used = engine.jit.used();
+        engine.recycle_jit();
+        assert_eq!(engine.jit_recycles(), 0);
+        assert_eq!(engine.jit.used(), used);
+        assert!(!engine.block_cache.is_empty());
+    }
+
+    /// A pressure policy installed after the family exists must not retire
+    /// the shared arena even when it requests reclamation: the guard is in
+    /// the path, not in the caller's convention.
+    #[test]
+    fn host_pressure_never_discards_a_sibling_family_arena() {
+        let mut engine = engine_with_translation();
+        let _sibling = engine.sibling();
+        let initial = PressureSample::default();
+        engine.cache_pressure = Some(CachePressure::new(initial));
+        let warning = initial.record(Pressure::Warning);
+        let now = Instant::now();
+        let used = engine.jit.used();
+        // Non-null so a missing guard would also take the retire path.
+        let mut missed = 0x1000 as *mut LinkSlot;
+        engine.apply_cache_pressure(warning, || now, &mut missed);
+        assert_eq!(engine.jit_recycles(), 0);
+        assert_eq!(engine.jit.used(), used);
+        assert!(!engine.block_cache.is_empty());
+        assert!(!engine.pressure_retires_pending_link);
+        assert_eq!(missed, 0x1000 as *mut LinkSlot);
+    }
+}
+
+#[cfg(test)]
 mod select_block_hit_timing {
     use super::{DbtEngine, MAX_BLOCK_INSTRUCTIONS};
     use crate::memory::{GuestMemory, MemoryPermissions};
@@ -1399,13 +1533,19 @@ impl DbtEngine {
     /// preferences, memory reporting and profiling flag match the
     /// original. The persistent translation cache, host-pressure observer,
     /// hot-block profiler and metrics stay per engine; the sibling starts
-    /// with a fresh watch snapshot (the RIP registry itself is global) and
-    /// with JIT reclamation disabled, because both reclamation paths
-    /// discard the shared code arena that siblings may still point into
-    /// (see `disable_shared_jit_reclamation`).
+    /// with a fresh watch snapshot (the RIP registry itself is global).
+    ///
+    /// Minting a sibling is also the point where the family stops being able
+    /// to reclaim its shared code arena: both reclamation paths discard code
+    /// that siblings may still point into, so this method disables them on
+    /// the parent as well as leaving them off on the new engine. The guard
+    /// lives in the reclamation paths themselves (see `family_shared`), so a
+    /// later `set_jit_recycling(true)` or a fresh pressure observer cannot
+    /// re-enable them by accident.
     pub(crate) fn sibling(&mut self) -> Self {
         use std::sync::atomic::Ordering;
         self.epoch_shared.store(true, Ordering::Relaxed);
+        self.disable_shared_jit_reclamation();
         // A lone engine advances its epoch locally without touching the
         // shared counter (see `advance_epoch`). Publish that epoch before
         // handing out a sibling: the sibling adopts the counter, and it
@@ -1568,18 +1708,40 @@ impl DbtEngine {
     /// a compaction that evicts the coldest quarter of cached blocks and
     /// replays the survivors (see `compact_jit_cache_on_exhaustion`), then,
     /// only if the pending block still does not fit, a full recycle.
+    /// Re-enabling is refused once the engine belongs to a family: the
+    /// shared code arena may not be recycled while siblings can point into
+    /// it (see [`Self::family_shared`]).
     pub fn set_jit_recycling(&mut self, enabled: bool) {
-        self.recycle_jit_on_exhaustion = enabled;
+        self.recycle_jit_on_exhaustion = enabled && !self.family_shared();
     }
 
     pub fn jit_recycles(&self) -> u64 {
         self.jit_recycles
     }
 
+    /// Whether this engine belongs to a family of engines over one shared
+    /// code arena. `sibling` sets it on both sides before either can run, and
+    /// it never clears: once a family exists, no engine may discard or
+    /// recycle the arena, because siblings hold cached blocks and link
+    /// targets into it and nothing rewrites those references. Callers cannot
+    /// opt out by configuration; the reclamation paths check this flag
+    /// themselves.
+    fn family_shared(&self) -> bool {
+        self.epoch_shared.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// No native block may be on the stack, and the dispatcher must discard
     /// its pending LinkSlot pointer before calling this method. Old native
     /// code and every host pointer embedded in it become unreachable together.
     fn recycle_jit(&mut self) {
+        if self.family_shared() {
+            // A sibling may be executing or hold pointers into this arena;
+            // the caller reports exhaustion instead of invalidating them.
+            if std::env::var_os("XENORA_JIT_TRACE").is_some() {
+                eprintln!("[jit-cache] recycle refused: code arena shared by sibling engines");
+            }
+            return;
+        }
         let used = self.jit.used();
         self.retire_translations();
         // Mirror the pressure-retirement path below: `discard_code` retires
@@ -1625,6 +1787,12 @@ impl DbtEngine {
     /// discarding anything when fewer than two blocks are cached, leaving
     /// the caller to fall back to a full recycle.
     fn compact_jit_cache_on_exhaustion(&mut self) -> bool {
+        if self.family_shared() {
+            // Compaction retires and discards the shared arena exactly like a
+            // full recycle; a sibling's blocks would dangle. Report no
+            // progress so the caller surfaces exhaustion.
+            return false;
+        }
         enum SurvivorKey {
             Full(u64),
             Limited((u64, usize)),
@@ -1840,10 +2008,8 @@ impl DbtEngine {
         );
         if !links.is_null() {
             // SAFETY: owned by `self.links`; the emitted code is not running.
-            unsafe {
-                (*links).target.body = emitted as u64 + body as u64 * 4;
-                (*links).target.verified_epoch = RETIRED_EPOCH;
-            }
+            let target = unsafe { std::ptr::addr_of_mut!((*links).target) };
+            Self::publish_link_target(target, emitted as u64 + body as u64 * 4, RETIRED_EPOCH);
         }
         Some(CachedBlock {
             code: emitted,
@@ -1893,6 +2059,13 @@ impl DbtEngine {
         clock: impl FnOnce() -> Instant,
         missed_slot: &mut *mut LinkSlot,
     ) {
+        if self.family_shared() {
+            // Both reclamation responses here (advising the inactive suffix
+            // and retiring the whole arena) discard code a sibling may hold
+            // pointers into. Leave the policy limit alone and let the family
+            // run until exhaustion is reported.
+            return;
+        }
         let Some(adjustment) = self
             .cache_pressure
             .as_mut()
@@ -2733,6 +2906,8 @@ impl DbtEngine {
                 wait_hint: 0,
                 fallback_hist: [0; FALLBACK_HISTOGRAM_CLASSES],
                 fallback_hist_enabled,
+                rep_retired: 0,
+                budget: remaining as u64,
             };
 
             self.metrics.dbt_dispatches += 1;
@@ -2767,7 +2942,11 @@ impl DbtEngine {
             if let Some(started) = dispatch_started {
                 self.profile.dispatch_ns += started.elapsed().as_nanos();
             }
-            let executed = (headroom - ctx.headroom) as usize + insns_in_block as usize;
+            // A bulk REP MOVS/STOS retires once in the block but one step per
+            // element in the interpreter; the helper records the difference.
+            let executed = (headroom - ctx.headroom) as usize
+                + insns_in_block as usize
+                + ctx.rep_retired as usize;
             instructions_count += executed;
             self.metrics.instructions_executed += executed;
             self.metrics.interpreter_fallbacks += ctx.helper_instructions as usize;
@@ -2884,6 +3063,96 @@ impl DbtEngine {
         }
     }
 
+    /// Atomic views of the link words shared with a sibling engine's exit
+    /// stub.
+    ///
+    /// `emit_link_exit` loads a [`LinkSlot`]'s target, then that
+    /// [`LinkTarget`]'s `verified_epoch`, then its `body`, with ordinary
+    /// loads. A stub can run on another host thread while this engine's
+    /// dispatcher updates the same records, so every Rust-side access goes
+    /// through these helpers:
+    ///
+    /// - a target's body is only replaced while its epoch is
+    ///   [`RETIRED_EPOCH`] (retired with release ordering first), and the
+    ///   authorising epoch is stored with release ordering last, so a stub
+    ///   that observes a live epoch also observes the body it names;
+    /// - a slot's target is stored with release ordering, so a stub that
+    ///   observes the new target also observes the epoch published before
+    ///   it (the target load is address-dependent on the epoch load, which
+    ///   AArch64 orders).
+    ///
+    /// Otherwise a stub could pair a live epoch with a body from another
+    /// publication and branch into code the dispatcher no longer vouches
+    /// for. A stub that reads a retired or stale epoch returns to the
+    /// dispatcher, which reinstalls the link.
+    ///
+    /// Ordering reference:
+    /// <https://doc.rust-lang.org/std/sync/atomic/enum.Ordering.html>.
+    /// AArch64 memory-model references:
+    /// <https://developer.arm.com/documentation/100941/latest/> and
+    /// <https://developer.arm.com/documentation/102336/latest/>.
+    fn link_word(word: *mut u64) -> *mut std::sync::atomic::AtomicU64 {
+        word.cast()
+    }
+
+    fn load_link_word(word: *mut u64) -> u64 {
+        // SAFETY: `word` is an 8-byte aligned link field in the link arena,
+        // which outlives every engine that can reach it. `AtomicU64` has
+        // the same size and alignment as `u64`.
+        unsafe { (*Self::link_word(word)).load(std::sync::atomic::Ordering::Acquire) }
+    }
+
+    fn store_link_word(word: *mut u64, value: u64) {
+        // SAFETY: as in `load_link_word`.
+        unsafe { (*Self::link_word(word)).store(value, std::sync::atomic::Ordering::Release) }
+    }
+
+    fn link_epoch_word(target: *mut LinkTarget) -> *mut u64 {
+        // SAFETY: `addr_of_mut!` forms a place without reading through
+        // `target`; the caller passes a live link record.
+        unsafe { std::ptr::addr_of_mut!((*target).verified_epoch) }
+    }
+
+    fn link_body_word(target: *mut LinkTarget) -> *mut u64 {
+        // SAFETY: as in `link_epoch_word`.
+        unsafe { std::ptr::addr_of_mut!((*target).body) }
+    }
+
+    fn link_slot_target_word(slot: *mut LinkSlot) -> *mut u64 {
+        // SAFETY: as in `link_epoch_word`.
+        unsafe { std::ptr::addr_of_mut!((*slot).target) }
+    }
+
+    fn load_link_epoch(target: *mut LinkTarget) -> u64 {
+        Self::load_link_word(Self::link_epoch_word(target))
+    }
+
+    fn load_link_slot_target(slot: *mut LinkSlot) -> u64 {
+        Self::load_link_word(Self::link_slot_target_word(slot))
+    }
+
+    fn store_link_slot_target(slot: *mut LinkSlot, target: u64) {
+        Self::store_link_word(Self::link_slot_target_word(slot), target);
+    }
+
+    /// Publish a target's `body` and the `epoch` that authorises it.
+    ///
+    /// Retiring the epoch first is what makes the pair observable as a
+    /// pair: a stub that sampled the old epoch before the body changed
+    /// falls back to the dispatcher instead of following the old body
+    /// under a live epoch, and the release store of the new epoch orders
+    /// the body store before it.
+    fn publish_link_target(target: *mut LinkTarget, body: u64, epoch: u64) {
+        Self::store_link_word(Self::link_epoch_word(target), RETIRED_EPOCH);
+        // SAFETY: the record is owned by the link arena and its epoch is
+        // retired, so no stub follows this body while it is replaced.
+        unsafe {
+            (*Self::link_word(Self::link_body_word(target)))
+                .store(body, std::sync::atomic::Ordering::Relaxed);
+        }
+        Self::store_link_word(Self::link_epoch_word(target), epoch);
+    }
+
     /// Point `slot`, which a block's exit stub could not follow, at the block
     /// the dispatcher then selected, when that is a full block for the
     /// slot's own successor address.
@@ -2898,7 +3167,7 @@ impl DbtEngine {
                 return;
             }
             let target = std::ptr::addr_of!((*selected.links).target) as u64;
-            if (*slot).target != target {
+            if Self::load_link_slot_target(slot) != target {
                 if let Some(site) = (*slot).branch_site.as_mut() {
                     // The dispatcher exclusively owns this engine and no
                     // translated code is executing. Publish before changing
@@ -2914,11 +3183,14 @@ impl DbtEngine {
                     } else if self.jit.unlink_branch(site).is_err() {
                         // A failed unlink must never make a stale direct
                         // branch reachable under a newly verified target.
-                        (*slot).target = 0;
+                        Self::store_link_slot_target(slot, 0);
                         return;
                     }
                 }
-                (*slot).target = target;
+                // Release: the target's epoch was published before this
+                // pointer, so a stub that observes the new target also
+                // observes the epoch that authorises its body.
+                Self::store_link_slot_target(slot, target);
                 self.link_metrics.links_installed += 1;
             }
         }
@@ -2986,11 +3258,16 @@ impl DbtEngine {
                         // its new translation fails, so it is retired only once.
                         // SAFETY: as before, the record belongs to the entry this
                         // engine just probed and no translated code runs for it.
-                        if !links.is_null()
-                            && unsafe { (*links).target.verified_epoch } != RETIRED_EPOCH
-                        {
-                            unsafe { (*links).target.verified_epoch = RETIRED_EPOCH };
-                            self.link_metrics.targets_retired += 1;
+                        if !links.is_null() {
+                            // SAFETY: the record belongs to the entry this
+                            // engine just probed. Retire with release ordering
+                            // so a stub on a sibling thread that observes the
+                            // retired epoch also stops following the body.
+                            let target = unsafe { std::ptr::addr_of_mut!((*links).target) };
+                            if Self::load_link_epoch(target) != RETIRED_EPOCH {
+                                Self::store_link_word(Self::link_epoch_word(target), RETIRED_EPOCH);
+                                self.link_metrics.targets_retired += 1;
+                            }
                         }
                         self.metrics.blocks_invalidated += 1;
                         if !miss_counted {
@@ -3294,10 +3571,8 @@ impl DbtEngine {
         );
         if !links.is_null() {
             // SAFETY: owned by `self.links`; the emitted code is not running.
-            unsafe {
-                (*links).target.body = emitted as u64 + body as u64 * 4;
-                (*links).target.verified_epoch = self.epoch;
-            }
+            let target = unsafe { std::ptr::addr_of_mut!((*links).target) };
+            Self::publish_link_target(target, emitted as u64 + body as u64 * 4, self.epoch);
         }
 
         let source = if portable

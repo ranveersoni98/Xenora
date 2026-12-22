@@ -28,9 +28,11 @@ final class BundledToolModel {
 
     private var runner: ToolProcessRunner?
     private var task: Task<Void, Never>?
+    private var workTask: Task<ToolRunResult, Never>?
 
     func cancel() {
         runner?.cancel()
+        workTask?.cancel()
         task?.cancel()
     }
 
@@ -66,24 +68,31 @@ final class BundledToolModel {
         let env = ProcessInfo.processInfo.environment.merging(environmentOverrides) { _, new in new }
         let toolRunner = ToolProcessRunner()
         runner = toolRunner
-        task = Task {
-            let result = await Task.detached(priority: .userInitiated) {
-                toolRunner.run(executable: binary, arguments: arguments, environment: env,
-                               timeout: timeout, onChunk: { isStderr, data in
-                    Task { @MainActor in self.appendChunk(isStderr: isStderr, data: data) }
-                })
-            }.value
-            stdoutData = result.stdoutData
-            stderrData = result.stderrData
-            status = result.status
-            truncated = result.truncated
-            timedOut = result.timedOut
-            launchError = result.launchError
+        // The blocking helper run lives on a detached task; keep its handle so
+        // cancel() can reach it instead of only cancelling the UI-side waiter.
+        let work = Task.detached(priority: .userInitiated) { [weak self] in
+            toolRunner.run(executable: binary, arguments: arguments, environment: env,
+                           timeout: timeout, onChunk: { isStderr, data in
+                Task { @MainActor in self?.appendChunk(isStderr: isStderr, data: data) }
+            })
+        }
+        workTask = work
+        task = Task { [weak self] in
+            let result = await work.value
+            guard let self else { return }
+            self.stdoutData = result.stdoutData
+            self.stderrData = result.stderrData
+            self.status = result.status
+            self.truncated = result.truncated
+            self.timedOut = result.timedOut
+            self.launchError = result.launchError
             if parseDoctorJSON {
-                doctorReport = DoctorReport.parse(result.stdoutText)
+                self.doctorReport = DoctorReport.parse(result.stdoutText)
             }
-            running = false
-            runner = nil
+            self.running = false
+            self.runner = nil
+            self.workTask = nil
+            self.task = nil
         }
     }
 

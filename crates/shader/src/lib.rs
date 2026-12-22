@@ -108,10 +108,23 @@ pub struct CompiledShader {
 const TRANSLATION_CACHE_MAX_ENTRIES: usize = 8192;
 const TRANSLATION_CACHE_BYTE_BUDGET: usize = 256 * 1024 * 1024;
 
-/// `(charged_bytes, translation)` per digest key.
+/// One in-flight translation per digest key. The first caller for a key
+/// becomes the leader and compiles outside every lock; later callers for
+/// the same key wait on `done` and share the leader's result instead of
+/// compiling the same shader again. Distinct keys have distinct flights,
+/// so a slow translation never blocks another key.
+struct TranslationFlight {
+    /// `None` while the leader compiles, then the shared outcome.
+    result: std::sync::Mutex<Option<Result<CompiledShader, CompileError>>>,
+    done: std::sync::Condvar,
+}
+
+/// `(charged_bytes, translation)` per digest key, plus the in-flight
+/// translations for keys currently being compiled.
 struct TranslationCache {
     map: HashMap<[u8; 32], (usize, CompiledShader)>,
     bytes: usize,
+    flights: HashMap<[u8; 32], std::sync::Arc<TranslationFlight>>,
 }
 
 static TRANSLATION_CACHE: std::sync::OnceLock<std::sync::Mutex<TranslationCache>> =
@@ -122,6 +135,7 @@ fn translation_cache() -> &'static std::sync::Mutex<TranslationCache> {
         std::sync::Mutex::new(TranslationCache {
             map: HashMap::new(),
             bytes: 0,
+            flights: HashMap::new(),
         })
     })
 }
@@ -283,58 +297,125 @@ impl Drop for ShaderTranslateSignpost {
     }
 }
 
+/// Install one finished translation, evicting arbitrary entries until it
+/// fits. The caller holds the cache lock.
+fn insert_translation(cache: &mut TranslationCache, key: [u8; 32], shader: &CompiledShader) {
+    let charge = translation_cache_charge(shader);
+    // An entry that alone exceeds the budget is never cached; its
+    // caller still gets the freshly compiled result, as on a miss.
+    if charge > TRANSLATION_CACHE_BYTE_BUDGET {
+        return;
+    }
+    if let Some((old_bytes, _)) = cache.map.remove(&key) {
+        cache.bytes = cache.bytes.saturating_sub(old_bytes);
+    }
+    // Evict arbitrary entries (hash iteration order) until the new
+    // entry fits with headroom: partial eviction keeps the hot
+    // majority instead of the former clear-all at the cap. The
+    // budget and cap both bound retained memory; an entry is only
+    // ever skipped (never served wrongly) when they cannot fit it.
+    while cache.bytes.saturating_add(charge) > TRANSLATION_CACHE_BYTE_BUDGET
+        || cache.map.len() >= TRANSLATION_CACHE_MAX_ENTRIES
+    {
+        let Some(victim) = cache.map.keys().next().copied() else {
+            break;
+        };
+        let (evicted_bytes, _) = cache
+            .map
+            .remove(&victim)
+            .expect("victim key taken from the same map");
+        cache.bytes = cache.bytes.saturating_sub(evicted_bytes);
+    }
+    if cache.bytes.saturating_add(charge) <= TRANSLATION_CACHE_BYTE_BUDGET {
+        cache.bytes = cache.bytes.saturating_add(charge);
+        cache.map.insert(key, (charge, shader.clone()));
+    }
+}
+
 fn cached_translation(
     key: [u8; 32],
     compile: impl FnOnce() -> Result<CompiledShader, CompileError>,
 ) -> Result<CompiledShader, CompileError> {
-    {
+    // Which side of the per-key flight this caller is on. The cache lock
+    // is held only for the map check and the registration: compilation
+    // runs outside every lock, so distinct keys never serialize.
+    enum FlightRole {
+        Leader(std::sync::Arc<TranslationFlight>),
+        Follower(std::sync::Arc<TranslationFlight>),
+    }
+    let role = {
         let cache = translation_cache();
-        let cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((_, shader)) = cache.map.get(&key) {
             // Cheap now: the three texts are `Arc<str>`, so the clone
             // under the lock is three refcount bumps, not three copies.
             return Ok(shader.clone());
         }
-    }
-    // Signpost only the cache-miss translation itself (cache hits return
-    // above); the guard drops at the end of this block, before the
-    // result is inserted into the cache.
-    let shader = {
-        let _signpost = ShaderTranslateSignpost::begin(c"shader_translate");
-        compile()?
+        match cache.flights.get(&key) {
+            Some(flight) => FlightRole::Follower(std::sync::Arc::clone(flight)),
+            None => {
+                let flight = std::sync::Arc::new(TranslationFlight {
+                    result: std::sync::Mutex::new(None),
+                    done: std::sync::Condvar::new(),
+                });
+                cache.flights.insert(key, std::sync::Arc::clone(&flight));
+                FlightRole::Leader(flight)
+            }
+        }
     };
-    let charge = translation_cache_charge(&shader);
-    // An entry that alone exceeds the budget is never cached; its
-    // caller still gets the freshly compiled result, as on a miss.
-    if charge <= TRANSLATION_CACHE_BYTE_BUDGET {
+    let flight = match role {
+        FlightRole::Follower(flight) => {
+            // This caller will not compile: release its closure before
+            // blocking. Poisoning is ignored (`into_inner`) so a
+            // panicking participant cannot make the others panic, and
+            // dropping this waiter's `Arc` on unwind is harmless: only
+            // the leader removes the registry entry, which is freed once
+            // the last participant leaves.
+            drop(compile);
+            let mut shared = flight.result.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(result) = shared.as_ref() {
+                    return result.clone();
+                }
+                shared = flight.done.wait(shared).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+        FlightRole::Leader(flight) => flight,
+    };
+    // Signpost only the cache-miss translation itself (cache hits and
+    // followers return above); the guard drops before the result is
+    // published.
+    let result = {
+        let _signpost = ShaderTranslateSignpost::begin(c"shader_translate");
+        compile()
+    };
+    // Settle the cache and the flight under one cache lock so a caller
+    // arriving now sees either the cached translation or the finished
+    // flight, never a second leader for the same key.
+    {
         let cache = translation_cache();
         let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((old_bytes, _)) = cache.map.remove(&key) {
-            cache.bytes = cache.bytes.saturating_sub(old_bytes);
+        if let Ok(shader) = &result {
+            insert_translation(&mut cache, key, shader);
         }
-        // Evict arbitrary entries (hash iteration order) until the new
-        // entry fits with headroom: partial eviction keeps the hot
-        // majority instead of the former clear-all at the cap. The
-        // budget and cap both bound retained memory; an entry is only
-        // ever skipped (never served wrongly) when they cannot fit it.
-        while cache.bytes.saturating_add(charge) > TRANSLATION_CACHE_BYTE_BUDGET
-            || cache.map.len() >= TRANSLATION_CACHE_MAX_ENTRIES
+        // Only the leader that registered this flight removes it, and
+        // only while it is still the registered one (`Arc::ptr_eq`). A
+        // follower never removes it, and a failed translation leaves no
+        // entry behind, so a later request retries instead of replaying
+        // the error.
+        if cache
+            .flights
+            .get(&key)
+            .is_some_and(|current| std::sync::Arc::ptr_eq(current, &flight))
         {
-            let Some(victim) = cache.map.keys().next().copied() else {
-                break;
-            };
-            let (evicted_bytes, _) = cache
-                .map
-                .remove(&victim)
-                .expect("victim key taken from the same map");
-            cache.bytes = cache.bytes.saturating_sub(evicted_bytes);
+            cache.flights.remove(&key);
         }
-        if cache.bytes.saturating_add(charge) <= TRANSLATION_CACHE_BYTE_BUDGET {
-            cache.bytes = cache.bytes.saturating_add(charge);
-            cache.map.insert(key, (charge, shader.clone()));
-        }
+        let mut shared = flight.result.lock().unwrap_or_else(|e| e.into_inner());
+        *shared = Some(result.clone());
+        drop(shared);
+        flight.done.notify_all();
     }
-    Ok(shader)
+    result
 }
 
 /// Optional translation passes applied after verification.
@@ -357,7 +438,7 @@ pub struct CompileOptions {
     pub eliminate_common_subexpressions: bool,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum CompileError {
     InvalidLength {
         bytes: usize,
@@ -961,7 +1042,7 @@ include!("lib_parts/lower.rs");
 #[cfg(test)]
 mod tests {
     use super::{
-        KnownBits, Op, Value, VectorBinary, VectorUnary, eval_unary, eval_vector_binary,
+        KnownBits, Name, Op, Value, VectorBinary, VectorUnary, eval_unary, eval_vector_binary,
         vector_expression,
     };
 
@@ -1019,7 +1100,7 @@ mod tests {
             VectorUnary::FindLow,
             VectorUnary::FindHighSigned,
         ] {
-            let expression = Op::Unary(operation, Value(0)).expression(&|v| v.to_string(), "", "");
+            let expression = Op::Unary(operation, Value(0)).expression(&|v| Name::value(v), "", "");
             assert!(
                 !expression.is_empty(),
                 "missing MSL template for {operation:?}"
@@ -1032,7 +1113,7 @@ mod tests {
             VectorUnary::RoundNearestEvenF32,
             VectorUnary::FloorF32,
         ] {
-            let expression = Op::Unary(operation, Value(0)).expression(&|v| v.to_string(), "", "");
+            let expression = Op::Unary(operation, Value(0)).expression(&|v| Name::value(v), "", "");
             assert!(!expression.contains("as_type"), "float op in {operation:?}");
             assert!(eval_unary(operation, 0x3fc0_0000).is_none());
         }
@@ -1044,7 +1125,7 @@ mod tests {
             VectorUnary::ConvertUbyte2ToF32,
             VectorUnary::ConvertUbyte3ToF32,
         ] {
-            let expression = Op::Unary(operation, Value(0)).expression(&|v| v.to_string(), "", "");
+            let expression = Op::Unary(operation, Value(0)).expression(&|v| Name::value(v), "", "");
             assert!(!expression.contains("as_type"), "float op in {operation:?}");
             assert!(!expression.contains("float"), "float op in {operation:?}");
             assert!(eval_unary(operation, 0x0100_0001).is_none());
@@ -2269,12 +2350,12 @@ pub fn phoenix_v46_sample_pairs(code: &[u8]) -> Result<Vec<(u8, u8)>, &'static s
     if code.is_empty() || code.len() > 1024 * 1024 || code.len() % 4 != 0 {
         return Err("V46 shader extent");
     }
-    let code = phoenix_v47_graphics_extent(code)?;
-    let decoded = xenora_decoder::decode(xenora_decoder::Architecture::Gfx1030, code)
-        .map_err(|_| "V46 sample census decode")?;
+    // The extent guard is the same bounded decode this census needs; reuse
+    // its memoized instruction stream instead of decoding the extent again.
+    let (_, decoded) = decode_native_graphics(Architecture::Gfx1030, code)?;
     let mut pairs = std::collections::BTreeSet::new();
     let mut ended = false;
-    for d in decoded {
+    for d in decoded.iter() {
         if ended {
             return Err("V46 instruction after end program");
         }
@@ -2306,12 +2387,12 @@ pub fn phoenix_v70_load_resources(code: &[u8]) -> Result<Vec<u8>, &'static str> 
     if code.is_empty() || code.len() > 1024 * 1024 || code.len() % 4 != 0 {
         return Err("V70 load census extent");
     }
-    let code = phoenix_v47_graphics_extent(code)?;
-    let decoded = xenora_decoder::decode(xenora_decoder::Architecture::Gfx1030, code)
-        .map_err(|_| "V70 load census decode")?;
+    // The extent guard is the same bounded decode this census needs; reuse
+    // its memoized instruction stream instead of decoding the extent again.
+    let (_, decoded) = decode_native_graphics(Architecture::Gfx1030, code)?;
     let mut resources = std::collections::BTreeSet::new();
     let mut ended = false;
-    for d in decoded {
+    for d in decoded.iter() {
         if ended {
             return Err("V70 load census after end");
         }
@@ -4394,4 +4475,172 @@ fn phoenix_v46_sample_pairs_admit_explicit_lod() {
     let mut unterminated = explicit.clone();
     unterminated.truncate(8);
     assert!(phoenix_v46_sample_pairs(&unterminated).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn censuses_accept_a_long_stream_ending_in_endpgm() {
+    // 512 s_nop then s_endpgm: the extent guard decodes the whole stream and
+    // both censuses consume that decode without re-parsing the extent.
+    let mut code = Vec::new();
+    for _ in 0..512 {
+        code.extend_from_slice(&0xbf80_0000u32.to_le_bytes());
+    }
+    code.extend_from_slice(&0xbf81_0000u32.to_le_bytes());
+    assert!(phoenix_v46_sample_pairs(&code).unwrap().is_empty());
+    assert!(phoenix_v70_load_resources(&code).unwrap().is_empty());
+}
+
+#[cfg(test)]
+fn test_translation(text: &str) -> CompiledShader {
+    CompiledShader {
+        disassembly: format!("disassembly {text}").into(),
+        ir: format!("ir {text}").into(),
+        msl: format!("msl {text}").into(),
+        compute_output: None,
+        used_sampler_slots: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn translation_flight_compiles_a_shared_key_once() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier};
+
+    let key = [0xa1; 32];
+    let calls = Arc::new(AtomicUsize::new(0));
+    let start = Arc::new(Barrier::new(2));
+    let threads: Vec<_> = (0..2)
+        .map(|_| {
+            let calls = Arc::clone(&calls);
+            let start = Arc::clone(&start);
+            std::thread::spawn(move || {
+                start.wait();
+                cached_translation(key, || {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    // Keep the translation in flight long enough for the
+                    // sibling thread to join it as a follower.
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    Ok(test_translation("shared"))
+                })
+            })
+        })
+        .collect();
+    let results: Vec<CompiledShader> = threads
+        .into_iter()
+        .map(|thread| {
+            thread
+                .join()
+                .expect("thread joined")
+                .expect("translation ok")
+        })
+        .collect();
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "the key compiled once");
+    assert_eq!(results[0].msl, results[1].msl);
+    assert_eq!(results[0].ir, results[1].ir);
+    assert_eq!(results[0].disassembly, results[1].disassembly);
+}
+
+#[cfg(test)]
+#[test]
+fn translation_flights_for_distinct_keys_overlap() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Barrier, Condvar, Mutex};
+
+    let entered = Arc::new((Mutex::new(0usize), Condvar::new()));
+    let start = Arc::new(Barrier::new(2));
+    let overlapped = [
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    ];
+    let threads: Vec<_> = (0..2)
+        .map(|index| {
+            let entered = Arc::clone(&entered);
+            let start = Arc::clone(&start);
+            let overlapped = Arc::clone(&overlapped[index]);
+            std::thread::spawn(move || {
+                start.wait();
+                cached_translation([0xb0 + index as u8; 32], || {
+                    // Both closures must be running at the same time: a
+                    // shared compile lock would leave the first one
+                    // waiting alone until the timeout below.
+                    let (lock, wake) = &*entered;
+                    let mut count = lock.lock().unwrap();
+                    *count += 1;
+                    wake.notify_all();
+                    let timeout = std::time::Duration::from_secs(5);
+                    while *count < 2 {
+                        let (guard, elapsed) = wake.wait_timeout(count, timeout).unwrap();
+                        count = guard;
+                        if elapsed.timed_out() {
+                            break;
+                        }
+                    }
+                    overlapped.store(*count >= 2, Ordering::SeqCst);
+                    Ok(test_translation("distinct"))
+                })
+                .expect("translation ok")
+            })
+        })
+        .collect();
+    for thread in threads {
+        thread.join().expect("thread joined");
+    }
+    assert!(
+        overlapped[0].load(Ordering::SeqCst),
+        "first key saw the second compiling"
+    );
+    assert!(
+        overlapped[1].load(Ordering::SeqCst),
+        "second key saw the first compiling"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn failed_translation_flight_shares_the_error_and_retries() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier};
+
+    let key = [0xc3; 32];
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let start = Arc::new(Barrier::new(2));
+    let threads: Vec<_> = (0..2)
+        .map(|_| {
+            let attempts = Arc::clone(&attempts);
+            let start = Arc::clone(&start);
+            std::thread::spawn(move || {
+                start.wait();
+                cached_translation(key, || {
+                    attempts.fetch_add(1, Ordering::SeqCst);
+                    // Give the sibling thread time to join this flight,
+                    // so a shared failure is distinguishable from two
+                    // independent compiles.
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                    Err(CompileError::InvalidLength { bytes: 6 })
+                })
+            })
+        })
+        .collect();
+    for thread in threads {
+        let error = thread
+            .join()
+            .expect("thread joined")
+            .expect_err("translation failed");
+        assert!(matches!(error, CompileError::InvalidLength { bytes: 6 }));
+    }
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        1,
+        "the shared failure compiled once"
+    );
+    // A failed flight leaves no entry: the next request compiles again.
+    let retried = cached_translation(key, || {
+        attempts.fetch_add(1, Ordering::SeqCst);
+        Ok(test_translation("retried"))
+    })
+    .expect("retry succeeds");
+    assert_eq!(retried.msl.as_ref(), "msl retried");
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
 }

@@ -152,6 +152,7 @@ final class FrameLoopModel {
     @ObservationIgnored private var lastAppliedVibrations = [AppliedVibration?](repeating: nil, count: 4)
     @ObservationIgnored private var session: xenora_session = 0
     @ObservationIgnored private var pollTask: Task<Void, Never>?
+    @ObservationIgnored private var stopTask: Task<Void, Never>?
     @ObservationIgnored private var rgba = [UInt8](repeating: 0, count: Int(XENORA_FIXTURE_FRAME_WIDTH * XENORA_FIXTURE_FRAME_HEIGHT * 4))
     @ObservationIgnored private var rateSample: (time: ContinuousClock.Instant, completed: UInt32)?
 
@@ -183,6 +184,7 @@ final class FrameLoopModel {
 
     deinit {
         pollTask?.cancel()
+        stopTask?.cancel()
         if session != 0 {
             _ = api.destroy(session)
         }
@@ -502,9 +504,16 @@ final class FrameLoopModel {
         cancelPolling()
 
         // Stop joins the native worker. The task keeps the session alive
-        // through the join, and the dispatch queue can block without
-        // occupying the main actor or a Swift concurrency executor thread.
-        return Task {
+        // through the join (a weak capture could let deinit destroy the handle
+        // mid-join), and the dispatch queue can block without occupying the
+        // main actor or a Swift concurrency executor thread. The task is stored
+        // so the model owns it; its defer clears the reference and re-enables
+        // controls even if the task is cancelled.
+        let task = Task { [self] in
+            defer {
+                stopTask = nil
+                isStopping = false
+            }
             let code: Int32 = await withCheckedContinuation { continuation in
                 DispatchQueue.global(qos: .userInitiated).async {
                     continuation.resume(returning: api.stop(handle))
@@ -516,9 +525,10 @@ final class FrameLoopModel {
             } else {
                 shouldPoll = wasPolling
             }
-            isStopping = false
             if shouldPoll { startPolling(handle) }
         }
+        stopTask = task
+        return task
     }
 
     // Refresh native state after a successful control command, then replace the

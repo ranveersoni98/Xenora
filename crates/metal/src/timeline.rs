@@ -34,7 +34,7 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use objc2::rc::{Retained, autoreleasepool};
@@ -150,6 +150,179 @@ fn wait_trace_log<F: FnOnce() -> String>(site: &str, detail: F, started: Instant
             detail()
         );
     }
+}
+
+/// GPU-idle instrumentation (diagnostics only, default off): when
+/// `XENORA_GPU_IDLE_PROFILE=1`, each timeline completion records the host
+/// interval between committing its command buffer and the GPU starting it,
+/// and the GPU gap since the previous command buffer on the same queue
+/// ended. Metal's `GPUStartTime`/`GPUEndTime` are host-clock seconds on the
+/// mach absolute-time clock, so commit instants are sampled with
+/// `mach_absolute_time` and converted through the mach timebase; an
+/// `Instant` has an unrelated epoch and is never subtracted from them. When
+/// the variable is unset no timestamp is sampled or converted.
+const GPU_IDLE_PROFILE_ENV_VAR: &str = "XENORA_GPU_IDLE_PROFILE";
+
+pub(crate) fn gpu_idle_profile_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var(GPU_IDLE_PROFILE_ENV_VAR).is_ok_and(|value| value == "1"))
+}
+
+#[repr(C)]
+struct MachTimebaseInfo {
+    numer: u32,
+    denom: u32,
+}
+
+unsafe extern "C" {
+    fn mach_absolute_time() -> u64;
+    fn mach_timebase_info(info: *mut MachTimebaseInfo) -> i32;
+}
+
+/// Host seconds from `mach_absolute_time()`, the clock domain of Metal's GPU
+/// timestamps, or zero when GPU-idle profiling is disabled. The timebase is
+/// queried once; a failed query falls back to 1/1 ticks as in
+/// `crates/audio/src/native.rs`, which keeps deltas monotonic even if their
+/// scale would be wrong.
+pub(crate) fn mach_host_seconds() -> f64 {
+    if !gpu_idle_profile_enabled() {
+        return 0.0;
+    }
+    static TIMEBASE: OnceLock<(u64, u64)> = OnceLock::new();
+    let &(numer, denom) = TIMEBASE.get_or_init(|| {
+        let mut info = MachTimebaseInfo { numer: 0, denom: 0 };
+        // SAFETY: `info` is writable storage for the returned timebase.
+        let result = unsafe { mach_timebase_info(&mut info) };
+        if result == 0 && info.denom != 0 {
+            (u64::from(info.numer), u64::from(info.denom))
+        } else {
+            (1, 1)
+        }
+    });
+    // SAFETY: `mach_absolute_time` takes no arguments and advances monotonically.
+    let ticks = unsafe { mach_absolute_time() };
+    let nanoseconds = u128::from(ticks) * u128::from(numer) / u128::from(denom);
+    nanoseconds as f64 / 1e9
+}
+
+/// Appends the GPU-idle fields to an existing wait-trace detail line; empty
+/// when the instrumentation is disabled or Metal published no timestamps.
+fn gpu_idle_trace_fields(completion: Option<&MetalTimelineCompletion>) -> String {
+    let Some(completion) = completion else {
+        return String::new();
+    };
+    let mut fields = String::new();
+    if let Some(seconds) = completion.commit_to_gpu_start_seconds {
+        fields.push_str(&format!(" commit_to_gpu_start_ms={:.3}", seconds * 1e3));
+    }
+    if let Some(seconds) = completion.gpu_gap_seconds {
+        fields.push_str(&format!(" gpu_gap_ms={:.3}", seconds * 1e3));
+    }
+    fields
+}
+
+/// Per-present frame-time trace (diagnostics only, default off): when
+/// `XENORA_FRAME_TRACE=1`, every collected timeline submission prints one
+/// compact line with the wall time from submit to collection, the CPU time
+/// spent waiting, encoding and committing, the GPU execution span, and the
+/// GPU idle interval split into `idle_starved` and `idle_sched`.
+///
+/// The GPU fields come from the shared `XENORA_GPU_IDLE_PROFILE`
+/// timestamps; without them the line still prints the CPU phases. The split
+/// is an attribution, not a hardware measurement: the idle interval is the
+/// GPU gap before this command buffer (or commit-to-start when it is the
+/// first on its queue), and the CPU event-wait time measured on the
+/// submitting thread before commit is charged to `idle_sched` (work was
+/// ready but the CPU was blocked on an event wait). Everything else in the
+/// interval is `idle_starved` (CPU-bound: no work was ready to submit yet).
+const FRAME_TRACE_ENV_VAR: &str = "XENORA_FRAME_TRACE";
+
+fn frame_trace_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var(FRAME_TRACE_ENV_VAR).is_ok_and(|value| value == "1"))
+}
+
+/// How a GPU idle interval is attributed between a starved GPU (the CPU had
+/// not produced work yet) and a scheduler wait (work was ready but the CPU
+/// was blocked on an event wait). Both parts always sum to the interval.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct GpuIdleSplit {
+    pub idle_starved_seconds: f64,
+    pub idle_sched_seconds: f64,
+}
+
+/// Split `idle_seconds` by the CPU event-wait time that overlapped it.
+/// `cpu_blocked_seconds` is clamped to the interval, so a wait longer than
+/// the observed idle never produces a negative starved part; a degenerate or
+/// non-finite interval yields no idle at all, and a non-finite blocked
+/// duration is ignored.
+pub(crate) fn split_gpu_idle(idle_seconds: f64, cpu_blocked_seconds: f64) -> GpuIdleSplit {
+    if !idle_seconds.is_finite() || idle_seconds <= 0.0 {
+        return GpuIdleSplit::default();
+    }
+    let blocked = if cpu_blocked_seconds.is_finite() {
+        cpu_blocked_seconds.clamp(0.0, idle_seconds)
+    } else {
+        0.0
+    };
+    GpuIdleSplit {
+        idle_starved_seconds: idle_seconds - blocked,
+        idle_sched_seconds: blocked,
+    }
+}
+
+/// CPU-side phase durations of one submission, recorded by `submit` and
+/// printed by the per-present frame trace.
+#[derive(Clone, Copy, Debug, Default)]
+struct FramePhases {
+    /// Blocked before encoding: dependency hold, suspect probes, order lock.
+    cpu_wait_seconds: f64,
+    encode_seconds: f64,
+    commit_seconds: f64,
+}
+
+/// Print the compact per-present trace line when enabled.
+fn frame_trace_log(
+    queue: MetalTimelineQueue,
+    value: u64,
+    completion: &MetalTimelineCompletion,
+    phases: FramePhases,
+    wall_seconds: f64,
+) {
+    if !frame_trace_enabled() {
+        return;
+    }
+    let option_ms = |seconds: Option<f64>| match seconds {
+        Some(seconds) => format!("{:.3}", seconds * 1e3),
+        None => "-".to_owned(),
+    };
+    // The true GPU idle interval is the gap since the previous command
+    // buffer on this queue; for the first one, commit-to-start is the only
+    // lower bound available.
+    let idle = completion
+        .gpu_gap_seconds
+        .or(completion.commit_to_gpu_start_seconds);
+    let (idle_ms, starved_ms, sched_ms) = match idle {
+        Some(idle) => {
+            let split = split_gpu_idle(idle, phases.cpu_wait_seconds);
+            (
+                format!("{:.3}", idle * 1e3),
+                format!("{:.3}", split.idle_starved_seconds * 1e3),
+                format!("{:.3}", split.idle_sched_seconds * 1e3),
+            )
+        }
+        None => ("-".to_owned(), "-".to_owned(), "-".to_owned()),
+    };
+    eprintln!(
+        "[frame-trace] timeline queue={queue:?} value={value} wall_ms={:.3} \
+         cpu_wait_ms={:.3} encode_ms={:.3} commit_ms={:.3} gpu_ms={} idle_ms={idle_ms} \
+         idle_starved_ms={starved_ms} idle_sched_ms={sched_ms}",
+        wall_seconds * 1e3,
+        phases.cpu_wait_seconds * 1e3,
+        phases.encode_seconds * 1e3,
+        phases.commit_seconds * 1e3,
+        option_ms(completion.gpu_seconds),
+    );
 }
 
 /// Raise the calling submit thread to at most user-initiated QoS,
@@ -449,6 +622,13 @@ pub struct MetalTimelineCompletion {
     pub queue: MetalTimelineQueue,
     pub value: u64,
     pub gpu_seconds: Option<f64>,
+    /// Host seconds from commit to the GPU starting this command buffer;
+    /// `None` unless `XENORA_GPU_IDLE_PROFILE=1` and Metal published a start
+    /// timestamp.
+    pub commit_to_gpu_start_seconds: Option<f64>,
+    /// GPU idle seconds between the previous command buffer's end on the same
+    /// queue and this one's start; `None` when unknown.
+    pub gpu_gap_seconds: Option<f64>,
     pub host_seconds: f64,
     pub wait_seconds: f64,
 }
@@ -462,6 +642,16 @@ struct TimelineEntry {
     /// fails only still-pending entries of the replaced generation.
     generation: u64,
     submitted_at: Instant,
+    /// Host-clock seconds (mach absolute time, the domain of Metal's
+    /// `GPUStartTime`) sampled at commit; zero when GPU-idle profiling is
+    /// disabled, so retirement skips the conversion entirely.
+    committed_host_seconds: f64,
+    /// CPU-side phases for the optional per-present frame trace; zero when
+    /// the trace is disabled (the timers are still cheap, but the values
+    /// are only read by `frame_trace_log`).
+    cpu_wait_seconds: f64,
+    encode_seconds: f64,
+    commit_seconds: f64,
     pending: bool,
     abandoned: bool,
 }
@@ -514,6 +704,10 @@ struct TimelineState {
     probing: [bool; 3],
     /// Replacements not yet drained by the presenter.
     replacements_pending: Vec<MetalTimelineReplacement>,
+    /// Last GPU end time (host seconds) retired per queue, used only by the
+    /// `XENORA_GPU_IDLE_PROFILE` instrumentation to attribute the GPU gap
+    /// before the next start; all zero when profiling is disabled.
+    gpu_last_end_seconds: [f64; 3],
 }
 
 impl TimelineState {
@@ -524,6 +718,22 @@ impl TimelineState {
 
     fn chain_mut(&mut self, queue: MetalTimelineQueue) -> &mut FenceEpochChain<TimelineEvent> {
         &mut self.chains[queue_slot(queue)]
+    }
+}
+
+/// Release entry `id` through the single removal path shared by
+/// `MetalTimeline::release` and `MetalTimelineTicket::drop`: a completed
+/// result is removed immediately, an incomplete entry is marked abandoned
+/// so retirement removes it once it completes. Idempotent: a second call
+/// for an already-released (or already-collected) id does nothing, and ids
+/// are never reused.
+fn release_entry(state: &mut TimelineState, id: u64) {
+    if let Some(entry) = state.entries.get_mut(&id) {
+        if entry.result.is_some() {
+            state.entries.remove(&id);
+        } else {
+            entry.abandoned = true;
+        }
     }
 }
 
@@ -870,7 +1080,7 @@ pub struct MetalTimeline {
     compute_order: Mutex<()>,
     render_order: Mutex<()>,
     copy_order: Mutex<()>,
-    state: Mutex<TimelineState>,
+    state: Arc<Mutex<TimelineState>>,
 }
 
 // SAFETY: MTLDevice-created queues and shared events are documented as objects
@@ -950,7 +1160,7 @@ impl NativeCompute {
                 compute_order: Mutex::default(),
                 render_order: Mutex::default(),
                 copy_order: Mutex::default(),
-                state: Mutex::new(TimelineState {
+                state: Arc::new(Mutex::new(TimelineState {
                     next_submission: 0,
                     next_values: [0; 3],
                     entries: BTreeMap::new(),
@@ -965,7 +1175,8 @@ impl NativeCompute {
                     sentinel_suspect: [false; 3],
                     probing: [false; 3],
                     replacements_pending: Vec::new(),
-                }),
+                    gpu_last_end_seconds: [0.0; 3],
+                })),
             })
         })
     }
@@ -1019,6 +1230,7 @@ impl MetalTimeline {
         // that hold at background priority. See
         // `ensure_timeline_submit_thread_qos`.
         ensure_timeline_submit_thread_qos();
+        let submit_started = Instant::now();
         // Hold unsatisfied cross-queue dependencies on the CPU before taking
         // the ordering mutex or reserving a value. Producer completion needs
         // no scheduler lock (the producer buffer is already committed), and a
@@ -1046,6 +1258,9 @@ impl MetalTimeline {
             .order_lock(queue)
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        // Everything above blocked this thread (dependency hold, suspect
+        // probes, order lock): that is the CPU wait the frame trace reports.
+        let cpu_wait_seconds = submit_started.elapsed().as_secs_f64();
         autoreleasepool(|_| {
             let (id, value) = {
                 let mut state = self.state();
@@ -1078,6 +1293,10 @@ impl MetalTimeline {
                         value,
                         generation,
                         submitted_at: Instant::now(),
+                        committed_host_seconds: 0.0,
+                        cpu_wait_seconds,
+                        encode_seconds: 0.0,
+                        commit_seconds: 0.0,
                         pending: true,
                         abandoned: false,
                     },
@@ -1086,9 +1305,11 @@ impl MetalTimeline {
                 (id, value)
             };
 
+            let encode_started = Instant::now();
             let result = catch_unwind(AssertUnwindSafe(|| {
                 self.encode_submission(queue, waits, value, encode)
             }));
+            let encode_seconds = encode_started.elapsed().as_secs_f64();
             let result = match result {
                 Ok(result) => result,
                 Err(payload) => {
@@ -1106,11 +1327,15 @@ impl MetalTimeline {
             match result {
                 Ok(command) => {
                     entry.command = Some(command);
+                    let commit_started = Instant::now();
                     entry
                         .command
                         .as_ref()
                         .expect("command just installed")
                         .commit();
+                    entry.commit_seconds = commit_started.elapsed().as_secs_f64();
+                    entry.encode_seconds = encode_seconds;
+                    entry.committed_host_seconds = mach_host_seconds();
                     drop(state);
                     Ok(MetalTimelineSubmission {
                         scheduler: self,
@@ -1216,11 +1441,16 @@ impl MetalTimeline {
         wait_trace_log(
             "collect",
             || {
+                let completion = match &collected {
+                    Ok(Some(completion)) => Some(completion),
+                    _ => None,
+                };
                 format!(
-                    "queue={:?} value={} budget_ms={}",
+                    "queue={:?} value={} budget_ms={}{}",
                     submission.queue,
                     submission.value,
-                    timeout.min(TIMELINE_WAIT_LIMIT).as_millis()
+                    timeout.min(TIMELINE_WAIT_LIMIT).as_millis(),
+                    gpu_idle_trace_fields(completion)
                 )
             },
             trace_started,
@@ -1264,11 +1494,16 @@ impl MetalTimeline {
         wait_trace_log(
             "collect_ticket",
             || {
+                let completion = match &collected {
+                    Ok(Some(completion)) => Some(completion),
+                    _ => None,
+                };
                 format!(
-                    "queue={:?} value={} budget_ms={}",
+                    "queue={:?} value={} budget_ms={}{}",
                     ticket.queue,
                     ticket.value,
-                    timeout.min(TIMELINE_WAIT_LIMIT).as_millis()
+                    timeout.min(TIMELINE_WAIT_LIMIT).as_millis(),
+                    gpu_idle_trace_fields(completion)
                 )
             },
             trace_started,
@@ -1278,25 +1513,24 @@ impl MetalTimeline {
                 Err(_) => "err",
             },
         );
+        if matches!(&collected, Ok(Some(_))) {
+            // `collect` removed the entry: the ticket no longer owns
+            // anything, so its drop must not release again.
+            ticket.released.set(true);
+        }
         collected
     }
 
     /// Give up a detached submission: its entry is released once complete.
     pub fn abandon(&self, ticket: MetalTimelineTicket) {
         if ticket.scheduler == self.scheduler {
-            self.release(ticket.id);
+            ticket.release();
         }
     }
 
     fn release(&self, id: u64) {
         let mut state = self.state();
-        if let Some(entry) = state.entries.get_mut(&id) {
-            if entry.result.is_some() {
-                state.entries.remove(&id);
-            } else {
-                entry.abandoned = true;
-            }
-        }
+        release_entry(&mut state, id);
     }
 
     /// Collect the result of entry `id`, waiting up to `timeout`.
@@ -1321,8 +1555,15 @@ impl MetalTimeline {
                 };
                 if entry.result.is_some() {
                     let mut entry = state.entries.remove(&id).expect("entry checked above");
+                    let wall_seconds = entry.submitted_at.elapsed().as_secs_f64();
+                    let phases = FramePhases {
+                        cpu_wait_seconds: entry.cpu_wait_seconds,
+                        encode_seconds: entry.encode_seconds,
+                        commit_seconds: entry.commit_seconds,
+                    };
                     let mut result = entry.result.take().expect("result checked above")?;
                     result.wait_seconds = started.elapsed().as_secs_f64();
+                    frame_trace_log(queue, value, &result, phases, wall_seconds);
                     return Ok(Some(result));
                 }
                 state.chain_mut(queue).encode_wait(value)
@@ -1540,6 +1781,7 @@ impl MetalTimeline {
         state.retire_remove.clear();
         state.suspect_generations_scratch.clear();
         state.suspect_signals_scratch.clear();
+        let mut gpu_last_end = state.gpu_last_end_seconds;
         for &id in &state.pending_ids {
             let Some(entry) = state.entries.get_mut(&id) else {
                 // Frontier/entry mismatch cannot arise from the
@@ -1559,14 +1801,33 @@ impl MetalTimeline {
                 continue;
             }
             let host_seconds = entry.submitted_at.elapsed().as_secs_f64();
+            let gpu_start = command.GPUStartTime();
+            let gpu_end = command.GPUEndTime();
+            let (commit_to_gpu_start, gpu_gap) = if gpu_idle_profile_enabled() {
+                let commit_to_start = (gpu_start > 0.0 && entry.committed_host_seconds > 0.0)
+                    .then(|| gpu_start - entry.committed_host_seconds)
+                    .filter(|gap| gap.is_finite() && *gap >= 0.0);
+                let slot = queue_slot(entry.queue);
+                let previous_end = gpu_last_end[slot];
+                let gap = (gpu_start > 0.0 && previous_end > 0.0 && gpu_start >= previous_end)
+                    .then(|| gpu_start - previous_end)
+                    .filter(|gap| gap.is_finite());
+                if gpu_end > gpu_start {
+                    gpu_last_end[slot] = gpu_end;
+                }
+                (commit_to_start, gap)
+            } else {
+                (None, None)
+            };
             let result = check_command_status(command, status).map(|()| {
-                let gpu_start = command.GPUStartTime();
-                let gpu_seconds = command.GPUEndTime() - gpu_start;
+                let gpu_seconds = gpu_end - gpu_start;
                 MetalTimelineCompletion {
                     queue: entry.queue,
                     value: entry.value,
                     gpu_seconds: (gpu_start > 0.0 && gpu_seconds.is_finite() && gpu_seconds > 0.0)
                         .then_some(gpu_seconds),
+                    commit_to_gpu_start_seconds: commit_to_gpu_start,
+                    gpu_gap_seconds: gpu_gap,
                     host_seconds,
                     wait_seconds: 0.0,
                 }
@@ -1615,6 +1876,7 @@ impl MetalTimeline {
                 state.retire_remove.push(id);
             }
         }
+        state.gpu_last_end_seconds = gpu_last_end;
         // Index loops over Copy elements: no borrow of the scratch
         // fields is held while the other fields are mutated.
         for index in 0..state.retire_converted.len() {
@@ -2030,9 +2292,11 @@ impl MetalTimelineSubmission<'_> {
     pub fn detach(self) -> MetalTimelineTicket {
         let ticket = MetalTimelineTicket {
             scheduler: self.scheduler.scheduler,
+            state: Arc::clone(&self.scheduler.state),
             id: self.id,
             queue: self.queue,
             value: self.value,
+            released: Cell::new(false),
         };
         // The entry now belongs to the ticket, so dropping must not abandon.
         std::mem::forget(self);
@@ -2041,13 +2305,55 @@ impl MetalTimelineSubmission<'_> {
 }
 
 /// A submission detached from its borrow of the scheduler.
-#[derive(Debug)]
 #[must_use]
 pub struct MetalTimelineTicket {
     scheduler: u64,
+    /// Shared scheduler state, kept alive by the ticket so `drop` can
+    /// release the entry even after the `MetalTimeline` itself is gone.
+    state: Arc<Mutex<TimelineState>>,
     id: u64,
     queue: MetalTimelineQueue,
     value: u64,
+    /// Set once the entry was released (dropped or abandoned) or
+    /// collected by a successful [`MetalTimeline::wait_ticket`], so
+    /// `drop` never releases twice.
+    released: Cell<bool>,
+}
+
+impl std::fmt::Debug for MetalTimelineTicket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MetalTimelineTicket")
+            .field("scheduler", &self.scheduler)
+            .field("id", &self.id)
+            .field("queue", &self.queue)
+            .field("value", &self.value)
+            .finish_non_exhaustive()
+    }
+}
+
+// SAFETY: the ticket reaches the shared state only under its mutex, and the
+// entries it moves are covered by the `Send` impl on `TimelineEntry`; this is
+// the same synchronization argument as `MetalTimeline`'s `Send`/`Sync` impls.
+// `Cell<bool>` is not `Sync`, but a ticket is never shared across threads.
+unsafe impl Send for MetalTimelineTicket {}
+
+impl MetalTimelineTicket {
+    /// Release this ticket's entry at most once.
+    fn release(&self) {
+        if self.released.replace(true) {
+            return;
+        }
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        release_entry(&mut state, self.id);
+    }
+}
+
+impl Drop for MetalTimelineTicket {
+    fn drop(&mut self) {
+        // A detached ticket dropped without a wait or abandon would
+        // otherwise leak its entry (and a pending entry's command buffer).
+        self.release();
+    }
 }
 
 impl Drop for MetalTimelineSubmission<'_> {
@@ -2060,17 +2366,17 @@ impl Drop for MetalTimelineSubmission<'_> {
 mod tests {
     use std::cell::Cell;
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use super::{
-        DEPENDENCY_POLL_MS, FenceEpochChain, MAX_TIMELINE_DEPENDENCIES, MetalError,
+        DEPENDENCY_POLL_MS, FenceEpochChain, GpuIdleSplit, MAX_TIMELINE_DEPENDENCIES, MetalError,
         MetalTimelineDependency, MetalTimelineQueue, QOS_CLASS_BACKGROUND, QOS_CLASS_DEFAULT,
         QOS_CLASS_UNSPECIFIED, QOS_CLASS_USER_INITIATED, QOS_CLASS_USER_INTERACTIVE,
         QOS_CLASS_UTILITY, SENTINEL_POLL_MS, SENTINEL_PROBE_SLOT, SENTINEL_SLOTS,
         SentinelProbeOutcome, TimelineEntry, TimelineSharedEvent, event_wait_slice_ms,
         fail_pending_generation, first_not_satisfied, hold_dependencies_on_cpu, order_owed_signals,
         predecessor_wait_needed, sentinel_probe_outcome, sentinel_slot_for, sentinel_suspect,
-        timeline_submit_qos_promotion, validate_timeline_dependencies,
+        split_gpu_idle, timeline_submit_qos_promotion, validate_timeline_dependencies,
     };
 
     fn dependency(scheduler: u64, value: u64) -> MetalTimelineDependency {
@@ -2677,6 +2983,37 @@ mod tests {
         assert!(chain.wait_satisfied(5));
     }
 
+    #[test]
+    fn frame_trace_idle_split_classifies_sched_and_starved() {
+        // Synthetic timestamps in seconds; no GPU involved.
+        // No CPU event wait during the idle interval: nothing was ready to
+        // run, so the whole span is CPU-bound (starved).
+        let split = split_gpu_idle(0.010, 0.0);
+        assert_eq!(split.idle_sched_seconds, 0.0);
+        assert!((split.idle_starved_seconds - 0.010).abs() < 1e-12);
+        // Work was ready but the CPU spent 4 ms blocked on an event wait:
+        // that part is scheduler idle, the rest stays starved.
+        let split = split_gpu_idle(0.010, 0.004);
+        assert!((split.idle_sched_seconds - 0.004).abs() < 1e-12);
+        assert!((split.idle_starved_seconds - 0.006).abs() < 1e-12);
+        // The two parts always reconstruct the measured interval.
+        assert!((split.idle_sched_seconds + split.idle_starved_seconds - 0.010).abs() < 1e-12);
+        // Blocked time longer than the idle window is clamped: the split
+        // never exceeds the interval.
+        let split = split_gpu_idle(0.005, 0.020);
+        assert!((split.idle_sched_seconds - 0.005).abs() < 1e-12);
+        assert_eq!(split.idle_starved_seconds, 0.0);
+        // Degenerate intervals classify as no idle at all.
+        assert_eq!(split_gpu_idle(0.0, 0.001), GpuIdleSplit::default());
+        assert_eq!(split_gpu_idle(-1.0, 0.001), GpuIdleSplit::default());
+        assert_eq!(split_gpu_idle(f64::NAN, 0.001), GpuIdleSplit::default());
+        // A non-finite blocked duration is ignored rather than poisoning
+        // the split.
+        let split = split_gpu_idle(0.008, f64::NAN);
+        assert!((split.idle_starved_seconds - 0.008).abs() < 1e-12);
+        assert_eq!(split.idle_sched_seconds, 0.0);
+    }
+
     fn test_entry(
         queue: MetalTimelineQueue,
         value: u64,
@@ -2691,6 +3028,10 @@ mod tests {
             value,
             generation,
             submitted_at: std::time::Instant::now(),
+            committed_host_seconds: 0.0,
+            cpu_wait_seconds: 0.0,
+            encode_seconds: 0.0,
+            commit_seconds: 0.0,
             pending,
             abandoned,
         }
@@ -2768,5 +3109,45 @@ mod tests {
                 (MetalTimelineQueue::Copy, 9),
             ]
         );
+    }
+
+    #[test]
+    fn dropped_detached_ticket_releases_its_entry_exactly_once() {
+        let gpu = crate::compute::NativeCompute::new().expect("native Metal device");
+        let timeline = gpu.new_timeline_scheduler().expect("timeline scheduler");
+        let queue = MetalTimelineQueue::Compute;
+        let baseline = timeline.tracked();
+
+        // Dropping a detached ticket releases its entry: an incomplete one is
+        // abandoned and removed by retirement once the command buffer ends.
+        let ticket = timeline
+            .submit(queue, &[], |_| Ok(()))
+            .expect("submit")
+            .detach();
+        assert_eq!(timeline.tracked(), baseline + 1);
+        drop(ticket);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while timeline.tracked() > baseline {
+            assert!(
+                Instant::now() < deadline,
+                "abandoned ticket entry was never retired"
+            );
+            let _ = timeline.completed_value(queue);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        // A waited ticket already had its entry removed by `collect`:
+        // dropping it must not release (or remove) anything a second time.
+        let ticket = timeline
+            .submit(queue, &[], |_| Ok(()))
+            .expect("submit")
+            .detach();
+        let completion = timeline
+            .wait_ticket(&ticket, Duration::from_secs(5))
+            .expect("wait ticket");
+        assert!(completion.is_some(), "empty command buffer completes");
+        assert_eq!(timeline.tracked(), baseline);
+        drop(ticket);
+        assert_eq!(timeline.tracked(), baseline);
     }
 }

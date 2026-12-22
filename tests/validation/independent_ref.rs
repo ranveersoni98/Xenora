@@ -6140,6 +6140,14 @@ fn decode_one(code: &[u8], offset: usize) -> Result<(Insn, usize), String> {
         // assembler's inline-zero selector (the decoder's VGPR2 and compare
         // arms admit both) in this reviewed subset.
         let unused_src2 = (second >> 18) & 0x1ff;
+        // Compares are two-source forms too, but their documented contract
+        // fixes the unused SRC2 to the assembler's inline-zero selector (128);
+        // the general VOP3A two-source alias below admits 0 as well.
+        let compare = float_compare
+            || matches!(
+                opcode,
+                128..=135 | 137..=142 | 160..=167 | 169..=174 | 192..=199 | 224..=231
+            );
         // FP arithmetic ops tolerate CLAMP (first-word bit 15), a no-op
         // there per guide §6.5; compares/integer ops stay strict.
         let modifier_mask = if matches!(opcode, 259..=261 | 264 | 271..=272) {
@@ -6150,6 +6158,7 @@ fn decode_one(code: &[u8], offset: usize) -> Result<(Insn, usize), String> {
         if first & modifier_mask != 0
             || second & 0x1800_0000 != 0
             || !matches!(unused_src2, 0 | 128)
+            || (compare && unused_src2 != 128)
             || src0 < 256
             || src1 < 256
             || abs & 4 != 0

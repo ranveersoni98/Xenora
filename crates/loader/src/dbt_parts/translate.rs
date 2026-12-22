@@ -140,8 +140,12 @@ fn emit_translation_words(
     let body = asm.current_offset();
 
     let guards = std::mem::take(fault_guards);
-    let polling_head = polling_loop_head(insns);
-    let backedge_read_head = backedge_memory_read_head(insns);
+    // One classification pass serves both the per-instruction forcing below
+    // and the exit-stub decision at the end of the block.
+    let LoopHeads {
+        polling: polling_head,
+        read: backedge_read_head,
+    } = loop_heads(insns);
     let mut emitter = Emitter {
         asm,
         fault_guards: guards,
@@ -170,7 +174,7 @@ fn emit_translation_words(
         // through the shared semantics at dispatch time, never served
         // from that cache. The same freshness rule applies, without the
         // slice break, to a memory read in any self-backedge body (see
-        // [`backedge_memory_read_head`]): a PAUSE-bearing or arithmetic
+        // [`LoopHeads::read`]): a PAUSE-bearing or arithmetic
         // poll is not a classified polling loop, but its read is still
         // re-executed every chained iteration and must not be served
         // from that cache either.
@@ -216,7 +220,11 @@ fn emit_translation_words(
     if block_limit == MAX_BLOCK_INSTRUCTIONS
         && let Some(links) = links
     {
-        let (successors, count) = static_successors(insns, rip);
+        let (successors, count) = static_successors_avoiding_polling(
+            insns,
+            rip,
+            polling_head.map(|head| insns[head].rip),
+        );
         if count > 0 {
             portable = false;
             let block_start = insns.first().map_or(0, |insn| insn.rip);
@@ -349,38 +357,112 @@ fn clzero_native_enabled() -> bool {
         .get_or_init(|| std::env::var_os("XENORA_CLZERO_NATIVE").is_some_and(|value| value == "1"))
 }
 
-fn polling_loop_head(insns: &[Insn]) -> Option<usize> {
-    let last = insns.last()?;
-    if !matches!(last.op, Op::Jmp | Op::Jcc) || last.encoding != Encoding::Rel {
-        return None;
+#[cfg(test)]
+thread_local! {
+    /// Test-only count of block loop classifications, so a test can prove
+    /// the translation path classifies a block once rather than once per
+    /// consumer.
+    static LOOP_CLASSIFICATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The two facts [`emit_translation_words`] needs about a block's trailing
+/// self-backedge, computed in one pass over the block.
+///
+/// They are separate rules over the same branch, so one scan can answer
+/// both: the branch ends the iteration for both, and the body walk that
+/// decides `polling` also sees every instruction `read` inspects.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct LoopHeads {
+    /// Head of a classified polling loop: the body only loads or compares
+    /// memory (see [`polling_loop_head`]), so the block is slice-broken at
+    /// its backedge.
+    polling: Option<usize>,
+    /// Head of a self-backedge body that contains a memory read, without
+    /// the slice-break rule: the same relative-backedge shape, but no
+    /// restriction on the rest of the body, so a poll carrying `PAUSE`,
+    /// arithmetic, or a store between the read and the backedge still
+    /// qualifies. Such a loop keeps its ordinary linking and scheduling (in
+    /// particular a `PAUSE` loop is not reclassified, and locked bodies keep
+    /// their exemption); only its reads are forced to the shared semantics
+    /// in `emit_translation_words`, because a chained block re-executes
+    /// them every iteration and the inline dense-span load cache cannot
+    /// prove the word still holds its current value. The transferable
+    /// pattern is Percy6Stars' (gitlab.com/Ahmet-Dedeler/Percy6Stars,
+    /// PortWatch scout substance 44): where a decode cannot be proven, fall
+    /// back to the checked path and label it, rather than serving the wrong
+    /// bytes silently - its `docs/format-coverage.md` shows the largest
+    /// smaller decodable mip and says which variant blocked the full-size
+    /// one. Here the checked path is the shared semantics, and the read is
+    /// never native-cached.
+    read: Option<usize>,
+}
+
+fn loop_heads(insns: &[Insn]) -> LoopHeads {
+    #[cfg(test)]
+    LOOP_CLASSIFICATIONS.with(|count| count.set(count.get() + 1));
+    let none = LoopHeads::default();
+    // A trailing halt (test fixtures append 0xF4 after the backedge)
+    // does not disqualify the loop: the backedge is the last terminator.
+    let Some(branch_index) = insns.iter().rposition(|insn| !matches!(insn.op, Op::Hlt)) else {
+        return none;
+    };
+    let branch = &insns[branch_index];
+    if !matches!(branch.op, Op::Jmp | Op::Jcc)
+        || branch.encoding != Encoding::Rel
+        || branch.imm > branch.rip
+    {
+        return none;
     }
-    let head = insns.iter().position(|insn| insn.rip == last.imm)?;
-    if last.imm > last.rip {
-        return None;
-    }
-    let body = &insns[head..];
-    if body.iter().any(|insn| insn.lock || insn.vex.is_some()) {
-        return None;
-    }
-    let mut reads = 0usize;
-    for insn in &body[..body.len() - 1] {
-        match insn.op {
-            Op::Mov | Op::Movzx | Op::Movsx | Op::Movsxd
-                if insn.encoding == Encoding::RegRm
-                    && matches!(insn.rm, Some(RmOperand::Mem(_))) =>
-            {
-                reads += 1;
-            }
-            Op::Cmp | Op::Test => {
-                if insn.memory().is_some() {
+    let Some(head) = insns.iter().position(|insn| insn.rip == branch.imm) else {
+        return none;
+    };
+    // The branch is the backedge itself, not part of the iteration body.
+    let body = &insns[head..branch_index];
+    let read = body.iter().any(is_memory_read);
+    // The polling rule keeps its stricter shape: the branch must be the
+    // block's final instruction (a trailing halt only appears in fixtures,
+    // and disqualified it before this pass was shared), the whole iteration
+    // must be lock- and VEX-free, and every body instruction must be a plain
+    // load, compare/test or NOP with at least one memory read.
+    let polling = if branch_index + 1 == insns.len()
+        && !insns[head..]
+            .iter()
+            .any(|insn| insn.lock || insn.vex.is_some())
+    {
+        let mut reads = 0usize;
+        let mut plain = true;
+        for insn in body {
+            match insn.op {
+                Op::Mov | Op::Movzx | Op::Movsx | Op::Movsxd
+                    if insn.encoding == Encoding::RegRm
+                        && matches!(insn.rm, Some(RmOperand::Mem(_))) =>
+                {
                     reads += 1;
                 }
+                Op::Cmp | Op::Test => {
+                    if insn.memory().is_some() {
+                        reads += 1;
+                    }
+                }
+                Op::Nop => {}
+                _ => {
+                    plain = false;
+                    break;
+                }
             }
-            Op::Nop => {}
-            _ => return None,
         }
+        (plain && reads > 0).then_some(head)
+    } else {
+        None
+    };
+    LoopHeads {
+        polling,
+        read: read.then_some(head),
     }
-    (reads > 0).then_some(head)
+}
+
+fn polling_loop_head(insns: &[Insn]) -> Option<usize> {
+    loop_heads(insns).polling
 }
 
 /// Whether this instruction only reads guest memory into a register or
@@ -395,51 +477,25 @@ fn is_memory_read(insn: &Insn) -> bool {
         || matches!(insn.op, Op::Cmp | Op::Test) && insn.memory().is_some()
 }
 
-/// Head of a self-backedge body that contains a memory read, else `None`.
-///
-/// This is the freshness half of [`polling_loop_head`] without its
-/// slice-break half: the same relative-backedge shape, but no restriction
-/// on the rest of the body, so a poll carrying `PAUSE`, arithmetic, or a
-/// store between the read and the backedge still qualifies. Such a loop
-/// keeps its ordinary linking and scheduling (in particular a
-/// `PAUSE` loop is not reclassified, and locked bodies keep their
-/// exemption); only its reads are forced to the shared semantics in
-/// `emit_translation_words`, because a chained block re-executes them
-/// every iteration and the inline dense-span load cache cannot prove
-/// the word still holds its current value. The transferable pattern is
-/// Percy6Stars' (gitlab.com/Ahmet-Dedeler/Percy6Stars, PortWatch scout
-/// substance 44): where a decode cannot be proven, fall back to the
-/// checked path and label it, rather than serving the wrong bytes
-/// silently — its `docs/format-coverage.md` shows the largest smaller
-/// decodable mip and says which variant blocked the full-size one. Here
-/// the checked path is the shared semantics, and the read is never
-/// native-cached.
-fn backedge_memory_read_head(insns: &[Insn]) -> Option<usize> {
-    // A trailing halt (test fixtures append 0xF4 after the backedge)
-    // does not disqualify the loop: the backedge is the last terminator.
-    let last = insns
-        .iter()
-        .rev()
-        .find(|insn| !matches!(insn.op, Op::Hlt))?;
-    if !matches!(last.op, Op::Jmp | Op::Jcc) || last.encoding != Encoding::Rel {
-        return None;
-    }
-    if last.imm > last.rip {
-        return None;
-    }
-    let head = insns.iter().position(|insn| insn.rip == last.imm)?;
-    let body = &insns[head..];
-    (body[..body.len() - 1].iter().any(is_memory_read)).then_some(head)
-}
-
 /// Guest addresses a block's last instruction passes control to that are
 /// known when it is translated, in the order its exit stub tests them, and
 /// how many there are. `next` is the address after the block.
 fn static_successors(insns: &[Insn], next: u64) -> ([u64; 2], usize) {
+    static_successors_avoiding_polling(insns, next, polling_loop_backedge(insns))
+}
+
+/// [`static_successors`] for a caller that already classified the block:
+/// `polling_backedge` is [`polling_loop_backedge`] for `insns`, so the block
+/// is not scanned a second time just to decide its exit stub.
+fn static_successors_avoiding_polling(
+    insns: &[Insn],
+    next: u64,
+    polling_backedge: Option<u64>,
+) -> ([u64; 2], usize) {
     // A polling loop returns to the dispatcher at its backedge instead of
     // chaining to itself (see [`polling_loop_backedge`]); its exit edge
     // goes through the dispatcher too, once per loop exit.
-    if polling_loop_backedge(insns).is_some() {
+    if polling_backedge.is_some() {
         return ([0; 2], 0);
     }
     let Some(last) = insns.last() else {
@@ -525,7 +581,18 @@ fn emit_link_exit(
     let no_target = asm.current_offset();
     asm.cbz_64(X12, 0);
     // A stopped chain has STOPPED_EPOCH, in which no target is verified.
-    asm.ldr_uoff_64(X13, X12, TARGET_EPOCH_OFFSET);
+    // The epoch is read with a load-acquire: the body load below must not be
+    // observed before this check. A plain LDR would leave the two loads
+    // ordered only by the conditional branch's control dependency, and the
+    // ARMv8 memory model does not order memory accesses through a control
+    // dependency (Arm ARM Part B, "The AArch64 Application Level Memory
+    // Model"; Arm, "Memory Systems, Ordering, and Barriers"): a sibling host
+    // thread could then read the new epoch with the old body. LDAR orders
+    // every later load and store after it (Arm ARM B2.6.10, "Load-Acquire,
+    // Load-AcquirePC, and Store-Release"), matching the release store that
+    // publishes the epoch on the writer side.
+    debug_assert_eq!(TARGET_EPOCH_OFFSET, 0, "LDAR has no offset form");
+    asm.emit(LDAR_64 | (u32::from(X12) << 5) | u32::from(X13));
     asm.ldr_uoff_64(X14, X20, BLOCK_CTX_EPOCH_OFFSET);
     asm.cmp_reg_64(X13, X14);
     let unverified = asm.current_offset();
@@ -615,6 +682,11 @@ const PF_BIT: u8 = 16;
 const AF_BIT: u8 = 32;
 const ALL_FLAGS: u8 = 0x3F;
 
+/// LDAR Xt, [Xn]: 64-bit load-acquire, no offset form. `arm64.rs` has no
+/// helper for it, so the encoder is written out here (verified against
+/// `clang -target arm64-apple-darwin` + `otool -tvV`).
+const LDAR_64: u32 = 0xc8df_fc00;
+
 const NEON_EOR: u32 = 0x6e20_1c00; // EOR Vd.16B, Vn.16B, Vm.16B
 const NEON_BSL: u32 = 0x6e60_1c00; // BSL Vd.16B, Vn.16B, Vm.16B
 // SXTL and UXTL of the low lanes; the lane width in bits goes at bit 16.
@@ -642,6 +714,33 @@ fn vex_vector_native(insn: &Insn) -> bool {
     let Some(vex) = insn.vex else {
         return false;
     };
+    // A broadcast reads one element and VMOVQ one quadword, so their memory
+    // operand is narrower than the vector length. Both broadcast lengths are
+    // lowered by `Emitter::vex_vector`; VMOVQ has only the 128-bit form.
+    match (insn.op, insn.encoding) {
+        (Op::Vpbroadcastb, Encoding::XmmRm) => {
+            return vex.source.is_none() && insn.rm_size == 1;
+        }
+        (Op::Vpbroadcastq, Encoding::XmmRm) => {
+            return vex.source.is_none() && insn.rm_size == 8;
+        }
+        // SSE-style broadcasts of a scalar element: the source is one dword
+        // (single) or quadword (double), the same element width the NEON
+        // `DUP` lowering replicates.
+        (Op::Vbroadcastss, Encoding::XmmRm) => {
+            return vex.source.is_none() && insn.rm_size == 4;
+        }
+        (Op::Vbroadcastsd, Encoding::XmmRm) => {
+            return vex.source.is_none() && insn.rm_size == 8;
+        }
+        (Op::Movq, Encoding::XmmRm) => {
+            return vex.length == 16 && vex.source.is_none() && insn.rm_size == 8;
+        }
+        // VMOVQ from a general register or memory decodes as MOVD with a
+        // general ModRM operand and VEX.W set.
+        (Op::Movd, Encoding::XmmGpr) => return vex.length == 16,
+        _ => {}
+    }
     if insn.memory().is_some() && insn.rm_size != vex.length {
         return false;
     }
@@ -799,10 +898,20 @@ pub fn is_native(insn: &Insn) -> bool {
                 && matches!(insn.rm_size, 1 | 2 | 4 | 8)
         }
         Op::Bsf | Op::Bsr | Op::Tzcnt | Op::Lzcnt | Op::Popcnt => scanned,
-        // Only the `0F A3` form has the bit index in a register. The `0F BA`
-        // group form takes an immediate index and may write memory, so it
-        // stays on the shared semantics.
-        Op::Bt => scanned && insn.encoding == Encoding::RmReg,
+        // Both BT forms lower: `0F A3` takes the bit index from a register,
+        // `0F BA /4` from the immediate. The immediate form is register-only
+        // here because its memory form adjusts the effective address by the
+        // bit index (Intel SDM Vol. 2B, "BT"), which neither the shared
+        // semantics nor the emitter models; the register bit base masks the
+        // index to the operand width and needs no adjustment. BTS/BTR/BTC
+        // stay on the shared semantics (their immediate form may write
+        // memory), except for the locked forms `locked_rmw_native` takes.
+        Op::Bt => {
+            scanned
+                && (insn.encoding == Encoding::RmReg
+                    || (insn.encoding == Encoding::RmImm
+                        && matches!(insn.rm, Some(RmOperand::Reg(_)))))
+        }
         Op::Blsi | Op::Blsmsk | Op::Blsr => {
             wide && insn.vex.is_some() && insn.encoding == Encoding::VvvvRm
         }
@@ -1211,7 +1320,7 @@ mod lock_spin_polling_tests {
     #[test]
     fn backedge_memory_reads_force_shared_without_reclassifying_the_loop() {
         fn read_head(code: &[u8]) -> Option<usize> {
-            backedge_memory_read_head(&decoded(code))
+            loop_heads(&decoded(code)).read
         }
         // PAUSE poll: mov eax, [rcx]; pause; cmp eax, 8; jne L — still not
         // a classified polling loop (PAUSE ends its slice natively), but
@@ -1224,7 +1333,7 @@ mod lock_spin_polling_tests {
         // backedge is in the next linked block: no backedge head here,
         // and the load re-executes through the dispatcher each
         // iteration where the epoch check guards the inline cache.
-        assert_eq!(backedge_memory_read_head(&pause_poll), None);
+        assert_eq!(loop_heads(&pause_poll).read, None);
         // Arithmetic poll: mov eax, [rcx]; inc eax; cmp eax, 8; jne L —
         // arithmetic carries loop state, so no slice break, but the
         // load is still re-read through the shared semantics.
@@ -1260,5 +1369,125 @@ mod lock_spin_polling_tests {
         );
         let call_mem = decoded(&[0xFF, 0x11, 0xF4]);
         assert!(is_memory_indirect_dispatch(&call_mem[0]));
+    }
+}
+
+#[cfg(test)]
+mod link_stub_tests {
+    use super::*;
+
+    /// The link stub reads the target epoch with a load-acquire before it
+    /// reads the target body. A plain LDR plus the epoch compare's
+    /// conditional branch orders the two loads only by control dependency,
+    /// which the ARMv8 memory model does not order: a sibling host thread
+    /// could observe the newly published epoch together with the old body.
+    #[test]
+    fn link_stub_epoch_load_is_acquire_and_precedes_the_body_load() {
+        let mut asm = Arm64Assembler::new();
+        let mut links = BlockLinks::vacant();
+        emit_link_exit(&mut asm, &mut links, &[0x2000], 4, 0x1000);
+        let words = asm.instructions();
+
+        let acquire = LDAR_64 | (u32::from(X12) << 5) | u32::from(X13);
+        let epoch_at = words
+            .iter()
+            .position(|&word| word == acquire)
+            .unwrap_or_else(|| panic!("no LDAR X13, [X12]: {words:08x?}"));
+        // The epoch access must not also appear as a plain load.
+        let plain = 0xf940_0000 | (u32::from(X12) << 5) | u32::from(X13);
+        assert!(
+            !words.contains(&plain),
+            "epoch read is still a plain LDR: {words:08x?}"
+        );
+
+        let body = 0xf940_0000
+            | (((TARGET_BODY_OFFSET / 8) & 0x0fff) << 10)
+            | (u32::from(X12) << 5)
+            | u32::from(X13);
+        let body_at = words
+            .iter()
+            .position(|&word| word == body)
+            .expect("body load");
+        assert!(epoch_at < body_at, "body load before the epoch acquire");
+
+        // The epoch-first check is kept: a conditional branch to the exit
+        // sits between the acquire and the body load (the `b.ne` on a
+        // mismatched epoch; the budget check is a `b.cc`).
+        assert!(
+            words[epoch_at..body_at]
+                .iter()
+                .any(|&word| word & 0xff00_001f == 0x5400_0001),
+            "no B.NE between the epoch acquire and the body load: {words:08x?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod loop_head_tests {
+    use super::*;
+
+    const BASE: u64 = 0x1000;
+
+    fn decoded(code: &[u8]) -> Vec<Insn> {
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(BASE, code.len(), MemoryPermissions::READ_EXECUTE, code)
+            .unwrap();
+        let mut insns = Vec::new();
+        decode_block(&memory, BASE, MAX_BLOCK_INSTRUCTIONS, &mut insns)
+            .unwrap_or_else(|e| panic!("test bytes must decode as a block: {code:02x?}: {e:?}"));
+        insns
+    }
+
+    fn reset_loop_classifications() {
+        LOOP_CLASSIFICATIONS.with(|count| count.set(0));
+    }
+
+    fn loop_classifications() -> usize {
+        LOOP_CLASSIFICATIONS.with(std::cell::Cell::get)
+    }
+
+    /// The emit loop uses the polling head for the per-instruction forcing
+    /// decisions and the exit-stub decision uses it again. Both now read one
+    /// classification pass: before, a full linked block scanned itself twice.
+    #[test]
+    fn a_full_block_is_classified_once_for_both_consumers() {
+        // add rax, 1; jne back to the start: a self-backedge with no memory
+        // read, so both rules answer None and the exit stub emits its slots.
+        let insns = decoded(&[0x48, 0x83, 0xC0, 0x01, 0x75, 0xFA]);
+        assert_eq!(insns.len(), 2);
+        let arena = SharedLinkArena::new();
+        let links = arena.allocate(BASE, false);
+        assert!(!links.is_null());
+        let mut asm = Arm64Assembler::new();
+        let mut guards = Vec::new();
+        reset_loop_classifications();
+        // SAFETY: the record is owned by `arena`, which outlives this call,
+        // and no emitted code runs here.
+        let _ = emit_translation_words(
+            &mut asm,
+            &mut guards,
+            &insns,
+            BASE + 6,
+            MAX_BLOCK_INSTRUCTIONS,
+            Some(unsafe { &mut *links }),
+        );
+        assert_eq!(loop_classifications(), 1);
+    }
+
+    /// The pre-classified entry point keeps the polling rule: a classified
+    /// loop gets no static successors, so its exit edge goes to the
+    /// dispatcher and its backedge can be slice-broken.
+    #[test]
+    fn a_polling_backedge_withholds_static_successors() {
+        // mov eax, [rcx]; test eax, eax; jne back.
+        let polling = decoded(&[0x8B, 0x01, 0x84, 0xC0, 0x75, 0xFA]);
+        assert_eq!(polling_loop_head(&polling), Some(0));
+        assert_eq!(static_successors(&polling, BASE + 6), ([0; 2], 0));
+        // The same backedge with arithmetic in the body is not a polling
+        // loop, so the exit stub keeps both successors.
+        let plain = decoded(&[0x48, 0x83, 0xC0, 0x01, 0x75, 0xFA]);
+        assert_eq!(polling_loop_head(&plain), None);
+        assert_eq!(static_successors(&plain, BASE + 6), ([BASE, BASE + 6], 2));
     }
 }

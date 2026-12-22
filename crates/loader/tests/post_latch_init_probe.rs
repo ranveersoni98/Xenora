@@ -31,6 +31,11 @@ use std::sync::Arc;
 
 use support::Guest as PeGuest;
 use xenora_loader::cpu::{CpuState, ExitReason, Register};
+
+/// Serializes tests that register services while `XENORA_CLXIV_XMEM_HOOKS`
+/// is set. Service registration reads that variable, so without the lock a
+/// parallel test could observe another test's temporary value.
+static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 use xenora_loader::import_table::ImportName;
 use xenora_loader::imports::{ImportRegistry, ServiceStatus, Win64Args};
 use xenora_loader::memory::{GuestMemory, MemoryPermissions};
@@ -192,6 +197,7 @@ impl DirectGuest {
 /// the wake is proven with the documented zero-timeout poll shape.
 #[test]
 fn post_latch_init_sequence_succeeds_at_service_layer() {
+    let _env = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     let mut guest = DirectGuest::new();
 
     // Step 1: allocate the 0x130-byte singleton through XMemAlloc (the entry
@@ -401,6 +407,7 @@ fn post_latch_init_sequence_succeeds_at_service_layer() {
 /// `WAIT_OBJECT_0` (RAX 0) at the HLT after the import stub.
 #[test]
 fn set_event_wakes_a_scheduler_parked_waiter() {
+    let _env = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     let mut guest = PeGuest::new(
         &[
             (KERNEL32, "CreateEventW"),
@@ -442,9 +449,22 @@ fn set_event_wakes_a_scheduler_parked_waiter() {
 /// not exercised here; see the module docs.)
 #[test]
 fn xmem_hook_dispatch_allocates_the_singleton_shape() {
-    // The gate is read once at registration; leaving it set for this test
-    // binary is harmless because no other test here calls XMemAlloc through
-    // guest dispatch.
+    let _env = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    // Registration reads this gate, so hold ENV_LOCK and restore the
+    // previous value even if an assertion below fails.
+    struct HooksGuard(Option<std::ffi::OsString>);
+    impl Drop for HooksGuard {
+        fn drop(&mut self) {
+            // SAFETY: ENV_LOCK is held for this guard's lifetime.
+            unsafe {
+                match self.0.take() {
+                    Some(value) => std::env::set_var("XENORA_CLXIV_XMEM_HOOKS", value),
+                    None => std::env::remove_var("XENORA_CLXIV_XMEM_HOOKS"),
+                }
+            }
+        }
+    }
+    let _hooks = HooksGuard(std::env::var_os("XENORA_CLXIV_XMEM_HOOKS"));
     unsafe { std::env::set_var("XENORA_CLXIV_XMEM_HOOKS", "1") };
     let mut guest = PeGuest::new(&[(XMEM, "XMemAlloc"), (XMEM, "XMemFree")], &[]);
     let singleton = guest.call("XMemAlloc", &[0x130, 0]);

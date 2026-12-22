@@ -134,6 +134,16 @@ fn decode_wait_vscnt(first: u32, bytes: &[u8]) -> Result<(Instruction, u8), Deco
 }
 
 
+/// The only forms in `phoenix_v16_decode`, `phoenix_v15_decode` and
+/// `phoenix_v14_decode` whose first-word mask can match a VOP1/VOPC word
+/// (primary opcode 0x1f): `v_cmpx_eq_u32`, `v_exp_f32` and `v_log_f32`.
+/// Every other mask in those decoders names a different primary opcode.
+fn phoenix_vop1_form(first: u32) -> bool {
+    first & 0xfffe_01ff == 0x7da4_0080
+        || first & 0xfe01_fe00 == 0x7e00_4a00
+        || first & 0xfe01_fe00 == 0x7e00_4e00
+}
+
 fn decode_vop1_vopc(first: u32, bytes: &[u8], _offset: usize) -> Result<(Instruction, u8), DecodeErrorKind> {
     // PHOENIX_V59_RCP: keep scalar/VGPR selectors and literal extent.
     if first & 0xfe01_fe00 == 0x7e00_5400 {
@@ -324,18 +334,23 @@ fn decode_vop1_vopc(first: u32, bytes: &[u8], _offset: usize) -> Result<(Instruc
         return Ok((Instruction::VectorNop, 4));
     }
 
-    if let Some(native) = phoenix_v16_decode(first, bytes)? {
-        return Ok(native);
-    }
+    // Only three masks in the phoenix decoders can match a primary opcode
+    // 0x1f word; every other form they name belongs to another family. Skip
+    // the three scans when none of the three can match.
+    if phoenix_vop1_form(first) {
+        if let Some(native) = phoenix_v16_decode(first, bytes)? {
+            return Ok(native);
+        }
 
-    if let Some(native) = phoenix_v15_decode(first, bytes)? {
-        return Ok(native);
-    }
+        if let Some(native) = phoenix_v15_decode(first, bytes)? {
+            return Ok(native);
+        }
 
-    // PHOENIX_FIRST_LIGHT_V14: observed GFX1030 forms, independently checked
-    // against LLVM 19. Unsupported modifier combinations stay rejected.
-    if let Some(native) = phoenix_v14_decode(first, bytes)? {
-        return Ok(native);
+        // PHOENIX_FIRST_LIGHT_V14: observed GFX1030 forms, independently checked
+        // against LLVM 19. Unsupported modifier combinations stay rejected.
+        if let Some(native) = phoenix_v14_decode(first, bytes)? {
+            return Ok(native);
+        }
     }
 
     if first & 0xfe00_0000 == 0x7e00_0000 && V_MOV_B32.matches(first) {

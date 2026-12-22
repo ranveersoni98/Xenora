@@ -7,6 +7,7 @@
 //! ISA reference guide (see docs/research/rdna2.md).
 
 use std::fmt;
+use std::sync::OnceLock;
 
 pub use crate::rdna2_meta::{FIELDS, FORMS, SOURCE_SHA256};
 
@@ -295,11 +296,31 @@ fn read_dword(bytes: &[u8], index: usize) -> Option<u32> {
     Some(u32::from_le_bytes(chunk.try_into().ok()?))
 }
 
+/// Candidate forms whose identifying bits agree with `raw` on bits 31:26.
+///
+/// Every form's mask covers bits 31:26 of the first dword, so a form that
+/// matches `raw` is always in this bucket. Buckets keep the table order, so
+/// the first match is the same form a full linear scan would return.
+fn candidates(raw: u64) -> &'static [&'static Form] {
+    static INDEX: OnceLock<[Vec<&'static Form>; 64]> = OnceLock::new();
+    let index = INDEX.get_or_init(|| {
+        let mut buckets: [Vec<&'static Form>; 64] = std::array::from_fn(|_| Vec::new());
+        for form in &FORMS {
+            buckets[((form.bits >> 26) & 0x3f) as usize].push(form);
+        }
+        buckets
+    });
+    &index[((raw >> 26) & 0x3f) as usize]
+}
+
 /// Finds the form whose identifying bits match.
 ///
 /// Masks never overlap ambiguously; the generator rejects such tables.
 pub fn lookup(raw: u64) -> Option<&'static Form> {
-    FORMS.iter().find(|form| raw & form.mask == form.bits)
+    candidates(raw)
+        .iter()
+        .copied()
+        .find(|form| raw & form.mask == form.bits)
 }
 
 /// Identifies the instruction at the start of `bytes` and computes its length.
@@ -308,12 +329,14 @@ pub fn identify(bytes: &[u8]) -> Result<Identified, IdentifyError> {
     let second = read_dword(bytes, 1);
     let raw_guess = u64::from(first) | (u64::from(second.unwrap_or(0)) << 32);
     // A 32-bit form never inspects the second dword; a 64-bit form needs it.
-    let form = FORMS
+    let bucket = candidates(raw_guess);
+    let form = bucket
         .iter()
+        .copied()
         .find(|form| (form.bytes == 4 || second.is_some()) && raw_guess & form.mask == form.bits)
         .or_else(|| {
             // Distinguish a truncated 64-bit instruction from unassigned bits.
-            FORMS.iter().find(|form| {
+            bucket.iter().copied().find(|form| {
                 form.bytes == 8
                     && u64::from(first) & form.mask & 0xffff_ffff == form.bits & 0xffff_ffff
             })
@@ -408,6 +431,25 @@ pub fn identify(bytes: &[u8]) -> Result<Identified, IdentifyError> {
         len,
         trailer,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The bits-31:26 candidate bucket is sound only while every form
+    /// constrains all six of those bits.
+    #[test]
+    fn every_form_mask_covers_the_candidate_bucket_bits() {
+        for form in &FORMS {
+            assert_eq!(
+                form.mask & 0xfc00_0000,
+                0xfc00_0000,
+                "{} would be missed by the bits-31:26 bucket",
+                form.name
+            );
+        }
+    }
 }
 
 /// Number of forms per encoding family in the metadata.

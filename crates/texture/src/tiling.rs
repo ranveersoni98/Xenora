@@ -329,15 +329,37 @@ impl TiledSurfaceLayout {
         }
         // Sequential run splits keep the destination cursor bounds-check free:
         // the runs exactly partition `out[..linear_bytes]` in linear order.
-        let mut rest = &mut out[..self.linear_bytes];
+        let out = &mut out[..self.linear_bytes];
+        // Dispatch once on the element size: each run then copies whole
+        // elements of a statically known width instead of calling `memcpy`
+        // for every few-byte run.
+        match self.desc.element {
+            ElementLayout::Bpp1 => self.detile_runs::<1>(tiled, out),
+            ElementLayout::Bpp2 => self.detile_runs::<2>(tiled, out),
+            ElementLayout::Bpp4 => self.detile_runs::<4>(tiled, out),
+            ElementLayout::Bpp8 => self.detile_runs::<8>(tiled, out),
+            ElementLayout::Bpp16 => self.detile_runs::<16>(tiled, out),
+        }
+        Ok(())
+    }
+
+    /// Copies each run into `out` as `ELEM`-byte elements.
+    fn detile_runs<const ELEM: usize>(&self, tiled: &[u8], out: &mut [u8]) {
+        let mut rest = out;
         self.detile_run_slices(tiled, |run| {
-            let cur = std::mem::take(&mut rest);
-            let (dst, tail) = cur.split_at_mut(run.len());
-            dst.copy_from_slice(run);
+            debug_assert_eq!(run.len() % ELEM, 0);
+            let (dst, tail) = std::mem::take(&mut rest).split_at_mut(run.len());
+            for (dst, src) in dst
+                .as_chunks_mut::<ELEM>()
+                .0
+                .iter_mut()
+                .zip(run.as_chunks::<ELEM>().0)
+            {
+                *dst = *src;
+            }
             rest = tail;
         });
         debug_assert!(rest.is_empty());
-        Ok(())
     }
 
     /// Packs a tightly packed row-major linear byte slice into the tiled layout (zeroing edge padding).
@@ -376,12 +398,31 @@ impl TiledSurfaceLayout {
             tiled.copy_from_slice(linear);
             return;
         }
-        let elem_bytes = self.desc.element.bytes();
+        match self.desc.element {
+            ElementLayout::Bpp1 => self.tile_runs_typed::<1>(linear, tiled),
+            ElementLayout::Bpp2 => self.tile_runs_typed::<2>(linear, tiled),
+            ElementLayout::Bpp4 => self.tile_runs_typed::<4>(linear, tiled),
+            ElementLayout::Bpp8 => self.tile_runs_typed::<8>(linear, tiled),
+            ElementLayout::Bpp16 => self.tile_runs_typed::<16>(linear, tiled),
+        }
+    }
+
+    /// Packs each run into its tile as `ELEM`-byte elements.
+    fn tile_runs_typed<const ELEM: usize>(&self, linear: &[u8], tiled: &mut [u8]) {
         let rows_runs = self.tile_row_runs();
         let mut rest = linear;
-        for_each_tile_run(self, &rows_runs, elem_bytes, |dst_off, len_bytes| {
+        for_each_tile_run(self, &rows_runs, ELEM, |dst_off, len_bytes| {
+            debug_assert_eq!(len_bytes % ELEM, 0);
             let (src, tail) = rest.split_at(len_bytes);
-            tiled[dst_off..dst_off + len_bytes].copy_from_slice(src);
+            let dst = &mut tiled[dst_off..dst_off + len_bytes];
+            for (dst, src) in dst
+                .as_chunks_mut::<ELEM>()
+                .0
+                .iter_mut()
+                .zip(src.as_chunks::<ELEM>().0)
+            {
+                *dst = *src;
+            }
             rest = tail;
         });
     }
@@ -678,40 +719,49 @@ mod tests {
             SwizzleMode::Block64KBS,
             SwizzleMode::Block64KBZ,
         ] {
-            let desc = TiledSurfaceDesc {
-                width: 17,
-                height: 13,
-                element: ElementLayout::Bpp8,
-                swizzle,
-                pipe_bank_xor: 0,
-            };
-            let layout = TiledSurfaceLayout::new(desc).expect("valid surface");
-            let linear_len = layout.linear_byte_len();
-            let linear: Vec<u8> = (0..linear_len).map(|i| (i * 31 + 7) as u8).collect();
-            let tiled = layout.tile_from_linear(&linear).expect("tile");
+            // Every element width has its own typed run-copy instantiation.
+            for element in [
+                ElementLayout::Bpp1,
+                ElementLayout::Bpp2,
+                ElementLayout::Bpp4,
+                ElementLayout::Bpp8,
+                ElementLayout::Bpp16,
+            ] {
+                let desc = TiledSurfaceDesc {
+                    width: 17,
+                    height: 13,
+                    element,
+                    swizzle,
+                    pipe_bank_xor: 0,
+                };
+                let layout = TiledSurfaceLayout::new(desc).expect("valid surface");
+                let linear_len = layout.linear_byte_len();
+                let linear: Vec<u8> = (0..linear_len).map(|i| (i * 31 + 7) as u8).collect();
+                let tiled = layout.tile_from_linear(&linear).expect("tile");
 
-            // detile_into over a reused buffer with a sentinel tail.
-            let mut buf = vec![0xAAu8; linear_len + 11];
-            layout.detile_into(&tiled, &mut buf).expect("detile into");
-            assert_eq!(&buf[..linear_len], linear.as_slice());
-            assert_eq!(&buf[linear_len..], [0xAA; 11]);
-            // And it agrees with the allocating detile byte for byte.
-            assert_eq!(layout.detile_to_linear(&tiled).expect("detile"), linear);
+                // detile_into over a reused buffer with a sentinel tail.
+                let mut buf = vec![0xAAu8; linear_len + 11];
+                layout.detile_into(&tiled, &mut buf).expect("detile into");
+                assert_eq!(&buf[..linear_len], linear.as_slice());
+                assert_eq!(&buf[linear_len..], [0xAA; 11]);
+                // And it agrees with the allocating detile byte for byte.
+                assert_eq!(layout.detile_to_linear(&tiled).expect("detile"), linear);
 
-            // tile_into over a dirty buffer: padding must come out zeroed.
-            let mut tbuf = vec![0x55u8; layout.tiled_byte_len() + 5];
-            layout.tile_into(&linear, &mut tbuf).expect("tile into");
-            assert_eq!(&tbuf[..layout.tiled_byte_len()], tiled.as_slice());
-            assert_eq!(&tbuf[layout.tiled_byte_len()..], [0x55; 5]);
+                // tile_into over a dirty buffer: padding must come out zeroed.
+                let mut tbuf = vec![0x55u8; layout.tiled_byte_len() + 5];
+                layout.tile_into(&linear, &mut tbuf).expect("tile into");
+                assert_eq!(&tbuf[..layout.tiled_byte_len()], tiled.as_slice());
+                assert_eq!(&tbuf[layout.tiled_byte_len()..], [0x55; 5]);
 
-            assert_eq!(
-                layout.detile_into(&tiled, &mut buf[..linear_len - 1]),
-                Err(TextureError::InvalidByteLength)
-            );
-            assert_eq!(
-                layout.tile_into(&linear[..linear_len - 8], &mut tbuf),
-                Err(TextureError::InvalidByteLength)
-            );
+                assert_eq!(
+                    layout.detile_into(&tiled, &mut buf[..linear_len - 1]),
+                    Err(TextureError::InvalidByteLength)
+                );
+                assert_eq!(
+                    layout.tile_into(&linear[..linear_len - 8], &mut tbuf),
+                    Err(TextureError::InvalidByteLength)
+                );
+            }
         }
     }
 

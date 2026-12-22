@@ -172,13 +172,36 @@ pub(crate) struct SchedulerHooks {
     /// bump made at a wake site cannot be lost when the flag is sampled or
     /// taken elsewhere. The scheduler reads this same counter to decide
     /// whether a blocked thread's wait is worth re-dispatching.
-    generation: AtomicU64,
+    generation: super::CoherenceLine<AtomicU64>,
     /// Hybrid parking (`XENORA_THREADS=host`): when attached, every wake
     /// also wakes a parked scheduler through this generation-counted
     /// parker, so an idle wait returns on the signal instead of a timed
     /// sleep. Empty (one branch in `signal`) on the cooperative default.
     parker: std::sync::OnceLock<crate::host_threads::HostParker>,
 }
+
+// `attached` and `switch` are read together and may share a line, but
+// `generation` is bumped by every wake while the scheduler polls `switch`, so
+// it must sit on its own 128-byte granule; the parker follows it on another.
+const _: () = {
+    use std::mem::offset_of;
+    const fn granule(offset: usize) -> usize {
+        offset / 128
+    }
+    assert!(
+        granule(offset_of!(SchedulerHooks, attached))
+            == granule(offset_of!(SchedulerHooks, switch))
+    );
+    assert!(offset_of!(SchedulerHooks, generation) % 128 == 0);
+    assert!(
+        granule(offset_of!(SchedulerHooks, generation))
+            != granule(offset_of!(SchedulerHooks, switch))
+    );
+    assert!(
+        granule(offset_of!(SchedulerHooks, parker))
+            != granule(offset_of!(SchedulerHooks, generation))
+    );
+};
 
 impl SchedulerHooks {
     /// Attach the hybrid parker once; returns whether it is attached.
@@ -722,7 +745,19 @@ impl Pending {
     /// (Windows' SRW lock word carries the waiters bit, so TryAcquire fails
     /// while anyone waits).
     fn waits_for_srw(&self, lock: u64) -> bool {
-        matches!(*self, Self::Srw { lock: waited, .. } if waited == lock)
+        match *self {
+            Self::Srw { lock: waited, .. } => waited == lock,
+            // A condition-variable sleep that has ended (woken or timed
+            // out) is queued for the lock it released until it reacquires
+            // it, holding the same place in the slim-lock queue as a
+            // `Pending::Srw` waiter. The try forms must not barge it.
+            Self::Condition(ConditionSleep {
+                lock: SleepLock::Srw(waited, _),
+                phase: SleepPhase::Woken | SleepPhase::TimedOut,
+                ..
+            }) => waited == lock,
+            _ => false,
+        }
     }
 }
 
@@ -4101,6 +4136,112 @@ mod tests {
         let generation = state.hooks.wake_generation();
         state.wake_blocked();
         assert!(state.hooks.wake_generation() > generation);
+        state.detach_scheduler(&mut memory, None);
+    }
+
+    #[test]
+    fn try_acquire_srw_does_not_barge_a_woken_condition_waiter() {
+        // `SleepConditionVariableSRW` releases the slim lock and, once woken,
+        // queues for it again (a `Pending::Condition` in the Woken phase with
+        // its queue ticket). The try forms must not barge ahead of that
+        // queued waiter, exactly as they already refuse to barge a
+        // `Pending::Srw` one (Windows' slim-lock word carries a waiters bit).
+        // Before this, `waits_for_srw` recognised only `Pending::Srw`, so a
+        // free moment between the wake and the sleeper's retry let an
+        // exclusive `TryAcquireSRWLock` take the lock out from under it.
+        use crate::memory::MemoryPermissions;
+        const LOCK: u64 = 0x10000;
+        const VARIABLE: u64 = 0x11000;
+        let state = ServicesState::new(Arc::new(super::super::MockClock::new(0)));
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(LOCK, 0x2000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let mut main = CpuState::new(0x1000, 0x2000);
+        main.gs_base = 0x3000;
+        let main_id = state.attach_scheduler(&main, &memory).unwrap();
+        // A second guest thread takes LOCK, then sleeps on the variable
+        // (which releases LOCK).
+        let waiter_teb = 0x4000;
+        let waiter_id = main_id + 4;
+        {
+            let mut table = state.threads.lock().unwrap();
+            table.threads.insert(
+                waiter_id,
+                GuestThread {
+                    teb: waiter_teb,
+                    start: 0,
+                    static_tls_array: None,
+                    cpu: None,
+                    run: RunState::Blocked(1),
+                    suspend: 0,
+                    credit: None,
+                    object: Arc::new(Mutex::new(Waitable::Thread {
+                        id: waiter_id,
+                        exit_code: None,
+                    })),
+                    slot: None,
+                    allocations: Vec::new(),
+                    exit: None,
+                    clean_exit: false,
+                    attach_cutoff: None,
+                    notification: None,
+                    fls_cleanup_started: false,
+                },
+            );
+        }
+        assert_eq!(
+            super::super::synch::acquire_srw(
+                &state,
+                &mut memory,
+                LOCK,
+                waiter_teb,
+                SrwMode::Exclusive
+            ),
+            Ok(0)
+        );
+        assert!(matches!(
+            super::super::synch::sleep_condition_variable_srw(
+                &state,
+                &mut memory,
+                waiter_teb,
+                VARIABLE,
+                LOCK,
+                INFINITE,
+                0
+            ),
+            Err(ExitReason::GuestBlocked)
+        ));
+        // The wake ends the sleep: the waiter is queued for LOCK again.
+        state.wake_condition(VARIABLE, false);
+        {
+            let table = state.threads.lock().unwrap();
+            assert!(matches!(
+                table.waits.get(&waiter_teb),
+                Some(Pending::Condition(ConditionSleep {
+                    phase: SleepPhase::Woken,
+                    lock: SleepLock::Srw(lock, SrwMode::Exclusive),
+                    ..
+                })) if *lock == LOCK
+            ));
+        }
+        // LOCK is free, but the try must not take it from the queued waiter.
+        assert_eq!(
+            super::super::synch::try_acquire_srw_fair(
+                &state,
+                &mut memory,
+                LOCK,
+                main.gs_base,
+                SrwMode::Exclusive
+            ),
+            Ok(false)
+        );
+        assert!(!super::super::synch::holds_srw(
+            &state,
+            LOCK,
+            main.gs_base,
+            SrwMode::Exclusive
+        ));
         state.detach_scheduler(&mut memory, None);
     }
 

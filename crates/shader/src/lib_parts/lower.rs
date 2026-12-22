@@ -12,11 +12,23 @@ fn prove_flat_offset(affine: AffineIndex, width_bytes: u64, store: bool) -> bool
         && (!store || affine.coefficient >= width_bytes)
 }
 
+/// Record the affine form of SSA value `index`.
+///
+/// Values are produced in increasing index order and the map is never
+/// iterated, only queried by index, so a dense vector replaces the hash map
+/// the lifting loop used to grow (and rehash) on every produced value.
+fn set_affine(affine: &mut Vec<Option<AffineIndex>>, index: usize, value: AffineIndex) {
+    if affine.len() <= index {
+        affine.resize(index + 1, None);
+    }
+    affine[index] = Some(value);
+}
+
 fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, Op)>, CompileError> {
     let mut operations = Vec::with_capacity(decoded.len());
     let mut registers = [None::<Value>; 256];
     let mut facts = Vec::<KnownBits>::with_capacity(decoded.len());
-    let mut affine = HashMap::new();
+    let mut affine = Vec::<Option<AffineIndex>>::with_capacity(decoded.len());
     let mut pending_load: Option<Vec<(usize, Value)>> = None;
     let mut pending_ds_return: PendingDsReturn = None;
     let mut ds_seen = false;
@@ -137,7 +149,7 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
     {
         operations.push((0, Op::LaneIndex));
         facts.push(KnownBits::UNKNOWN);
-        affine.insert(0, AffineIndex::lane());
+        set_affine(&mut affine, 0, AffineIndex::lane());
         registers[0] = Some(Value(0));
     }
 
@@ -644,13 +656,15 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                 let low = read(addr)?;
                 let high = read(addr + 1)?;
                 let aperture = affine
-                    .get(&high.0)
+                    .get(high.0)
+                    .copied()
+                    .flatten()
                     .and_then(|high| (high.coefficient == 0).then_some(high.constant))
                     .ok_or_else(|| error("flat aperture selector is not a constant"))?;
                 if aperture != 0 {
                     return Err(error("flat load outside the input aperture"));
                 }
-                let offset_affine = affine.get(&low.0).copied().ok_or_else(|| {
+                let offset_affine = affine.get(low.0).copied().flatten().ok_or_else(|| {
                     error("flat address is not a provably affine lane expression")
                 })?;
                 if !prove_flat_offset(offset_affine, u64::from(dwords) * 4, false) {
@@ -699,13 +713,15 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                 let low = read(addr)?;
                 let high = read(addr + 1)?;
                 let aperture = affine
-                    .get(&high.0)
+                    .get(high.0)
+                    .copied()
+                    .flatten()
                     .and_then(|high| (high.coefficient == 0).then_some(high.constant))
                     .ok_or_else(|| error("flat aperture selector is not a constant"))?;
                 if aperture != 1 {
                     return Err(error("flat store outside the output aperture"));
                 }
-                let offset_affine = affine.get(&low.0).copied().ok_or_else(|| {
+                let offset_affine = affine.get(low.0).copied().flatten().ok_or_else(|| {
                     error("flat address is not a provably affine lane expression")
                 })?;
                 if !prove_flat_offset(offset_affine, u64::from(dwords) * 4, true) {
@@ -898,7 +914,7 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                 let raw_affine = if index == 0 {
                     AffineIndex::lane()
                 } else {
-                    affine.get(&raw_index.0).copied().ok_or_else(|| {
+                    affine.get(raw_index.0).copied().flatten().ok_or_else(|| {
                         error("output store index is not a provably affine lane expression")
                     })?
                 };
@@ -1029,7 +1045,7 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                 let base = if index == 0 {
                     AffineIndex::lane()
                 } else {
-                    affine.get(&address.0).copied().ok_or_else(|| {
+                    affine.get(address.0).copied().flatten().ok_or_else(|| {
                         error("output store index is not a provably affine lane expression")
                     })?
                 };
@@ -1088,7 +1104,7 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                 let base = if index == 0 {
                     AffineIndex::lane()
                 } else {
-                    affine.get(&address.0).copied().ok_or_else(|| {
+                    affine.get(address.0).copied().flatten().ok_or_else(|| {
                         error("atomic index is not a provably affine lane expression")
                     })?
                 };
@@ -1233,7 +1249,7 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
                     return Err(error("only one output store is supported"));
                 }
                 let address = read(index)?;
-                let base = affine.get(&address.0).copied().ok_or_else(|| {
+                let base = affine.get(address.0).copied().flatten().ok_or_else(|| {
                     error("output store index is not a provably affine lane expression")
                 })?;
                 if !self_disjoint(base, 1) {
@@ -3489,8 +3505,9 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
         };
         let operand_affine = |value: Value| {
             affine
-                .get(&value.0)
+                .get(value.0)
                 .copied()
+                .flatten()
                 .or_else(|| constant_affine(value))
         };
         let produced_affine = match operation {
@@ -3505,7 +3522,7 @@ fn lift(decoded: &[DecodedInstruction], code_len: usize) -> Result<Vec<(usize, O
             _ => None,
         };
         if let Some(value) = produced_affine {
-            affine.insert(produced.0, value);
+            set_affine(&mut affine, produced.0, value);
         }
         facts.push(value_bits);
         operations.push((offset, operation));

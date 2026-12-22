@@ -44,8 +44,9 @@ const FIXTURE: &str = "fixtures/pe/acceptance-modules";
 const JOURNAL: &str = r"C:\v2.txt";
 const IMAGE_BASE: u64 = 0x1_0000_0000;
 const LIMITATIONS: &str = "Explicitly supplied package images; no LoadLibrary, delay loading, \
-     worker threads or unloading. A refused attach runs no detach for modules already attached; \
-     Windows behaviour there is not established here.";
+     worker threads or unloading. A refused attach still detaches the refusing module and the \
+     modules already attached, as Microsoft documents for a failed DllMain attach; the \
+     TLS-callback-before-DllMain order within each module is Xenora's policy.";
 
 /// Every step of a successful run, in the order the dependencies require.
 pub const LIFECYCLE: [&str; 18] = [
@@ -69,8 +70,13 @@ pub const LIFECYCLE: [&str; 18] = [
     "core:detach live=0",
 ];
 
-/// The steps before `plugin.dll` refuses its attach.
-const REFUSED_ATTACH: [&str; 8] = [
+/// The steps of a refused `plugin.dll` attach. Microsoft's DllMain contract
+/// says a DLL whose process attach returns FALSE receives DLL_PROCESS_DETACH,
+/// and a process-initialization failure terminates the process, which detaches
+/// the modules that already attached in reverse order (with their TLS
+/// callbacks and static destructors). The TLS-callback-before-DllMain order
+/// within each module is Xenora's deterministic policy.
+const REFUSED_ATTACH: [&str; 16] = [
     "core:ctor",
     "core:attach",
     "shapes:tls-attach",
@@ -79,6 +85,14 @@ const REFUSED_ATTACH: [&str; 8] = [
     "plugin:tls-attach",
     "plugin:ctor",
     "plugin:attach-refused",
+    "plugin:tls-detach",
+    "plugin:dtor",
+    "plugin:detach",
+    "shapes:tls-detach",
+    "shapes:dtor",
+    "shapes:detach",
+    "core:dtor",
+    "core:detach live=0",
 ];
 
 /// The application with the given companion images.

@@ -60,6 +60,10 @@
 
 pub mod controller;
 mod error;
+pub mod gc_adaptive_trigger;
+pub mod gc_device_light;
+pub mod gc_keyboard;
+pub mod gc_mouse;
 pub mod keyboard;
 pub mod mouse;
 mod pad;

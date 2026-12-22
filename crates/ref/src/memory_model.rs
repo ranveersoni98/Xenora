@@ -5,7 +5,7 @@
 //! The model is a small operational machine, not a wrapper around any
 //! production implementation. Each modeled thread executes its own program in
 //! order and owns a FIFO store buffer. A store enters that buffer; a load
-//! forwards the newest buffered store to the same address and width, or reads
+//! takes each byte from the newest buffered store covering it, or from
 //! committed memory. Buffered stores may propagate to memory one at a time, at
 //! any point, always oldest first. A fence and a locked read-modify-write
 //! operation wait for the thread's buffer to be empty; the locked operation
@@ -86,7 +86,7 @@ impl DenseRegion {
 
     /// Byte offset of an aligned word access wholly inside the region.
     fn offset(&self, address: u64, width: WordWidth) -> Option<usize> {
-        if address % width.bytes() != 0 {
+        if !address.is_multiple_of(width.bytes()) {
             return None;
         }
         let offset = address.checked_sub(self.base)?;
@@ -310,6 +310,18 @@ struct BufferedStore {
     value: u64,
 }
 
+impl BufferedStore {
+    /// The byte this store holds at `address`, or `None` when the store does
+    /// not cover it.
+    fn byte_at(&self, address: u64) -> Option<u8> {
+        let offset = address.checked_sub(self.address)?;
+        if offset >= self.width.bytes() {
+            return None;
+        }
+        Some((self.value >> (8 * offset)) as u8)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct ThreadState {
     pc: usize,
@@ -399,14 +411,24 @@ fn step(program: &Program, state: &State, thread: usize) -> Option<State> {
             });
         }
         Operation::Load { address, width } => {
-            let forwarded = next.threads[thread]
-                .buffer
-                .iter()
-                .rev()
-                .find(|store| store.address == address && store.width == width)
-                .map(|store| store.value);
-            let value = forwarded.or_else(|| next.memory.read(address, width))?;
-            next.threads[thread].observed.push(value);
+            // Memory first, then overwrite every byte the thread's own store
+            // buffer holds. Forwarding is per byte: a 64-bit store feeds the
+            // two 32-bit halves of an overlapping load, and two 32-bit stores
+            // feed one 64-bit load.
+            let mut value = next.memory.read(address, width)?;
+            for index in 0..width.bytes() {
+                let byte_address = address + index;
+                if let Some(byte) = next.threads[thread]
+                    .buffer
+                    .iter()
+                    .rev()
+                    .find_map(|store| store.byte_at(byte_address))
+                {
+                    let shift = 8 * index;
+                    value = (value & !(0xffu64 << shift)) | (u64::from(byte) << shift);
+                }
+            }
+            next.threads[thread].observed.push(width.truncate(value));
         }
         Operation::Fence => {
             if !next.threads[thread].buffer.is_empty() {
@@ -730,6 +752,36 @@ mod tests {
                 &[Action::Step(0), Action::Step(1)]
             ),
             Err(ModelError::IncompleteSchedule)
+        );
+    }
+
+    #[test]
+    fn overlapping_width_stores_forward_every_byte() {
+        // A load must not be reordered before an older store that overlaps it
+        // just because the widths differ. x86 forwards per byte, so the 32-bit
+        // halves of a buffered 64-bit store are visible to narrower loads.
+        let mut program = Program::new();
+        program.add_thread([
+            Operation::store(0, WordWidth::W64, 0x1122_3344_5566_7788),
+            Operation::load(0, WordWidth::W32),
+            Operation::load(4, WordWidth::W32),
+        ]);
+        assert_eq!(
+            outcomes(&program, WordWidth::W32),
+            vec![vec![0x5566_7788, 0x1122_3344]]
+        );
+
+        // The reverse: one wide load forwards from two narrower buffered
+        // stores, newest store for the high half and oldest for the low half.
+        let mut program = Program::new();
+        program.add_thread([
+            Operation::store(0, WordWidth::W32, 0xAAAA_BBBB),
+            Operation::store(4, WordWidth::W32, 0xCCCC_DDDD),
+            Operation::load(0, WordWidth::W64),
+        ]);
+        assert_eq!(
+            outcomes(&program, WordWidth::W32),
+            vec![vec![0xCCCC_DDDD_AAAA_BBBB]]
         );
     }
 

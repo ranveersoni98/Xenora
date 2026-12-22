@@ -712,6 +712,11 @@ final class ProgramRunModel {
     func stop() {
         currentToken?.cancel()
         currentTask?.cancel()
+        // The worker keeps the token it was launched with; dropping the model's
+        // handles prevents a stopped run from being retained. `restart` captures
+        // the task before stopping so it can still await the worker.
+        currentToken = nil
+        currentTask = nil
     }
 
     /// Stop, wait for the worker to finish, then run again with a fresh snapshot.

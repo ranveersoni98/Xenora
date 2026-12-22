@@ -1,9 +1,47 @@
 pub const XENORA_MAX_INSPECT_BYTES: u64 = 256 * 1024 * 1024;
 
-/// Build the read-only inspection report and its status: `XENORA_OK`, `XENORA_PE_ERROR`
-/// for a rejected file, or `XENORA_INTERNAL_ERROR` if Xenora's own probe failed.
-fn inspection_report(bytes: &[u8]) -> (i32, String) {
-    let mut out = String::from("Xenora read-only inspection: nothing in this file was executed.\n");
+/// Writes a report into a bounded store while always counting its full length.
+///
+/// The two-call protocol only needs the length when the caller's buffer is too
+/// small, so a probe with capacity 1 stores nothing and the report is never
+/// materialized in full. A call with enough capacity stores the whole text.
+struct BoundedReport {
+    stored: Vec<u8>,
+    limit: usize,
+    total: usize,
+}
+
+impl BoundedReport {
+    fn new(capacity: u64) -> Self {
+        let limit = usize::try_from(capacity.saturating_sub(1)).unwrap_or(usize::MAX);
+        Self {
+            stored: Vec::new(),
+            limit,
+            total: 0,
+        }
+    }
+}
+
+impl std::fmt::Write for BoundedReport {
+    fn write_str(&mut self, text: &str) -> std::fmt::Result {
+        self.total = self.total.saturating_add(text.len());
+        let room = self.limit.saturating_sub(self.stored.len());
+        if room > 0 {
+            let take = room.min(text.len());
+            self.stored.extend_from_slice(&text.as_bytes()[..take]);
+        }
+        Ok(())
+    }
+}
+
+/// Build the read-only inspection report into `out` and return its status:
+/// `XENORA_OK`, `XENORA_PE_ERROR` for a rejected file, or `XENORA_INTERNAL_ERROR`
+/// if Xenora's own probe failed.
+fn inspection_report_into<W: std::fmt::Write>(bytes: &[u8], out: &mut W) -> i32 {
+    let _ = writeln!(
+        out,
+        "Xenora read-only inspection: nothing in this file was executed."
+    );
     let _ = writeln!(out, "file_size: {} bytes", bytes.len());
     let probed = catch_unwind(AssertUnwindSafe(|| {
         probe_pe_bytes(bytes, &ProbeConfig::default())
@@ -12,14 +50,14 @@ fn inspection_report(bytes: &[u8]) -> (i32, String) {
         Ok(Ok(report)) => report,
         Ok(Err(e)) => {
             let _ = writeln!(out, "verdict: not a supported PE32+ (x86-64) image: {e}");
-            return (XENORA_PE_ERROR, out);
+            return XENORA_PE_ERROR;
         }
         Err(_) => {
-            out.push_str(
+            let _ = out.write_str(
                 "verdict: inspection failed inside Xenora's static probe. This is a Xenora \
                  defect, not a finding about the file.\n",
             );
-            return (XENORA_INTERNAL_ERROR, out);
+            return XENORA_INTERNAL_ERROR;
         }
     };
     let pe = &report.parsed;
@@ -30,7 +68,9 @@ fn inspection_report(bytes: &[u8]) -> (i32, String) {
         pe.machine, pe.image_base, pe.entry_point_rva, pe.size_of_image
     );
     match ParsedPe::parse(bytes) {
-        Ok(_) => out.push_str("loader_validation: accepted\n"),
+        Ok(_) => {
+            let _ = out.write_str("loader_validation: accepted\n");
+        }
         Err(e) => {
             let _ = writeln!(out, "loader_validation: rejected: {e}");
         }
@@ -85,10 +125,10 @@ fn inspection_report(bytes: &[u8]) -> (i32, String) {
         report.relocations.total_entries,
         report.tls.callback_targets.len()
     );
-    out.push_str(
+    let _ = out.write_str(
         "\nInspection is read-only. The experimental runner can attempt execution separately.\n",
     );
-    (XENORA_OK, out)
+    XENORA_OK
 }
 
 /// # Safety
@@ -111,17 +151,23 @@ pub unsafe extern "C" fn xenora_inspect_executable(
         }
         // SAFETY: non-null, and the caller guarantees `length` readable bytes.
         let input = unsafe { std::slice::from_raw_parts(bytes, length as usize) };
-        let (status, text) = inspection_report(input);
-        let required = text.len() as u64 + 1;
+        let mut rendered = BoundedReport::new(capacity);
+        let status = inspection_report_into(input, &mut rendered);
+        let required = rendered.total as u64 + 1;
         // SAFETY: non-null, checked above.
         unsafe { out_required.write(required) };
         if capacity < required {
             return XENORA_BUFFER_TOO_SMALL;
         }
-        // SAFETY: `capacity >= required`, checked above.
+        debug_assert_eq!(rendered.stored.len(), rendered.total);
+        // SAFETY: `capacity >= required`, checked above, and the store holds the whole text.
         unsafe {
-            std::ptr::copy_nonoverlapping(text.as_ptr(), out_report.cast::<u8>(), text.len());
-            out_report.add(text.len()).write(0);
+            std::ptr::copy_nonoverlapping(
+                rendered.stored.as_ptr(),
+                out_report.cast::<u8>(),
+                rendered.stored.len(),
+            );
+            out_report.add(rendered.stored.len()).write(0);
         }
         status
     })
@@ -173,4 +219,70 @@ pub unsafe extern "C" fn xenora_compat_report_executable(
         }
         status
     })
+}
+
+#[cfg(test)]
+mod capacity_probe_tests {
+    use super::*;
+
+    #[test]
+    fn capacity_probe_counts_the_report_without_storing_it() {
+        let mut probe = BoundedReport::new(1);
+        let status = inspection_report_into(FIXTURE, &mut probe);
+        assert!(matches!(
+            status,
+            XENORA_OK | XENORA_PE_ERROR | XENORA_INTERNAL_ERROR
+        ));
+        assert!(probe.total > 0, "the report has a length");
+        assert_eq!(
+            probe.stored.len(),
+            0,
+            "a capacity-1 probe must not materialize the report"
+        );
+
+        // The same render with the exact capacity stores exactly the counted text.
+        let capacity = probe.total as u64 + 1;
+        let mut full = BoundedReport::new(capacity);
+        assert_eq!(inspection_report_into(FIXTURE, &mut full), status);
+        assert_eq!(full.total, probe.total);
+        assert_eq!(full.stored.len(), full.total);
+    }
+
+    #[test]
+    fn ffi_probe_reports_the_exact_required_size_and_writes_nothing() {
+        let (mut required, mut sentinel) = (0u64, 0x5a as std::ffi::c_char);
+        let status = unsafe {
+            xenora_inspect_executable(
+                FIXTURE.as_ptr(),
+                FIXTURE.len() as u64,
+                &mut sentinel,
+                1,
+                &mut required,
+            )
+        };
+        assert_eq!(status, XENORA_BUFFER_TOO_SMALL);
+        assert_eq!(
+            sentinel, 0x5a,
+            "nothing written when the buffer is too small"
+        );
+
+        let mut text = vec![0 as std::ffi::c_char; required as usize];
+        let status = unsafe {
+            xenora_inspect_executable(
+                FIXTURE.as_ptr(),
+                FIXTURE.len() as u64,
+                text.as_mut_ptr(),
+                required,
+                &mut required,
+            )
+        };
+        let text = unsafe { std::ffi::CStr::from_ptr(text.as_ptr()) }
+            .to_str()
+            .unwrap();
+        assert_eq!(text.len() as u64 + 1, required);
+        assert!(matches!(
+            status,
+            XENORA_OK | XENORA_PE_ERROR | XENORA_INTERNAL_ERROR
+        ));
+    }
 }

@@ -357,7 +357,10 @@ fn batch_submission_matches_individual_word_results() {
     let token = native(context.submit_words_batch(&commands));
     assert_eq!(context.in_flight(), 1);
     assert_eq!(context.queued_commands(), COMMANDS);
-    assert_eq!(context.last_batch_barriers(), COMMANDS - 1);
+    // Independent slots need no barrier, and the encoder really did request
+    // concurrent dispatch for every command.
+    assert_eq!(context.last_batch_barriers(), 0);
+    assert_eq!(context.last_batch_concurrent_dispatches(), COMMANDS);
     let profiles = native(context.wait_batch(token));
     assert_eq!(profiles.len(), COMMANDS);
     for (index, command) in profiles.iter().enumerate() {
@@ -387,10 +390,41 @@ fn batch_barrier_orders_shared_output_slot() {
 
     let profiles = native(context.wait_batch(native(context.submit_words_batch(&commands))));
     assert_eq!(context.last_batch_barriers(), 1);
+    assert_eq!(context.last_batch_concurrent_dispatches(), 2);
     assert_eq!(profiles.len(), 2);
     // Both profiles read the shared slot after the whole batch completes.
     assert_eq!(profiles[0].output, [u32::MAX, 0]);
     assert_eq!(profiles[1].output, [u32::MAX, 0]);
+    assert_eq!(context.in_flight(), 0);
+    assert_eq!(context.queued_commands(), 0);
+    assert_eq!(context.tracked(), 0);
+}
+
+#[test]
+fn batch_concurrent_dispatch_keeps_dependent_pair_bit_exact() {
+    let context = context();
+    // The second dispatch reads the shared slot the first wrote, so the
+    // concurrent encoder must still order them with a buffer barrier.
+    let write = fixture("output[0] = input[0] * 3u + 1u;");
+    let read = fixture("output[1] = output[0] ^ input[0];");
+    let seed = [0x1234_5678_u32, 9];
+    let second_input = 0x55_u32;
+    let unused = [second_input, 0];
+    let commands = [
+        (write.as_str(), "fixture", seed.as_slice(), 0),
+        (read.as_str(), "fixture", unused.as_slice(), 0),
+    ];
+
+    let profiles = native(context.wait_batch(native(context.submit_words_batch(&commands))));
+    let written = seed[0].wrapping_mul(3).wrapping_add(1);
+    let expected = [written, written ^ second_input];
+    assert_eq!(context.last_batch_barriers(), 1);
+    assert_eq!(context.last_batch_concurrent_dispatches(), 2);
+    assert_eq!(profiles.len(), 2);
+    // Bit-exact: the barrier makes the read see the write, and both profiles
+    // observe the final shared slot.
+    assert_eq!(profiles[0].output, expected);
+    assert_eq!(profiles[1].output, expected);
     assert_eq!(context.in_flight(), 0);
     assert_eq!(context.queued_commands(), 0);
     assert_eq!(context.tracked(), 0);

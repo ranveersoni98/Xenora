@@ -12,10 +12,15 @@ use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime};
 
 use crate::paths::O_NOFOLLOW;
 
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+/// A leftover temporary sibling must be at least this old before cleanup may
+/// remove it, so a concurrent writer's in-flight file is never deleted.
+pub const STALE_TEMPORARY_AGE: Duration = Duration::from_secs(300);
 
 /// Replace `path` with `bytes`, creating it with mode 0600 if absent.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -29,7 +34,7 @@ fn write_atomic_with(
     mode: u32,
     before_rename: impl FnOnce(&Path) -> io::Result<()>,
 ) -> io::Result<()> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let parent = parent_directory(path);
     let name = path
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))?;
@@ -49,6 +54,17 @@ fn write_atomic_with(
     result
 }
 
+/// The directory to create the temporary in and `fsync` after the rename.
+///
+/// `Path::parent` returns `Some("")` for a bare file name, and opening the
+/// empty path for a directory sync fails after the rename already succeeded.
+fn parent_directory(path: &Path) -> &Path {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    }
+}
+
 fn write_temporary(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
     let mut file = OpenOptions::new()
         .write(true)
@@ -64,24 +80,62 @@ fn sync_directory(path: &Path) -> io::Result<()> {
     File::open(path)?.sync_all()
 }
 
-/// Best-effort removal of leftover temporary siblings older than this
-/// process's own writes. Only files matching the exact generated shape are
-/// touched.
+/// Best-effort removal of leftover temporary siblings from a crashed writer.
+///
+/// Only files matching the exact generated shape and older than
+/// [`STALE_TEMPORARY_AGE`] are touched, so a concurrent writer's temporary is
+/// never removed between its write and its rename.
 pub fn clean_stale_temporaries(directory: &Path, target_name: &str) -> io::Result<usize> {
-    let prefix = format!(".{target_name}.");
+    clean_stale_temporaries_before(directory, target_name, SystemTime::now())
+}
+
+fn clean_stale_temporaries_before(
+    directory: &Path,
+    target_name: &str,
+    now: SystemTime,
+) -> io::Result<usize> {
     let mut removed = 0;
     for entry in fs::read_dir(directory)? {
         let entry = entry?;
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        if name.starts_with(&prefix)
-            && name.ends_with(".tmp")
-            && fs::remove_file(entry.path()).is_ok()
-        {
+        if !is_temporary_name(name, target_name) {
+            continue;
+        }
+        let Ok(modified) = entry.metadata().and_then(|metadata| metadata.modified()) else {
+            continue;
+        };
+        let Ok(age) = now.duration_since(modified) else {
+            continue;
+        };
+        if age < STALE_TEMPORARY_AGE {
+            continue;
+        }
+        if fs::remove_file(entry.path()).is_ok() {
             removed += 1;
         }
     }
     Ok(removed)
+}
+
+/// `.name.pid.sequence.tmp`, the exact shape [`write_atomic_with`] generates.
+///
+/// A plain prefix/suffix match would also accept a temporary belonging to a
+/// different target whose name merely starts with this one.
+fn is_temporary_name(name: &str, target_name: &str) -> bool {
+    let Some(rest) = name.strip_prefix(&format!(".{target_name}.")) else {
+        return false;
+    };
+    let Some(rest) = rest.strip_suffix(".tmp") else {
+        return false;
+    };
+    let mut parts = rest.split('.');
+    let all_digits =
+        |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+    matches!(
+        (parts.next(), parts.next(), parts.next()),
+        (Some(pid), Some(sequence), None) if all_digits(pid) && all_digits(sequence)
+    )
 }
 
 #[cfg(test)]
@@ -122,12 +176,62 @@ mod tests {
         fs::create_dir_all(&directory).unwrap();
         let path = directory.join("config.json");
         write_atomic(&path, b"{\"old\":true}").unwrap();
-        let result = write_atomic_with(&path, b"{\"new\":true}", 0o600, |_| {
+        let result = write_atomic_with(&path, b"{\"new\":true}", 0o600, |temporary| {
+            // The failure happens after the temporary is complete and before
+            // the rename: the target still holds the old document.
+            assert_eq!(fs::read(temporary).unwrap(), b"{\"new\":true}");
+            assert_eq!(fs::read(&path).unwrap(), b"{\"old\":true}");
             Err(io::Error::other("injected failure"))
         });
         assert!(result.is_err());
         assert_eq!(fs::read(&path).unwrap(), b"{\"old\":true}");
+        // Only the surviving target remains: the temporary was removed.
         assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
+        fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn a_bare_file_name_uses_the_current_directory() {
+        assert_eq!(parent_directory(Path::new("config.json")), Path::new("."));
+        assert_eq!(
+            parent_directory(Path::new("/tmp/xenora/config.json")),
+            Path::new("/tmp/xenora")
+        );
+        assert_eq!(parent_directory(Path::new("/config.json")), Path::new("/"));
+    }
+
+    #[test]
+    fn stale_temporary_cleanup_spares_a_live_writer() {
+        let directory = std::env::temp_dir().canonicalize().unwrap().join(format!(
+            "xenora-userdata-atomic-stale-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(&directory).unwrap();
+        let target = directory.join("achievements.json");
+        write_atomic(&target, b"{}").unwrap();
+        let temporary = directory.join(".achievements.json.12345.0.tmp");
+        fs::write(&temporary, b"partial").unwrap();
+        // A different target whose name shares this prefix is not ours.
+        let other = directory.join(".achievements.json.backup.12345.0.tmp");
+        fs::write(&other, b"partial").unwrap();
+
+        // Fresh enough to belong to a writer that may still rename it.
+        assert_eq!(
+            clean_stale_temporaries(&directory, "achievements.json").unwrap(),
+            0
+        );
+        assert!(temporary.exists());
+
+        // The same file, seen after the staleness window, is a crash leftover.
+        let later = SystemTime::now() + STALE_TEMPORARY_AGE + Duration::from_secs(1);
+        assert_eq!(
+            clean_stale_temporaries_before(&directory, "achievements.json", later).unwrap(),
+            1
+        );
+        assert!(!temporary.exists());
+        assert!(other.exists());
+        assert!(target.exists());
         fs::remove_dir_all(&directory).unwrap();
     }
 

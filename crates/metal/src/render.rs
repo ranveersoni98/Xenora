@@ -11,7 +11,7 @@ use objc2_foundation::NSString;
 use objc2_metal::{
     MTLAllocation, MTLAutoreleasedRenderPipelineReflection, MTLBinding, MTLBindingType,
     MTLBlendFactor, MTLBlendOperation, MTLBuffer, MTLClearColor, MTLColorWriteMask,
-    MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue, MTLCompareFunction,
+    MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue, MTLCompareFunction, MTLCompileOptions,
     MTLDepthStencilDescriptor, MTLDepthStencilState, MTLDevice, MTLFunction, MTLIndexType,
     MTLLoadAction, MTLOrigin, MTLPipelineOption, MTLPixelFormat, MTLPrimitiveType, MTLRegion,
     MTLRenderCommandEncoder, MTLRenderPassDescriptor, MTLRenderPipelineDescriptor,
@@ -23,8 +23,8 @@ use objc2_metal::{
 use xenora_texture::{Bc1Subresource, Bc1Upload};
 
 use super::{
-    ComputeInput, MetalError, NativeCompute, check_command_status, compile_options,
-    complete_command, find_function, validate_source,
+    ComputeInput, MetalError, NativeCompute, SingleflightSlot, check_command_status,
+    compile_options, complete_command, find_function, validate_source,
 };
 
 const MAX_PIXELS: usize = 4096;
@@ -33,6 +33,366 @@ const MAX_GEOMETRY_VERTICES: u32 = 65_535;
 /// Largest Metal buffer index a geometry draw may bind.
 const MAX_GEOMETRY_SLOT: u8 = 30;
 const PIXEL_FORMAT: MTLPixelFormat = MTLPixelFormat::RGBA8Unorm;
+/// Upper bound on cached `render_rgba8_internal` pipeline states.
+///
+/// Each entry retains one native `MTLRenderPipelineState` and its reflection
+/// object. At the bound a new key evicts only the least recently used entry
+/// (the recency policy `frame.rs` applies to its `pipelines` map); the cache
+/// is never cleared wholesale, so unrelated keys keep their states. Eviction
+/// is correctness-neutral: an evicted key simply recreates its state on the
+/// next draw.
+const MAX_CACHED_SIMPLE_PIPELINES: usize = 64;
+
+/// Identity of the compiled library a pipeline's functions came from.
+///
+/// The hashed form is the library cache id: source text, every scalar compile
+/// option and the latched shader-validation mode. It is used whenever
+/// [`crate::archive::library_options_cache_eligible`] holds, which is always
+/// true for the sole in-tree option factory (`compile_options`). If a future
+/// option carries state the id does not digest (preprocessor macros or an
+/// install name), the full source text is kept instead so the key stays
+/// exact rather than silently under-covering.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum LibraryIdentity {
+    Hashed(crate::archive::LibraryCacheId),
+    Text(String),
+}
+
+/// Every per-color-attachment descriptor input that affects the PSO.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct SimpleColorAttachmentKey {
+    pixel_format: usize,
+    write_mask: usize,
+    blending: bool,
+    source_rgb: usize,
+    destination_rgb: usize,
+    rgb_operation: usize,
+    source_alpha: usize,
+    destination_alpha: usize,
+    alpha_operation: usize,
+}
+
+/// Complete semantic identity of one `render_rgba8_internal` pipeline state.
+///
+/// Every `MTLRenderPipelineDescriptor` input that can change the compiled
+/// state is read back from the configured descriptor rather than restated by
+/// hand: the vertex and fragment entry names, each color attachment's pixel
+/// format, write mask, blending flag, blend factors and operations, the depth
+/// and stencil attachment formats, the raster sample count, and the input
+/// primitive topology. The library identity and the owning device
+/// complete the key: identically named functions from different libraries are
+/// different objects, and a pipeline state is only valid on the device that
+/// created it (the device is identified by `MTLDevice.registryID`, never by
+/// pointer).
+///
+/// Encoder state is deliberately absent, the same argument `frame.rs` makes
+/// for its `PipelineKey`: face culling, triangle winding, depth/stencil test
+/// and write (a separate `MTLDepthStencilState`), viewport, scissor, load and
+/// store actions, clear values, and buffer/texture/sampler bindings are
+/// recorded on the `MTLRenderCommandEncoder`, not baked into the pipeline
+/// object, so draws that differ only in those reuse one state. Descriptor
+/// inputs this path never configures (alpha-to-coverage, rasterization
+/// enabled) are constants of every key today and are still read back where
+/// Metal exposes a getter.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct SimplePipelineKey {
+    device: u64,
+    library: LibraryIdentity,
+    vertex: String,
+    fragment: String,
+    color: Vec<SimpleColorAttachmentKey>,
+    depth_format: usize,
+    stencil_format: usize,
+    raster_sample_count: usize,
+    input_primitive_topology: usize,
+}
+
+impl SimplePipelineKey {
+    fn from_descriptor(
+        device: u64,
+        library: LibraryIdentity,
+        entries: [&str; 2],
+        descriptor: &MTLRenderPipelineDescriptor,
+        target_count: usize,
+    ) -> Self {
+        let color = (0..target_count)
+            .map(|index| {
+                // SAFETY: target_count is bounded at four contiguous slots.
+                let attachment = unsafe {
+                    descriptor
+                        .colorAttachments()
+                        .objectAtIndexedSubscript(index)
+                };
+                SimpleColorAttachmentKey {
+                    pixel_format: attachment.pixelFormat().0,
+                    write_mask: attachment.writeMask().0,
+                    blending: attachment.isBlendingEnabled(),
+                    source_rgb: attachment.sourceRGBBlendFactor().0,
+                    destination_rgb: attachment.destinationRGBBlendFactor().0,
+                    rgb_operation: attachment.rgbBlendOperation().0,
+                    source_alpha: attachment.sourceAlphaBlendFactor().0,
+                    destination_alpha: attachment.destinationAlphaBlendFactor().0,
+                    alpha_operation: attachment.alphaBlendOperation().0,
+                }
+            })
+            .collect();
+        Self {
+            device,
+            library,
+            vertex: entries[0].to_owned(),
+            fragment: entries[1].to_owned(),
+            color,
+            depth_format: descriptor.depthAttachmentPixelFormat().0,
+            stencil_format: descriptor.stencilAttachmentPixelFormat().0,
+            raster_sample_count: descriptor.rasterSampleCount(),
+            input_primitive_topology: descriptor.inputPrimitiveTopology().0,
+        }
+    }
+}
+
+/// Small recency-ordered map: `get` refreshes an entry, `insert` evicts only
+/// the least recently used entry at the bound.
+///
+/// The clock is a wrapping counter. A wrap can only make eviction pick a
+/// different victim, never return the wrong value, so it stays
+/// correctness-neutral.
+struct RecencyCache<K, V> {
+    entries: std::collections::HashMap<K, (V, u64)>,
+    clock: u64,
+}
+
+impl<K, V> RecencyCache<K, V>
+where
+    K: Eq + std::hash::Hash + Clone,
+    V: Clone,
+{
+    fn new() -> Self {
+        Self {
+            entries: std::collections::HashMap::new(),
+            clock: 0,
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn get(&mut self, key: &K) -> Option<V> {
+        self.clock = self.clock.wrapping_add(1);
+        let clock = self.clock;
+        let (value, last_use) = self.entries.get_mut(key)?;
+        *last_use = clock;
+        Some(value.clone())
+    }
+
+    /// Insert `value`, evicting the least recently used entry when at
+    /// `bound`. An existing key keeps its value (a concurrent creator lost
+    /// the race) and is refreshed instead. Returns the value now stored and
+    /// the evicted pair, if any, so the caller can release it outside the
+    /// lock.
+    fn insert(&mut self, key: K, value: V, bound: usize) -> (V, Option<(K, V)>) {
+        self.clock = self.clock.wrapping_add(1);
+        let clock = self.clock;
+        if let Some((existing, last_use)) = self.entries.get_mut(&key) {
+            *last_use = clock;
+            return (existing.clone(), None);
+        }
+        let evicted = if bound > 0 && self.entries.len() >= bound {
+            self.entries
+                .iter()
+                .min_by_key(|(_, (_, last_use))| *last_use)
+                .map(|(oldest, _)| oldest.clone())
+                .and_then(|oldest| self.entries.remove_entry(&oldest))
+                .map(|(key, (value, _))| (key, value))
+        } else {
+            None
+        };
+        self.entries.insert(key, (value.clone(), clock));
+        (value, evicted)
+    }
+}
+
+/// One native pipeline state plus the reflection its creation returned.
+type SimplePipeline = (
+    Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    Retained<MTLAutoreleasedRenderPipelineReflection>,
+);
+
+/// A pipeline pair shared through the singleflight registry.
+#[derive(Clone)]
+struct SharedSimplePipeline(SimplePipeline);
+
+// SAFETY: `MTLRenderPipelineState` and pipeline reflection objects are
+// immutable once created and Metal objects may be used from any thread; the
+// value is only cloned and moved between a leader and its waiting followers,
+// never mutated. This mirrors the `Send`/`Sync` justification for
+// `PreparedRenderPipeline`.
+unsafe impl Send for SharedSimplePipeline {}
+
+/// In-flight pipeline creations, one entry per key being built.
+type SimplePipelineFlights = std::collections::HashMap<
+    SimplePipelineKey,
+    std::sync::Arc<SingleflightSlot<SharedSimplePipeline>>,
+>;
+
+struct SimplePipelineCache {
+    pipelines: RecencyCache<SimplePipelineKey, SharedSimplePipeline>,
+    hits: u64,
+    misses: u64,
+    evictions: u64,
+}
+
+static SIMPLE_PIPELINES: std::sync::OnceLock<Mutex<SimplePipelineCache>> =
+    std::sync::OnceLock::new();
+static SIMPLE_FLIGHTS: std::sync::OnceLock<Mutex<SimplePipelineFlights>> =
+    std::sync::OnceLock::new();
+
+fn simple_pipeline_cache() -> &'static Mutex<SimplePipelineCache> {
+    SIMPLE_PIPELINES.get_or_init(|| {
+        Mutex::new(SimplePipelineCache {
+            pipelines: RecencyCache::new(),
+            hits: 0,
+            misses: 0,
+            evictions: 0,
+        })
+    })
+}
+
+fn simple_pipeline_flights() -> &'static Mutex<SimplePipelineFlights> {
+    SIMPLE_FLIGHTS.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+fn lock_simple_pipelines() -> std::sync::MutexGuard<'static, SimplePipelineCache> {
+    simple_pipeline_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+impl SimplePipelineCache {
+    fn get(&mut self, key: &SimplePipelineKey) -> Option<SharedSimplePipeline> {
+        let hit = self.pipelines.get(key);
+        if hit.is_some() {
+            self.hits = self.hits.saturating_add(1);
+        }
+        hit
+    }
+
+    fn record_miss(&mut self) {
+        self.misses = self.misses.saturating_add(1);
+    }
+
+    fn insert(
+        &mut self,
+        key: SimplePipelineKey,
+        state: SharedSimplePipeline,
+    ) -> (
+        SharedSimplePipeline,
+        Option<(SimplePipelineKey, SharedSimplePipeline)>,
+    ) {
+        let (stored, evicted) = self
+            .pipelines
+            .insert(key, state, MAX_CACHED_SIMPLE_PIPELINES);
+        if evicted.is_some() {
+            self.evictions = self.evictions.saturating_add(1);
+        }
+        (stored, evicted)
+    }
+}
+
+/// Cache-then-singleflight: return a cached value, or join the one leader
+/// building `key`, store its result, and share it with every follower.
+///
+/// `lookup` and `store` are short lock scopes; `build` runs with no lock held,
+/// so independent keys build concurrently and a slow build never blocks a
+/// cached key. The leader re-checks `lookup` after registering: a previous
+/// leader stores its result before publishing or removing its flight, so a
+/// caller that missed the first lookup either joins that flight or finds the
+/// stored entry here, and an identical key is never built twice. Failures are
+/// shared with followers and never stored, so the next caller retries.
+/// [`SingleflightLeaderGuard`](super::SingleflightLeaderGuard) wakes
+/// followers and removes the flight if the leader unwinds.
+fn cached_single_flight<K, V, Lookup, Build, Store>(
+    flights: &Mutex<std::collections::HashMap<K, std::sync::Arc<SingleflightSlot<V>>>>,
+    key: K,
+    lookup: Lookup,
+    build: Build,
+    store: Store,
+) -> Result<V, MetalError>
+where
+    K: Eq + std::hash::Hash + Clone + Send,
+    V: Clone + Send,
+    Lookup: Fn(&K) -> Option<V>,
+    Build: FnOnce() -> Result<V, MetalError>,
+    Store: FnOnce(&K, &V),
+{
+    if let Some(hit) = lookup(&key) {
+        return Ok(hit);
+    }
+    let (value, _leader) = super::singleflight(
+        flights,
+        key.clone(),
+        || {
+            if let Some(hit) = lookup(&key) {
+                return Ok(hit);
+            }
+            let value = build()?;
+            store(&key, &value);
+            Ok(value)
+        },
+        super::SingleflightPoison::Recover,
+    )?;
+    Ok(value)
+}
+
+#[cfg(test)]
+fn simple_pipeline_cache_snapshot() -> (usize, u64, u64, u64) {
+    let cache = lock_simple_pipelines();
+    (
+        cache.pipelines.len(),
+        cache.hits,
+        cache.misses,
+        cache.evictions,
+    )
+}
+
+#[cfg(test)]
+fn clear_simple_pipeline_cache() {
+    let mut cache = lock_simple_pipelines();
+    cache.pipelines.entries.clear();
+    cache.hits = 0;
+    cache.misses = 0;
+    cache.evictions = 0;
+}
+
+#[cfg(test)]
+static NATIVE_PIPELINE_CREATIONS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Native pipeline creations attempted by the simple render path.
+///
+/// Incremented immediately before the `MTLDevice` creation call in
+/// [`NativeCompute::build_render_pipeline`], so a GPU test can prove
+/// single-flight deduplication of ACTUAL native creation rather than of an
+/// injected fake builder. It counts entries into the driver call, not
+/// driver-internal work.
+#[cfg(test)]
+fn native_pipeline_creation_count() -> usize {
+    NATIVE_PIPELINE_CREATIONS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(test)]
+fn reset_native_pipeline_creation_count() {
+    NATIVE_PIPELINE_CREATIONS.store(0, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Serializes the GPU-gated tests in this module: they share the
+/// process-global pipeline cache and native-creation counter.
+#[cfg(test)]
+fn native_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 /// One vertex or constant buffer bound by its Metal buffer index.
 ///
@@ -477,6 +837,67 @@ impl NativeCompute {
         })
     }
 
+    /// Create or reuse the native pipeline state for one
+    /// `render_rgba8_internal` descriptor.
+    ///
+    /// Lookup and insertion are separate short lock scopes and the expensive
+    /// Metal creation runs outside the lock, so an unrelated key is never
+    /// blocked behind another key's creation. A concurrent creator of the
+    /// same key may therefore build twice transiently, but only one state is
+    /// stored and every caller returns that one.
+    fn cached_render_pipeline(
+        &self,
+        descriptor: &MTLRenderPipelineDescriptor,
+        key: SimplePipelineKey,
+    ) -> Result<SimplePipeline, MetalError> {
+        cached_single_flight(
+            simple_pipeline_flights(),
+            key,
+            |key| lock_simple_pipelines().get(key),
+            || {
+                lock_simple_pipelines().record_miss();
+                self.build_render_pipeline(descriptor)
+                    .map(SharedSimplePipeline)
+            },
+            |key, state| {
+                let evicted = lock_simple_pipelines().insert(key.clone(), state.clone()).1;
+                drop(evicted);
+            },
+        )
+        .map(|state| state.0)
+    }
+
+    /// Create one native pipeline state with reflection. Runs with no cache
+    /// or registry lock held.
+    fn build_render_pipeline(
+        &self,
+        descriptor: &MTLRenderPipelineDescriptor,
+    ) -> Result<SimplePipeline, MetalError> {
+        #[cfg(test)]
+        NATIVE_PIPELINE_CREATIONS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut reflection: Option<Retained<MTLAutoreleasedRenderPipelineReflection>> = None;
+        let pipeline = self
+            .device
+            .newRenderPipelineStateWithDescriptor_options_reflection_error(
+                descriptor,
+                MTLPipelineOption::BindingInfo,
+                Some(&mut reflection),
+            )
+            .map_err(|error| {
+                MetalError::new(
+                    "newRenderPipelineStateWithDescriptor",
+                    error.localizedDescription().to_string(),
+                )
+            })?;
+        let reflection = reflection.ok_or_else(|| {
+            MetalError::new(
+                "newRenderPipelineStateWithDescriptor",
+                "pipeline reflection was unavailable",
+            )
+        })?;
+        Ok((pipeline, reflection))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn render_rgba8_internal(
         &self,
@@ -520,7 +941,14 @@ impl NativeCompute {
 
         autoreleasepool(|_| {
             let options = compile_options()?;
-            let library = self.compile_library(source, &options)?;
+            // One pass over the source feeds both the library cache and the
+            // pipeline key: `compile_library_with_content` consumes one copy
+            // of the hasher state and the key keeps the other, so the SHA-256
+            // is never recomputed over the same MSL.
+            let content = crate::archive::msl_content_hasher(source);
+            let library_content = content.clone();
+            let library =
+                self.compile_library_with_content(source, &options, Some(library_content))?;
             let vertex = find_function(&library, entries[0])?;
             let fragment = find_function(&library, entries[1])?;
             let descriptor = MTLRenderPipelineDescriptor::new();
@@ -535,26 +963,21 @@ impl NativeCompute {
                 }
                 .setPixelFormat(PIXEL_FORMAT);
             }
-            let mut reflection: Option<Retained<MTLAutoreleasedRenderPipelineReflection>> = None;
-            let pipeline = self
-                .device
-                .newRenderPipelineStateWithDescriptor_options_reflection_error(
-                    &descriptor,
-                    MTLPipelineOption::BindingInfo,
-                    Some(&mut reflection),
-                )
-                .map_err(|error| {
-                    MetalError::new(
-                        "newRenderPipelineStateWithDescriptor",
-                        error.localizedDescription().to_string(),
-                    )
-                })?;
-            let reflection = reflection.ok_or_else(|| {
-                MetalError::new(
-                    "newRenderPipelineStateWithDescriptor",
-                    "pipeline reflection was unavailable",
-                )
-            })?;
+            let library_identity = if crate::archive::library_options_cache_eligible(&options) {
+                LibraryIdentity::Hashed(crate::archive::library_cache_id_from_hasher(
+                    content, &options,
+                ))
+            } else {
+                LibraryIdentity::Text(source.to_owned())
+            };
+            let key = SimplePipelineKey::from_descriptor(
+                self.device.registryID(),
+                library_identity,
+                entries,
+                &descriptor,
+                target_count,
+            );
+            let (pipeline, reflection) = self.cached_render_pipeline(&descriptor, key)?;
             match geometry {
                 Some(streams) => validate_geometry_render_bindings(
                     &reflection,
@@ -1043,5 +1466,605 @@ impl NativeCompute {
             };
             Ok((output, depth))
         })
+    }
+}
+
+#[cfg(test)]
+mod simple_pipeline_cache_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    type TestFlights = Mutex<std::collections::HashMap<u32, std::sync::Arc<SingleflightSlot<u32>>>>;
+
+    /// Drive the production cache-then-singleflight composition against plain
+    /// `HashMap` stores, so concurrency is exercised without a Metal device.
+    fn test_cached_single_flight(
+        cache: &Mutex<std::collections::HashMap<u32, u32>>,
+        flights: &TestFlights,
+        key: u32,
+        build: impl FnOnce() -> Result<u32, MetalError>,
+    ) -> Result<u32, MetalError> {
+        cached_single_flight(
+            flights,
+            key,
+            |key| {
+                cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(key)
+                    .copied()
+            },
+            build,
+            |key, value| {
+                cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(*key, *value);
+            },
+        )
+    }
+
+    /// Spin (bounded) until `expected` followers wait on `key`, so a leader
+    /// releases only once the group it must deduplicate has really joined.
+    fn wait_for_waiters(flights: &TestFlights, key: u32, expected: usize) {
+        for _ in 0..10_000_000 {
+            let slot = flights
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&key)
+                .map(std::sync::Arc::clone);
+            if slot.is_some_and(|slot| slot.waiter_count() >= expected) {
+                return;
+            }
+            std::thread::yield_now();
+        }
+        panic!("followers did not join key {key}");
+    }
+
+    #[test]
+    fn identical_keys_reuse_one_entry() {
+        let mut cache: RecencyCache<u32, u32> = RecencyCache::new();
+        assert_eq!(cache.insert(7, 70, 4), (70, None));
+        assert_eq!(cache.get(&7), Some(70));
+        // A second creator of the same key gets the stored value, not a new one.
+        assert_eq!(cache.insert(7, 71, 4), (70, None));
+        assert_eq!(cache.len(), 1);
+        let started = Instant::now();
+        for _ in 0..100_000 {
+            std::hint::black_box(cache.get(&7));
+        }
+        println!(
+            "recency-cache hit latency (debug build): {:.1} ns/lookup",
+            started.elapsed().as_nanos() as f64 / 100_000.0
+        );
+    }
+
+    #[test]
+    fn distinct_keys_coexist() {
+        let mut cache: RecencyCache<u32, u32> = RecencyCache::new();
+        cache.insert(1, 10, 4);
+        cache.insert(2, 20, 4);
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.get(&1), Some(10));
+        assert_eq!(cache.get(&2), Some(20));
+    }
+
+    #[test]
+    fn bound_evicts_the_least_recently_used_key_only() {
+        let mut cache: RecencyCache<u32, u32> = RecencyCache::new();
+        cache.insert(1, 10, 2);
+        cache.insert(2, 20, 2);
+        // A hit on 1 makes 2 the least recently used entry.
+        assert_eq!(cache.get(&1), Some(10));
+        assert_eq!(cache.insert(3, 30, 2), (30, Some((2, 20))));
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.get(&1), Some(10));
+        assert_eq!(cache.get(&2), None);
+    }
+
+    #[test]
+    fn a_miss_never_disturbs_a_stored_key() {
+        let mut cache: RecencyCache<u32, u32> = RecencyCache::new();
+        cache.insert(1, 10, 2);
+        assert_eq!(cache.get(&9), None);
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.get(&1), Some(10));
+    }
+
+    #[test]
+    fn pipeline_key_covers_every_descriptor_input() {
+        let descriptor = MTLRenderPipelineDescriptor::new();
+        let key = |descriptor: &MTLRenderPipelineDescriptor, entries: [&str; 2], targets| {
+            SimplePipelineKey::from_descriptor(
+                7,
+                LibraryIdentity::Text("shader".to_owned()),
+                entries,
+                descriptor,
+                targets,
+            )
+        };
+        let base = key(&descriptor, ["vertex_main", "fragment_main"], 1);
+        assert_eq!(base, key(&descriptor, ["vertex_main", "fragment_main"], 1));
+        // Entry names, target count, device and library identity.
+        assert_ne!(base, key(&descriptor, ["vertex_main", "fragment_other"], 1));
+        assert_ne!(base, key(&descriptor, ["vertex_main", "fragment_main"], 2));
+        assert_ne!(
+            base,
+            SimplePipelineKey::from_descriptor(
+                8,
+                LibraryIdentity::Text("shader".to_owned()),
+                ["vertex_main", "fragment_main"],
+                &descriptor,
+                1,
+            )
+        );
+        assert_ne!(
+            base,
+            SimplePipelineKey::from_descriptor(
+                7,
+                LibraryIdentity::Text("other".to_owned()),
+                ["vertex_main", "fragment_main"],
+                &descriptor,
+                1,
+            )
+        );
+        // Every per-attachment and pipeline-wide descriptor input.
+        // SAFETY: attachment slot zero exists on every render pipeline.
+        let attachment = unsafe { descriptor.colorAttachments().objectAtIndexedSubscript(0) };
+        attachment.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+        assert_ne!(base, key(&descriptor, ["vertex_main", "fragment_main"], 1));
+        attachment.setWriteMask(MTLColorWriteMask::Alpha);
+        assert_ne!(base, key(&descriptor, ["vertex_main", "fragment_main"], 1));
+        attachment.setBlendingEnabled(true);
+        assert_ne!(base, key(&descriptor, ["vertex_main", "fragment_main"], 1));
+        attachment.setSourceRGBBlendFactor(MTLBlendFactor::SourceAlpha);
+        assert_ne!(base, key(&descriptor, ["vertex_main", "fragment_main"], 1));
+        descriptor.setRasterSampleCount(2);
+        assert_ne!(base, key(&descriptor, ["vertex_main", "fragment_main"], 1));
+        descriptor.setDepthAttachmentPixelFormat(MTLPixelFormat::Depth32Float);
+        assert_ne!(base, key(&descriptor, ["vertex_main", "fragment_main"], 1));
+        descriptor.setStencilAttachmentPixelFormat(MTLPixelFormat::Depth32Float);
+        assert_ne!(base, key(&descriptor, ["vertex_main", "fragment_main"], 1));
+    }
+
+    #[test]
+    #[ignore = "requires a native Metal device"]
+    fn identical_descriptors_create_one_native_pipeline() {
+        let _serial = native_test_lock();
+        let gpu = NativeCompute::new().expect("Metal device");
+        clear_simple_pipeline_cache();
+        let source = r"
+#include <metal_stdlib>
+using namespace metal;
+vertex float4 cover(uint vertex_id [[vertex_id]]) {
+    return float4(vertex_id == 1u ? 3.0 : -1.0, vertex_id == 2u ? 3.0 : -1.0, 0.5, 1.0);
+}
+fragment float4 paint_a() { return float4(1.0, 0.0, 0.0, 1.0); }
+fragment float4 paint_b() { return float4(0.0, 1.0, 0.0, 1.0); }
+";
+        let vertices = [[0.0; 4]; 3];
+        let colors = [[1.0, 0.0, 0.0, 1.0]; 3];
+        let (len_before, hits_before, misses_before, _) = simple_pipeline_cache_snapshot();
+        gpu.render_rgba8(
+            source,
+            ["cover", "paint_a"],
+            &vertices,
+            &colors,
+            [2, 2],
+            [0; 4],
+        )
+        .expect("first draw");
+        gpu.render_rgba8(
+            source,
+            ["cover", "paint_a"],
+            &vertices,
+            &colors,
+            [2, 2],
+            [0; 4],
+        )
+        .expect("identical draw");
+        let (len, hits, misses, _) = simple_pipeline_cache_snapshot();
+        assert_eq!(len - len_before, 1, "identical descriptors share one state");
+        assert_eq!(hits - hits_before, 1, "the second draw hits the cache");
+        assert_eq!(misses - misses_before, 1);
+        gpu.render_rgba8(
+            source,
+            ["cover", "paint_b"],
+            &vertices,
+            &colors,
+            [2, 2],
+            [0; 4],
+        )
+        .expect("distinct draw");
+        let (len, ..) = simple_pipeline_cache_snapshot();
+        assert_eq!(
+            len - len_before,
+            2,
+            "a distinct descriptor creates a second state"
+        );
+    }
+
+    // ---- Native (GPU) tests ----
+    //
+    // These are #[ignore]d like every GPU test in this crate and count ACTUAL
+    // `MTLDevice::newRenderPipelineState` call-site entries through
+    // `native_pipeline_creation_count`, not the simulated builder used by the
+    // `simulated_*` tests below. Run them on a Metal host with:
+    //
+    //   cargo test -p xenora-metal --lib simple_pipeline_cache_tests -- --ignored --nocapture
+
+    const NATIVE_SOURCE: &str = r"
+#include <metal_stdlib>
+using namespace metal;
+vertex float4 cover(uint vertex_id [[vertex_id]]) {
+    return float4(vertex_id == 1u ? 3.0 : -1.0, vertex_id == 2u ? 3.0 : -1.0, 0.5, 1.0);
+}
+fragment float4 paint() { return float4(1.0, 0.0, 0.0, 1.0); }
+";
+    const NATIVE_ENTRIES: [&str; 2] = ["cover", "paint"];
+    const NATIVE_VERTICES: [[f32; 4]; 3] = [[0.0; 4]; 3];
+    const NATIVE_COLORS: [[f32; 4]; 3] = [[1.0, 0.0, 0.0, 1.0]; 3];
+    /// Every pixel a full-viewport red triangle writes on a 2x2 target.
+    const NATIVE_PIXELS: [u8; 16] = [
+        255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255,
+    ];
+
+    fn native_render(gpu: &NativeCompute, source: &str) -> Vec<u8> {
+        gpu.render_rgba8(
+            source,
+            NATIVE_ENTRIES,
+            &NATIVE_VERTICES,
+            &NATIVE_COLORS,
+            [2, 2],
+            [0; 4],
+        )
+        .expect("native draw")
+    }
+
+    fn native_descriptor(gpu: &NativeCompute) -> Retained<MTLRenderPipelineDescriptor> {
+        let options = compile_options().expect("options");
+        let library = gpu
+            .compile_library(NATIVE_SOURCE, &options)
+            .expect("library");
+        let vertex = find_function(&library, NATIVE_ENTRIES[0]).expect("vertex");
+        let fragment = find_function(&library, NATIVE_ENTRIES[1]).expect("fragment");
+        let descriptor = MTLRenderPipelineDescriptor::new();
+        descriptor.setVertexFunction(Some(&vertex));
+        descriptor.setFragmentFunction(Some(&fragment));
+        // SAFETY: attachment slot zero exists on every render pipeline.
+        unsafe { descriptor.colorAttachments().objectAtIndexedSubscript(0) }
+            .setPixelFormat(PIXEL_FORMAT);
+        descriptor
+    }
+
+    #[test]
+    #[ignore = "requires a native Metal device"]
+    fn native_concurrent_identical_keys_create_one_pipeline() {
+        let _serial = native_test_lock();
+        for width in [1usize, 2, 4, 8] {
+            clear_simple_pipeline_cache();
+            reset_native_pipeline_creation_count();
+            let start = std::sync::Barrier::new(width);
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..width)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            start.wait();
+                            // Each thread owns a context; the pipeline cache
+                            // and singleflight registry are process-global and
+                            // keyed by device registry id + library identity.
+                            let gpu = NativeCompute::new().expect("Metal device");
+                            native_render(&gpu, NATIVE_SOURCE)
+                        })
+                    })
+                    .collect();
+                for handle in handles {
+                    assert_eq!(handle.join().expect("thread"), NATIVE_PIXELS);
+                }
+            });
+            assert_eq!(
+                native_pipeline_creation_count(),
+                1,
+                "width {width}: one actual native creation for one identical-key group"
+            );
+            assert_eq!(simple_pipeline_cache_snapshot().0, 1, "width {width}");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a native Metal device"]
+    fn native_concurrent_distinct_keys_create_one_pipeline_each() {
+        let _serial = native_test_lock();
+        for width in [1usize, 2, 4, 8] {
+            clear_simple_pipeline_cache();
+            reset_native_pipeline_creation_count();
+            let start = std::sync::Barrier::new(width);
+            // A trailing comment changes the library content id, so each
+            // thread asks for a genuinely distinct key.
+            let sources: Vec<String> = (0..width)
+                .map(|index| format!("{NATIVE_SOURCE}\n// distinct pipeline key {index}\n"))
+                .collect();
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = sources
+                    .iter()
+                    .map(|source| {
+                        scope.spawn(|| {
+                            start.wait();
+                            let gpu = NativeCompute::new().expect("Metal device");
+                            native_render(&gpu, source)
+                        })
+                    })
+                    .collect();
+                for handle in handles {
+                    assert_eq!(handle.join().expect("thread"), NATIVE_PIXELS);
+                }
+            });
+            assert_eq!(
+                native_pipeline_creation_count(),
+                width,
+                "width {width}: one actual native creation per distinct key"
+            );
+            assert_eq!(simple_pipeline_cache_snapshot().0, width, "width {width}");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a native Metal device"]
+    fn native_failed_creation_is_not_cached_and_retries() {
+        let _serial = native_test_lock();
+        clear_simple_pipeline_cache();
+        reset_native_pipeline_creation_count();
+        let gpu = NativeCompute::new().expect("Metal device");
+        let good = native_descriptor(&gpu);
+        // No functions: Metal rejects this descriptor natively. The key is
+        // held fixed across both calls to prove a failure is not cached.
+        let bad = MTLRenderPipelineDescriptor::new();
+        let key = SimplePipelineKey::from_descriptor(
+            gpu.device().registryID(),
+            LibraryIdentity::Text(NATIVE_SOURCE.to_owned()),
+            NATIVE_ENTRIES,
+            &bad,
+            1,
+        );
+        assert!(
+            gpu.cached_render_pipeline(&bad, key.clone()).is_err(),
+            "native creation must fail for a descriptor without functions"
+        );
+        assert_eq!(native_pipeline_creation_count(), 1);
+        assert_eq!(
+            simple_pipeline_cache_snapshot().0,
+            0,
+            "failure is not stored"
+        );
+        gpu.cached_render_pipeline(&good, key)
+            .expect("retry succeeds after a failed native creation");
+        assert_eq!(
+            native_pipeline_creation_count(),
+            2,
+            "retry created natively"
+        );
+        assert_eq!(simple_pipeline_cache_snapshot().0, 1);
+    }
+
+    #[test]
+    #[ignore = "requires a native Metal device"]
+    fn native_eviction_recreates_a_pipeline() {
+        let _serial = native_test_lock();
+        clear_simple_pipeline_cache();
+        reset_native_pipeline_creation_count();
+        let gpu = NativeCompute::new().expect("Metal device");
+        let descriptor = native_descriptor(&gpu);
+        let state = SharedSimplePipeline(gpu.build_render_pipeline(&descriptor).expect("pipeline"));
+        let key = |index: usize| {
+            SimplePipelineKey::from_descriptor(
+                gpu.device().registryID(),
+                LibraryIdentity::Text(format!("synthetic-{index}")),
+                NATIVE_ENTRIES,
+                &descriptor,
+                1,
+            )
+        };
+        let evicted = {
+            let mut cache = lock_simple_pipelines();
+            for index in 0..MAX_CACHED_SIMPLE_PIPELINES {
+                cache.insert(key(index), state.clone());
+            }
+            assert_eq!(cache.pipelines.len(), MAX_CACHED_SIMPLE_PIPELINES);
+            let (_, evicted) = cache.insert(key(MAX_CACHED_SIMPLE_PIPELINES), state.clone());
+            evicted.expect("the bound evicts one entry").0
+        };
+        assert!(
+            lock_simple_pipelines().get(&evicted).is_none(),
+            "the least recently used key was evicted"
+        );
+        reset_native_pipeline_creation_count();
+        gpu.cached_render_pipeline(&descriptor, evicted.clone())
+            .expect("an evicted key recreates successfully");
+        assert_eq!(native_pipeline_creation_count(), 1);
+        assert!(lock_simple_pipelines().get(&evicted).is_some());
+    }
+
+    #[test]
+    #[ignore = "requires a native Metal device"]
+    fn native_reused_pipeline_renders_correct_output() {
+        let _serial = native_test_lock();
+        clear_simple_pipeline_cache();
+        reset_native_pipeline_creation_count();
+        let gpu = NativeCompute::new().expect("Metal device");
+        let first = native_render(&gpu, NATIVE_SOURCE);
+        let second = native_render(&gpu, NATIVE_SOURCE);
+        assert_eq!(first, NATIVE_PIXELS, "the first draw is correct");
+        assert_eq!(second, first, "the reused pipeline renders the same output");
+        assert_eq!(native_pipeline_creation_count(), 1, "one native creation");
+        assert_eq!(simple_pipeline_cache_snapshot().1, 1, "the second draw hit");
+    }
+
+    /// Simulated, not native: an injected builder stands in for PSO creation.
+    #[test]
+    fn simulated_concurrent_identical_keys_build_once() {
+        for width in [1usize, 2, 4, 8] {
+            let cache = Mutex::new(std::collections::HashMap::<u32, u32>::new());
+            let flights: TestFlights = Mutex::new(std::collections::HashMap::new());
+            let builds = AtomicUsize::new(0);
+            let start = std::sync::Barrier::new(width);
+            let elapsed = Mutex::new(Vec::new());
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..width)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            start.wait();
+                            let began = Instant::now();
+                            let value = test_cached_single_flight(&cache, &flights, 7, || {
+                                builds.fetch_add(1, Ordering::SeqCst);
+                                if width > 1 {
+                                    wait_for_waiters(&flights, 7, width - 1);
+                                }
+                                Ok(99)
+                            })
+                            .expect("single flight");
+                            elapsed.lock().unwrap().push(began.elapsed());
+                            value
+                        })
+                    })
+                    .collect();
+                for handle in handles {
+                    assert_eq!(handle.join().expect("thread"), 99);
+                }
+            });
+            assert_eq!(
+                builds.load(Ordering::SeqCst),
+                1,
+                "width {width}: one native creation for one identical-key group"
+            );
+            let elapsed = elapsed.into_inner().unwrap();
+            println!(
+                "same-key width {width}: builds=1, slowest request {:?}, fastest {:?}",
+                elapsed.iter().max().unwrap(),
+                elapsed.iter().min().unwrap()
+            );
+        }
+    }
+
+    /// Simulated, not native: an injected builder stands in for PSO creation.
+    #[test]
+    fn simulated_concurrent_distinct_keys_build_concurrently() {
+        for width in [1usize, 2, 4, 8] {
+            let cache = Mutex::new(std::collections::HashMap::<u32, u32>::new());
+            let flights: TestFlights = Mutex::new(std::collections::HashMap::new());
+            let builds = AtomicUsize::new(0);
+            let live = AtomicUsize::new(0);
+            let peak = AtomicUsize::new(0);
+            let start = std::sync::Barrier::new(width);
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..width)
+                    .map(|index| {
+                        let cache = &cache;
+                        let flights = &flights;
+                        let builds = &builds;
+                        let live = &live;
+                        let peak = &peak;
+                        let start = &start;
+                        scope.spawn(move || {
+                            start.wait();
+                            test_cached_single_flight(cache, flights, index as u32, || {
+                                builds.fetch_add(1, Ordering::SeqCst);
+                                let now = live.fetch_add(1, Ordering::SeqCst) + 1;
+                                peak.fetch_max(now, Ordering::SeqCst);
+                                std::thread::sleep(Duration::from_millis(30));
+                                live.fetch_sub(1, Ordering::SeqCst);
+                                Ok(index as u32)
+                            })
+                            .expect("single flight")
+                        })
+                    })
+                    .collect();
+                for (index, handle) in handles.into_iter().enumerate() {
+                    assert_eq!(handle.join().expect("thread"), index as u32);
+                }
+            });
+            assert_eq!(
+                builds.load(Ordering::SeqCst),
+                width,
+                "width {width}: every distinct key builds"
+            );
+            if width > 1 {
+                assert!(
+                    peak.load(Ordering::SeqCst) > 1,
+                    "width {width}: distinct keys build concurrently"
+                );
+            }
+            println!(
+                "distinct keys width {width}: builds={width}, peak concurrent builds={}",
+                peak.load(Ordering::SeqCst)
+            );
+        }
+    }
+
+    /// Simulated, not native: an injected builder stands in for PSO creation.
+    #[test]
+    fn simulated_shared_failure_is_not_cached_and_allows_retry() {
+        let cache = Mutex::new(std::collections::HashMap::<u32, u32>::new());
+        let flights: TestFlights = Mutex::new(std::collections::HashMap::new());
+        let builds = AtomicUsize::new(0);
+        let errors = Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let result = test_cached_single_flight(&cache, &flights, 7, || {
+                            builds.fetch_add(1, Ordering::SeqCst);
+                            wait_for_waiters(&flights, 7, 3);
+                            Err(MetalError::new("test build", "synthetic failure"))
+                        });
+                        errors
+                            .lock()
+                            .unwrap()
+                            .push(result.map_err(|error| error.detail));
+                    })
+                })
+                .collect();
+            for handle in handles {
+                handle.join().expect("thread");
+            }
+        });
+        assert_eq!(builds.load(Ordering::SeqCst), 1);
+        let errors = errors.into_inner().unwrap();
+        assert_eq!(errors.len(), 4);
+        assert!(
+            errors
+                .iter()
+                .all(|error| error.as_ref().unwrap_err().as_str() == "synthetic failure"),
+            "every follower shares the leader's failure: {errors:?}"
+        );
+        // A failure is never stored, so the next request retries.
+        assert_eq!(
+            test_cached_single_flight(&cache, &flights, 7, || Ok(5)).expect("retry"),
+            5
+        );
+        assert_eq!(cache.lock().unwrap().get(&7), Some(&5));
+        println!("shared failure: builds=1 for 4 requests, retry built the stored value");
+    }
+
+    /// Simulated, not native: an injected builder stands in for PSO creation.
+    #[test]
+    fn simulated_leader_unwind_removes_the_flight_and_allows_retry() {
+        let cache = Mutex::new(std::collections::HashMap::<u32, u32>::new());
+        let flights: TestFlights = Mutex::new(std::collections::HashMap::new());
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            test_cached_single_flight(&cache, &flights, 7, || panic!("synthetic leader unwind"))
+        }));
+        assert!(outcome.is_err());
+        assert!(
+            flights
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty(),
+            "the leader guard removes its flight"
+        );
+        assert_eq!(
+            test_cached_single_flight(&cache, &flights, 7, || Ok(3)).expect("retry"),
+            3
+        );
+        println!("leader unwind: flight removed, retry succeeded");
     }
 }

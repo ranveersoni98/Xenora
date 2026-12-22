@@ -28,9 +28,7 @@ pub unsafe extern "C" fn xenora_session_create_texture(
         };
         let total_bytes = total_pixels * 4;
 
-        let Ok(mut slots) = SESSIONS.lock() else {
-            return XENORA_INTERNAL_ERROR;
-        };
+        let mut slots = sessions();
         if !is_live(&slots, session) {
             return XENORA_INVALID_HANDLE;
         }
@@ -124,9 +122,7 @@ pub unsafe extern "C" fn xenora_session_update_texture(
             return XENORA_INVALID_ARGUMENT;
         }
 
-        let Ok(mut slots) = SESSIONS.lock() else {
-            return XENORA_INTERNAL_ERROR;
-        };
+        let mut slots = sessions();
         if !is_live(&slots, session) {
             return XENORA_INVALID_HANDLE;
         }
@@ -170,9 +166,7 @@ pub unsafe extern "C" fn xenora_session_update_texture(
 #[unsafe(no_mangle)]
 pub extern "C" fn xenora_session_destroy_resource(session: u64, resource: u64) -> i32 {
     guarded(|| {
-        let Ok(mut slots) = SESSIONS.lock() else {
-            return XENORA_INTERNAL_ERROR;
-        };
+        let mut slots = sessions();
         if !is_live(&slots, session) {
             return XENORA_INVALID_HANDLE;
         }
@@ -214,9 +208,7 @@ pub unsafe extern "C" fn xenora_session_resource_info(
         {
             return XENORA_INVALID_ARGUMENT;
         }
-        let Ok(mut slots) = SESSIONS.lock() else {
-            return XENORA_INTERNAL_ERROR;
-        };
+        let mut slots = sessions();
         if !is_live(&slots, session) {
             return XENORA_INVALID_HANDLE;
         }
@@ -274,6 +266,72 @@ const FULLSCREEN_UVS: [[f32; 4]; 3] = [
     [0.0, -1.0, 0.0, 1.0],
 ];
 
+/// Releases one in-flight reference, re-validating both the session and the
+/// resource generation.
+///
+/// A render can finish after another thread destroyed (and possibly recreated)
+/// the session or the resource. Decrementing by index alone would then retire a
+/// live resource belonging to the new incarnation, so a stale handle is a no-op.
+fn release_in_flight_resource(slots: &mut [Slot], session: u64, resource: u64) {
+    if !is_live(slots, session) {
+        return;
+    }
+    let (sess_idx, _) = split(session);
+    let (res_idx, res_gen) = split(resource);
+    let Some(slot) = slots.get_mut(sess_idx) else {
+        return;
+    };
+    let Some(res) = slot.resources.get_mut(res_idx) else {
+        return;
+    };
+    if res.generation != res_gen {
+        return;
+    }
+    res.in_flight = res.in_flight.saturating_sub(1);
+    if res.retired && res.in_flight == 0 {
+        res.generation += 1;
+        res.retired = false;
+        res.metal_texture = None;
+        res.pixels.clear();
+    }
+}
+
+/// Owns one in-flight reference for the duration of a render. If the render
+/// unwinds, `Drop` still releases the reference instead of leaking it.
+struct InFlightGuard {
+    session: u64,
+    resource: u64,
+    armed: bool,
+}
+
+impl InFlightGuard {
+    fn new(session: u64, resource: u64) -> Self {
+        Self {
+            session,
+            resource,
+            armed: true,
+        }
+    }
+
+    fn release(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.armed = false;
+        release_in_flight_resource(&mut sessions(), self.session, self.resource);
+    }
+
+    fn finish(mut self) {
+        self.release();
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
 /// # Safety
 /// `out_rgba` must be non-null and valid for `capacity` byte writes;
 /// `out_width` and `out_height` must be non-null and valid for one aligned `u32` write.
@@ -292,9 +350,7 @@ pub unsafe extern "C" fn xenora_session_render_textured(
         }
 
         let (width, height, metal_tex) = {
-            let Ok(mut slots) = SESSIONS.lock() else {
-                return XENORA_INTERNAL_ERROR;
-            };
+            let mut slots = sessions();
             if !is_live(&slots, session) {
                 return XENORA_INVALID_HANDLE;
             }
@@ -310,9 +366,14 @@ pub unsafe extern "C" fn xenora_session_render_textured(
             if capacity < required_bytes {
                 return XENORA_BUFFER_TOO_SMALL;
             }
+            let snapshot = (res.width, res.height, res.metal_texture.clone());
             res.in_flight += 1;
-            (res.width, res.height, res.metal_texture.clone())
+            snapshot
         };
+
+        // Owns the in-flight reference so it is released even if the GPU path
+        // below unwinds.
+        let guard = InFlightGuard::new(session, resource);
 
         // Render on Metal outside the session lock
         let render_result: Result<Vec<u8>, ()> = if let Some(tex) = metal_tex {
@@ -339,25 +400,9 @@ pub unsafe extern "C" fn xenora_session_render_textured(
             Err(())
         };
 
-        // Re-lock to decrement in_flight and finalize retirement if marked retired
-        {
-            let Ok(mut slots) = SESSIONS.lock() else {
-                return XENORA_INTERNAL_ERROR;
-            };
-            let (sess_idx, _) = split(session);
-            if let Some(slot) = slots.get_mut(sess_idx) {
-                let (res_idx, _) = split(resource);
-                if let Some(res) = slot.resources.get_mut(res_idx) {
-                    res.in_flight = res.in_flight.saturating_sub(1);
-                    if res.retired && res.in_flight == 0 {
-                        res.generation += 1;
-                        res.retired = false;
-                        res.metal_texture = None;
-                        res.pixels.clear();
-                    }
-                }
-            }
-        }
+        // Release the in-flight reference; a stale session or resource handle
+        // is ignored by the generation checks inside the guard.
+        guard.finish();
 
         let pixels = match render_result {
             Ok(p) => p,
@@ -523,10 +568,8 @@ pub unsafe extern "C" fn xenora_session_run_textured_fixture(
         if capacity < 16 {
             return XENORA_BUFFER_TOO_SMALL;
         }
-        match SESSIONS.lock() {
-            Ok(slots) if is_live(&slots, session) => {}
-            Ok(_) => return XENORA_INVALID_HANDLE,
-            Err(_) => return XENORA_INTERNAL_ERROR,
+        if !is_live(&sessions(), session) {
+            return XENORA_INVALID_HANDLE;
         }
         let Ok(pixels) = run_textured_fixture(session) else {
             return XENORA_EXECUTION_FAILED;
@@ -543,9 +586,7 @@ pub unsafe extern "C" fn xenora_session_run_textured_fixture(
 
 /// Internal test helper for acquiring a resource in-flight reference.
 pub fn test_acquire_resource_in_flight(session: u64, resource: u64) -> Result<(), i32> {
-    let Ok(mut slots) = SESSIONS.lock() else {
-        return Err(XENORA_INTERNAL_ERROR);
-    };
+    let mut slots = sessions();
     if !is_live(&slots, session) {
         return Err(XENORA_INVALID_HANDLE);
     }
@@ -557,9 +598,7 @@ pub fn test_acquire_resource_in_flight(session: u64, resource: u64) -> Result<()
 
 /// Internal test helper for releasing a resource in-flight reference.
 pub fn test_release_resource_in_flight(session: u64, resource: u64) -> Result<(), i32> {
-    let Ok(mut slots) = SESSIONS.lock() else {
-        return Err(XENORA_INTERNAL_ERROR);
-    };
+    let mut slots = sessions();
     if !is_live(&slots, session) {
         return Err(XENORA_INVALID_HANDLE);
     }

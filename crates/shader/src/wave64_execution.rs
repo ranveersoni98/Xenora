@@ -179,6 +179,25 @@ impl Execution {
         }
         Ok(out)
     }
+    /// EXEC-masked 64-lane lane exchange. An active destination lane reads
+    /// `values[selectors[lane] & 63]`; the source may be in either 32-lane
+    /// half. An inactive destination keeps `old`. A 32-lane fallback must
+    /// provide the cross-half read through synchronized threadgroup memory,
+    /// never by truncating the selector to the destination's own half.
+    pub fn exchange(
+        &self,
+        values: &[u32; 64],
+        selectors: &[u32; 64],
+        old: &[u32; 64],
+    ) -> [u32; 64] {
+        let mut out = *old;
+        for i in 0..64 {
+            if self.exec.active(i) {
+                out[i] = values[(selectors[i] & 63) as usize];
+            }
+        }
+        out
+    }
 }
 /// GFX10 wait-count fields. Preserve nonzero counters instead of treating every
 /// wait as a complete drain. The command scheduler must implement these limits.
@@ -246,6 +265,100 @@ mod tests {
                 .unwrap()[0],
             0
         );
+    }
+    #[test]
+    fn phoenix_v15_cross_half_exchange_reduction() {
+        let values: [u32; 64] = std::array::from_fn(|i| (i as u32).wrapping_mul(0x9e37_79b1) | 1);
+        for exec in [
+            u64::MAX,
+            0x0000_0000_ffff_ffff,
+            0xffff_ffff_0000_0000,
+            0x5555_5555_aaaa_aaaa,
+            0x8000_0001_0000_0001,
+            0,
+        ] {
+            let mut wave = Execution::new(0).unwrap();
+            wave.exec = Mask64(exec);
+            // Reference 64-lane reduction: a plain fold over active lanes.
+            let expected = (0..64)
+                .filter(|&i| exec & (1u64 << i) != 0)
+                .fold(0u32, |acc, i| acc.wrapping_add(values[i]));
+            // 32-lane execution: each half runs a five-stage Wave32 butterfly
+            // over its own 32 lanes; only the half totals cross the boundary.
+            let half_sum = |half: usize| {
+                let base = half * 32;
+                let mut v = [0u32; 32];
+                for l in 0..32 {
+                    if exec & (1u64 << (base + l)) != 0 {
+                        v[l] = values[base + l];
+                    }
+                }
+                for stage in 0..5 {
+                    let old = v;
+                    for l in 0..32 {
+                        v[l] = old[l].wrapping_add(old[l ^ (1 << stage)]);
+                    }
+                }
+                v[0]
+            };
+            let (low, high) = (half_sum(0), half_sum(1));
+            assert_eq!(
+                low.wrapping_add(high),
+                expected,
+                "paired halves {exec:#018x}"
+            );
+            // Stages 0..4 stay inside a half; stage 5 is the cross-half read.
+            for stage in 0..5 {
+                assert!((0..64).all(|i| (i ^ (1 << stage)) / 32 == i / 32));
+            }
+            // The same reduction through the 64-lane exchange. A convergent
+            // reduction runs with full EXEC and zeroes inactive inputs.
+            let full = Execution {
+                exec: Mask64::FULL,
+                ..wave
+            };
+            let mut v: [u32; 64] = std::array::from_fn(|i| {
+                if exec & (1u64 << i) != 0 {
+                    values[i]
+                } else {
+                    0
+                }
+            });
+            for stage in 0..6 {
+                let selectors: [u32; 64] = std::array::from_fn(|i| (i as u32) ^ (1 << stage));
+                let other = full.exchange(&v, &selectors, &v);
+                for l in 0..64 {
+                    v[l] = v[l].wrapping_add(other[l]);
+                }
+            }
+            for i in 0..64 {
+                if exec & (1u64 << i) != 0 {
+                    assert_eq!(v[i], expected, "exchange reduction lane {i} {exec:#018x}");
+                }
+            }
+            // Dropping the cross-half stage leaves each half with only its own
+            // total: the in-half fallback is wrong whenever both halves
+            // contribute.
+            let mut in_half: [u32; 64] = std::array::from_fn(|i| {
+                if exec & (1u64 << i) != 0 {
+                    values[i]
+                } else {
+                    0
+                }
+            });
+            for stage in 0..5 {
+                let selectors: [u32; 64] = std::array::from_fn(|i| (i as u32) ^ (1 << stage));
+                let other = full.exchange(&in_half, &selectors, &in_half);
+                for l in 0..64 {
+                    in_half[l] = in_half[l].wrapping_add(other[l]);
+                }
+            }
+            assert_eq!(in_half[0], low);
+            assert_eq!(in_half[32], high);
+            if high != 0 {
+                assert_ne!(in_half[0], expected, "in-half fallback {exec:#018x}");
+            }
+        }
     }
     #[test]
     fn phoenix_v13_wait_counts() {

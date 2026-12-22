@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use xenora::hosted_graphics::{
-    PresentationConfig, WindowFrameObserver, WindowTextureFrameObserver,
+    PresentSlotGuard, PresentationConfig, WindowFrameObserver, WindowTextureFrameObserver,
 };
 
 use crate::runner::controller_input::{KeyEdge, SharedState};
@@ -111,6 +111,10 @@ enum FramePacket {
         width: usize,
         height: usize,
         sequence: u64,
+        /// Ring slot this texture came from; orders this present behind the
+        /// resolve and records the present completion before slot reuse.
+        /// Taken by the presenter before encoding.
+        slot: Option<PresentSlotGuard>,
     },
 }
 
@@ -141,6 +145,14 @@ impl FramePacket {
         match self {
             Self::Pixels { pixels, .. } => Some(pixels),
             Self::Texture { .. } => None,
+        }
+    }
+    /// Take the ring-slot guard out of a texture packet so the presenter can
+    /// order its queue and record completion around the present.
+    fn take_slot(&mut self) -> Option<PresentSlotGuard> {
+        match self {
+            Self::Texture { slot, .. } => slot.take(),
+            Self::Pixels { .. } => None,
         }
     }
 }
@@ -230,6 +242,70 @@ fn drain_newest_packet(state: &mut MailboxState) -> (Option<FramePacket>, u64) {
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 fn mailbox_has_packet(state: &MailboxState) -> bool {
     !state.queue.is_empty()
+}
+
+/// Commit a wait for `event == value` on the presenter's queue. The next
+/// command buffer committed to that queue (the presenting one) then cannot
+/// start before the resolve that signals the value completed. Returns an
+/// error instead of presenting unordered when the command buffer cannot be
+/// created.
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+fn encode_queue_wait(
+    gpu: &xenora_metal::NativeCompute,
+    event: &objc2::runtime::ProtocolObject<dyn objc2_metal::MTLSharedEvent>,
+    value: u64,
+) -> Result<(), String> {
+    use objc2_metal::{MTLCommandBuffer as _, MTLCommandQueue as _};
+    let command = gpu
+        .queue()
+        .commandBuffer()
+        .ok_or("presenter queue command buffer unavailable for resolve wait")?;
+    command.encodeWaitForEvent_value(event.as_ref(), value);
+    command.commit();
+    Ok(())
+}
+
+/// Commit a signal of `event == value` on the presenter's queue after the
+/// presenting command buffer. It runs when that present completes, so the
+/// resolve ring can observe final-consumer completion without a CPU wait.
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+fn encode_queue_signal(
+    gpu: &xenora_metal::NativeCompute,
+    event: &objc2::runtime::ProtocolObject<dyn objc2_metal::MTLSharedEvent>,
+    value: u64,
+) -> Result<(), String> {
+    use objc2_metal::{MTLCommandBuffer as _, MTLCommandQueue as _};
+    let command = gpu
+        .queue()
+        .commandBuffer()
+        .ok_or("presenter queue command buffer unavailable for present completion signal")?;
+    command.encodeSignalEvent_value(event.as_ref(), value);
+    command.commit();
+    Ok(())
+}
+
+/// Queues the present-completion signal when it drops, i.e. after the
+/// presenting command buffer was committed (or after the attempt failed). A
+/// signal with no present behind it is harmless: it still runs in queue order
+/// and only releases the ring slot.
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+struct QueuedPresentCompletion {
+    slot: Option<PresentSlotGuard>,
+    gpu: Arc<xenora_metal::NativeCompute>,
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+impl Drop for QueuedPresentCompletion {
+    fn drop(&mut self) {
+        if let Some(slot) = self.slot.take() {
+            let (event, value) = slot.present_completion();
+            if let Err(error) = encode_queue_signal(&self.gpu, &event, value) {
+                eprintln!(
+                    "[present] completion signal could not be queued: {error} (ring slot stays busy)"
+                );
+            }
+        }
+    }
 }
 
 /// Sequence of the newest queued packet without draining it (`None`
@@ -1160,6 +1236,23 @@ fn frame_wait(
     }
 }
 
+/// Pause update for one window-loop turn: `Some(desired)` when the
+/// desired state differs from what the loop last applied, `None` when it
+/// already matches. `CAMetalDisplayLink.isPaused` is an ordinary
+/// property (Apple: "A Boolean value that indicates whether the system
+/// suspends the display link's notifications to the target",
+/// <https://developer.apple.com/documentation/quartzcore/cametaldisplaylink/ispaused>),
+/// so re-setting an unchanged value every turn of the loop (once per
+/// guest frame for the whole run) is a redundant Objective-C property
+/// set. Applying it only on transitions leaves the link state identical
+/// while removing that per-turn message; the delegate callback guards
+/// its own sets with `isPaused` for the same reason. Pure so the
+/// transition policy is testable without a run loop.
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+fn display_link_pause_change(last_applied: Option<bool>, desired: bool) -> Option<bool> {
+    (last_applied != Some(desired)).then_some(desired)
+}
+
 /// Consecutive display-link ticks one packet may be deferred by the
 /// retire gate before it is classified stale. 30 ticks is ~1 s at
 /// the 30 Hz link: the same budget the presenter's blocking
@@ -1255,6 +1348,10 @@ struct DisplayLinkIvars {
     window: Retained<NSWindow>,
     app: Retained<NSApplication>,
     presenter: Rc<RefCell<MetalPresenter>>,
+    /// Presenter device/queue, shared with the window loop so this callback
+    /// can commit the resolve wait and present-completion signal command
+    /// buffers onto the same queue the presenter uses.
+    present_gpu: Arc<xenora_metal::NativeCompute>,
     mailbox: Mailbox,
     aspect_fit: Option<(usize, usize)>,
     tick_count: Cell<u64>,
@@ -1621,7 +1718,7 @@ objc2::define_class!(
                     .set(ivars.dropped_count.get() + superseded);
                 packet
             };
-            let Some(packet) = packet else {
+            let Some(mut packet) = packet else {
                 ivars.empty_ticks.set(ivars.empty_ticks.get() + 1);
                 // Emit elapsed `[fps]` buckets even with no frame to
                 // present, so a guest stall reads as empty buckets in
@@ -1679,44 +1776,69 @@ objc2::define_class!(
             let sequence = packet.sequence();
             let source_extent = (packet.width(), packet.height());
             let is_texture = matches!(packet, FramePacket::Texture { .. });
+            // Ring slot carried by a texture packet: order the presenter
+            // queue behind the resolve, then signal this present's completion
+            // behind the presenting command buffer. Both are ordinary queued
+            // command buffers, never CPU waits.
+            let mut slot = packet.take_slot();
+            let mut ordering_error = None;
+            if let Some(guard) = &slot {
+                let (event, value) = guard.resolve_wait();
+                if let Err(error) = encode_queue_wait(&ivars.present_gpu, &event, value) {
+                    ordering_error = Some(error);
+                }
+            }
+            let attempted_present = ordering_error.is_none();
             // Stringified errors: MetalError::new is crate-private to
             // xenora-metal, so the borrow-refusal tick cannot build one.
             let mut acquire_refused = false;
             let result: Result<xenora_metal::PresentedFrame, String> =
-                match ivars.presenter.try_borrow_mut() {
-                    Ok(mut presenter) => match &packet {
-                        FramePacket::Pixels {
-                            pixels,
-                            width,
-                            height,
-                            ..
-                        } => presenter
-                            .present_rgba8_with_drawable(
-                                drawable.as_ref(),
+                if let Some(error) = ordering_error {
+                    Err(error)
+                } else {
+                    match ivars.presenter.try_borrow_mut() {
+                        Ok(mut presenter) => match &packet {
+                            FramePacket::Pixels {
                                 pixels,
-                                *width,
-                                *height,
-                                UpscaleFilter::Bilinear,
-                                ivars.aspect_fit,
+                                width,
+                                height,
+                                ..
+                            } => presenter
+                                .present_rgba8_with_drawable(
+                                    drawable.as_ref(),
+                                    pixels,
+                                    *width,
+                                    *height,
+                                    UpscaleFilter::Bilinear,
+                                    ivars.aspect_fit,
+                                )
+                                .map_err(|e| e.to_string()),
+                            FramePacket::Texture { texture, .. } => presenter
+                                .present_texture_with_drawable(
+                                    drawable.as_ref(),
+                                    &texture.0,
+                                    UpscaleFilter::Bilinear,
+                                    ivars.aspect_fit,
+                                )
+                                .map_err(|e| e.to_string()),
+                        },
+                        Err(_) => {
+                            acquire_refused = true;
+                            Err(
+                                "presenter borrowed by the window loop during display-link tick"
+                                    .to_string(),
                             )
-                            .map_err(|e| e.to_string()),
-                        FramePacket::Texture { texture, .. } => presenter
-                            .present_texture_with_drawable(
-                                drawable.as_ref(),
-                                &texture.0,
-                                UpscaleFilter::Bilinear,
-                                ivars.aspect_fit,
-                            )
-                            .map_err(|e| e.to_string()),
-                    },
-                    Err(_) => {
-                        acquire_refused = true;
-                        Err(
-                            "presenter borrowed by the window loop during display-link tick"
-                                .to_string(),
-                        )
+                        }
                     }
                 };
+            if attempted_present {
+                // Queues the present-completion signal on drop, after the
+                // presenting command buffer, whether it succeeded or failed.
+                let _completion = QueuedPresentCompletion {
+                    slot: slot.take(),
+                    gpu: Arc::clone(&ivars.present_gpu),
+                };
+            }
             if let Some(present_started) = present_started
                 && !acquire_refused
             {
@@ -1842,6 +1964,7 @@ impl DisplayLinkDelegate {
         window: Retained<NSWindow>,
         app: Retained<NSApplication>,
         presenter: Rc<RefCell<MetalPresenter>>,
+        present_gpu: Arc<xenora_metal::NativeCompute>,
         mailbox: Mailbox,
         aspect_fit: Option<(usize, usize)>,
         fps_sampler: FpsSampler,
@@ -1852,6 +1975,7 @@ impl DisplayLinkDelegate {
             window,
             app,
             presenter,
+            present_gpu,
             mailbox,
             aspect_fit,
             tick_count: Cell::new(0),
@@ -2378,7 +2502,7 @@ where
             }
         }
 
-        let metal = NativeCompute::new().map_err(|e| e.to_string())?;
+        let metal = Arc::new(NativeCompute::new().map_err(|e| e.to_string())?);
         // 30 Hz pacing under an active display link: the presenter's
         // timed present (`presentDrawable:afterMinimumDuration:`,
         // requested by `XENORA_PRESENT_30HZ_PACING=1`) asserts while a
@@ -2664,7 +2788,7 @@ where
             let guest_mailbox = Arc::clone(&mailbox);
             let worker_closed = Arc::clone(&window_closed);
             let texture_submit_lock = Arc::clone(&submit_lock);
-            Arc::new(move |texture, width, height, sequence| {
+            Arc::new(move |texture, width, height, sequence, slot| {
                 if worker_closed.load(Ordering::Acquire) {
                     return;
                 }
@@ -2681,6 +2805,7 @@ where
                     width,
                     height,
                     sequence,
+                    slot,
                 };
                 let replaced = {
                     let mut state = guest_mailbox
@@ -2953,6 +3078,7 @@ where
                 window.clone(),
                 app.clone(),
                 Rc::clone(&presenter),
+                Arc::clone(&metal),
                 Arc::clone(&mailbox),
                 aspect_fit,
                 FpsSampler::new(Instant::now(), fps_enabled),
@@ -3305,14 +3431,14 @@ where
             // `presented=0`). Occlusion is logged below for visibility.
             if let Some((_, link)) = &display_link {
                 let paused = minimized;
-                if last_link_paused != Some(paused) {
+                if let Some(paused) = display_link_pause_change(last_link_paused, paused) {
                     eprintln!(
                         "[display-link] paused={paused} minimized={minimized} occluded={occluded} active={}",
                         app.isActive()
                     );
                     last_link_paused = Some(paused);
+                    link.setPaused(paused);
                 }
-                link.setPaused(paused);
             }
 
             let scale = window.backingScaleFactor().max(1.0);
@@ -3372,7 +3498,7 @@ where
                 }
                 latest
             };
-            if let Some(packet) = latest {
+            if let Some(mut packet) = latest {
                 if minimized {
                     dropped_count += 1;
                 } else if occluded {
@@ -3389,6 +3515,21 @@ where
                     let mut presenter_guard = presenter.borrow_mut();
                     match presenter_guard.acquire_frame() {
                         Ok(mut frame) => {
+                            // Order this queue behind the resolve before the
+                            // presenting command buffer is committed, and
+                            // queue the present-completion signal on drop.
+                            let mut slot = packet.take_slot();
+                            let mut ordering_error = None;
+                            if let Some(guard) = &slot {
+                                let (event, value) = guard.resolve_wait();
+                                if let Err(error) = encode_queue_wait(&metal, &event, value) {
+                                    ordering_error = Some(error);
+                                }
+                            }
+                            let _completion = QueuedPresentCompletion {
+                                slot: slot.take(),
+                                gpu: Arc::clone(&metal),
+                            };
                             // Texture packets take the zero-copy GPU
                             // path: the presenter's quad (or blit, when
                             // the target allows it) samples the
@@ -3398,28 +3539,32 @@ where
                             // is counted/logged -- there are no pixel
                             // bytes to fall back to. Pixel packets keep
                             // the original encode-and-fail behaviour.
-                            let encoded = match &packet {
-                                FramePacket::Pixels {
-                                    pixels,
-                                    width,
-                                    height,
-                                    ..
-                                } => frame
-                                    .encode_present_rgba8_scaled(
+                            let encoded = if let Some(error) = ordering_error {
+                                Err(error)
+                            } else {
+                                match &packet {
+                                    FramePacket::Pixels {
                                         pixels,
-                                        *width,
-                                        *height,
-                                        UpscaleFilter::Bilinear,
-                                        aspect_fit,
-                                    )
-                                    .map_err(|e| e.to_string()),
-                                FramePacket::Texture { texture, .. } => frame
-                                    .encode_present_texture(
-                                        &texture.0,
-                                        UpscaleFilter::Bilinear,
-                                        aspect_fit,
-                                    )
-                                    .map_err(|e| e.to_string()),
+                                        width,
+                                        height,
+                                        ..
+                                    } => frame
+                                        .encode_present_rgba8_scaled(
+                                            pixels,
+                                            *width,
+                                            *height,
+                                            UpscaleFilter::Bilinear,
+                                            aspect_fit,
+                                        )
+                                        .map_err(|e| e.to_string()),
+                                    FramePacket::Texture { texture, .. } => frame
+                                        .encode_present_texture(
+                                            &texture.0,
+                                            UpscaleFilter::Bilinear,
+                                            aspect_fit,
+                                        )
+                                        .map_err(|e| e.to_string()),
+                                }
                             };
                             match encoded {
                                 Ok(_) => {
@@ -4754,4 +4899,18 @@ fn display_link_defaults_to_available_and_respects_opt_out() {
     assert!(!display_link_requested(None, false));
     assert!(!display_link_requested(Some(OsStr::new("0")), true));
     assert!(!display_link_requested(Some(OsStr::new("1")), false));
+}
+
+#[cfg(all(test, target_arch = "aarch64", target_os = "macos"))]
+#[test]
+fn display_link_pause_applies_only_on_state_transitions() {
+    // First turn applies (the loop has not set the property yet).
+    assert_eq!(display_link_pause_change(None, false), Some(false));
+    assert_eq!(display_link_pause_change(None, true), Some(true));
+    // Unchanged desired state: no redundant property set.
+    assert_eq!(display_link_pause_change(Some(false), false), None);
+    assert_eq!(display_link_pause_change(Some(true), true), None);
+    // Transitions apply exactly the new state.
+    assert_eq!(display_link_pause_change(Some(false), true), Some(true));
+    assert_eq!(display_link_pause_change(Some(true), false), Some(false));
 }

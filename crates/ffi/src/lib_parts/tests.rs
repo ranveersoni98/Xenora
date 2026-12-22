@@ -333,7 +333,7 @@
         for t in threads {
             t.join().unwrap();
         }
-        assert!(SESSIONS.lock().unwrap().len() <= MAX_SESSIONS);
+        assert!(sessions().len() <= MAX_SESSIONS);
     }
 
     #[test]
@@ -795,6 +795,103 @@
         assert!(split(res_reused).1 > split(res).1);
 
         xenora_session_destroy(session);
+    }
+
+    fn test_slot_with_in_flight() -> Slot {
+        Slot {
+            generation: 3,
+            frame_loop: None,
+            input: input::InputHost::default(),
+            resources: vec![ResourceSlot {
+                generation: 1,
+                resource_type: XENORA_RESOURCE_TYPE_TEXTURE_2D,
+                width: 2,
+                height: 2,
+                pixels: vec![0; 16],
+                metal_texture: None,
+                in_flight: 1,
+                retired: false,
+            }],
+            audio: AudioSubsystem::default(),
+            vfs: VfsSubsystem::default(),
+            staged_asset: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn stale_release_does_not_retire_a_recreated_session_or_resource() {
+        let session = 3u64 << 32;
+        let resource = 1u64 << 32;
+        let mut slots = vec![test_slot_with_in_flight()];
+
+        // The slot was destroyed and recreated: the old session handle is stale.
+        release_in_flight_resource(&mut slots, 1u64 << 32, resource);
+        assert_eq!(slots[0].resources[0].in_flight, 1);
+
+        // The resource slot was reused: the old resource handle is stale.
+        release_in_flight_resource(&mut slots, session, 0);
+        assert_eq!(slots[0].resources[0].in_flight, 1);
+
+        // Matching handles release the reference exactly once.
+        release_in_flight_resource(&mut slots, session, resource);
+        assert_eq!(slots[0].resources[0].in_flight, 0);
+        release_in_flight_resource(&mut slots, session, resource);
+        assert_eq!(slots[0].resources[0].in_flight, 0);
+    }
+
+    #[test]
+    fn in_flight_guard_releases_reference_when_render_panics() {
+        let _guard = serial();
+        let session = create();
+        let mut resource = 0u64;
+        assert_eq!(
+            unsafe { xenora_session_create_texture(session, 2, 2, std::ptr::null(), &mut resource) },
+            XENORA_OK
+        );
+        assert_eq!(test_acquire_resource_in_flight(session, resource), Ok(()));
+
+        let panicked = std::panic::catch_unwind(|| {
+            let _in_flight = InFlightGuard::new(session, resource);
+            panic!("simulated render failure");
+        });
+        assert!(panicked.is_err());
+
+        let (mut r_type, mut r_w, mut r_h, mut r_flight) = (0u32, 0u32, 0u32, u32::MAX);
+        assert_eq!(
+            unsafe {
+                xenora_session_resource_info(
+                    session,
+                    resource,
+                    &mut r_type,
+                    &mut r_w,
+                    &mut r_h,
+                    &mut r_flight,
+                )
+            },
+            XENORA_OK
+        );
+        assert_eq!(r_flight, 0);
+        xenora_session_destroy(session);
+    }
+
+    #[test]
+    fn poisoned_session_table_still_serves_calls() {
+        let _guard = serial();
+        let poisoner = std::thread::spawn(|| {
+            let _slots = SESSIONS.lock().expect("session table lock");
+            panic!("poison the session table");
+        });
+        assert!(poisoner.join().is_err());
+        assert!(SESSIONS.is_poisoned());
+
+        // Every lock now recovers the poisoned guard, so normal calls keep working.
+        let session = create();
+        let mut resource = 0u64;
+        assert_eq!(
+            unsafe { xenora_session_create_texture(session, 2, 2, std::ptr::null(), &mut resource) },
+            XENORA_OK
+        );
+        assert_eq!(xenora_session_destroy(session), XENORA_OK);
     }
 
     #[test]

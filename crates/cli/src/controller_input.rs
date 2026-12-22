@@ -1422,12 +1422,50 @@ fn parse_schedule_ms(field: &str) -> Option<u64> {
     Some((value * scale).round() as u64)
 }
 
+/// Most presses one repeat entry may expand to. A typo such as
+/// `0-1000000/0.001:Enter` would otherwise build millions of entries;
+/// an entry past this bound is skipped like any other malformed one.
+const MAX_REPEAT_ENTRIES: u64 = 4_096;
+
+/// Parses one schedule time field to the press times it names: a
+/// single time ([`parse_schedule_ms`]), or a repeat
+/// `<start>-<end>[/<step>]` with each time in the same forms and the
+/// step defaulting to one second. The end is inclusive and a range
+/// whose start is past its end, whose step is zero, or that expands
+/// past [`MAX_REPEAT_ENTRIES`] is rejected (`None`, so the caller
+/// skips only that entry). A field that parses as one time is always
+/// one time: `1e-3` stays 1 ms rather than reading as a range.
+fn parse_schedule_times(field: &str) -> Option<Vec<u64>> {
+    if let Some(single) = parse_schedule_ms(field) {
+        return Some(vec![single]);
+    }
+    let (range, step_ms) = match field.split_once('/') {
+        Some((range, step)) => (range, parse_schedule_ms(step)?),
+        None => (field, 1_000),
+    };
+    let (start, end) = range.split_once('-')?;
+    let start = parse_schedule_ms(start)?;
+    let end = parse_schedule_ms(end)?;
+    if step_ms == 0 || start > end {
+        return None;
+    }
+    let count = (end - start) / step_ms + 1;
+    if count > MAX_REPEAT_ENTRIES {
+        return None;
+    }
+    Some((0..count).map(|i| start + i * step_ms).collect())
+}
+
 /// Parses a schedule text (the `XENORA_KEYS` value or the
 /// `XENORA_KEYS_FILE` contents): entries `<seconds>:<Key>`
 /// or `<seconds>:<Key>:<hold-seconds>` separated by commas,
-/// semicolons or newlines. Parsing is tolerant — blank fields,
-/// unknown keys and unparseable/negative times skip only their own
-/// entry, so one malformed entry never drops the rest of a
+/// semicolons or newlines. A time may repeat:
+/// `<start>-<end>[/<step>]:<Key>[:<hold-seconds>]` presses the key at
+/// every step from start to end (both inclusive, step one second
+/// unless given), e.g. `4-80/2:Enter` for the reference port's press
+/// every two seconds from 4 s to 80 s. Parsing is tolerant — blank
+/// fields, unknown keys and unparseable/negative times skip only
+/// their own entry, so one malformed entry never drops the rest of a
 /// (possibly half-written, despite the atomic-publish guidance)
 /// schedule. A missing hold defaults to
 /// [`SCHEDULED_KEY_DEFAULT_HOLD_MS`]; a zero hold is kept literally
@@ -1444,7 +1482,7 @@ pub fn parse_key_schedule(text: &str) -> Vec<KeyScheduleEntry> {
         if !(2..=3).contains(&fields.len()) {
             continue;
         }
-        let Some(at_ms) = parse_schedule_ms(fields[0]) else {
+        let Some(times) = parse_schedule_times(fields[0]) else {
             continue;
         };
         let Some(buttons) = key_name_to_buttons(fields[1]) else {
@@ -1458,11 +1496,11 @@ pub fn parse_key_schedule(text: &str) -> Vec<KeyScheduleEntry> {
         } else {
             SCHEDULED_KEY_DEFAULT_HOLD_MS
         };
-        entries.push(KeyScheduleEntry {
+        entries.extend(times.into_iter().map(|at_ms| KeyScheduleEntry {
             at_ms,
             hold_ms,
             buttons,
-        });
+        }));
     }
     entries
 }
@@ -3247,6 +3285,54 @@ mod tests {
         );
         assert!(parse_key_schedule("").is_empty());
         assert!(parse_key_schedule(",,,\n").is_empty());
+    }
+
+    #[test]
+    fn key_schedule_repeat_ranges_expand() {
+        use xenora_input::buttons;
+        // The reference port's boot schedule, in one entry: Enter every
+        // two seconds from 4 s to 80 s, both ends inclusive.
+        let entries = parse_key_schedule("4-80/2:Enter");
+        assert_eq!(entries.len(), 39);
+        assert_eq!(entries.first().map(|e| e.at_ms), Some(4_000));
+        assert_eq!(entries.last().map(|e| e.at_ms), Some(80_000));
+        assert!(
+            entries
+                .iter()
+                .all(|e| e.hold_ms == 120 && e.buttons == buttons::A)
+        );
+        // A range without a step repeats every second, carries the
+        // entry's hold, and accepts the s/ms suffixes.
+        assert_eq!(
+            parse_key_schedule("0-2:Up:0.5"),
+            vec![
+                KeyScheduleEntry {
+                    at_ms: 0,
+                    hold_ms: 500,
+                    buttons: buttons::DPAD_UP
+                },
+                KeyScheduleEntry {
+                    at_ms: 1_000,
+                    hold_ms: 500,
+                    buttons: buttons::DPAD_UP
+                },
+                KeyScheduleEntry {
+                    at_ms: 2_000,
+                    hold_ms: 500,
+                    buttons: buttons::DPAD_UP
+                },
+            ]
+        );
+        assert_eq!(parse_key_schedule("0.5s-1.5s/500ms:Enter").len(), 3);
+        // A field that parses as one time stays one press (`1e-3` is
+        // 1 ms, not a range from 1 to 3).
+        assert_eq!(parse_key_schedule("1e-3:Enter").len(), 1);
+        // Malformed ranges skip only themselves: reversed, zero step,
+        // bad end, and one that would expand past the bound.
+        assert!(parse_key_schedule("8-4/2:Enter").is_empty());
+        assert!(parse_key_schedule("4-8/0:Enter").is_empty());
+        assert!(parse_key_schedule("4-x/2:Enter").is_empty());
+        assert!(parse_key_schedule("0-1000000/0.001:Enter").is_empty());
     }
 
     #[test]

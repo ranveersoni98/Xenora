@@ -969,14 +969,6 @@ std::thread_local! {
     /// same host thread and cannot fire for another guest thread.
     static BINK_WRITEBACK_PENDING: std::cell::RefCell<Vec<BinkPending>> =
         std::cell::RefCell::new(Vec::new());
-    /// Mirror of `!BINK_WRITEBACK_PENDING.is_empty()`, maintained on
-    /// every push/remove below, so the per-instruction return watch
-    /// can skip the thread-local borrow and pending scan entirely
-    /// while no call is in flight (the common case when the watch
-    /// is enabled). Exact: it is set from the vec length at both
-    /// mutation sites and read only on this thread.
-    static BINK_WRITEBACK_PENDING_NONEMPTY: std::cell::Cell<bool> =
-        const { std::cell::Cell::new(false) };
     /// Present-plane spans awaiting a graphics drain (see
     /// [`apply_bink_writeback_spans`]); filled only at the return watch.
     static BINK_WRITEBACK_SPANS: std::cell::RefCell<std::collections::VecDeque<BinkPlaneSpan>> =
@@ -986,6 +978,15 @@ std::thread_local! {
 static BINK_WATCH_ENABLED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 static BINK_WATCH_PROBED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Total armed entries across all threads. This plain atomic is checked
+/// before touching the thread-local pending stack: on Apple platforms that
+/// access is a `_tlv_get_addr` call, paid on every instruction and block
+/// entry even when no Bink call is in flight. A thread's own pushes and pops
+/// update the count, so it can only read zero while that thread's stack is
+/// empty too; a nonzero count from another thread merely takes the slow path.
+static BINK_WRITEBACK_PENDING_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 /// Env semantics for the watch gate: on by default, opt out only with
 /// `XENORA_BINK_WRITEBACK_WATCH=0`. Any other value (including empty) and
@@ -1383,54 +1384,77 @@ pub(crate) fn bink_writeback_before_block(cpu: &CpuState, memory: &GuestMemory) 
     let Some(func_va) = bink_writeback_func_va(memory) else {
         return;
     };
+    if cpu.rip == func_va {
+        bink_writeback_entry(cpu, memory, func_va);
+        return;
+    }
+    // The pending stack is almost always empty, so the hint is checked
+    // before the return path (and its large frame) is entered.
+    if BINK_WRITEBACK_PENDING_COUNT.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+        return;
+    }
+    bink_writeback_return(cpu, memory, func_va);
+}
+
+/// Arm the watch when the guest reaches the writeback entry. Kept out of
+/// [`bink_writeback_before_block`] so the per-instruction fast path does not
+/// pay for this path's stack frame.
+#[cold]
+#[inline(never)]
+fn bink_writeback_entry(cpu: &CpuState, memory: &GuestMemory, func_va: u64) {
     let rip = cpu.rip;
-    if rip == func_va {
-        if !bink_writeback_traps_match(memory, func_va) {
-            // The guest reached the writeback entry but the build-hash
-            // trap bytes do not match, so the watch stays dormant and
-            // queues nothing. Capped (first 8): this is the discriminator
-            // between "writeback never called" (no entry line at all)
-            // and "called but trap-gated out on this build" in a run log.
-            static TRAP_MISMATCH_LOGGED: std::sync::atomic::AtomicU64 =
-                std::sync::atomic::AtomicU64::new(0);
-            if TRAP_MISMATCH_LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
-                eprintln!(
-                    "[bink-writeback] entry-trap-mismatch rip={rip:#x} func_va={func_va:#x} player={:#x} (watch not armed)",
-                    cpu.get(Register::Rcx)
-                );
-            }
-            return;
+    if !bink_writeback_traps_match(memory, func_va) {
+        // The guest reached the writeback entry but the build-hash
+        // trap bytes do not match, so the watch stays dormant and
+        // queues nothing. Capped (first 8): this is the discriminator
+        // between "writeback never called" (no entry line at all)
+        // and "called but trap-gated out on this build" in a run log.
+        static TRAP_MISMATCH_LOGGED: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
+        if TRAP_MISMATCH_LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+            eprintln!(
+                "[bink-writeback] entry-trap-mismatch rip={rip:#x} func_va={func_va:#x} player={:#x} (watch not armed)",
+                cpu.get(Register::Rcx)
+            );
         }
-        let rsp = cpu.get(Register::Rsp);
-        let Ok(return_address) = memory.read_u64(rsp) else {
-            return;
-        };
-        if return_address == 0 {
-            return;
-        }
-        let pending = BinkPending {
-            teb: cpu.gs_base,
-            player: cpu.get(Register::Rcx),
-            return_address,
-            entry_rsp: rsp,
-        };
-        eprintln!(
-            "[bink-writeback] entry player={:#x} ret={return_address:#x}",
-            pending.player
-        );
-        BINK_WRITEBACK_PENDING.with(|slot| {
-            let mut pending_stack = slot.borrow_mut();
-            if pending_stack.len() >= BINK_MAX_PENDING {
-                pending_stack.remove(0);
-            }
-            pending_stack.push(pending);
-        });
-        BINK_WRITEBACK_PENDING_NONEMPTY.with(|flag| flag.set(true));
         return;
     }
-    if !BINK_WRITEBACK_PENDING_NONEMPTY.with(std::cell::Cell::get) {
+    let rsp = cpu.get(Register::Rsp);
+    let Ok(return_address) = memory.read_u64(rsp) else {
+        return;
+    };
+    if return_address == 0 {
         return;
     }
+    let pending = BinkPending {
+        teb: cpu.gs_base,
+        player: cpu.get(Register::Rcx),
+        return_address,
+        entry_rsp: rsp,
+    };
+    eprintln!(
+        "[bink-writeback] entry player={:#x} ret={return_address:#x}",
+        pending.player
+    );
+    BINK_WRITEBACK_PENDING.with(|slot| {
+        let mut pending_stack = slot.borrow_mut();
+        if pending_stack.len() >= BINK_MAX_PENDING {
+            // One entry leaves as one enters, so the count is unchanged.
+            pending_stack.remove(0);
+        } else {
+            BINK_WRITEBACK_PENDING_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        pending_stack.push(pending);
+    });
+}
+
+/// Match an armed return address and snapshot the planes behind it. Kept
+/// out of [`bink_writeback_before_block`] so the per-instruction fast path
+/// does not pay for this path's stack frame.
+#[cold]
+#[inline(never)]
+fn bink_writeback_return(cpu: &CpuState, memory: &GuestMemory, func_va: u64) {
+    let rip = cpu.rip;
     let rsp = cpu.get(Register::Rsp);
     let teb = cpu.gs_base;
     let matched = BINK_WRITEBACK_PENDING.with(|slot| {
@@ -1441,7 +1465,9 @@ pub(crate) fn bink_writeback_before_block(cpu: &CpuState, memory: &GuestMemory) 
                 && pending.entry_rsp.checked_add(8) == Some(rsp)
         });
         let matched = position.map(|index| pending_stack.remove(index));
-        BINK_WRITEBACK_PENDING_NONEMPTY.with(|flag| flag.set(!pending_stack.is_empty()));
+        if matched.is_some() {
+            BINK_WRITEBACK_PENDING_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        }
         matched
     });
     let Some(matched) = matched else {
@@ -1487,7 +1513,7 @@ pub(crate) fn bink_writeback_single_step(cpu: &CpuState, memory: &GuestMemory) -
     if bink_writeback_func_va(memory).is_some_and(|func_va| cpu.rip == func_va) {
         return true;
     }
-    BINK_WRITEBACK_PENDING_NONEMPTY.with(|flag| flag.get())
+    BINK_WRITEBACK_PENDING_COUNT.load(std::sync::atomic::Ordering::Relaxed) != 0
         && BINK_WRITEBACK_PENDING.with(|slot| {
             slot.borrow()
                 .iter()

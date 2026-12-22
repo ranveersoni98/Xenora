@@ -266,7 +266,11 @@ impl Run {
     fn halted(self) -> Self {
         eprintln!(
             "scheduler: parallel slices={} waves={} host-parked slices={} turns={} instructions={}",
-            self.parallel, self.waves, self.host_parked, self.report.turns, self.report.instructions
+            self.parallel,
+            self.waves,
+            self.host_parked,
+            self.report.turns,
+            self.report.instructions
         );
         assert_eq!(
             self.report.outcome,
@@ -304,9 +308,7 @@ fn run_with(main: &str) -> Run {
     let mut engine = DbtEngine::new(1024 * 1024).unwrap();
     engine.set_import_registry(registry);
     let scheduler = Scheduler::new(Arc::clone(&state), DEFAULT_QUANTUM);
-    let report = scheduler
-        .run(&mut engine, memory, &cpu, BUDGET)
-        .unwrap();
+    let report = scheduler.run(&mut engine, memory, &cpu, BUDGET).unwrap();
     Run {
         report,
         memory: loaded.memory,
@@ -345,7 +347,11 @@ fn semaphore_ring_handoff_leaves_no_worker_blocked() {
         "the paired scheduler never overlapped two slices, so the handoff race was not exercised"
     );
     assert_eq!(run.out(OUT_HOPS / 8), RING_HOPS, "lost ring hops");
-    assert_eq!(run.out(OUT_DONE / 8), RING_WORKERS, "a ring worker never finished");
+    assert_eq!(
+        run.out(OUT_DONE / 8),
+        RING_WORKERS,
+        "a ring worker never finished"
+    );
     assert_eq!(
         run.out(OUT_STALLED / 8),
         0,

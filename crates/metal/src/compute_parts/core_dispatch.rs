@@ -246,6 +246,115 @@ fn hashed_library_in_flight(
 static LIBRARY_PERSIST_FAILURE_LOGGED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// Upper bound on memoized entry-point handles. A handle retains its library,
+/// so this is a memory bound as well as a count bound; the oldest entry is
+/// evicted first, which only loses memoization because every holder keeps its
+/// own reference.
+const MAX_CACHED_FUNCTIONS: usize = 256;
+
+/// Key of one memoized entry-point handle: the device (function objects
+/// belong to one device), the library's content id, and the entry point name.
+type FunctionKey = (u64, crate::archive::LibraryCacheId, Box<str>);
+
+/// Whether one [`FunctionHandleCache::get`] was served from the cache.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FunctionLookup {
+    Hit,
+    Miss,
+}
+
+/// Memoized `MTLFunction` handles and their lookup counters.
+///
+/// `MTLFunction` objects are immutable and thread-safe, and a compiled
+/// library's function table never changes, so a handle for one entry point
+/// is valid for every pipeline created from the same library content on the
+/// same device. Only successful lookups are stored: a missing entry point
+/// stays an error on every call, and no caller descriptor, pipeline
+/// configuration or validation decision is ever cached here. Pipeline
+/// reflection (threadgroup limits, stage bindings, argument info) is already
+/// memoized with the pipeline object itself in `compute_pipelines`.
+pub(crate) struct FunctionHandleCache {
+    entries: HashMap<FunctionKey, Retained<ProtocolObject<dyn MTLFunction>>>,
+    /// Insertion order for the bounded eviction above.
+    order: VecDeque<FunctionKey>,
+    hits: AtomicUsize,
+    misses: AtomicUsize,
+}
+
+impl FunctionHandleCache {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            hits: AtomicUsize::new(0),
+            misses: AtomicUsize::new(0),
+        }
+    }
+
+    /// Return the memoized handle for `key`, counting the hit, or count the
+    /// miss and return `None` so the caller can run the lookup without
+    /// holding this cache's lock.
+    fn get(&self, key: &FunctionKey) -> Option<Retained<ProtocolObject<dyn MTLFunction>>> {
+        match self.entries.get(key) {
+            Some(function) => {
+                self.hits.fetch_add(1, Ordering::Relaxed);
+                Some(Retained::clone(function))
+            }
+            None => {
+                self.misses.fetch_add(1, Ordering::Relaxed);
+                None
+            }
+        }
+    }
+
+    /// Memoize `function` under `key` and return the handle now stored. A
+    /// concurrent caller may have inserted an equivalent handle first, which
+    /// is harmless because handles for one key are interchangeable.
+    fn insert(
+        &mut self,
+        key: FunctionKey,
+        function: Retained<ProtocolObject<dyn MTLFunction>>,
+    ) -> Retained<ProtocolObject<dyn MTLFunction>> {
+        if let Some(existing) = self.entries.get(&key) {
+            return Retained::clone(existing);
+        }
+        if self.entries.len() >= MAX_CACHED_FUNCTIONS
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.entries.remove(&oldest);
+        }
+        self.entries.insert(key.clone(), Retained::clone(&function));
+        self.order.push_back(key);
+        function
+    }
+}
+
+/// Process-wide function-handle cache (see [`FunctionHandleCache`]).
+fn function_handles() -> &'static Mutex<FunctionHandleCache> {
+    static CACHE: std::sync::OnceLock<Mutex<FunctionHandleCache>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(FunctionHandleCache::new()))
+}
+
+/// Snapshot of the function-handle cache counters (process-global, shared by
+/// every device context and test).
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FunctionCacheStats {
+    hits: usize,
+    misses: usize,
+}
+
+#[cfg(test)]
+fn function_cache_stats() -> FunctionCacheStats {
+    let cache = function_handles()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    FunctionCacheStats {
+        hits: cache.hits.load(Ordering::Relaxed),
+        misses: cache.misses.load(Ordering::Relaxed),
+    }
+}
+
 /// Identity of a cached compute pipeline: the same triple
 /// [`NativeCompute::prepare_compute_pipeline`] has always matched on
 /// (`CachedPipeline`'s fields). Full source and entry text, never a hash.
@@ -255,6 +364,43 @@ struct ComputePipelineKey {
     entry: Box<str>,
     shader_validation: bool,
 }
+
+/// Library content id for `source` under `options`: `precomputed` when the
+/// caller already derived it from the same source and options, otherwise one
+/// pass over the source. `None` when `options` carries state the digest does
+/// not capture, which keeps the legacy full-source key path (see
+/// [`library_options_cache_eligible`](crate::archive::library_options_cache_eligible)).
+fn hashed_library_id(
+    source: &str,
+    options: &MTLCompileOptions,
+    precomputed: Option<crate::archive::LibraryCacheId>,
+) -> Option<crate::archive::LibraryCacheId> {
+    if !crate::archive::library_options_cache_eligible(options) {
+        return None;
+    }
+    Some(
+        precomputed.unwrap_or_else(|| {
+            derive_library_id(crate::archive::msl_content_hasher(source), options)
+        }),
+    )
+}
+
+/// Derive a library content id from an already-hashed source. Counted in
+/// tests ([`LIBRARY_ID_DERIVATIONS`]) so the warm path can prove it reuses a
+/// caller's id instead of hashing the same source and options twice.
+fn derive_library_id(
+    content_hasher: crate::archive::Sha256,
+    options: &MTLCompileOptions,
+) -> crate::archive::LibraryCacheId {
+    #[cfg(test)]
+    LIBRARY_ID_DERIVATIONS.fetch_add(1, Ordering::Relaxed);
+    crate::archive::library_cache_id_from_hasher(content_hasher, options)
+}
+
+/// Number of library content ids derived from a source hash in test builds.
+#[cfg(test)]
+static LIBRARY_ID_DERIVATIONS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 impl NativeCompute {
     fn run_profiled_words(
@@ -513,6 +659,7 @@ impl NativeCompute {
         let commit_start = Instant::now();
         resources.command.commit();
         let commit_seconds = commit_start.elapsed().as_secs_f64();
+        let committed_host_seconds = crate::timeline::mach_host_seconds();
         table.entries.insert(
             id,
             SubmissionEntry {
@@ -521,6 +668,7 @@ impl NativeCompute {
                     library_seconds,
                     pipeline_seconds,
                     gpu_seconds: 0.0,
+                    gpu_start_delay_seconds: 0.0,
                     host_seconds: 0.0,
                     alloc_seconds,
                     encode_seconds,
@@ -530,6 +678,7 @@ impl NativeCompute {
                     output: words,
                 })),
                 host_start,
+                committed_host_seconds,
                 command_count: 1,
                 abandoned: false,
                 waiting: false,
@@ -573,6 +722,21 @@ impl NativeCompute {
         options: &MTLCompileOptions,
         content_hasher: Option<crate::archive::Sha256>,
     ) -> Result<CachedLibrary, MetalError> {
+        let library_id = content_hasher
+            .filter(|_| crate::archive::library_options_cache_eligible(options))
+            .map(|hasher| derive_library_id(hasher, options));
+        self.compile_library_with_id(source, options, library_id)
+    }
+
+    /// [`Self::compile_library_with_content`] with the library content id
+    /// already resolved (`None` for the legacy full-source path), so a caller
+    /// that derived the id for its own key does not derive it a second time.
+    fn compile_library_with_id(
+        &self,
+        source: &str,
+        options: &MTLCompileOptions,
+        library_id: Option<crate::archive::LibraryCacheId>,
+    ) -> Result<CachedLibrary, MetalError> {
         // Two memoization shapes, chosen by option eligibility (see
         // `library_options_cache_eligible` in `archive.rs`):
         //
@@ -594,11 +758,7 @@ impl NativeCompute {
         // library instead of compiling duplicates. A poisoned legacy cache
         // lock compiles uncached rather than trusting the map, exactly as
         // before; a poisoned registry likewise bypasses singleflight.
-        let hashed_id = crate::archive::library_options_cache_eligible(options)
-            .then(|| match content_hasher {
-                Some(hasher) => crate::archive::library_cache_id_from_hasher(hasher, options),
-                None => crate::archive::library_cache_id(source, options),
-            });
+        let hashed_id = hashed_library_id(source, options, library_id);
         let device_registry_id = self.device.registryID();
         if let Some(id) = &hashed_id {
             if let Some(library) =
@@ -873,6 +1033,70 @@ impl NativeCompute {
         Ok(library)
     }
 
+    /// Memoized `find_function` for content-addressed libraries.
+    ///
+    /// `library_id` must identify `library`'s content (see
+    /// `crate::archive::library_cache_id`); the device registry id is part of
+    /// the key because `MTLFunction` handles belong to one device. Errors are
+    /// never memoized.
+    pub(crate) fn cached_function(
+        &self,
+        library: &ProtocolObject<dyn MTLLibrary>,
+        library_id: crate::archive::LibraryCacheId,
+        entry: &str,
+    ) -> Result<Retained<ProtocolObject<dyn MTLFunction>>, MetalError> {
+        self.cached_function_lookup(library, library_id, entry)
+            .map(|(function, _)| function)
+    }
+
+    /// Memoized [`find_function`] when `library_id` identifies the library's
+    /// content; a direct lookup otherwise. Options the content id does not
+    /// capture (macros, install name) can change a library's function table,
+    /// so a caller without an id bypasses the handle cache rather than risk a
+    /// false hit. Only the immutable function handle is cached; validation
+    /// of the caller's pipeline descriptor stays on every request.
+    pub(crate) fn function_for_library(
+        &self,
+        library: &ProtocolObject<dyn MTLLibrary>,
+        library_id: Option<crate::archive::LibraryCacheId>,
+        entry: &str,
+    ) -> Result<Retained<ProtocolObject<dyn MTLFunction>>, MetalError> {
+        match library_id {
+            Some(id) => self.cached_function(library, id, entry),
+            None => find_function(library, entry),
+        }
+    }
+
+    /// [`Self::cached_function`], also reporting whether the cache answered,
+    /// so tests can prove reuse without depending on process-global counters.
+    fn cached_function_lookup(
+        &self,
+        library: &ProtocolObject<dyn MTLLibrary>,
+        library_id: crate::archive::LibraryCacheId,
+        entry: &str,
+    ) -> Result<(Retained<ProtocolObject<dyn MTLFunction>>, FunctionLookup), MetalError> {
+        let key = (
+            self.device.registryID(),
+            library_id,
+            Box::<str>::from(entry),
+        );
+        let memoized = function_handles()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key);
+        if let Some(function) = memoized {
+            return Ok((function, FunctionLookup::Hit));
+        }
+        // The Metal lookup runs without the cache lock. Errors (a missing
+        // entry point) are returned untouched and never memoized.
+        let function = find_function(library, entry)?;
+        let stored = function_handles()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key, function);
+        Ok((stored, FunctionLookup::Miss))
+    }
+
     pub(crate) fn prepare_compute_pipeline(
         &self,
         source: &str,
@@ -918,9 +1142,22 @@ impl NativeCompute {
             || -> Result<(ComputePipeline, f64, f64), MetalError> {
                 let options = compile_options()?;
                 let library_start = Instant::now();
-                let library = self.compile_library(source, &options)?;
+                // Hash the source once and derive the library content id from
+                // that one state: it keys the function-handle cache below, and
+                // the library compile reuses it instead of hashing the same
+                // source and options a second time.
+                let library_id =
+                    derive_library_id(crate::archive::msl_content_hasher(source), &options);
+                let library = self.compile_library_with_id(source, &options, Some(library_id))?;
                 let library_seconds = library_start.elapsed().as_secs_f64();
-                let function = find_function(&library, entry)?;
+                let function = if crate::archive::library_options_cache_eligible(&options) {
+                    self.cached_function(&library, library_id, entry)?
+                } else {
+                    // Options the content id does not capture (macros, install
+                    // name) can change the function table, so they bypass the
+                    // handle cache instead of risking a false hit.
+                    find_function(&library, entry)?
+                };
                 let pipeline_start = Instant::now();
                 let pipeline = {
                     let mut archive_guard = self
@@ -1535,6 +1772,279 @@ mod singleflight_tests {
         assert!(
             std::ptr::eq(Retained::as_ptr(&first), Retained::as_ptr(&second)),
             "legacy cache memoizes the ineligible-options library"
+        );
+    }
+
+    /// A repeated request for one (library content, entry point) is served
+    /// from the handle cache, while a different entry point is looked up on
+    /// its own and a missing one is validated (and rejected) on every call:
+    /// only immutable, input-independent metadata is cached.
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    #[test]
+    fn compute_function_cache_hits_but_never_caches_validation() {
+        let Ok(ctx) = NativeCompute::new() else {
+            return;
+        };
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_nanos();
+        let source = format!(
+            "#include <metal_stdlib>\nusing namespace metal;\n// fncache {unique}\n\
+             kernel void fncache_k(device const uint *input [[buffer(0)]], \
+             device uint *output [[buffer(1)]], \
+             uint index [[thread_position_in_grid]]) \
+             {{ output[index] = input[index] + 1u; }}\n\
+             kernel void fncache_other(device const uint *input [[buffer(0)]], \
+             device uint *output [[buffer(1)]], \
+             uint index [[thread_position_in_grid]]) \
+             {{ output[index] = input[index] ^ 2u; }}"
+        );
+        let options = compile_options().expect("compile options");
+        assert!(
+            crate::archive::library_options_cache_eligible(&options),
+            "sole-factory options must be content-id eligible"
+        );
+        let library = ctx
+            .compile_library(&source, &options)
+            .expect("compile library");
+        let id = crate::archive::library_cache_id(&source, &options);
+
+        let before = function_cache_stats();
+        let (first, outcome) = ctx
+            .cached_function_lookup(&library, id, "fncache_k")
+            .expect("first lookup");
+        assert_eq!(outcome, FunctionLookup::Miss, "first request is a miss");
+        let after_first = function_cache_stats();
+        assert!(
+            after_first.misses >= before.misses + 1,
+            "first request counted as a cache miss"
+        );
+        let (second, outcome) = ctx
+            .cached_function_lookup(&library, id, "fncache_k")
+            .expect("second lookup");
+        assert_eq!(outcome, FunctionLookup::Hit, "second request is a hit");
+        let after_second = function_cache_stats();
+        assert!(
+            after_second.hits >= after_first.hits + 1,
+            "second request counted as a cache hit"
+        );
+        assert!(
+            std::ptr::eq(Retained::as_ptr(&first), Retained::as_ptr(&second)),
+            "the same entry point returns the memoized handle"
+        );
+
+        // A different entry point is a different key, not the first handle.
+        let (other, outcome) = ctx
+            .cached_function_lookup(&library, id, "fncache_other")
+            .expect("other entry");
+        assert_eq!(outcome, FunctionLookup::Miss, "other entry is a miss");
+        assert!(
+            !std::ptr::eq(Retained::as_ptr(&first), Retained::as_ptr(&other)),
+            "distinct entry points get distinct handles"
+        );
+
+        // A missing entry point fails on every call and leaves no entry
+        // behind: the error is a validation outcome, not cached metadata.
+        for attempt in 0..2 {
+            let Err(error) = ctx.cached_function_lookup(&library, id, "fncache_missing") else {
+                panic!("attempt {attempt}: missing entry must fail");
+            };
+            assert!(
+                error.detail.contains("fncache_missing"),
+                "attempt {attempt}: {error:?}"
+            );
+        }
+        let cache = function_handles()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        assert!(
+            !cache.entries.contains_key(&(
+                ctx.device.registryID(),
+                id,
+                Box::<str>::from("fncache_missing")
+            )),
+            "a failed lookup leaves no cache entry"
+        );
+        drop(cache);
+
+        // The real prepare path still validates per descriptor: the same
+        // entry reuses one pipeline, a different entry gets its own, and a
+        // missing entry is rejected.
+        let (pipeline_a, _, _) = ctx
+            .prepare_compute_pipeline(&source, "fncache_k")
+            .expect("prepare k");
+        let (again_a, _, _) = ctx
+            .prepare_compute_pipeline(&source, "fncache_k")
+            .expect("prepare k again");
+        let (pipeline_b, _, _) = ctx
+            .prepare_compute_pipeline(&source, "fncache_other")
+            .expect("prepare other");
+        assert!(
+            std::ptr::eq(Retained::as_ptr(&pipeline_a), Retained::as_ptr(&again_a)),
+            "the same descriptor reuses the cached pipeline"
+        );
+        assert!(
+            !std::ptr::eq(Retained::as_ptr(&pipeline_a), Retained::as_ptr(&pipeline_b)),
+            "a different descriptor builds a distinct pipeline"
+        );
+        assert!(
+            ctx.prepare_compute_pipeline(&source, "fncache_missing")
+                .is_err(),
+            "a missing entry is still rejected end to end"
+        );
+    }
+}
+
+#[cfg(test)]
+mod function_cache_tests {
+    use super::*;
+
+    /// The render-path helper reuses one immutable handle per (device,
+    /// library content, entry point): the second request is counted as a
+    /// hit. A missing entry point fails on every call and is never stored,
+    /// and a caller without a content id bypasses the cache entirely.
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    #[test]
+    fn repeated_lookups_hit_and_missing_entries_are_not_cached() {
+        let Ok(ctx) = NativeCompute::new() else {
+            return;
+        };
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_nanos();
+        let source = format!(
+            "#include <metal_stdlib>\nusing namespace metal;\n// route {unique}\n\
+             kernel void route_k(device const uint *input [[buffer(0)]], \
+             device uint *output [[buffer(1)]], \
+             uint index [[thread_position_in_grid]]) \
+             {{ output[index] = input[index] + 1u; }}\n\
+             kernel void route_other(device const uint *input [[buffer(0)]], \
+             device uint *output [[buffer(1)]], \
+             uint index [[thread_position_in_grid]]) \
+             {{ output[index] = input[index] ^ 2u; }}"
+        );
+        let options = compile_options().expect("compile options");
+        let library = ctx
+            .compile_library(&source, &options)
+            .expect("compile library");
+        let id = crate::archive::library_cache_id(&source, &options);
+
+        let before = function_cache_stats();
+        let first = ctx
+            .function_for_library(&library, Some(id), "route_k")
+            .expect("first lookup");
+        let after_first = function_cache_stats();
+        assert!(
+            after_first.misses >= before.misses + 1,
+            "first lookup is a counted miss"
+        );
+        let second = ctx
+            .function_for_library(&library, Some(id), "route_k")
+            .expect("second lookup");
+        let after_second = function_cache_stats();
+        assert!(
+            after_second.hits >= after_first.hits + 1,
+            "second lookup is a counted hit"
+        );
+        assert!(
+            std::ptr::eq(Retained::as_ptr(&first), Retained::as_ptr(&second)),
+            "the same entry point returns the memoized handle"
+        );
+
+        // A missing entry fails on every attempt and leaves no entry behind.
+        for attempt in 0..2 {
+            assert!(
+                ctx.function_for_library(&library, Some(id), "route_missing")
+                    .is_err(),
+                "attempt {attempt}: missing entry must fail"
+            );
+        }
+        assert!(
+            !function_handles()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .entries
+                .contains_key(&(
+                    ctx.device.registryID(),
+                    id,
+                    Box::<str>::from("route_missing")
+                )),
+            "a failed lookup leaves no cache entry"
+        );
+
+        // Without a content id the lookup is direct and never memoized.
+        ctx.function_for_library(&library, None, "route_other")
+            .expect("direct lookup");
+        assert!(
+            !function_handles()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .entries
+                .contains_key(&(
+                    ctx.device.registryID(),
+                    id,
+                    Box::<str>::from("route_other")
+                )),
+            "an id-less lookup bypasses the cache"
+        );
+    }
+}
+
+#[cfg(test)]
+mod library_id_tests {
+    use super::*;
+
+    fn derivations() -> usize {
+        LIBRARY_ID_DERIVATIONS.load(Ordering::Relaxed)
+    }
+
+    /// The prepared path hashes the source once and derives the library
+    /// content id from that state; the compile path reuses the id instead of
+    /// finalizing the same hash again. A caller without an id still derives
+    /// it exactly once. The derivation count is the measurement: before this
+    /// change the prepared path derived the id twice per request (once for
+    /// the function-handle key, once inside the library compile).
+    #[test]
+    fn precomputed_library_id_is_reused_instead_of_rehashed() {
+        let options = compile_options().expect("compile options");
+        assert!(
+            crate::archive::library_options_cache_eligible(&options),
+            "sole-factory options must be hashed-path eligible"
+        );
+        let source = "#include <metal_stdlib>\nusing namespace metal;\n\
+                      kernel void id_once_k(device uint *out [[buffer(0)]]) { out[0] = 1u; }";
+        // Independent expectation: the one-shot archive id.
+        let expected = crate::archive::library_cache_id(source, &options);
+
+        // The former prepared path derived the id twice from the same state;
+        // both derivations produce the identical id, so the second was waste.
+        let hasher = crate::archive::msl_content_hasher(source);
+        let first = crate::archive::library_cache_id_from_hasher(hasher.clone(), &options);
+        let second = crate::archive::library_cache_id_from_hasher(hasher, &options);
+        assert_eq!(first, second, "the duplicate derivation was redundant");
+        assert_eq!(first, expected);
+
+        let before = derivations();
+        // What the prepared path does now: hash once, derive once...
+        let prepared = derive_library_id(crate::archive::msl_content_hasher(source), &options);
+        // ...and what the compile path does with the id.
+        let reused = hashed_library_id(source, &options, Some(prepared));
+        assert_eq!(prepared, expected);
+        assert_eq!(reused, Some(expected));
+        assert_eq!(
+            derivations() - before,
+            1,
+            "a precomputed id must be reused, not re-derived"
+        );
+
+        // No precomputed id (plain `compile_library`): one derivation, same id.
+        assert_eq!(hashed_library_id(source, &options, None), Some(expected));
+        assert_eq!(
+            derivations() - before,
+            2,
+            "a cold id is derived exactly once per request"
         );
     }
 }

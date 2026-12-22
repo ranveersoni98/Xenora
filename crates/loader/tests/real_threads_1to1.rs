@@ -413,11 +413,23 @@ fn semaphore_ring_hands_off_every_hop() {
         run.parallel > 0,
         "the paired scheduler never overlapped two slices, so no handoff race was exercised"
     );
-    assert!(run.workers >= 2, "wave pool spawned {} workers", run.workers);
+    assert!(
+        run.workers >= 2,
+        "wave pool spawned {} workers",
+        run.workers
+    );
     assert_eq!(run.out(0), RING_HOPS, "lost ring hops");
-    assert_eq!(run.out(1), 0, "a worker saw a token from the wrong predecessor");
+    assert_eq!(
+        run.out(1),
+        0,
+        "a worker saw a token from the wrong predecessor"
+    );
     assert_eq!(run.out(2), RING_WORKERS, "a ring worker never finished");
-    assert_eq!(run.out(3), 0, "the completion event wait did not return its object");
+    assert_eq!(
+        run.out(3),
+        0,
+        "the completion event wait did not return its object"
+    );
     assert_eq!(run.out(4), 0, "main did not join every ring worker");
     assert_eq!(
         run.counters,
@@ -440,6 +452,10 @@ fn event_pingpong_wakes_each_side_in_turn() {
     assert_eq!(run.out(0), PING_TOTAL, "lost or duplicated event wakes");
     assert_eq!(run.out(1), 0, "a worker woke out of turn");
     assert_eq!(run.out(2), 2, "a ping-pong worker never finished");
-    assert_eq!(run.out(3), 0, "the completion event wait did not return its object");
+    assert_eq!(
+        run.out(3),
+        0,
+        "the completion event wait did not return its object"
+    );
     assert_eq!(run.out(4), 0, "main did not join both ping-pong workers");
 }

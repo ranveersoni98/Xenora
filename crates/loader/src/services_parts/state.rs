@@ -9,6 +9,35 @@ pub(crate) struct PendingChild {
     pub environment: Option<Vec<(String, String)>>,
 }
 
+/// A value that owns a whole 128-byte coherence granule.
+///
+/// Apple Silicon's cache line and coherence granule are 128 bytes
+/// (`sysctl hw.cachelinesize`; Apple Tech Talk 110147,
+/// <https://developer.apple.com/videos/play/tech-talks/110147/>), while
+/// `crossbeam_utils::CachePadded` only pads to 64 on aarch64. Wrapping a hot
+/// atomic in this type keeps unrelated writers from invalidating the line that
+/// holds a neighbouring mutex or counter.
+///
+/// The wrapper derefs to the inner value, so callers keep using
+/// `.load`/`.fetch_add`/`.store` unchanged, and `&field` coerces to the inner
+/// reference where a plain `&AtomicU64` is expected.
+#[repr(align(128))]
+pub struct CoherenceLine<T>(pub T);
+
+impl<T> std::ops::Deref for CoherenceLine<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<T: Default> Default for CoherenceLine<T> {
+    fn default() -> Self {
+        Self(T::default())
+    }
+}
+
 /// Number of independent last-error shards. Each guest TEB belongs to
 /// exactly one shard, so two guest threads only contend when their TEBs hash
 /// together, and no service call ever takes a process-wide last-error lock.
@@ -29,9 +58,20 @@ const _: () = assert!(LAST_ERROR_SHARDS.is_power_of_two() && LAST_ERROR_SHARDS >
 /// storage: the scheduler may run one guest thread's slices on different
 /// host threads, and a value set in one slice must be visible in the next.
 #[derive(Default)]
+#[repr(align(128))]
 struct LastErrorShard {
     errors: Mutex<BTreeMap<u64, u32>>,
 }
+
+// Each shard starts on its own 128-byte granule and spans whole granules, so
+// no two shards share a cache line even though the map and mutex are only a
+// few dozen bytes. The 64 shards therefore occupy 8 KiB, not the ~2 KiB an
+// unpadded array would.
+const _: () = {
+    assert!(std::mem::align_of::<LastErrorShard>() == 128);
+    assert!(std::mem::size_of::<LastErrorShard>() % 128 == 0);
+    assert!(std::mem::size_of::<LastErrorShard>() * LAST_ERROR_SHARDS >= 8192);
+};
 
 impl LastErrorShard {
     /// Shard of `teb`. TEBs are page-aligned and usually sequential, so the
@@ -251,16 +291,16 @@ pub struct ServicesState {
     gdk_queue_changed: Condvar,
     winsock_changed: Condvar,
     threadpool: Mutex<threadpool::ThreadpoolState>,
-    pub next_alloc_addr: AtomicU64,
+    pub next_alloc_addr: CoherenceLine<AtomicU64>,
     /// DirectStorage drain outcomes, cumulative (`[DS-DRAIN]` semantics:
     /// completed copies; failed copies and queued failures, abort
     /// cancellations excluded). Read by the scheduler milestone line.
-    pub(crate) storage_completed: AtomicU64,
-    pub(crate) storage_failed: AtomicU64,
+    pub(crate) storage_completed: CoherenceLine<AtomicU64>,
+    pub(crate) storage_failed: CoherenceLine<AtomicU64>,
     /// Cumulative `BinkOpen`/`BinkOpenWithOptions` invocations against the
     /// fallback Bink fixture, counted per call before the open is attempted.
     /// Read by the scheduler milestone line.
-    pub(crate) bink_open_calls: AtomicU64,
+    pub(crate) bink_open_calls: CoherenceLine<AtomicU64>,
     pub graphics: Arc<Mutex<crate::graphics::GraphicsContext>>,
     /// The WASAPI endpoint objects of the guest process.
     wasapi: Mutex<wasapi::Wasapi>,
@@ -273,6 +313,32 @@ pub struct ServicesState {
     static_tls_templates: std::sync::Arc<Mutex<Vec<crate::module_tls::StaticTlsTemplate>>>,
     package_session_active: std::sync::atomic::AtomicBool,
 }
+
+// Each hot counter is 128-byte aligned and therefore occupies its own
+// coherence granule: a writer of one can no longer invalidate the line that
+// holds another counter or the neighbouring mutexes.
+const _: () = {
+    use std::mem::offset_of;
+    const fn granule(offset: usize) -> usize {
+        offset / 128
+    }
+    assert!(offset_of!(ServicesState, next_alloc_addr) % 128 == 0);
+    assert!(offset_of!(ServicesState, storage_completed) % 128 == 0);
+    assert!(offset_of!(ServicesState, storage_failed) % 128 == 0);
+    assert!(offset_of!(ServicesState, bink_open_calls) % 128 == 0);
+    assert!(
+        granule(offset_of!(ServicesState, next_alloc_addr))
+            != granule(offset_of!(ServicesState, storage_completed))
+    );
+    assert!(
+        granule(offset_of!(ServicesState, storage_completed))
+            != granule(offset_of!(ServicesState, storage_failed))
+    );
+    assert!(
+        granule(offset_of!(ServicesState, storage_failed))
+            != granule(offset_of!(ServicesState, bink_open_calls))
+    );
+};
 
 /// The console state: the mode bits round-tripping per handle and the
 /// redirected standard handles, package 8 first part of #459. The defaults
@@ -549,10 +615,10 @@ impl ServicesState {
             gdk_queue_changed: Condvar::new(),
             winsock_changed: Condvar::new(),
             threadpool: Mutex::default(),
-            next_alloc_addr: AtomicU64::new(0x0000_0002_0000_0000), // 8GB guest heap
-            storage_completed: AtomicU64::new(0),
-            storage_failed: AtomicU64::new(0),
-            bink_open_calls: AtomicU64::new(0),
+            next_alloc_addr: CoherenceLine(AtomicU64::new(0x0000_0002_0000_0000)), // 8GB guest heap
+            storage_completed: CoherenceLine(AtomicU64::new(0)),
+            storage_failed: CoherenceLine(AtomicU64::new(0)),
+            bink_open_calls: CoherenceLine(AtomicU64::new(0)),
             windows: Arc::default(),
             graphics: Arc::new(Mutex::new(crate::graphics::GraphicsContext::new())),
             wasapi: Mutex::default(),

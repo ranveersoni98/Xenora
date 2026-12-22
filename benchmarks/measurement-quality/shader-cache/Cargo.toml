@@ -1,0 +1,15 @@
+[workspace]
+
+[package]
+name = "mq-shader-cache"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+xenora-shader = { path = "../../../crates/shader" }
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+debug = false

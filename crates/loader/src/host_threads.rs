@@ -26,6 +26,49 @@
 //! synchronize only through the guest's own words (waited on with the Mach
 //! ULW primitives above). The token stays the default because guest memory
 //! windows and HLE state are not yet per-thread.
+//!
+//! # Free-thread wake audit
+//!
+//! The free path was audited for lost wakes in four places: the terminal
+//! checks of [`wait_word`], the wake generation and the value recorded on a
+//! [`WordWatch`] entry, waiter registration, and the park/resume loop. Two
+//! concrete lost wakes were found and fixed:
+//!
+//! - When two waiters parked on one word with different observed values and
+//!   the later one left first, the entry kept that departed waiter's value,
+//!   so a store back to it skipped the wake for the waiter still parked on
+//!   the other value. `WatchEntry::expected` now records the divergence for
+//!   the entry's whole life
+//!   (`shared_entry_still_wakes_after_a_divergent_waiter_leaves`).
+//! - The terminal returns of [`wait_word`] - deadline reached, zero timeout,
+//!   `ETIMEDOUT`, an untimed error - reported only the word's value, so a
+//!   wake recorded while the wait slept was discarded when the deadline
+//!   expired. They all report the same settled state now, word or recorded
+//!   wake (`timeout_does_not_discard_a_recorded_wake`).
+//!
+//! One bounded window was closed after that audit: a recorded
+//! `WakeByAddress` epoch used to be re-checked only when the ULW wait
+//! returned, so a wake that landed after that check but before the kernel
+//! enqueued the waiter was acted on at the next return, not at once (it
+//! could not hang a caller, because every production park passes a backstop
+//! timeout). A parked waiter now waits on its entry's stable epoch word - a
+//! separately allocated `AtomicU32` - and every wake source bumps that
+//! epoch under the entry lock before it wakes, so the kernel's own compare
+//! already sees the wake when the waiter enqueues
+//! (`wake_between_the_recheck_and_the_enqueue_is_not_delayed`).
+//!
+//! # Why the token is still the default
+//!
+//! Free mode is not a switch flip. Beyond the wake paths above it needs:
+//! per-host-thread guest state (CPU registers, TEB, last error) so no two
+//! bodies share a "current thread"; exclusive guest-memory windows that
+//! quiesce the other bodies instead of assuming the token holder is the only
+//! writer; an HLE reentrancy audit for callbacks into guest code taken under
+//! service locks; parked slices counted out of the wave width; and an
+//! explanation of the v94 wedge recorded in `docs/progress.md`, because a
+//! scheduler lost wake that is only a stall under the token would become a
+//! data race with free threads. The token stays the default until those are
+//! closed.
 
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
@@ -48,20 +91,40 @@ unsafe extern "C" {
     fn os_sync_wake_by_address_all(addr: *mut u8, size: usize, flags: u32) -> i32;
 }
 
+/// Backoff after an immediate error return from the ULW wait (`EINVAL` for an
+/// unusable address, `EFAULT` and the like): the retry loop must not spin
+/// hot until its deadline.
+const WAIT_ERROR_BACKOFF: Duration = Duration::from_micros(100);
+
 /// Shared wait: blocks while the `size`-byte word at `addr` equals
 /// `expected`. The kernel compares under its own lock, so a store that
-/// lands before the wait returns immediately (no lost wakeup), and a
-/// spurious return is possible exactly as with `WaitOnAddress` - callers
-/// re-check. Returns whether the word changed; `false` on timeout.
+/// lands before the wait returns immediately (no lost wakeup). A return is
+/// not necessarily a wake: with a deadline, the word is re-read and only a
+/// changed word - or a wake the caller recorded through `woken` - counts;
+/// otherwise the wait resumes until the deadline. An immediate error return
+/// backs off instead of spinning.
+///
+/// `woken` is the caller's record of an explicit wake beside the word, or
+/// `None` when it keeps none. Returns whether the word changed, or a
+/// recorded wake appeared; `false` on timeout, and only when neither
+/// happened - a recorded wake survives a deadline or an error return. A
+/// bare wait (`None`) keeps its historical contract: any positive return
+/// from the kernel ends it, while a timeout still reports only the word.
 fn wait_word(
     addr: *mut u8,
     size: usize,
     expected: u64,
     reload: impl Fn() -> u64,
     timeout: Option<Duration>,
+    woken: Option<&dyn Fn() -> bool>,
 ) -> bool {
+    // Every terminal return reports the same thing, so none of them may
+    // bypass it: a timeout or an error is no evidence against a wake that
+    // was recorded while the wait slept. Without a record only the word
+    // speaks, so a bare timeout stays a timeout.
+    let settled = || reload() != expected || woken.is_some_and(|woken| woken());
     if timeout.is_some_and(|timeout| timeout.is_zero()) {
-        return reload() != expected;
+        return settled();
     }
     let deadline = timeout.map(|timeout| Instant::now() + timeout);
     loop {
@@ -72,10 +135,10 @@ fn wait_word(
                 None => os_sync_wait_on_address(addr, expected, size, 0),
                 Some(deadline) => {
                     let Some(left) = deadline.checked_duration_since(Instant::now()) else {
-                        return reload() != expected;
+                        return settled();
                     };
                     if left.is_zero() {
-                        return reload() != expected;
+                        return settled();
                     }
                     os_sync_wait_on_address_with_timeout(
                         addr,
@@ -89,25 +152,54 @@ fn wait_word(
             }
         };
         if result >= 0 {
-            return true;
+            // A bare wait has no record to consult: the kernel's positive
+            // return is its whole signal. A recorded wait re-checks both.
+            if woken.is_none_or(|woken| woken()) || reload() != expected {
+                return true;
+            }
+            // A spurious return: keep waiting until the word changes, a
+            // recorded wake appears, or the deadline passes.
+            continue;
         }
         match std::io::Error::last_os_error().raw_os_error() {
-            Some(4) => {}             // EINTR: retry with remaining time
-            Some(60) => return false, // ETIMEDOUT
-            _ => return true,         // EFAULT and the like: let the caller look
+            Some(4) => {}                 // EINTR: retry with the remaining time
+            Some(60) => return settled(), // ETIMEDOUT
+            _ => {
+                // EINVAL/EFAULT and the like: an immediate error return is
+                // not a wake. Back off so the retry cannot spin hot; an
+                // untimed wait hands the error to its caller after one
+                // backoff instead of sleeping forever.
+                std::thread::sleep(WAIT_ERROR_BACKOFF);
+                if deadline.is_none() {
+                    return settled();
+                }
+            }
         }
     }
 }
 
-/// Mach user-space word wait on a 32-bit word (see [`wait_word`]).
-pub(crate) fn wait_on_u32(addr: &AtomicU32, expected: u32, timeout: Option<Duration>) -> bool {
+/// Mach user-space word wait on a 32-bit word with a caller-supplied record
+/// of an explicit wake (see [`wait_word`]).
+fn wait_on_u32_recorded(
+    addr: &AtomicU32,
+    expected: u32,
+    timeout: Option<Duration>,
+    woken: Option<&dyn Fn() -> bool>,
+) -> bool {
     wait_word(
         addr.as_ptr().cast(),
         4,
         u64::from(expected),
         || u64::from(addr.load(Ordering::Acquire)),
         timeout,
+        woken,
     )
+}
+
+/// Mach user-space word wait on a 32-bit word (see [`wait_word`]). A bare
+/// wait keeps the historical contract: any positive return ends it.
+pub(crate) fn wait_on_u32(addr: &AtomicU32, expected: u32, timeout: Option<Duration>) -> bool {
+    wait_on_u32_recorded(addr, expected, timeout, None)
 }
 
 /// Mach user-space word wait on a 64-bit word (see [`wait_word`]).
@@ -118,6 +210,7 @@ pub(crate) fn wait_on_u64(addr: &AtomicU64, expected: u64, timeout: Option<Durat
         expected,
         || addr.load(Ordering::Acquire),
         timeout,
+        None,
     )
 }
 
@@ -152,11 +245,46 @@ pub(crate) fn wake_u64(addr: &AtomicU64, all: bool) {
 /// the wake source - no fabricated permit. Always active; entries exist
 /// only while a waiter is parked.
 pub(crate) struct WordWatch {
-    /// guest address -> (host address, value observed at park, waiters)
-    entries: Mutex<std::collections::BTreeMap<u64, (usize, u32, usize)>>,
+    entries: Mutex<std::collections::BTreeMap<u64, WatchEntry>>,
     /// Waiters registered, readable without the lock: the guest store path
     /// pays one relaxed load and returns while no waiter is parked.
     active: AtomicU32,
+}
+
+/// One watched guest word: its host address, the value a waiter observed
+/// before parking, how many waiters share it, and its wake epoch. Every wake
+/// source bumps the epoch under this entry's lock and a parked waiter waits
+/// on the epoch word itself, so the kernel's compare covers the gap between
+/// the waiter's last check and its enqueue.
+struct WatchEntry {
+    host: usize,
+    /// The value every parked waiter observed, or `None` once two waiters
+    /// parked with different values: one stored value cannot represent both,
+    /// so the entry then wakes on every store until it empties. It must stay
+    /// `None` after one of those waiters leaves - the remaining waiter still
+    /// parked on its own value, and a store back to the departed one is a
+    /// change for it.
+    expected: Option<u32>,
+    waiters: usize,
+    /// Stable, separately allocated wake epoch: it is never moved or
+    /// recycled while a waiter holds it (the guard keeps an `Arc`), so the
+    /// kernel can compare against it across the waiter's enqueue.
+    epoch: std::sync::Arc<AtomicU32>,
+}
+
+/// Record a wake on `entry` and release every waiter on it: the epoch bump
+/// under the entry lock is what a parked waiter's kernel compare observes,
+/// and the wakes release waiters already enqueued - on the epoch, and on the
+/// guest word for a bare ULW wait that keeps no record.
+fn wake_entry(entry: &WatchEntry) {
+    entry.epoch.fetch_add(1, Ordering::Release);
+    // SAFETY: an entry exists only while a waiter holds its guard, so the
+    // guest word is live and aligned; the epoch lives in its own allocation
+    // kept alive by the same guard.
+    unsafe {
+        os_sync_wake_by_address_all(entry.host as *mut u8, 4, 0);
+        os_sync_wake_by_address_all(entry.epoch.as_ptr().cast(), 4, 0);
+    }
 }
 
 impl WordWatch {
@@ -178,13 +306,31 @@ impl WordWatch {
     /// Register a waiter on the 4-byte word at guest `address` whose host
     /// address is `host`, with the value the waiter observed before
     /// parking: a store only wakes it when the word no longer reads
-    /// `expected`. The returned guard unregisters on drop.
+    /// `expected` - or always, while the entry is shared by waiters that
+    /// observed different values. The returned guard unregisters on drop.
     pub(crate) fn watch(&'static self, address: u64, host: usize, expected: u32) -> WordWatchGuard {
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = entries.entry(address).or_insert((host, expected, 0));
-        entry.0 = host;
-        entry.1 = expected;
-        entry.2 += 1;
+        let entry = entries.entry(address).or_insert_with(|| WatchEntry {
+            host,
+            expected: Some(expected),
+            waiters: 0,
+            epoch: std::sync::Arc::new(AtomicU32::new(0)),
+        });
+        entry.host = host;
+        if entry.waiters == 0 {
+            entry.expected = Some(expected);
+        } else if entry.expected != Some(expected) {
+            // Two waiters parked on one word with different observed
+            // values: keep the divergence for the entry's whole life.
+            entry.expected = None;
+        }
+        entry.waiters += 1;
+        // Snapshot the epoch under the lock, before the waiter can enqueue:
+        // a wake that lands after this point bumps the word the kernel will
+        // compare against, and one that landed before it belongs to an
+        // earlier check of the guest state.
+        let epoch = std::sync::Arc::clone(&entry.epoch);
+        let seen = epoch.load(Ordering::Acquire);
         drop(entries);
         // Release: the entry fields above must be visible to a store path
         // that observes this count (it then takes the same entry lock).
@@ -192,6 +338,8 @@ impl WordWatch {
         WordWatchGuard {
             watch: self,
             address,
+            epoch,
+            seen,
         }
     }
 
@@ -216,22 +364,24 @@ impl WordWatch {
         // A watched word is 4 bytes, so an entry starting up to 3 bytes
         // before the store still overlaps it (the previous range started at
         // the store address and missed exactly those sub-word waits).
-        for (&watched, &(host, expected, waiters)) in
+        for (&watched, entry) in
             entries.range(address.saturating_sub(3)..address.saturating_add(len.max(1)))
         {
             // SAFETY: the waiter holds a guard, so the host word is the
             // dense region storage of this guest address, alive and
             // aligned for the whole wait. A shared entry wakes on every
             // store (two waiters can park with different observed values
-            // and one stored value cannot represent both); otherwise only
-            // a word that actually left its parked value wakes, because a
-            // same-value store is no release.
+            // and one stored value cannot represent both, which `expected`
+            // records as `None`); otherwise only a word that actually left
+            // its parked value wakes, because a same-value store is no
+            // release.
             let _ = watched;
             // SAFETY: as above: a registered entry's host word is a live,
             // aligned 4-byte guest word for the waiter's whole wait.
-            let word = crate::tso::TsoU32::from_atomic(unsafe { &*(host as *const AtomicU32) });
-            if waiters > 1 || word.load_acquire() != expected {
-                unsafe { os_sync_wake_by_address_all(host as *mut u8, 4, 0) };
+            let word =
+                crate::tso::TsoU32::from_atomic(unsafe { &*(entry.host as *const AtomicU32) });
+            if entry.waiters > 1 || entry.expected != Some(word.load_acquire()) {
+                wake_entry(entry);
             }
         }
     }
@@ -243,14 +393,15 @@ impl WordWatch {
         if !self.has_waiters() {
             return;
         }
-        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        for (&watched, &(host, _, _)) in
-            entries.range(address.saturating_sub(3)..address.saturating_add(4))
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        for (&watched, entry) in
+            entries.range_mut(address.saturating_sub(3)..address.saturating_add(4))
         {
             let _ = watched;
-            // SAFETY: as in `on_store`: a registered entry's host word is a
-            // live, aligned 4-byte guest word for the waiter's whole wait.
-            unsafe { os_sync_wake_by_address_all(host as *mut u8, 4, 0) };
+            // Record the wake under the lock the parked waiter registers
+            // under: the epoch bump is what the kernel compares against, so
+            // a wake landing before the waiter enqueues is not lost.
+            wake_entry(entry);
         }
     }
 
@@ -261,10 +412,9 @@ impl WordWatch {
         if !self.has_waiters() {
             return;
         }
-        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        for &(host, _, _) in entries.values() {
-            // SAFETY: as in `on_store`.
-            unsafe { os_sync_wake_by_address_all(host as *mut u8, 4, 0) };
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        for entry in entries.values_mut() {
+            wake_entry(entry);
         }
     }
 }
@@ -273,14 +423,39 @@ impl WordWatch {
 pub(crate) struct WordWatchGuard {
     watch: &'static WordWatch,
     address: u64,
+    /// The entry's stable wake epoch word: kept alive by this guard even if
+    /// the entry empties, so the waiter can always compare against it.
+    epoch: std::sync::Arc<AtomicU32>,
+    /// The epoch value read under the entry lock when this waiter
+    /// registered.
+    seen: u32,
+}
+
+impl WordWatchGuard {
+    /// The entry's stable wake epoch word.
+    fn epoch(&self) -> &AtomicU32 {
+        &self.epoch
+    }
+
+    /// The epoch value read when this waiter registered.
+    fn seen(&self) -> u32 {
+        self.seen
+    }
+
+    /// Whether the entry recorded a wake since this waiter registered.
+    /// Every wake source bumps the epoch under the entry lock, so this is
+    /// never missed whatever the ULW wait returns.
+    fn woken(&self) -> bool {
+        self.epoch.load(Ordering::Acquire) != self.seen
+    }
 }
 
 impl Drop for WordWatchGuard {
     fn drop(&mut self) {
         let mut entries = self.watch.entries.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = entries.get_mut(&self.address) {
-            entry.2 = entry.2.saturating_sub(1);
-            if entry.2 == 0 {
+            entry.waiters = entry.waiters.saturating_sub(1);
+            if entry.waiters == 0 {
                 entries.remove(&self.address);
             }
         }
@@ -291,8 +466,10 @@ impl Drop for WordWatchGuard {
 
 /// Sleeps on a guest word until it changes: registers the word with the
 /// [`WordWatch`] first (so a store between the caller's value check and the
-/// wait is still seen), then blocks in [`wait_on_u32`] on the word's own
-/// host address. Returns whether the word changed (false on timeout).
+/// wait is still seen), re-reads the word once registration is done, then
+/// blocks on the entry's epoch word - the word every wake source bumps
+/// before it wakes - so the kernel's compare covers the enqueue. Returns
+/// whether the word changed or a wake was recorded (false on timeout).
 pub(crate) fn park_on_word(
     watch: &'static WordWatch,
     address: u64,
@@ -305,7 +482,31 @@ pub(crate) fn park_on_word(
     // (from `dense_write_span`), aligned and alive for the wait; the guard
     // keeps the registry entry alive for the same span.
     let word = unsafe { &*(host as *const AtomicU32) };
-    let changed = wait_on_u32(word, expected, timeout);
+    // A store between the caller's value check and this registration is not
+    // folded into the epoch snapshot below: the store path takes the same
+    // entry lock, so its store is visible here even though its epoch bump
+    // already happened before the snapshot. Without this read the waiter
+    // would sleep until its timeout on a wake it never saw as a bump.
+    if word.load(Ordering::Acquire) != expected {
+        drop(guard);
+        return true;
+    }
+    // Wait on the entry's epoch word, not on the guest word: the waker bumps
+    // the epoch under the entry lock before it wakes, so a wake that lands
+    // between this waiter's last check and its kernel enqueue is covered by
+    // the kernel's own compare (it already sees the bumped epoch), instead
+    // of being remembered only for the next return.
+    let epoch = guard.epoch();
+    let seen = guard.seen();
+    let recorded_wake = || guard.woken() || word.load(Ordering::Acquire) != expected;
+    let changed = wait_word(
+        epoch.as_ptr().cast(),
+        4,
+        u64::from(seen),
+        || u64::from(epoch.load(Ordering::Acquire)),
+        timeout,
+        Some(&recorded_wake),
+    );
     drop(guard);
     changed
 }
@@ -314,8 +515,8 @@ pub(crate) fn park_on_word(
 /// `address`. While no waiter is parked this is two counter loads and
 /// nothing else, exactly the fast path the registries already had.
 pub(crate) fn note_guest_store(address: u64, len: u64) {
-    let watch = WordWatch::global();
-    let word_waiters = watch.is_some_and(WordWatch::has_waiters);
+    let watch = WordWatch::global().expect("the word registry is always on");
+    let word_waiters = watch.has_waiters();
     let monitor_mask = MONITOR_PARK_MASK.load(Ordering::Acquire);
     if !word_waiters && monitor_mask == 0 {
         return;
@@ -326,7 +527,7 @@ pub(crate) fn note_guest_store(address: u64, len: u64) {
     // it with the full StoreLoad fence first (a one-way release store would
     // not order store-then-load). Only paid while a waiter is registered.
     crate::tso::store_load_fence();
-    if word_waiters && let Some(watch) = watch {
+    if word_waiters {
         watch.on_store_watched(address, len);
     }
     if monitor_mask != 0 {
@@ -337,17 +538,17 @@ pub(crate) fn note_guest_store(address: u64, len: u64) {
 /// Wake a watched word by guest address (a `WakeByAddress` on it): the
 /// parked waiter returns even when the value did not change.
 pub(crate) fn wake_watched_word(address: u64) {
-    if let Some(watch) = WordWatch::global() {
-        watch.wake_address(address);
-    }
+    WordWatch::global()
+        .expect("the word registry is always on")
+        .wake_address(address);
 }
 
 /// Wake every watched word (wave-pool shutdown: a slice parked on a word is
 /// not reachable through the global wake generation).
 pub(crate) fn wake_all_watched_words() {
-    if let Some(watch) = WordWatch::global() {
-        watch.wake_all();
-    }
+    WordWatch::global()
+        .expect("the word registry is always on")
+        .wake_all();
 }
 
 /// Slots in the lock-free MONITORX/MWAITX park registry. A waiter that finds
@@ -490,7 +691,9 @@ pub(crate) fn park_on_monitor(
 /// the word invisibly to the registry. One relaxed load when disabled.
 pub(crate) fn word_watch_active() -> bool {
     MONITOR_PARK_MASK.load(Ordering::Acquire) != 0
-        || WordWatch::global().is_some_and(WordWatch::has_waiters)
+        || WordWatch::global()
+            .expect("the word registry is always on")
+            .has_waiters()
 }
 
 /// The single execution token: only its holder runs guest code.
@@ -742,16 +945,26 @@ impl HostParker {
 /// `XENORA_PREEMPTIVE_WAITS=1`).
 ///
 /// A host slice that has parked a guest wait blocks here until a wake site
-/// advances the generation. The generation is an atomic that every wake site
-/// increments before it re-checks waiters, so the classic lost-wake window is
-/// closed: a waiter snapshots the generation *before* probing guest state,
-/// and a wake landing between that probe and the park changes the generation
-/// the park is waiting for, so it returns immediately instead of sleeping.
-/// The mutex is taken only to wait and to notify an actual waiter; a wake
-/// with no parked waiter costs one atomic increment.
+/// advances the generation. A waiter snapshots the generation *before*
+/// probing guest state, so a wake landing between that probe and the park is
+/// observed instead of lost.
+///
+/// The notifier bumps the generation *while holding the same mutex* the
+/// waiter holds across its generation check and its wait. That serialization
+/// is the correctness argument: either the notifier runs first and the
+/// waiter's check (under the mutex, after the notifier released it) sees the
+/// new generation, or the waiter is already waiting (it released the mutex
+/// atomically) and the notifier's signal reaches it. An earlier fast path
+/// bumped the generation and then read a waiter counter, returning without
+/// the mutex when it read zero; `park` incremented that counter and read the
+/// generation with `Acquire`/`Release` only. That is the Dekker store/load
+/// pattern, and `Acquire`/`Release` does not forbid both threads reading the
+/// other's old value, so the notifier could skip the signal while the waiter
+/// still parked on the old generation (see the Rust atomics ordering
+/// documentation, <https://doc.rust-lang.org/std/sync/atomic/enum.Ordering.html>,
+/// and the C++ memory model it follows).
 pub(crate) struct WaitPark {
     generation: AtomicU64,
-    waiters: AtomicUsize,
     changed: Mutex<()>,
     condvar: Condvar,
 }
@@ -760,7 +973,6 @@ impl Default for WaitPark {
     fn default() -> Self {
         Self {
             generation: AtomicU64::new(0),
-            waiters: AtomicUsize::new(0),
             changed: Mutex::new(()),
             condvar: Condvar::new(),
         }
@@ -774,50 +986,35 @@ impl WaitPark {
 
     /// Advance the generation and release every parked waiter. The bump is
     /// unconditional (a wake before the waiter registers must still be
-    /// visible to it); only the condvar notification is gated on waiters.
+    /// visible to it) and happens under the park mutex, so it cannot slip
+    /// between a waiter's generation check and its wait: see [`WaitPark`].
     pub(crate) fn notify(&self) {
-        self.generation.fetch_add(1, Ordering::Release);
-        if self.waiters.load(Ordering::Relaxed) == 0 {
-            return;
-        }
         let _guard = self.changed.lock().expect("wait park");
+        self.generation.fetch_add(1, Ordering::Release);
         self.condvar.notify_all();
     }
 
     /// Block until the generation differs from `expected` or `timeout`
     /// elapses; returns the generation observed. A wake that happened before
     /// the call is observed at once (generation already differs).
-    pub(crate) fn park(&self, expected: u64, timeout: Option<Duration>) -> u64 {
-        // Register before reading the generation: a notifier that bumps
-        // between the read below and the wait must see a waiter and take the
-        // mutex, which the wait releases atomically.
-        self.waiters.fetch_add(1, Ordering::AcqRel);
+    pub(crate) fn park(&self, expected: u64, timeout: Duration) -> u64 {
         let mut guard = self.changed.lock().expect("wait park");
         let mut current = self.generation.load(Ordering::Acquire);
         while current == expected {
-            match timeout {
-                Some(timeout) => {
-                    let (next, result) = self
-                        .condvar
-                        .wait_timeout(guard, timeout)
-                        .expect("wait park");
-                    guard = next;
-                    if result.timed_out() {
-                        // Backstop only: the wake path is the generation, not
-                        // the timeout. Reporting the unchanged generation lets
-                        // the caller re-probe and re-park.
-                        current = self.generation.load(Ordering::Acquire);
-                        break;
-                    }
-                }
-                None => {
-                    guard = self.condvar.wait(guard).expect("wait park");
-                }
+            let (next, result) = self
+                .condvar
+                .wait_timeout(guard, timeout)
+                .expect("wait park");
+            guard = next;
+            if result.timed_out() {
+                // Backstop only: the wake path is the generation, not
+                // the timeout. Reporting the unchanged generation lets
+                // the caller re-probe and re-park.
+                current = self.generation.load(Ordering::Acquire);
+                break;
             }
             current = self.generation.load(Ordering::Acquire);
         }
-        drop(guard);
-        self.waiters.fetch_sub(1, Ordering::AcqRel);
         current
     }
 }
@@ -826,7 +1023,6 @@ impl WaitPark {
 /// does not have to know which waiter it completed.
 static WAIT_PARK: WaitPark = WaitPark {
     generation: AtomicU64::new(0),
-    waiters: AtomicUsize::new(0),
     changed: Mutex::new(()),
     condvar: Condvar::new(),
 };
@@ -851,7 +1047,11 @@ pub(crate) fn notify_wait_park() {
 }
 
 pub(crate) fn park_wait(expected: u64, timeout: Option<Duration>) -> u64 {
-    WAIT_PARK.park(expected, timeout)
+    // Every caller passes a backstop timeout; the untimed park was dead.
+    WAIT_PARK.park(
+        expected,
+        timeout.expect("a wait park always has a backstop timeout"),
+    )
 }
 
 #[cfg(test)]
@@ -952,10 +1152,6 @@ mod tests {
         assert!(
             WordWatch::global().is_some(),
             "the word registry must be present without an opt-in"
-        );
-        assert!(
-            monitor_park_enabled(),
-            "MWAITX must use the Mach ULW park without an opt-in"
         );
     }
 
@@ -1058,6 +1254,110 @@ mod tests {
         let start = std::time::Instant::now();
         assert!(!wait_on_u32(&word, 0, Some(Duration::from_millis(30))));
         assert!(start.elapsed() >= Duration::from_millis(20));
+    }
+
+    /// A wake recorded while the wait sleeps must not be discarded when the
+    /// deadline expires: the caller parked on a snapshot of the guest state,
+    /// and the record is its only evidence that a release happened during
+    /// the wait. Reporting a plain timeout would make the caller re-park on
+    /// that stale snapshot.
+    #[test]
+    fn timeout_does_not_discard_a_recorded_wake() {
+        let word = AtomicU32::new(0);
+        let woken = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let setter_flag = Arc::clone(&woken);
+        let setter = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            setter_flag.store(true, Ordering::Release);
+        });
+        // The word never changes and no kernel wake is issued: only the
+        // deadline can end this wait, and the recorded wake is what the
+        // terminal check must consult before reporting a timeout.
+        let changed = wait_word(
+            word.as_ptr().cast(),
+            4,
+            0,
+            || u64::from(word.load(Ordering::Acquire)),
+            Some(Duration::from_millis(200)),
+            Some(&|| woken.load(Ordering::Acquire)),
+        );
+        setter.join().unwrap();
+        assert!(
+            changed,
+            "the deadline discarded a wake recorded while waiting"
+        );
+    }
+
+    /// A positive ULW return is not necessarily a wake. `reload` keeps
+    /// reporting the parked value while the real word differs, so the kernel
+    /// returns at once on every attempt; the wait must re-check and resume
+    /// until its deadline instead of reporting completion.
+    #[test]
+    fn word_wait_rechecks_a_return_that_did_not_change_the_word() {
+        let word = AtomicU32::new(5);
+        let start = std::time::Instant::now();
+        let changed = wait_word(
+            word.as_ptr().cast(),
+            4,
+            0,
+            || 0,
+            Some(Duration::from_millis(20)),
+            Some(&|| false),
+        );
+        assert!(!changed, "an unchanged word was reported as changed");
+        assert!(
+            start.elapsed() >= Duration::from_millis(15),
+            "the spurious return ended the wait before its deadline"
+        );
+    }
+
+    /// An immediate error return (an unusable address here) is not a wake
+    /// either: the wait backs off and runs to its deadline instead of
+    /// spinning hot or reporting a change.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn immediate_error_return_backs_off_until_the_deadline() {
+        let before = thread_cpu_time();
+        let start = std::time::Instant::now();
+        let changed = wait_word(
+            std::ptr::null_mut(),
+            4,
+            0,
+            || 0,
+            Some(Duration::from_millis(80)),
+            Some(&|| false),
+        );
+        assert!(!changed, "an error return was reported as a wake");
+        assert!(
+            start.elapsed() >= Duration::from_millis(60),
+            "an immediate error return did not wait out the deadline"
+        );
+        let cpu = thread_cpu_time() - before;
+        assert!(
+            cpu < Duration::from_millis(40),
+            "the error retry spun instead of backing off: {cpu:?} of CPU"
+        );
+    }
+
+    /// The re-check must not swallow an explicit wake: a wake recorded by the
+    /// registry ends the park even when the word still holds its value.
+    #[test]
+    fn word_park_returns_on_a_registry_wake_without_a_value_change() {
+        let watch: &'static WordWatch = Box::leak(Box::new(WordWatch::new()));
+        let word = Arc::new(AtomicU32::new(0));
+        let host = word.as_ptr() as usize;
+        let guest = 0x9200u64;
+        let waiter = std::thread::spawn(move || {
+            park_on_word(watch, guest, host, 0, Some(Duration::from_secs(5)))
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        watch.wake_address(guest);
+        let start = std::time::Instant::now();
+        assert!(
+            waiter.join().unwrap(),
+            "a recorded wake did not end the word park"
+        );
+        assert!(start.elapsed() < Duration::from_secs(1));
     }
 
     /// CPU time this thread has used: Mach `THREAD_BASIC_INFO` user+system
@@ -1341,7 +1641,7 @@ mod tests {
         // Setter lands after the check, before the park.
         latch.notify();
         let start = std::time::Instant::now();
-        let now = latch.park(seen, Some(Duration::from_secs(1)));
+        let now = latch.park(seen, Duration::from_secs(1));
         assert_ne!(now, seen, "the wake must survive the check/park window");
         assert!(
             start.elapsed() < Duration::from_millis(50),
@@ -1359,7 +1659,7 @@ mod tests {
             let latch = Arc::clone(&latch);
             std::thread::spawn(move || {
                 parked_tx.send(()).unwrap();
-                latch.park(seen, Some(Duration::from_secs(5)))
+                latch.park(seen, Duration::from_secs(5))
             })
         };
         parked_rx.recv().unwrap();
@@ -1374,9 +1674,44 @@ mod tests {
         let latch = WaitPark::default();
         let seen = latch.generation();
         let start = std::time::Instant::now();
-        let now = latch.park(seen, Some(Duration::from_millis(20)));
+        let now = latch.park(seen, Duration::from_millis(20));
         assert_eq!(now, seen);
         assert!(start.elapsed() >= Duration::from_millis(15));
+    }
+
+    /// A wake must not slip between a parker's generation check and its
+    /// wait. The park mutex is held across that check-and-wait, so a
+    /// notifier serializes with it: while the mutex is held, `notify` may
+    /// not complete. The old fast path bumped the generation and then read a
+    /// zero waiter count, signalling without the mutex; a concurrently
+    /// registering waiter could still load the old generation (the
+    /// `Acquire`/`Release` Dekker pattern) and sleep through the wake. Under
+    /// that code the notifier finishes while the lock is held, so this test
+    /// fails there and passes only when the bump is serialized.
+    #[test]
+    fn notify_serializes_with_the_park_check_and_wait() {
+        let latch = Arc::new(WaitPark::default());
+        let guard = latch.changed.lock().expect("wait park");
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let notifier = {
+            let latch = Arc::clone(&latch);
+            std::thread::spawn(move || {
+                started_tx.send(()).unwrap();
+                latch.notify();
+                done_tx.send(()).unwrap();
+            })
+        };
+        started_rx.recv().unwrap();
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(50)).is_err(),
+            "notify completed while the park lock was held: a wake can be lost"
+        );
+        drop(guard);
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("notify after the park lock is released");
+        notifier.join().unwrap();
     }
 
     /// A store inside a watched 4-byte word but starting after its first
@@ -1421,6 +1756,50 @@ mod tests {
         );
     }
 
+    /// Two waiters parked on one word with different observed values make
+    /// the entry shared. When the later one leaves first the entry is alone
+    /// again but still records *its* value; a store back to that value is
+    /// still a change for the remaining waiter, which parked on the other
+    /// one. The entry must not forget the divergence and let that waiter
+    /// sleep until its timeout.
+    #[test]
+    fn shared_entry_still_wakes_after_a_divergent_waiter_leaves() {
+        let watch: &'static WordWatch = Box::leak(Box::new(WordWatch::new()));
+        let word = Arc::new(AtomicU32::new(5));
+        let host = word.as_ptr() as usize;
+        let guest = 0x4800u64;
+        // Waiter 1 parks at 5; the word moves to 9 and waiter 2 parks at 9;
+        // waiter 2 then leaves first, so the entry is alone and records 9.
+        let first = watch.watch(guest, host, 5);
+        let second = watch.watch(guest, host, 9);
+        drop(second);
+        // The waiter's own timeout is long, and it reports through a channel:
+        // only an actual wake can answer within the bound below. (The wait's
+        // return value alone cannot tell a wake from a timeout, because the
+        // word really did change by the time a timeout returns.)
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiter_word = Arc::clone(&word);
+        let waiter = std::thread::spawn(move || {
+            tx.send(wait_on_u32(&waiter_word, 5, Some(Duration::from_secs(30))))
+                .unwrap();
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        // The word moves to the value the entry still records, which is a
+        // change for the parked waiter: it waits on 5, not 9.
+        word.store(9, Ordering::SeqCst);
+        watch.on_store(guest, 4);
+        let woken = rx.recv_timeout(Duration::from_millis(800)).unwrap_or(false);
+        // Release the waiter either way so it does not outlive the test.
+        word.store(5, Ordering::SeqCst);
+        wake_u32(&word, true);
+        waiter.join().unwrap();
+        drop(first);
+        assert!(
+            woken,
+            "the remaining waiter was not woken by a store that changed its word"
+        );
+    }
+
     /// Two waiters may park on one word with different observed values; the
     /// entry cannot keep both, so a shared entry wakes on every store.
     #[test]
@@ -1439,5 +1818,73 @@ mod tests {
         watch.on_store(guest, 4);
         assert!(waiter.join().unwrap());
         drop(first_guard);
+    }
+
+    /// A wake that lands after the waiter's last check but before its kernel
+    /// enqueue must not be delayed to the next return. The waiter sleeps on
+    /// the entry's epoch word, which the waker bumps before waking, so the
+    /// kernel's compare already sees the wake when the waiter enqueues.
+    #[test]
+    fn wake_between_the_recheck_and_the_enqueue_is_not_delayed() {
+        let watch: &'static WordWatch = Box::leak(Box::new(WordWatch::new()));
+        let word = AtomicU32::new(0);
+        let host = word.as_ptr() as usize;
+        let guest = 0x9400u64;
+        let guard = watch.watch(guest, host, 0);
+        let epoch = guard.epoch();
+        let seen = guard.seen();
+        // The waiter checked (no wake at `seen`) and is about to enqueue.
+        watch.wake_address(guest);
+        let start = std::time::Instant::now();
+        let changed = wait_word(
+            epoch.as_ptr().cast(),
+            4,
+            u64::from(seen),
+            || u64::from(epoch.load(Ordering::Acquire)),
+            Some(Duration::from_secs(5)),
+            Some(&|| guard.woken()),
+        );
+        drop(guard);
+        assert!(changed, "the wake was not reported");
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "a wake before the enqueue was delayed: {:?}",
+            start.elapsed()
+        );
+    }
+
+    /// A store that lands between the caller's value check and registration
+    /// is not folded into the waiter's epoch snapshot: the epoch was already
+    /// bumped before the snapshot, but the word is re-read after registering
+    /// (the store path takes the same entry lock), so the park returns at
+    /// once instead of sleeping until its timeout.
+    #[test]
+    fn store_before_registration_is_not_folded_into_the_epoch_snapshot() {
+        let watch: &'static WordWatch = Box::leak(Box::new(WordWatch::new()));
+        let word = AtomicU32::new(0);
+        let host = word.as_ptr() as usize;
+        let guest = 0x9500u64;
+        // A first waiter registers, the word changes and the store is
+        // reported, then that waiter leaves and the entry (with its epoch)
+        // is gone.
+        let first = watch.watch(guest, host, 0);
+        word.store(1, Ordering::SeqCst);
+        watch.on_store(guest, 4);
+        drop(first);
+        // The second waiter's caller checked the word before that store. It
+        // now registers on a fresh epoch and must not sleep on it.
+        let start = std::time::Instant::now();
+        assert!(park_on_word(
+            watch,
+            guest,
+            host,
+            0,
+            Some(Duration::from_millis(600))
+        ));
+        assert!(
+            start.elapsed() < Duration::from_millis(300),
+            "a store before registration was folded into the snapshot: {:?}",
+            start.elapsed()
+        );
     }
 }

@@ -4399,6 +4399,36 @@ mod sampler_tests {
     }
 
     #[test]
+    fn sampler_cache_key_preserves_partial_eq_hits() {
+        // The cache lookup moved from a linear `SamplerDesc` equality scan
+        // to this canonical key. Every pair the old scan hit must still
+        // share a key, or the change would turn hits into misses.
+        let base = TextureSamplerDesc::nearest_clamp();
+        let mut negative_zero = base;
+        negative_zero.min_lod = -0.0;
+        let mut wrap = base;
+        wrap.address_u = AddressMode::Wrap;
+        let mut aniso = base;
+        aniso.max_anisotropy = 4;
+        let mut border = base;
+        border.border_color = BorderColor::OpaqueWhite;
+        let descs = [base, negative_zero, wrap, aniso, border];
+        for a in descs {
+            for b in descs {
+                if a == b {
+                    assert_eq!(key_for(&a), key_for(&b), "equal descriptors share a key");
+                }
+            }
+        }
+        // Canonicalization may only merge descriptors Metal samples the
+        // same way: signed zero LOD and an unread border colour.
+        assert_eq!(key_for(&base), key_for(&negative_zero));
+        assert_eq!(key_for(&base), key_for(&border));
+        assert_ne!(key_for(&base), key_for(&wrap));
+        assert_ne!(key_for(&base), key_for(&aniso));
+    }
+
+    #[test]
     fn sampler_cache_key_distinguishes_anisotropy() {
         let iso = TextureSamplerDesc::nearest_clamp();
         assert_eq!(iso.max_anisotropy, 1);

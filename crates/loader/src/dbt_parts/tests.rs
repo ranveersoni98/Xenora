@@ -6621,6 +6621,10 @@ fn assert_rep_string_agrees(
     let result = crate::cpu::Interpreter::new(interpreted, &mut memory, 10_000).run();
 
     assert_eq!(result.exit_reason, translated.exit_reason);
+    assert_eq!(
+        result.instructions_executed, translated.instructions_executed,
+        "instructions retired"
+    );
     assert_eq!(result.final_state, translated.final_state);
     let mut native_data = vec![0u8; 0x1000];
     native_memory
@@ -6834,4 +6838,140 @@ fn rep_string_fault_keeps_exact_partial_progress() {
     );
     assert_eq!(state.get(Register::Rcx), 3);
     assert_eq!(state.get(Register::Rdi), STRING_DATA - 1);
+}
+
+#[test]
+fn bt_immediate_matches_the_interpreter() {
+    // BT r/m, imm8 (0F BA /4): the bit offset is the immediate, masked to the
+    // operand width when the bit base is a register (Intel SDM Vol. 2B, "BT").
+    // Each case is `bt <reg>, imm8; hlt`.
+    let cases: &[(&[u8], Register, &[u64])] = &[
+        // bt ecx, 13
+        (
+            &[0x0F, 0xBA, 0xE1, 0x0D, 0xF4],
+            Register::Rcx,
+            &[0, 1 << 13, 1 << 12, 1 << 31, u64::from(u32::MAX)],
+        ),
+        // bt ecx, 45: 45 & 31 == 13, the same bit as above.
+        (
+            &[0x0F, 0xBA, 0xE1, 0x2D, 0xF4],
+            Register::Rcx,
+            &[0, 1 << 13, 1 << 12],
+        ),
+        // bt ecx, -19: 0xED & 31 == 13.
+        (
+            &[0x0F, 0xBA, 0xE1, 0xED, 0xF4],
+            Register::Rcx,
+            &[0, 1 << 13, 1 << 12],
+        ),
+        // bt ecx, 0
+        (
+            &[0x0F, 0xBA, 0xE1, 0x00, 0xF4],
+            Register::Rcx,
+            &[0, 1, 2],
+        ),
+        // bt cx, 29: the 16-bit width masks 29 to 13.
+        (
+            &[0x66, 0x0F, 0xBA, 0xE1, 0x1D, 0xF4],
+            Register::Rcx,
+            &[0, 1 << 13, 1 << 12],
+        ),
+        // bt rcx, 65: the 64-bit width masks 65 to 1.
+        (
+            &[0x48, 0x0F, 0xBA, 0xE1, 0x41, 0xF4],
+            Register::Rcx,
+            &[0, 2, 1, 1 << 63],
+        ),
+    ];
+    for &(code, reg, values) in cases {
+        for &value in values {
+            let run = |dbt: bool| {
+                let (mut engine, mut cpu, mut memory) = fixture(code);
+                cpu.set(reg, value);
+                let outcome = if dbt {
+                    let outcome = engine.run(&mut cpu, &mut memory, 64);
+                    // The point of the test is the native lowering, not a
+                    // matching fallback: BT must not reach the shared
+                    // semantics.
+                    assert_eq!(engine.metrics.interpreter_fallbacks, 0, "code={code:02x?}");
+                    outcome
+                } else {
+                    let _unused = &mut engine;
+                    crate::cpu::Interpreter::new(cpu, &mut memory, 64).run()
+                };
+                assert_eq!(outcome.exit_reason, ExitReason::Halt, "code={code:02x?}");
+                (outcome.final_state.flags, outcome.final_state.get(reg))
+            };
+            let native = run(true);
+            let interpreted = run(false);
+            assert_eq!(
+                native, interpreted,
+                "code={code:02x?} value={value:#x}"
+            );
+        }
+    }
+}
+
+/// The VEX prologue forms the DXIL decode loop repeats per pipeline: byte and
+/// quadword broadcasts (128- and 256-bit) and VMOVQ. Each case runs on the
+/// interpreter and on the DBT from the same CPU state; the final vector state
+/// must agree and the native forms must not reach the shared semantics.
+/// VPBROADCASTW is the negative control: it still falls back, and it must
+/// still produce the same result.
+#[test]
+fn vex_broadcast_and_vmovq_lower_natively_and_match_the_interpreter() {
+    let permissions = MemoryPermissions::READ_EXECUTE;
+    let mut cpu = link_cpu();
+    cpu.xmm[2] = 0x8877_6655_4433_2211_aabb_ccdd_eeff_0011;
+    cpu.xmm[5] = 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210;
+    cpu.xmm[3] = 0xdead_beef_cafe_babe_1122_3344_5566_7788;
+    cpu.set(Register::Rax, 0x1122_3344_5566_7788);
+    // LINK_DATA holds bytes 0..64, so offset 5 starts at 5.
+    cpu.set(Register::Rbx, LINK_DATA + 5);
+
+    // (code, expected interpreter fallbacks)
+    let cases: &[(&[u8], usize)] = &[
+        // vpbroadcastb xmm1, xmm2
+        (&[0xC4, 0xE2, 0x79, 0x78, 0xCA, 0xF4], 0),
+        // vpbroadcastq xmm4, xmm5
+        (&[0xC4, 0xE2, 0x79, 0x59, 0xE5, 0xF4], 0),
+        // vpbroadcastb xmm1, byte ptr [rbx]
+        (&[0xC4, 0xE2, 0x79, 0x78, 0x0B, 0xF4], 0),
+        // vpbroadcastq xmm1, qword ptr [rbx]
+        (&[0xC4, 0xE2, 0x79, 0x59, 0x0B, 0xF4], 0),
+        // vpbroadcastb ymm1, xmm2
+        (&[0xC4, 0xE2, 0x7D, 0x78, 0xCA, 0xF4], 0),
+        // vpbroadcastq ymm0, xmm0
+        (&[0xC4, 0xE2, 0x7D, 0x59, 0xC0, 0xF4], 0),
+        // vpbroadcastb ymm1, byte ptr [rbx]
+        (&[0xC4, 0xE2, 0x7D, 0x78, 0x0B, 0xF4], 0),
+        // vmovq xmm7, rax
+        (&[0xC4, 0xE1, 0xF9, 0x6E, 0xF8, 0xF4], 0),
+        // vmovq xmm2, xmm3
+        (&[0xC4, 0xE1, 0x7A, 0x7E, 0xD3, 0xF4], 0),
+        // vmovq xmm2, qword ptr [rbx]
+        (&[0xC4, 0xE1, 0x7A, 0x7E, 0x13, 0xF4], 0),
+        // Negative control: vpbroadcastw xmm1, xmm2 is not lowered yet.
+        (&[0xC4, 0xE2, 0x79, 0x79, 0xCA, 0xF4], 1),
+    ];
+    for &(code, fallbacks) in cases {
+        let expected = interpreted_with_cpu(cpu.clone(), code, permissions, 8);
+        assert_eq!(expected.exit_reason, ExitReason::Halt, "code={code:02x?}");
+        let (actual, engine) = translated_with_cpu(cpu.clone(), code, permissions, 8, false);
+        assert_eq!(actual, expected, "code={code:02x?}");
+        assert_eq!(
+            engine.metrics.interpreter_fallbacks, fallbacks,
+            "code={code:02x?}"
+        );
+    }
+    // The broadcast result is the low source element replicated, not any
+    // other lane: check it against the SDM semantics directly.
+    let xmm_after = |code: &[u8]| -> u128 {
+        let expected = interpreted_with_cpu(cpu.clone(), code, permissions, 8);
+        expected.final_state.xmm[1]
+    };
+    assert_eq!(
+        xmm_after(&[0xC4, 0xE2, 0x79, 0x78, 0xCA, 0xF4]),
+        u128::from(cpu.xmm[2] as u8) * 0x0101_0101_0101_0101_0101_0101_0101_0101
+    );
 }

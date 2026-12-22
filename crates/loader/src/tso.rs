@@ -202,7 +202,9 @@ pub(crate) fn store_load_fence() {
 
 #[cfg(test)]
 mod tests {
-    use super::{RelaxedStore, ReleaseOrdered, ReleaseStore, StoreOrder, TsoU32, TsoWord};
+    use super::{
+        store_load_fence, RelaxedStore, ReleaseOrdered, ReleaseStore, StoreOrder, TsoU32, TsoWord,
+    };
     use std::any::TypeId;
     use std::sync::Arc;
 
@@ -261,6 +263,96 @@ mod tests {
             );
             writer.join().unwrap();
         }
+    }
+
+    /// Message-passing litmus at the width the guest wait words use, through
+    /// the same helpers a wait-word store and a waiter read must use: the
+    /// writer fills `data` and publishes the 32-bit flag with a release
+    /// store, the reader spins on an acquire load of that flag and must then
+    /// see the data. A relaxed flag store has no synchronizes-with edge, so
+    /// the reader may observe the flag before the data it publishes.
+    #[test]
+    fn u32_flag_publication_needs_a_release_store_and_an_acquire_load() {
+        use std::sync::atomic::AtomicU32;
+
+        const DATA: u64 = 0x0123_4567_89ab_cdef;
+        for _ in 0..1_000 {
+            let data = Arc::new(TsoWord::new(0));
+            let flag = Arc::new(AtomicU32::new(0));
+            let (writer_data, writer_flag) = (Arc::clone(&data), Arc::clone(&flag));
+            let writer = std::thread::spawn(move || {
+                writer_data.store_relaxed(DATA);
+                let published: ReleaseStore =
+                    TsoU32::from_atomic(&writer_flag).store_release(1);
+                drop(published);
+            });
+            while TsoU32::from_atomic(&flag).load_acquire() == 0 {
+                std::hint::spin_loop();
+            }
+            assert_eq!(
+                data.load_acquire(),
+                DATA,
+                "the flag was visible before the data it publishes"
+            );
+            writer.join().unwrap();
+        }
+    }
+
+    /// Store-buffering litmus through the 32-bit helpers [`TsoU32`], the
+    /// width `host_threads` waits on: each thread stores its own word and
+    /// then loads the other's. x86 forbids both loads reading 0.
+    ///
+    /// The checked phase uses the release store and the TSO StoreLoad fence
+    /// and must never reorder. The control phase uses a relaxed store and no
+    /// fence: it is the same loop with the ordering removed, and it must
+    /// still reorder, otherwise the first assertion would prove nothing. A
+    /// release store alone is not enough here (it orders earlier accesses
+    /// before itself, not itself before a later load); the fence is what
+    /// closes the StoreLoad window.
+    #[test]
+    fn u32_store_load_is_not_reordered_with_the_tso_fence() {
+        fn reorders(ordered: bool, iterations: usize) -> usize {
+            let mut observed = 0usize;
+            for _ in 0..iterations {
+                let x = Arc::new(TsoU32::new(0));
+                let y = Arc::new(TsoU32::new(0));
+                let (x1, y1) = (Arc::clone(&x), Arc::clone(&y));
+                let first = std::thread::spawn(move || {
+                    if ordered {
+                        let _token = x1.store_release(1);
+                        store_load_fence();
+                    } else {
+                        let _token = x1.store_relaxed(1);
+                    }
+                    y1.load_acquire()
+                });
+                let (x2, y2) = (Arc::clone(&x), Arc::clone(&y));
+                let second = std::thread::spawn(move || {
+                    if ordered {
+                        let _token = y2.store_release(1);
+                        store_load_fence();
+                    } else {
+                        let _token = y2.store_relaxed(1);
+                    }
+                    x2.load_acquire()
+                });
+                let (a, b) = (first.join().unwrap(), second.join().unwrap());
+                if a == 0 && b == 0 {
+                    observed += 1;
+                }
+            }
+            observed
+        }
+
+        assert_eq!(
+            reorders(true, 20_000),
+            0,
+            "both loads read 0 despite the release stores and the TSO fence"
+        );
+        assert!(
+            reorders(false, 50_000) > 0,
+            "the relaxed control never reordered: the litmus proves nothing"
+        );
     }
 
     /// The same publication contract at the width the guest wait words

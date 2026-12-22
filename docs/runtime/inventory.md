@@ -12,16 +12,16 @@ independent acceptance or compatibility claims.
 
 | Measure | Count |
 | --- | --- |
-| Canonical services | 2733 |
+| Canonical services | 2750 |
 | Typed registry services | 1187 |
-| Manual code registrations | 1546 |
+| Manual code registrations | 1563 |
 | Canonical libraries | 123 |
 | Implemented | 451 |
-| Partial | 2172 |
+| Partial | 2189 |
 | Stub | 110 |
 | Data-import services | 25 |
-| Aliases of every kind | 1351 |
-| API-set aliases | 1059 |
+| Aliases of every kind | 1359 |
+| API-set aliases | 1063 |
 | Ordinal aliases | 48 |
 | Statuses never explicitly set | 19 |
 | Duplicate canonical registrations | 0 |
@@ -101,13 +101,13 @@ independent acceptance or compatibility claims.
 | <code>msvcp_win.dll</code> | <code>other</code> | 15 | 0 | 15 | 2 | 0 | 15 | 0 | 0 |
 | <code>msvcrt.dll</code> | <code>c-runtime</code> | 39 | 30 | 9 | 7 | 13 | 26 | 0 | 7 |
 | <code>nsi.dll</code> | <code>other</code> | 1 | 0 | 1 | 0 | 0 | 1 | 0 | 0 |
-| <code>ntdll.dll</code> | <code>other</code> | 32 | 20 | 12 | 0 | 16 | 16 | 0 | 0 |
+| <code>ntdll.dll</code> | <code>other</code> | 35 | 20 | 15 | 0 | 16 | 19 | 0 | 0 |
 | <code>ole32.dll</code> | <code>other</code> | 1 | 1 | 0 | 0 | 1 | 0 | 0 | 0 |
 | <code>oleaut32.dll</code> | <code>other</code> | 30 | 20 | 10 | 0 | 10 | 20 | 0 | 0 |
 | <code>psapi.dll</code> | <code>windows-system</code> | 1 | 1 | 0 | 0 | 0 | 1 | 0 | 0 |
 | <code>rpcrt4.dll</code> | <code>other</code> | 10 | 1 | 9 | 0 | 1 | 9 | 0 | 0 |
 | <code>shell32.dll</code> | <code>other</code> | 1 | 0 | 1 | 0 | 0 | 1 | 0 | 0 |
-| <code>ucrtbase.dll</code> | <code>c-runtime</code> | 363 | 335 | 28 | 0 | 116 | 247 | 0 | 2 |
+| <code>ucrtbase.dll</code> | <code>c-runtime</code> | 367 | 335 | 32 | 0 | 116 | 251 | 0 | 2 |
 | <code>user32.dll</code> | <code>other</code> | 36 | 0 | 36 | 0 | 0 | 36 | 0 | 0 |
 | <code>userenv.dll</code> | <code>other</code> | 1 | 0 | 1 | 0 | 0 | 1 | 0 | 0 |
 | <code>vcruntime140.dll</code> | <code>other</code> | 18 | 1 | 17 | 0 | 0 | 18 | 0 | 0 |
@@ -125,7 +125,7 @@ independent acceptance or compatibility claims.
 | <code>xenora_bink_fixture.dll</code> | <code>xenora-fixture</code> | 29 | 0 | 29 | 0 | 0 | 29 | 0 | 0 |
 | <code>xenora_bvh_fixture.dll</code> | <code>xenora-fixture</code> | 5 | 0 | 5 | 0 | 0 | 5 | 0 | 0 |
 | <code>xenora_com_objects.dll</code> | <code>xenora-fixture</code> | 24 | 0 | 24 | 0 | 0 | 24 | 0 | 0 |
-| <code>xenora_d3d12_com.dll</code> | <code>xenora-fixture</code> | 118 | 0 | 118 | 0 | 0 | 118 | 0 | 0 |
+| <code>xenora_d3d12_com.dll</code> | <code>xenora-fixture</code> | 121 | 0 | 121 | 0 | 0 | 121 | 0 | 0 |
 | <code>xenora_d3d12_xs_fixture.dll</code> | <code>xenora-fixture</code> | 14 | 0 | 14 | 0 | 0 | 14 | 0 | 0 |
 | <code>xenora_d3d_blob.dll</code> | <code>xenora-fixture</code> | 5 | 0 | 5 | 0 | 0 | 5 | 0 | 0 |
 | <code>xenora_dstorage_identity.dll</code> | <code>xenora-fixture</code> | 3 | 0 | 3 | 0 | 0 | 3 | 0 | 0 |
@@ -148,7 +148,7 @@ independent acceptance or compatibility claims.
 | <code>xenora_xaudio2.dll</code> | <code>xenora-fixture</code> | 44 | 0 | 44 | 0 | 0 | 44 | 0 | 0 |
 | <code>xenora_xg_linear_computer.dll</code> | <code>xenora-fixture</code> | 13 | 0 | 13 | 0 | 0 | 13 | 0 | 0 |
 | <code>xg_xs.dll</code> | <code>other</code> | 2 | 0 | 2 | 0 | 0 | 2 | 0 | 0 |
-| <code>xgameruntime.dll</code> | <code>xbox-gaming</code> | 88 | 11 | 77 | 0 | 7 | 81 | 0 | 0 |
+| <code>xgameruntime.dll</code> | <code>xbox-gaming</code> | 95 | 11 | 84 | 0 | 7 | 88 | 0 | 0 |
 | <code>xinput1_3.dll</code> | <code>other</code> | 8 | 7 | 1 | 0 | 0 | 8 | 0 | 0 |
 | <code>xinput1_4.dll</code> | <code>other</code> | 8 | 7 | 1 | 0 | 0 | 8 | 0 | 0 |
 | <code>xinput9_1_0.dll</code> | <code>other</code> | 4 | 4 | 0 | 0 | 0 | 4 | 0 | 0 |
@@ -162,9 +162,9 @@ metadata, are in `inventory.json`.
 
 | Alias kind | Count |
 | --- | --- |
-| API-set | 1059 |
+| API-set | 1063 |
 | Ordinal | 48 |
-| Other module | 244 |
+| Other module | 248 |
 
 Every API-set, module and ordinal alias is listed in `inventory.json`.
 

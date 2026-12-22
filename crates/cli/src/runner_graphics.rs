@@ -5,9 +5,12 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::error::Error;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
+
+use objc2::rc::Retained;
+use objc2::runtime::ProtocolObject;
 
 use crate::frame_profile::MetalRenderProfile;
 
@@ -108,8 +111,16 @@ pub type WindowFrameObserver = Arc<dyn Fn(&[u8], usize, usize, u64) + Send + Syn
 ///
 /// Only a single plane with the same resource ID, generation and extent
 /// as the completed draw may use the retained texture.
-pub type WindowTextureFrameObserver =
-    Arc<dyn Fn(&xenora_metal::presentation::TextureFrameSource, usize, usize, u64) + Send + Sync>;
+pub type WindowTextureFrameObserver = Arc<
+    dyn Fn(
+            &xenora_metal::presentation::TextureFrameSource,
+            usize,
+            usize,
+            u64,
+            Option<PresentSlotGuard>,
+        ) + Send
+        + Sync,
+>;
 
 /// One retained GPU texture produced by an in-place draw and awaiting
 /// the next loader present. The `TextureFrameSource` clone retains the
@@ -125,6 +136,11 @@ struct PendingTextureFrame {
     source: xenora_metal::presentation::TextureFrameSource,
     width: usize,
     height: usize,
+    /// Ring slot this texture came from, when it was produced by the
+    /// present-resolve hook. Travels with the packet so the presenter can
+    /// order its queue behind the resolve and record the present's
+    /// completion before the slot is reused.
+    slot: Option<PresentSlotGuard>,
 }
 
 /// Consume-once slot shared by the retained-target renderer and the
@@ -139,13 +155,25 @@ struct PendingTextureFrame {
 type PendingTextureSlot = Arc<Mutex<HashMap<GraphicsHandle, PendingTextureFrame>>>;
 
 /// Retained destination textures for the present-resolve texture
-/// hook, per frame extent: a small ring of single-sample RGBA8
-/// textures the hook resolves/copies each source into before
-/// publishing it as the present packet. The ring alternates
-/// destinations so a packet still queued in the window mailbox
-/// (depth 2) is never overwritten by the next resolve; three rings
-/// cover the mailbox depth plus the packet being encoded.
-const PRESENT_RESOLVE_DST_RING: usize = 3;
+/// hook, per frame extent: a ring of single-sample RGBA8 textures the
+/// hook resolves/copies each source into before publishing it as the
+/// present packet. A slot may be reused only after every consumer of
+/// its previous contents completed, and the resolve queue is NOT the
+/// presenter's queue, so same-queue ordering cannot be relied on.
+///
+/// The slot count alone cannot establish that rule: a present packet can
+/// linger at the front of the newest-first mailbox while resolves keep
+/// advancing, so its index is arbitrarily far behind the producer and no
+/// finite round-robin ring proves it is no longer sampled (see
+/// `present_resolve_ring_sizing_alone_cannot_retire_a_lingering_present`).
+/// Final-consumer retirement therefore needs a per-slot present completion
+/// token (the present command buffer or a shared-event value signaled at
+/// its completion) recorded where the presenter samples the slot, plus
+/// backpressure to the pixel path when every slot is busy. That recording
+/// lives in `present_window.rs`, which this change did not touch. This
+/// fixed capacity is the bounded-ring target for that design; slots are
+/// materialized lazily so only used slots cost texture memory.
+const PRESENT_RESOLVE_DST_RING: usize = 6;
 
 /// A committed resolve/copy command buffer whose completion has not
 /// been checked yet. Retained per ring slot by the present-resolve
@@ -163,8 +191,97 @@ struct QueuedResolveCommand(
 // across threads.
 unsafe impl Send for QueuedResolveCommand {}
 
+/// Final-consumer token for one use of a present-resolve ring slot.
+///
+/// The resolve signals `resolve_event` at `resolve_value`; the presenter
+/// encodes a wait for that value before sampling. After the presenting command
+/// buffer, the presenter signals `present_event` at a value allocated in
+/// submission order. The ring reuses the slot only once the packet released it
+/// and that present signal has been observed, so a queued present is never
+/// overwritten regardless of mailbox order.
+struct PresentSlotToken {
+    resolve_event: Retained<ProtocolObject<dyn objc2_metal::MTLSharedEvent>>,
+    present_event: Retained<ProtocolObject<dyn objc2_metal::MTLSharedEvent>>,
+    resolve_value: u64,
+    /// Zero until a present actually submits the completion signal.
+    present_value: AtomicU64,
+    released: AtomicBool,
+}
+
+/// Present-completion values are allocated when a present is submitted, not
+/// when the ring slot is handed out: presents can leave the mailbox
+/// newest-first, so only submission order is monotonic on the presenter queue.
+static PRESENT_SIGNAL_NEXT: AtomicU64 = AtomicU64::new(1);
+
+// SAFETY: `MTLSharedEvent` is designed for cross-thread signal/wait value
+// observation, and the remaining fields are atomics. The token is shared (via
+// `Arc`) between the guest resolve thread and the main-thread presenter.
+unsafe impl Send for PresentSlotToken {}
+unsafe impl Sync for PresentSlotToken {}
+
+/// Whether a ring slot's previous use is finished: the packet released it and
+/// any present that sampled it has signaled completion. Pure so the CPU model
+/// exercises the same rule as the token.
+fn ring_slot_reusable(released: bool, present_value: u64, signaled_value: u64) -> bool {
+    released && (present_value == 0 || signaled_value >= present_value)
+}
+
+impl PresentSlotToken {
+    fn reusable(&self) -> bool {
+        use objc2_metal::MTLSharedEvent as _;
+        ring_slot_reusable(
+            self.released.load(Ordering::Acquire),
+            self.present_value.load(Ordering::Acquire),
+            self.present_event.signaledValue(),
+        )
+    }
+}
+
+/// Ownership of one ring use, carried with the present packet until it is
+/// dropped or presented. Dropping it releases the slot; a present that sampled
+/// the texture also leaves a completion value the ring must observe.
+pub struct PresentSlotGuard(Arc<PresentSlotToken>);
+
+impl PresentSlotGuard {
+    /// Event and value the presenter must wait for before sampling this
+    /// texture (signaled by the resolve on the guest queue).
+    pub fn resolve_wait(
+        &self,
+    ) -> (
+        Retained<ProtocolObject<dyn objc2_metal::MTLSharedEvent>>,
+        u64,
+    ) {
+        (self.0.resolve_event.clone(), self.0.resolve_value)
+    }
+
+    /// Event and value to signal on the presenter queue after the presenting
+    /// command buffer. The value is allocated in submission order and recorded
+    /// before the signal is committed, so the ring can never observe a released
+    /// slot with an unrecorded consumer.
+    pub fn present_completion(
+        &self,
+    ) -> (
+        Retained<ProtocolObject<dyn objc2_metal::MTLSharedEvent>>,
+        u64,
+    ) {
+        let value = PRESENT_SIGNAL_NEXT.fetch_add(1, Ordering::AcqRel);
+        self.0.present_value.store(value, Ordering::Release);
+        (self.0.present_event.clone(), value)
+    }
+}
+
+impl Drop for PresentSlotGuard {
+    fn drop(&mut self) {
+        self.0.released.store(true, Ordering::Release);
+    }
+}
+
 struct PresentResolveDstRing {
-    dsts: Vec<Arc<xenora_metal::resources::PhoenixV16Msaa>>,
+    /// Lazily materialized destinations, parallel to `pending`. A slot stays
+    /// `None` until a packet actually needs it; a failed allocation leaves it
+    /// `None`, so a ring is never treated as initialized while only partly
+    /// filled.
+    dsts: Vec<Option<Arc<xenora_metal::resources::PhoenixV16Msaa>>>,
     /// Parallel to `dsts`: the last queued resolve/copy committed
     /// into that slot, unchecked. `present_resolve_dst_for` waits on
     /// and clears the selected slot's entry before handing the slot
@@ -172,13 +289,85 @@ struct PresentResolveDstRing {
     /// (loader falls back to the pixel readback route for that
     /// present) instead of being silently presented.
     pending: Vec<Option<QueuedResolveCommand>>,
+    /// Parallel to `dsts`: the final-consumer token of the last use. A slot
+    /// with a token that is not reusable is never overwritten; the hook
+    /// refuses and the loader takes the pixel path (backpressure).
+    tokens: Vec<Option<Arc<PresentSlotToken>>>,
     next: usize,
 }
 
-type PresentResolveDstCache = Arc<Mutex<HashMap<(usize, usize), PresentResolveDstRing>>>;
+/// Cache state: one ring per frame extent plus commands whose ring was
+/// evicted before their completion could be checked. Polling those
+/// commands (non-blocking status, then the existing completion check)
+/// surfaces an error instead of dropping it silently.
+#[derive(Default)]
+struct PresentResolveDstCacheState {
+    rings: HashMap<(usize, usize), PresentResolveDstRing>,
+    orphaned: Vec<QueuedResolveCommand>,
+    /// One resolve event and one present event shared by every ring slot.
+    /// Resolve values are allocated monotonically from `next_event_value`;
+    /// present values are allocated at submission time (see
+    /// `PRESENT_SIGNAL_NEXT`).
+    resolve_event: Option<Retained<ProtocolObject<dyn objc2_metal::MTLSharedEvent>>>,
+    present_event: Option<Retained<ProtocolObject<dyn objc2_metal::MTLSharedEvent>>>,
+    next_event_value: u64,
+}
 
-/// Next retained destination texture for `extent`, allocating the
-/// ring on first use. Single-sample RGBA8 placements (the scaled
+type PresentResolveDstCache = Arc<Mutex<PresentResolveDstCacheState>>;
+
+/// Materialize `slot` only if it is empty, and publish the allocation only
+/// after it succeeded. A failed allocation leaves the slot exactly as it was,
+/// so the ring can retry it instead of treating a partly filled set as
+/// complete.
+fn materialize_slot<T, E>(
+    slot: &mut Option<T>,
+    allocate: impl FnOnce() -> Result<T, E>,
+) -> Result<(), E> {
+    if slot.is_none() {
+        *slot = Some(allocate()?);
+    }
+    Ok(())
+}
+
+/// Check commands whose ring was evicted, without blocking: a running command
+/// stays in the list and is polled on a later call; a terminal one goes
+/// through the same completion check as a live slot so its error reaches the
+/// loader (pixel readback fallback) instead of being dropped with the evicted
+/// ring.
+fn poll_orphaned_resolve_commands(
+    state: &mut PresentResolveDstCacheState,
+) -> Result<(), GraphicsError> {
+    use objc2_metal::{MTLCommandBuffer as _, MTLCommandBufferStatus};
+    let mut index = 0;
+    while index < state.orphaned.len() {
+        match state.orphaned[index].0.status() {
+            MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error => {
+                let cmd = state.orphaned.swap_remove(index);
+                xenora_metal::wait_and_check_command(&cmd.0).map_err(backend_error)?;
+            }
+            _ => index += 1,
+        }
+    }
+    Ok(())
+}
+
+/// Reclaim the destination textures of extents other than `current`.
+/// Queued packets and committed command buffers retain their own texture
+/// references, so dropping the ring's `Arc` cannot free a texture still in
+/// use; the ring re-materializes its slots lazily if that extent returns.
+/// Pending commands stay so their errors can still be surfaced.
+fn reclaim_other_extent_textures(state: &mut PresentResolveDstCacheState, current: (usize, usize)) {
+    for (extent, ring) in &mut state.rings {
+        if *extent != current {
+            for slot in &mut ring.dsts {
+                *slot = None;
+            }
+        }
+    }
+}
+
+/// Next retained destination texture for `extent`, materializing the ring and
+/// the selected slot on demand. Single-sample RGBA8 placements (the scaled
 /// token allocation shape): private storage with ShaderRead usage,
 /// which is exactly what `encode_present_texture` accepts and what
 /// the resolve/copy destination checks require.
@@ -187,62 +376,136 @@ fn present_resolve_dst_for(
     cache: &PresentResolveDstCache,
     width: usize,
     height: usize,
-) -> Result<(Arc<xenora_metal::resources::PhoenixV16Msaa>, usize), GraphicsError> {
-    use objc2_metal::MTLTexture as _;
+) -> Result<
+    (
+        Arc<xenora_metal::resources::PhoenixV16Msaa>,
+        usize,
+        PresentSlotGuard,
+    ),
+    GraphicsError,
+> {
+    use objc2_metal::{MTLDevice as _, MTLTexture as _};
     let bytes = width
         .checked_mul(height)
         .and_then(|texels| texels.checked_mul(4))
         .ok_or(GraphicsError::InvalidDescriptor)?;
-    let mut map = cache.lock().unwrap_or_else(PoisonError::into_inner);
-    // Bound the cache by extents: a new extent past the bound drops
-    // the oldest rings (packets already queued hold their own
-    // retained texture clones, so dropping the ring wrappers cannot
-    // free a texture a queued packet still references).
-    if !map.contains_key(&(width, height)) && map.len() >= 4 {
-        map.clear();
+    let mut state = cache.lock().unwrap_or_else(PoisonError::into_inner);
+    poll_orphaned_resolve_commands(&mut state)?;
+    // Bound the cache by extents: a new extent past the bound evicts every
+    // ring, moving its unchecked commands to the orphan list rather than
+    // dropping their errors (packets already queued hold their own retained
+    // texture clones, so eviction cannot free a texture they still use).
+    if !state.rings.contains_key(&(width, height)) && state.rings.len() >= 4 {
+        let mut evicted = Vec::new();
+        for (_, mut ring) in state.rings.drain() {
+            evicted.extend(ring.pending.drain(..).flatten());
+        }
+        state.orphaned.extend(evicted);
     }
-    let ring = map
+    reclaim_other_extent_textures(&mut state, (width, height));
+    if state.resolve_event.is_none() {
+        state.resolve_event = Some(gpu.device().newSharedEvent().ok_or_else(|| {
+            GraphicsError::DeviceCreationFailure("present-resolve event allocation".into())
+        })?);
+    }
+    if state.present_event.is_none() {
+        state.present_event = Some(gpu.device().newSharedEvent().ok_or_else(|| {
+            GraphicsError::DeviceCreationFailure("present-completion event allocation".into())
+        })?);
+    }
+    let resolve_event = state
+        .resolve_event
+        .as_ref()
+        .expect("resolve event created above")
+        .clone();
+    let present_event = state
+        .present_event
+        .as_ref()
+        .expect("present event created above")
+        .clone();
+    // Resolve values are monotonic on the resolve event. Present values are
+    // allocated later, in submission order, on the separate present event.
+    let resolve_value = state.next_event_value;
+    state.next_event_value = state.next_event_value.checked_add(1).ok_or_else(|| {
+        GraphicsError::BackendError("present-resolve event value exhausted".into())
+    })?;
+    let ring = state
+        .rings
         .entry((width, height))
         .or_insert_with(|| PresentResolveDstRing {
-            dsts: Vec::new(),
-            pending: Vec::new(),
+            dsts: vec![None; PRESENT_RESOLVE_DST_RING],
+            pending: (0..PRESENT_RESOLVE_DST_RING).map(|_| None).collect(),
+            tokens: (0..PRESENT_RESOLVE_DST_RING).map(|_| None).collect(),
             next: 0,
         });
-    if ring.dsts.is_empty() {
-        for _ in 0..PRESENT_RESOLVE_DST_RING {
-            let allocated = gpu
-                .phoenix_v370_place_typed(width, height, 1, false, bytes, None, 28, 1)
-                .map_err(backend_error)?;
-            ring.dsts.push(Arc::new(allocated));
-            ring.pending.push(None);
-        }
-    }
-    let index = ring.next % ring.dsts.len();
+    let index = ring.next % PRESENT_RESOLVE_DST_RING;
     ring.next = ring.next.wrapping_add(1);
+    // Final-consumer gate: a present that sampled this slot must have
+    // completed (or the packet must have been dropped) before its texture is
+    // overwritten. Refusing here is the backpressure: the loader falls back
+    // to the pixel readback route for this present instead of growing the
+    // ring or overwriting a live slot.
+    if let Some(token) = &ring.tokens[index]
+        && !token.reusable()
+    {
+        return Err(GraphicsError::BackendError(
+            "present-resolve ring slot still sampled by a queued present".into(),
+        ));
+    }
     // Completion check for the slot's previous queued resolve/copy:
-    // waited on here, at reuse (three presents later), where it has
-    // long completed in steady state, instead of on the present path
-    // of the frame that committed it. An error propagates as a hook
-    // error and the loader falls back to the pixel readback route for
-    // this present; the taken entry stays cleared either way.
+    // waited on here, at reuse, where it has long completed in steady
+    // state, instead of on the present path of the frame that committed
+    // it. An error propagates as a hook error and the loader falls back
+    // to the pixel readback route for this present; the taken entry stays
+    // cleared either way.
     if let Some(cmd) = ring.pending[index].take() {
         xenora_metal::wait_and_check_command(&cmd.0).map_err(backend_error)?;
     }
-    let dst = Arc::clone(&ring.dsts[index]);
+    materialize_slot(&mut ring.dsts[index], || {
+        gpu.phoenix_v370_place_typed(width, height, 1, false, bytes, None, 28, 1)
+            .map(Arc::new)
+            .map_err(backend_error)
+    })?;
+    let dst = Arc::clone(
+        ring.dsts[index]
+            .as_ref()
+            .expect("materialize_slot published the destination"),
+    );
     debug_assert_eq!(
         (dst.texture().width(), dst.texture().height()),
         (width, height)
     );
-    Ok((dst, index))
+    let token = Arc::new(PresentSlotToken {
+        resolve_event,
+        present_event,
+        resolve_value,
+        present_value: AtomicU64::new(0),
+        released: AtomicBool::new(false),
+    });
+    ring.tokens[index] = Some(Arc::clone(&token));
+    Ok((dst, index, PresentSlotGuard(token)))
+}
+
+fn signal_event_on_queue(
+    gpu: &NativeCompute,
+    event: &ProtocolObject<dyn objc2_metal::MTLSharedEvent>,
+    value: u64,
+) -> Result<(), GraphicsError> {
+    use objc2_metal::{MTLCommandBuffer as _, MTLCommandQueue as _};
+    let command = gpu.queue().commandBuffer().ok_or_else(|| {
+        GraphicsError::BackendError("present-resolve signal command buffer".into())
+    })?;
+    command.encodeSignalEvent_value(event.as_ref(), value);
+    command.commit();
+    Ok(())
 }
 
 /// Record the queued resolve/copy command for ring `slot` at
 /// `(width, height)` so the next selection of that slot checks its
-/// completion in `present_resolve_dst_for`. If the ring was evicted
-/// by the cache bound between selection and store, the command is
-/// dropped unchecked; that drop is confined to an extent-churn
-/// corner (the cache only clears at four distinct extents) and the
-/// dropped command's textures stay retained by the queued packet.
+/// completion in `present_resolve_dst_for`. If the ring was evicted by the
+/// cache bound between selection and store, the command moves to the orphan
+/// list instead of being dropped unchecked (see
+/// `poll_orphaned_resolve_commands`).
 fn store_pending_resolve_command(
     cache: &PresentResolveDstCache,
     width: usize,
@@ -250,11 +513,13 @@ fn store_pending_resolve_command(
     slot: usize,
     cmd: QueuedResolveCommand,
 ) {
-    let mut map = cache.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(ring) = map.get_mut(&(width, height))
+    let mut state = cache.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(ring) = state.rings.get_mut(&(width, height))
         && slot < ring.pending.len()
     {
         ring.pending[slot] = Some(cmd);
+    } else {
+        state.orphaned.push(cmd);
     }
 }
 
@@ -1771,11 +2036,14 @@ fn install_metal_backend(
         // a retained destination texture from the ring and publish
         // it as the pending packet for the destination plane. Both
         // metal calls are queued (committed, not waited on): the
-        // shared queue runs them before the presenting command buffer
-        // that samples the destination, and the ring slot's previous
-        // command is completion-checked when the slot is next
-        // selected (`present_resolve_dst_for`), so the guest present
-        // thread no longer drains the whole queue once per present.
+        // resolve queue is the guest worker's, NOT the presenter's
+        // queue, so the ring slot's previous resolve is
+        // completion-checked when the slot is next selected
+        // (`present_resolve_dst_for`) and the guest present thread no
+        // longer drains the whole queue once per present. Present
+        // completion is not tracked here yet; see
+        // PRESENT_RESOLVE_DST_RING for the remaining rule and its
+        // required `present_window.rs` half.
         // The loader skips readback/shadow/snapshot bytes for this
         // present. Any refusal (foreign token, shared heap, alloc
         // failure, or a failed previous queued command) propagates
@@ -1783,14 +2051,15 @@ fn install_metal_backend(
         // route.
         let resolve_gpu = Arc::clone(&gpu);
         let resolve_pending = Arc::clone(&pending_texture);
-        let resolve_dst_cache: PresentResolveDstCache = Arc::new(Mutex::new(HashMap::new()));
+        let resolve_dst_cache: PresentResolveDstCache =
+            Arc::new(Mutex::new(PresentResolveDstCacheState::default()));
         graphics.set_present_resolve_texture_hook(
             move |token, dst_handle, _src_handle, width, height, _context_key| {
                 use objc2_metal::MTLTexture as _;
                 let native = token
                     .downcast_ref::<xenora_metal::resources::PhoenixV16Msaa>()
                     .ok_or(GraphicsError::InvalidDescriptor)?;
-                let (dst, slot) =
+                let (dst, slot, guard) =
                     present_resolve_dst_for(&resolve_gpu, &resolve_dst_cache, width, height)?;
                 let cmd = if native.texture().sampleCount() > 1 {
                     resolve_gpu
@@ -1801,6 +2070,12 @@ fn install_metal_backend(
                         .phoenix_v370_copy_color_to_texture_queued(native, dst.texture())
                         .map_err(backend_error)?
                 };
+                // The resolve buffer is already committed on the guest
+                // queue; a signal buffer committed behind it on the same
+                // queue establishes the event value the presenter waits on
+                // before sampling. No CPU wait.
+                let (event, value) = guard.resolve_wait();
+                signal_event_on_queue(&resolve_gpu, &event, value)?;
                 store_pending_resolve_command(
                     &resolve_dst_cache,
                     width,
@@ -1820,6 +2095,7 @@ fn install_metal_backend(
                             ),
                             width,
                             height,
+                            slot: Some(guard),
                         },
                     );
                 Ok(())
@@ -2725,6 +3001,7 @@ fn install_metal_backend(
                                             ),
                                             width: scaled_w,
                                             height: scaled_h,
+                                            slot: None,
                                         },
                                     );
                                 return Ok(vec![Vec::new()]);
@@ -2813,6 +3090,7 @@ fn install_metal_backend(
                                 ),
                                 width: draw.viewport.0,
                                 height: draw.viewport.1,
+                                slot: None,
                             },
                         );
                 }
@@ -3101,7 +3379,14 @@ fn install_metal_backend(
                 // extent on the render-scale route, the frame extent
                 // otherwise).
                 if let (Some(observer), Some(pending)) = (&frame_texture_observer, pending) {
-                    observer(&pending.source, pending.width, pending.height, sequence);
+                    let PendingTextureFrame {
+                        source,
+                        width: pending_width,
+                        height: pending_height,
+                        slot,
+                        ..
+                    } = pending;
+                    observer(&source, pending_width, pending_height, sequence, slot);
                 }
                 return Ok(());
             }
@@ -4475,6 +4760,194 @@ fn present_route_prefers_texture_only_for_matching_pending_frame() {
     assert_eq!(
         present_route(false, false, None, frame),
         PresentRoute::HeadlessVerify
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn present_resolve_ring_sizing_alone_cannot_retire_a_lingering_present() {
+    // Non-tautological hazard model: a packet can linger at the front of the
+    // newest-first mailbox while resolves keep advancing (the drain only ever
+    // takes the back, and pushes at the back never reach the front until the
+    // queue empties). Its index is then arbitrarily far behind the producer,
+    // so no finite round-robin ring can prove it is no longer sampled. The
+    // slot is reused while that present token is still live.
+    for ring_slots in [3usize, 6, PRESENT_RESOLVE_DST_RING] {
+        let mut last_use = vec![None; ring_slots];
+        let mut reused_live = None;
+        for packet in 0..10_000usize {
+            let slot = packet % ring_slots;
+            // Packet 0 is the lingering present: it never completes.
+            if let Some(previous) = last_use[slot]
+                && previous == 0
+            {
+                reused_live = Some((packet, previous));
+                break;
+            }
+            last_use[slot] = Some(packet);
+        }
+        assert_eq!(
+            reused_live,
+            Some((ring_slots, 0)),
+            "a never-completing present must be overwritten at ring size {ring_slots}"
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn present_resolve_slot_materialization_recovers_from_every_allocation_failure() {
+    // Every failure position in a full ring: a failed allocation must leave
+    // its slot unpublished (never half-initialized), the other slots usable,
+    // and a retry of the failed slot must complete the ring.
+    for failing in 0..PRESENT_RESOLVE_DST_RING {
+        let mut slots: Vec<Option<usize>> = vec![None; PRESENT_RESOLVE_DST_RING];
+        for index in 0..PRESENT_RESOLVE_DST_RING {
+            let result = materialize_slot(&mut slots[index], || {
+                if index == failing {
+                    Err("injected allocation failure")
+                } else {
+                    Ok(index)
+                }
+            });
+            if index == failing {
+                assert_eq!(result, Err("injected allocation failure"));
+                assert!(
+                    slots[index].is_none(),
+                    "failed slot {index} must not be published as initialized"
+                );
+            } else {
+                assert_eq!(result, Ok(()));
+                assert_eq!(slots[index], Some(index));
+            }
+        }
+        assert_eq!(
+            slots.iter().filter(|slot| slot.is_some()).count(),
+            PRESENT_RESOLVE_DST_RING - 1,
+            "only the failed slot may be missing"
+        );
+        assert_eq!(
+            materialize_slot(&mut slots[failing], || Ok::<_, &str>(failing)),
+            Ok(())
+        );
+        assert!(
+            slots.iter().all(Option::is_some),
+            "retrying the failed slot must leave a fully usable ring"
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn present_token_and_cross_queue_wait_retire_slots_without_a_suffix_assumption() {
+    #[derive(Clone, Copy)]
+    struct Packet {
+        slot: usize,
+        generation: usize,
+        resolve: u64,
+        present: u64,
+    }
+    #[derive(Clone, Copy)]
+    struct Slot {
+        generation: usize,
+        present: u64,
+        released: bool,
+    }
+    const MAILBOX: usize = 6;
+    const FLIGHT: usize = 3;
+    let mut slots = vec![
+        Slot {
+            generation: 0,
+            present: 0,
+            released: true,
+        };
+        PRESENT_RESOLVE_DST_RING
+    ];
+    let mut mailbox: VecDeque<Packet> = VecDeque::new();
+    let mut presenting: VecDeque<Packet> = VecDeque::new();
+    let mut resolve_queue: VecDeque<u64> = VecDeque::new();
+    let mut resolve_signaled = 0u64;
+    let mut present_signaled = 0u64;
+    let mut next_resolve = 1u64;
+    let mut next_present = 1u64;
+    let mut observed = Vec::new();
+    let mut refused = 0usize;
+
+    for generation in 1..=2000usize {
+        let slot = generation % PRESENT_RESOLVE_DST_RING;
+        if ring_slot_reusable(slots[slot].released, slots[slot].present, present_signaled) {
+            let resolve = next_resolve;
+            next_resolve += 1;
+            slots[slot] = Slot {
+                generation,
+                present: 0,
+                released: false,
+            };
+            resolve_queue.push_back(resolve);
+            mailbox.push_back(Packet {
+                slot,
+                generation,
+                resolve,
+                present: 0,
+            });
+            if mailbox.len() > MAILBOX {
+                // With a six-slot ring the mailbox is never deeper than its
+                // capacity, but bound it anyway so a larger ring in a future
+                // change cannot make this model unbounded.
+                let packet = mailbox.pop_front().expect("overflow packet");
+                if slots[packet.slot].generation == packet.generation {
+                    slots[packet.slot].released = true;
+                }
+            }
+        } else {
+            // All slots busy: backpressure, never overwrite.
+            refused += 1;
+        }
+        // Resolves run on the guest queue, deliberately lagging behind.
+        if resolve_queue.len() > 2 {
+            resolve_signaled = resolve_queue.pop_front().expect("queued resolve");
+        }
+        // The presenter drains newest-first when it has a flight slot. The
+        // completion value is allocated at submission, matching the token.
+        if presenting.len() < FLIGHT
+            && let Some(mut packet) = mailbox.pop_back()
+        {
+            packet.present = next_present;
+            next_present += 1;
+            if slots[packet.slot].generation == packet.generation {
+                slots[packet.slot].present = packet.present;
+            }
+            presenting.push_back(packet);
+        }
+        // A presenting command buffer executes only after its resolve wait.
+        // Deliberately stall execution for a window so every slot can be busy
+        // at once and the producer must refuse (backpressure) instead of
+        // overwriting.
+        let presenter_stalled = (500..=560).contains(&generation);
+        if !presenter_stalled
+            && let Some(packet) = presenting.front().copied()
+            && resolve_signaled >= packet.resolve
+        {
+            presenting.pop_front();
+            present_signaled = packet.present;
+            slots[packet.slot].released = true;
+            observed.push((packet.generation, slots[packet.slot].generation));
+        }
+    }
+    // Finish the tail in submission order.
+    while let Some(packet) = presenting.pop_front() {
+        resolve_signaled = resolve_signaled.max(packet.resolve);
+        present_signaled = present_signaled.max(packet.present);
+        slots[packet.slot].released = true;
+        observed.push((packet.generation, slots[packet.slot].generation));
+    }
+    assert!(
+        observed.iter().all(|(queued, sampled)| queued == sampled),
+        "a present sampled another packet's texels"
+    );
+    assert!(
+        refused > 0,
+        "all slots busy must refuse instead of overwriting"
     );
 }
 

@@ -170,6 +170,35 @@ fn phoenix_v14_native_forms(){
     assert!(decode(Architecture::Gfx1030,&0xbf8c0080u32.to_le_bytes()).is_err());
 }
 
+/// `phoenix_vop1_form` gates the three phoenix scans in `decode_vop1_vopc`.
+/// Pin it against the decoders themselves: over every VOP1/VOPC opcode field
+/// and 9-bit selector, whenever the gate is false all three must return
+/// `Ok(None)` (a form or an error would mean the gate skipped real work).
+#[cfg(test)]
+#[test]
+fn phoenix_scan_gate_covers_every_vop1_form() {
+    let mut failures = Vec::new();
+    for base in [0x7c00_0000u32, 0x7d00_0000, 0x7e00_0000, 0x7f00_0000] {
+        for opcode in 0..256u32 {
+            for selector in 0..512u32 {
+                let first = base | (opcode << 17) | (opcode << 9) | selector;
+                if phoenix_vop1_form(first) {
+                    continue;
+                }
+                let raw = [first.to_le_bytes(), 0x3f80_0000u32.to_le_bytes(), 0u32.to_le_bytes()].concat();
+                if !matches!(phoenix_v16_decode(first, &raw), Ok(None))
+                    || !matches!(phoenix_v15_decode(first, &raw), Ok(None))
+                    || !matches!(phoenix_v14_decode(first, &raw), Ok(None))
+                {
+                    failures.push(first);
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "ungated phoenix forms: {failures:x?}");
+}
+
+
 // Observed forms checked against GFX1030 disassembly. Modifier and operand
 // restrictions are intentional; do not discard unknown bits.
 fn phoenix_v15_decode(first:u32,bytes:&[u8])->Result<Option<(Instruction,u8)>,DecodeErrorKind>{

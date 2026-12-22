@@ -1,3 +1,74 @@
+/// One SSA operand's textual name (`t12`), formatted on the stack instead of
+/// allocating a `String` per reference. `Heap` carries the rare composite text
+/// the few callers that need it build with `format!`.
+enum Name {
+    Inline { bytes: [u8; 20], len: u8 },
+    Heap(String),
+}
+
+impl Name {
+    fn inline(prefix: u8, number: usize) -> Self {
+        let mut digits = [0u8; 20];
+        let mut count = 0;
+        let mut rest = number;
+        loop {
+            digits[count] = b'0' + (rest % 10) as u8;
+            count += 1;
+            rest /= 10;
+            if rest == 0 {
+                break;
+            }
+        }
+        let mut bytes = [0u8; 20];
+        bytes[0] = prefix;
+        for position in 0..count {
+            bytes[1 + position] = digits[count - 1 - position];
+        }
+        Self::Inline {
+            bytes,
+            len: (count + 1) as u8,
+        }
+    }
+
+    fn value(value: Value) -> Self {
+        Self::inline(b't', value.0)
+    }
+
+    fn lane(index: usize) -> Self {
+        Self::inline(b'l', index)
+    }
+
+    fn heap(text: String) -> Self {
+        Self::Heap(text)
+    }
+
+    fn into_owned(self) -> String {
+        match self {
+            Self::Inline { .. } => self.to_string(),
+            Self::Heap(text) => text,
+        }
+    }
+}
+
+impl std::ops::Deref for Name {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        match self {
+            Self::Inline { bytes, len } => {
+                std::str::from_utf8(&bytes[..usize::from(*len)]).expect("ASCII name")
+            }
+            Self::Heap(text) => text,
+        }
+    }
+}
+
+impl fmt::Display for Name {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self)
+    }
+}
+
 impl Op {
     /// Append this operation's operand values to `operands` without
     /// allocating; callers reuse one scratch buffer across operations.
@@ -172,7 +243,7 @@ impl Op {
 
     /// The MSL expression of a per-thread value, with operand names, the
     /// dispatch index and the lane given by the caller.
-    fn expression(self, name: &dyn Fn(Value) -> String, index: &str, lane: &str) -> String {
+    fn expression(self, name: &dyn Fn(Value) -> Name, index: &str, lane: &str) -> String {
         match self {
             Self::Load(width) => {
                 let word = format!("input[{index}]");
@@ -441,7 +512,9 @@ impl Op {
                 let low = name(low);
                 let index = name(bit_index);
                 let word = match high {
-                    Some(high) => format!("((({index} & 32u) != 0u) ? {} : {low})", name(high)),
+                    Some(high) => {
+                        Name::heap(format!("((({index} & 32u) != 0u) ? {} : {low})", name(high)))
+                    }
                     None => low,
                 };
                 format!(
@@ -472,7 +545,7 @@ impl Op {
                     _ => unreachable!("not a VCC arithmetic operation"),
                 }
             }
-            Self::Reuse(source) => name(source),
+            Self::Reuse(source) => name(source).into_owned(),
             Self::ImageLoad {
                 x,
                 y,
@@ -572,7 +645,7 @@ impl Op {
     /// without SSA-level facts keep the previous text byte for byte.
     fn expression_with_finite_facts(
         self,
-        name: &dyn Fn(Value) -> String,
+        name: &dyn Fn(Value) -> Name,
         index: &str,
         lane: &str,
         finite: &dyn Fn(Value) -> bool,

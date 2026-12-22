@@ -472,13 +472,15 @@ pub struct Scheduler {
     /// Latched `XENORA_THREADS=concurrent` for this scheduler.
     concurrent: bool,
     /// Latched `XENORA_PREEMPTIVE_WAITS=1` (concurrent executor only): a
-    /// blocked wave slice's host worker parks on its wait's real primitive
-    /// (`host_threads::WaitPark`) instead of returning to the scheduler for
-    /// a turn-based retry.
+    /// blocked wave slice whose wait is an object or guest lock parks its
+    /// host worker on the wait's real primitive (`host_threads::WaitPark`)
+    /// instead of returning to the scheduler for a turn-based retry. An
+    /// addressable guest word parks unconditionally, without this switch.
     preemptive_waits: bool,
     /// Guest threads whose CPU and engine are held by a parked wave worker
-    /// (see `preemptive_waits`). The wake pass must not retry them: their
-    /// CPU is not in the thread table, so `take_thread` would report Ended.
+    /// (object/guest-lock parks under `preemptive_waits`, addressable-word
+    /// parks always). The wake pass must not retry them: their CPU is not in
+    /// the thread table, so `take_thread` would report Ended.
     host_parked: Mutex<std::collections::BTreeSet<u32>>,
     /// Slices that parked a host worker (diagnostic).
     host_parked_slices: std::sync::atomic::AtomicUsize,
@@ -1330,34 +1332,44 @@ fn parse_stall_threshold_s(cix_trace: bool, raw: Option<&str>) -> u64 {
 /// freeze it was written for, never as a default. The previous default-on
 /// (`!= "0"`) inverted that: a live run needed the env var to stop it.
 /// Whether guest slices run on host threads (`XENORA_THREADS=host`).
-/// Whether the concurrent executor overlaps guest slices at all. Opt-in
-/// (`XENORA_CONCURRENT_PAIR=1`); with it off, concurrent mode keeps the
-/// cooperative one-slice dispatch (which boots and presents).
+/// Whether the concurrent executor overlaps guest slices at all.
+///
+/// On by default (the all-cores default); `XENORA_CONCURRENT_PAIR=0` is the
+/// kill switch back to the cooperative one-slice dispatch (which boots and
+/// presents). Known risk, recorded rather than assumed away: the paired mode
+/// can wedge with a `RunState::Ready` thread missing from the ready queue -
+/// reproduced by v94 (empty ready queue at qpc ~0.49e9) and reported by the
+/// paired stress workload at round 220. It is the default because the 1:1
+/// all-cores configuration was explicitly requested. The CIX snapshot names
+/// such threads when it happens again.
 fn parallel_pairs_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var_os("XENORA_CONCURRENT_PAIR").is_some_and(|v| v == "1"))
+    *ENABLED.get_or_init(|| std::env::var_os("XENORA_CONCURRENT_PAIR").is_none_or(|v| v != "0"))
 }
 
 /// Upper bound on slices in one parallel wave, so a mistyped environment
 /// value cannot spawn an unbounded number of host threads per turn.
 const MAX_PARALLEL_SLICES: usize = 32;
 
-/// Most guest slices one scheduler turn may run at once: overlap must be
-/// enabled (`XENORA_CONCURRENT_PAIR=1`), `XENORA_CONCURRENT_SLICES` requests
-/// the width (default 2, the original pair), and the host's available
-/// parallelism caps it. One means the cooperative dispatch.
+/// Most guest slices one scheduler turn may run at once: every core the host
+/// offers, capped by [`MAX_PARALLEL_SLICES`]. `XENORA_CONCURRENT_SLICES` still
+/// overrides the width for A/B measurement, and
+/// `XENORA_CONCURRENT_PAIR=0` collapses it to one (the cooperative
+/// dispatch). Same known wedge risk as [`parallel_pairs_enabled`], which
+/// documents the reproduced failure; width above one is now the default.
 fn parallel_width() -> usize {
     static WIDTH: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *WIDTH.get_or_init(|| {
         if !parallel_pairs_enabled() {
             return 1;
         }
+        let host = std::thread::available_parallelism().map_or(1, |n| n.get());
         let requested = std::env::var("XENORA_CONCURRENT_SLICES")
             .ok()
-            .and_then(|value| value.trim().parse::<usize>().ok())
-            .unwrap_or(2);
-        let host = std::thread::available_parallelism().map_or(1, |n| n.get());
-        requested.clamp(1, host.min(MAX_PARALLEL_SLICES))
+            .and_then(|value| value.trim().parse::<usize>().ok());
+        requested
+            .unwrap_or(host)
+            .clamp(1, host.min(MAX_PARALLEL_SLICES))
     })
 }
 
@@ -1373,14 +1385,18 @@ fn recording_owner_boost_enabled() -> bool {
         .get_or_init(|| std::env::var_os("XENORA_RECORDING_OWNER_BOOST").is_some_and(|v| v == "1"))
 }
 
-/// `XENORA_MAIN_WAVE_SLICE=1`, latched once: admit the main guest thread as a
-/// slice of a parallel wave. Off by default: the first paired runs with it on
-/// stalled at 108-109 boot markers versus the 145 baseline of the paired runs
-/// without it, so it stays opt-in until a run shows a gain.
+/// Admit the main guest thread as a slice of a parallel wave, latched once.
+///
+/// On by default (the all-cores default); `XENORA_MAIN_WAVE_SLICE=0` opts
+/// out. Known risk, recorded rather than assumed away: paired runs with it
+/// on stalled at 108-109 boot markers versus 145 without, and the paired
+/// mode can wedge with a Ready thread missing from the ready queue (v94;
+/// reported by the paired stress workload at round 220). It is the default
+/// because the 1:1 all-cores configuration was explicitly requested.
 fn main_wave_slice_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
-        std::env::var_os("XENORA_MAIN_WAVE_SLICE").is_some_and(|value| value == "1")
+        std::env::var_os("XENORA_MAIN_WAVE_SLICE").is_none_or(|value| value != "0")
     })
 }
 
@@ -1626,16 +1642,26 @@ fn threads_are_hosted() -> bool {
 }
 
 /// Whether guest threads execute on per-thread DBT engines over one shared
-/// code arena, link arena and block cache (`XENORA_THREADS=concurrent`).
-/// The guest scheduler is still cooperative - one guest thread executes at
-/// a time - but every guest thread keeps its own engine, so translations and
-/// links are shared while engine state (epoch, metrics, watch snapshot) is
-/// not. This is the prerequisite for letting two threads run at once, and
-/// the mode also attaches the hybrid parker like `host` does.
+/// code arena, link arena and block cache.
+///
+/// On by default (the all-cores default): `XENORA_THREADS=cooperative` and
+/// `XENORA_THREADS=host` are the explicit opt-outs. Every guest thread keeps
+/// its own engine, so translations and links are shared while engine state
+/// (epoch, metrics, watch snapshot) is not; this is what lets the parallel
+/// wave run more than one thread at a time, and the mode attaches the hybrid
+/// parker like `host` does.
+///
+/// Known risk, recorded rather than assumed away: this path can wedge with a
+/// `RunState::Ready` thread missing from the ready queue (the invariant the
+/// CIX snapshot reports). Reproduced by v94 (empty ready queue at
+/// qpc ~0.49e9) and reported by the paired stress workload at round 220. It
+/// is the default because the 1:1 all-cores configuration was explicitly
+/// requested; the origin is still open.
 fn threads_are_concurrent() -> bool {
     static CONCURRENT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *CONCURRENT
-        .get_or_init(|| std::env::var_os("XENORA_THREADS").is_some_and(|v| v == "concurrent"))
+    *CONCURRENT.get_or_init(|| {
+        std::env::var_os("XENORA_THREADS").is_none_or(|v| v == "concurrent")
+    })
 }
 
 /// Public-in-crate spelling of [`threads_are_concurrent`] for the DBT runtime
@@ -1973,13 +1999,12 @@ impl SliceWorker {
                                     .get(&job.id)
                                     .is_some_and(|thread| thread.notification.is_some());
                                 let host_parkable = table.wait_is_host_parkable(job.id);
-                                let word = if notification_pending
-                                    || (job.preemptive && host_parkable)
-                                {
-                                    None
-                                } else {
-                                    address_park_word(memory, &table, job.id)
-                                };
+                                let word =
+                                    if notification_pending || (job.preemptive && host_parkable) {
+                                        None
+                                    } else {
+                                        address_park_word(memory, &table, job.id)
+                                    };
                                 blocked_slice_park(
                                     job.preemptive,
                                     host_parkable,
@@ -2222,13 +2247,19 @@ impl SlicePool {
         jobs: Vec<WaveJob>,
         mut settle: impl FnMut(WaveCompletion),
     ) -> Vec<WaveJob> {
+        if jobs.is_empty() {
+            return Vec::new();
+        }
+        // A parked worker is waiting, not runnable: it must not count against
+        // the wave width. Grow the pool for this wave's slices first (bounded
+        // by `MAX_PARALLEL_SLICES`), then check the width below. The parked
+        // thread itself stays in `host_parked` and is drained back by the
+        // scheduler when its wait wakes.
+        self.ensure_free(jobs.len());
         assert!(
             jobs.len() <= self.workers.len(),
             "wave wider than the worker pool"
         );
-        if jobs.is_empty() {
-            return Vec::new();
-        }
         let len = self.workers.len();
         let start = self.next;
         // Only workers that are not parked on a wait can take a job: a
@@ -2943,8 +2974,7 @@ impl Scheduler {
     }
 
     /// Guest slices whose host worker parked on a wait instead of returning
-    /// to the scheduler (diagnostic for `XENORA_PREEMPTIVE_WAITS=1`; zero
-    /// when the switch is off or no slice blocked).
+    /// to the scheduler (diagnostic; zero when no slice blocked).
     pub fn host_parked_slices(&self) -> usize {
         self.host_parked_slices
             .load(std::sync::atomic::Ordering::Relaxed)
@@ -2952,7 +2982,7 @@ impl Scheduler {
 
     /// Address-wait slices that parked on their own guest word (diagnostic;
     /// a subset of [`Self::host_parked_slices`], zero unless the word could
-    /// be resolved and the preemptive switch is on).
+    /// be resolved).
     pub fn word_parked_slices(&self) -> usize {
         self.word_parked_slices
             .load(std::sync::atomic::Ordering::Relaxed)
@@ -3298,9 +3328,9 @@ impl Scheduler {
             if self.wake_pass_due(report.turns, forced, now) {
                 self.wake_pass_runs
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if let Some(outcome) =
-                    self.wake(engine, memory, main_id, budget, report, forced, now, notifying)
-                {
+                if let Some(outcome) = self.wake(
+                    engine, memory, main_id, budget, report, forced, now, notifying,
+                ) {
                     return Turn::Stop(outcome);
                 }
             } else {
@@ -3682,11 +3712,15 @@ impl Scheduler {
                     continue;
                 };
                 engines.insert(id, engine);
-                if thread.cpu.is_none() {
-                    thread.cpu = Some(cpu);
-                }
+                thread.cpu.get_or_insert(cpu);
                 if matches!(thread.run, RunState::Blocked(_)) {
                     thread.run = RunState::Ready;
+                }
+                // Queue every restored runnable thread that is not already
+                // queued. The old Blocked-only queue left a thread that was
+                // already Ready when its worker returned out of the queue
+                // forever (nothing else ever picks it).
+                if thread.run == RunState::Ready && !table.queue.contains(&id) {
                     table.queue.push_front(id);
                     front.push(id);
                 }
@@ -3936,6 +3970,47 @@ impl Scheduler {
         // only after the cycle persisted across consecutive snapshots.
         self.observe_deadlock_cycle(memory, phase, false, now);
         let table = self.state.threads.lock().expect("guest thread table");
+        // Bookkeeping invariant outside a dispatched wave (see
+        // `bookkeeping_violations`): a Ready, unsuspended thread must be in
+        // the ready queue, and a thread with no CPU in the table must be
+        // host-parked until `drain_host_parked_ready` restores it. A
+        // violation is the shape that freezes the boot with an empty queue,
+        // so name the threads instead of leaving only their run state.
+        // Diagnostic only, like the rest of this snapshot.
+        {
+            let facts: Vec<(u32, bool, bool, bool)> = table
+                .threads
+                .iter()
+                .map(|(&id, thread)| {
+                    (
+                        id,
+                        thread.run == RunState::Ready,
+                        thread.suspend != 0,
+                        thread.cpu.is_some(),
+                    )
+                })
+                .collect();
+            let queued: Vec<u32> = table.queue.iter().copied().collect();
+            let parked_ids: Vec<u32> = self
+                .host_parked
+                .lock()
+                .expect("host parked")
+                .iter()
+                .copied()
+                .collect();
+            let (ready_not_queued, no_cpu_unparked) =
+                bookkeeping_violations(&facts, &queued, &parked_ids);
+            // Only a live snapshot: on the stop snapshot the thread that
+            // produced the terminal outcome (Halted/Fault) is legitimately
+            // left Ready and out of the queue because nothing runs again.
+            if phase == "periodic" && (!ready_not_queued.is_empty() || !no_cpu_unparked.is_empty())
+            {
+                eprintln!(
+                    "[xenora-invariant] ready_not_queued={ready_not_queued:?} no_cpu_unparked={no_cpu_unparked:?} queue={queued:?} host_parked={parked_ids:?} turns={} qpc={now}",
+                    report.turns
+                );
+            }
+        }
         // Prune dead ids from `cix_steps` (RAM2 leak hunt): the dump below
         // only reads steps for live threads, so retaining live ids only —
         // in both the internal map and the snapshot clone — bounds the map
@@ -4675,40 +4750,29 @@ impl Scheduler {
             let graph_latch48 = graph_fields_watch.and_then(|(_, latch, _, _)| latch);
             let graph_nodes_count = graph_fields_watch.and_then(|(_, _, nodes, _)| nodes);
             let graph_latch_count = graph_fields_watch.and_then(|(_, _, _, latches)| latches);
-            // Engagement-screen watch (diagnostic): mirrors BareMetalVI's
-            // `EngagementMenu::is_engaged` -- the account-picker callback
-            // registered for event 0xe in the event hub's listener list
-            // means the start screen is interactive. `XENORA_ENGAGEMENT_HUB`
-            // names the hub global, `XENORA_ENGAGEMENT_CALLBACK` the callback
-            // address; `XENORA_ENGAGEMENT_EVENT` overrides event id 0xe.
-            static ENGAGEMENT: std::sync::OnceLock<Option<(u64, u64, u32)>> =
+            // Engagement-screen watch (diagnostic): the account-picker
+            // callback registered for the UI event means the start screen is
+            // interactive. `engagement::detect` resolves the known layout's
+            // RVAs against the placed image's real base and gates the bounded
+            // walk on the title build hash (`XENORA_BUILD_HASH`, hex prefix or
+            // full hash); an unknown build or image degrades to "none"
+            // instead of reading unrelated addresses.
+            //
+            // Addresses are quoted as RVAs under a mapping base:
+            // 0x142355ef0 and 0x152355ef0 are the SAME callback under the
+            // 0x140000000 and 0x150000000 bases (RVA 0x2355ef0), not two
+            // different callbacks. Never compare them across runs without
+            // their base.
+            static ENGAGEMENT_HASH: std::sync::OnceLock<Option<String>> =
                 std::sync::OnceLock::new();
-            let engagement = *ENGAGEMENT.get_or_init(|| {
-                let parse = |name: &str| {
-                    std::env::var(name).ok().and_then(|v| {
-                        u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok()
-                    })
-                };
-                // Series 1.0.2.1 defaults, from the reference build table
-                // (hub RVA 0x7f00518 under the 0x150000000 image base,
-                // callback RVA 0x2355ef0, UI event 0xe): the detector then
-                // works in every run instead of only when env vars are set.
-                Some((
-                    parse("XENORA_ENGAGEMENT_HUB").unwrap_or(0x157f00518),
-                    parse("XENORA_ENGAGEMENT_CALLBACK").unwrap_or(0x152355ef0),
-                    std::env::var("XENORA_ENGAGEMENT_EVENT")
-                        .ok()
-                        .and_then(|v| v.parse().ok())
-                        .unwrap_or(0xe),
-                ))
-            });
-            let engagement_str = match engagement {
-                Some((hub_global, callback, event)) => {
-                    format!(
-                        "{}",
-                        engagement_registered(memory, hub_global, callback, event)
-                    )
-                }
+            let engagement_hash =
+                ENGAGEMENT_HASH.get_or_init(|| std::env::var("XENORA_BUILD_HASH").ok());
+            let engagement_str = match engagement_engaged(
+                memory,
+                memory.main_image.map(|image| image.base),
+                engagement_hash.as_deref(),
+            ) {
+                Some(engaged) => engaged.to_string(),
                 None => "none".to_owned(),
             };
             // Boot-wait ring readiness: record 4 of the 0x50-byte ring at
@@ -4727,31 +4791,28 @@ impl Scheduler {
                         .or(Some(0x1578acb20))
                 })
                 .and_then(|flag| memory.read_u32(flag).ok());
-            // Preemptive-wait engagement (only under the switch, so the
-            // default heartbeat line is unchanged): how many slices parked,
-            // which guest threads are parked right now, and which futex words
-            // have a ULW helper armed. Bounded like the rest of the line.
-            let preempt = if self.preemptive_waits {
-                format!(
-                    " host_parked={} parked_ids={:?} word_armed={:?}",
-                    self.host_parked_slices
-                        .load(std::sync::atomic::Ordering::Relaxed),
-                    self.host_parked
-                        .lock()
-                        .expect("host parked")
-                        .iter()
-                        .copied()
-                        .collect::<Vec<u32>>(),
-                    self.word_armed
-                        .lock()
-                        .expect("word armed")
-                        .iter()
-                        .copied()
-                        .collect::<Vec<u32>>(),
-                )
-            } else {
-                String::new()
-            };
+            // Park engagement: how many slices parked, which guest threads
+            // are parked right now, and which futex words have a ULW helper
+            // armed. Printed unconditionally because word parks no longer
+            // depend on the object-park switch. Bounded like the rest of the
+            // line.
+            let preempt = format!(
+                " host_parked={} parked_ids={:?} word_armed={:?}",
+                self.host_parked_slices
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                self.host_parked
+                    .lock()
+                    .expect("host parked")
+                    .iter()
+                    .copied()
+                    .collect::<Vec<u32>>(),
+                self.word_armed
+                    .lock()
+                    .expect("word armed")
+                    .iter()
+                    .copied()
+                    .collect::<Vec<u32>>(),
+            );
             eprintln!(
                 "[phoenix-cix] heartbeat={value} quit_byte={quit} jobs_outstanding={jobs} jobs_word={jobs_word} jobs_flag={jobs_flag} splash_open={splash_open} splash_ptr={splash_ptr} boot_mgr_ptr={boot_mgr_ptr} boot_flow={boot_flow} boot_mgr_words=[{boot_mgr_words}] streaming_starved={streaming_starved} stream_used={stream_used} stream_budget={stream_budget} stream_peak={stream_peak} latch_watch={latch_watch:x?} latch_global={latch_global_watch:x?} graph_outstanding={graph_outstanding:x?} graph_latch48={graph_latch48:x?} ring_count={ring_count:x?} ring_head_vtable={ring_head_vtable:x?} guest_words=[{guest_words}] graph_owner_dump={graph_owner_dump_str} pool_dump={pool_dump_str} engagement={engagement_str} picker_ring={picker_ring:x?}{preempt}",
                 graph_owner_dump_str = graph_owner_dump.as_deref().unwrap_or("none"),
@@ -7586,21 +7647,18 @@ impl Scheduler {
         // backstop; the release path is the wake. The parked set decides,
         // not the opt-in object-park switch: word parks are unconditional.
         if !self.host_parked.lock().expect("host parked").is_empty() {
-            match self.state.hooks.parker() {
-                Some(parker) => {
-                    // Same counter rule as the deadline park above: the
-                    // parker's own generation, never the service one.
-                    let generation = parker.generation();
-                    parker.park_for(generation, Some(std::time::Duration::from_millis(10)));
-                }
-                None => {
-                    let generation = crate::host_threads::wait_park_generation();
-                    crate::host_threads::park_wait(
-                        generation,
-                        Some(std::time::Duration::from_millis(10)),
-                    );
-                }
-            }
+            // `host_parked` is only populated by the wave path, which runs
+            // only in the concurrent executor, and `Scheduler::new` attaches
+            // the parker for that executor: this is always `Some`.
+            let parker = self
+                .state
+                .hooks
+                .parker()
+                .expect("concurrent executor attaches the host parker");
+            // Same counter rule as the deadline park above: the
+            // parker's own generation, never the service one.
+            let generation = parker.generation();
+            parker.park_for(generation, Some(std::time::Duration::from_millis(10)));
             return Turn::Continue;
         }
         let table = self.state.threads.lock().expect("guest thread table");
@@ -7743,10 +7801,22 @@ impl Scheduler {
             match begin_notification(modules, &mut cpu, memory, Some(cutoff), None) {
                 Ok(notification) => notification,
                 Err(reason) => {
+                    // Roll the take back: nothing ran, so the CPU and the
+                    // unconsumed attach cutoff still belong to the thread.
+                    // Leaving them out of the table strands the thread Ready
+                    // with no CPU and no host park to restore it (the shape
+                    // the CIX bookkeeping invariant names), and a later pick
+                    // of it would report Ended instead of retrying the attach.
+                    let rip = cpu.rip;
+                    let mut table = self.state.threads.lock().expect("guest thread table");
+                    if let Some(thread) = table.threads.get_mut(&id) {
+                        thread.cpu.get_or_insert(cpu);
+                        thread.attach_cutoff.get_or_insert(cutoff);
+                    }
                     return Err(Stop::Outcome(Outcome::Fault {
                         thread: id,
                         reason,
-                        rip: cpu.rip,
+                        rip,
                     }));
                 }
             }
@@ -8435,7 +8505,7 @@ impl Scheduler {
                         }
                     }
                 }
-                for slice in &slices[index..] {
+                for slice in &slices[1..] {
                     self.put_back_pick(slice.id, slice.credit);
                 }
                 return None;
@@ -8498,10 +8568,6 @@ impl Scheduler {
         let mut wave_turn = Turn::Continue;
         {
             let mut pool = self.wave_pool.lock().expect("wave pool");
-            // A parked worker is not reading its job channel, so it does not
-            // count against the wave width: grow the pool until this wave's
-            // slices have free workers (bounded by MAX_PARALLEL_SLICES).
-            pool.ensure_free(jobs.len());
             let preemptive = self.preemptive_waits;
             let jobs: Vec<WaveJob> = jobs
                 .into_iter()
@@ -8995,9 +9061,10 @@ fn wake_probe_ready(
     !forced && !generation_due && (event_ready || (!deadline_due && probe_turn && staggered_ready))
 }
 
-/// Backstop of a release-driven host park (`XENORA_PREEMPTIVE_WAITS=1`):
-/// after this long with the wait still not ready, the owner rescue below
-/// gets one chance before the slice parks again.
+/// Backstop of a host park (object/guest-lock parks under
+/// `XENORA_PREEMPTIVE_WAITS=1`, addressable-word parks always): after this
+/// long with the wait still not ready, the owner rescue below gets one
+/// chance before the slice parks again.
 const HOST_PARK_BACKSTOP: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// An address wait's own compare word, resolved by the wave worker while it
@@ -9533,56 +9600,52 @@ fn blocked_exceeds_boost(parked_turn: usize, turns: usize) -> bool {
     blocked_turns(parked_turn, turns) > BLOCKED_BOOST_TURNS
 }
 
-/// Whether the account-picker `callback` is registered for `event` in the
-/// event hub held at `hub_global` (the same structure and walk as
-/// BareMetalVI's `EngagementMenu::is_engaged`): hub -> bucket array at
-/// `+0x20`, bucket count at `+0x28`; nodes hold the event id at `+0`, the
-/// listener list at `+8` and the next node at `+0x28`; listener entries
-/// hold the callback at `+8` and the next entry at `+0x10`. Both walks
-/// are bounded and any unreadable word ends the walk as not engaged.
-fn engagement_registered(memory: &GuestMemory, hub_global: u64, callback: u64, event: u32) -> bool {
-    let Some(hub) = memory.read_u64(hub_global).ok().filter(|hub| *hub != 0) else {
-        return false;
-    };
-    let Ok(buckets) = memory.read_u64(hub + 0x20) else {
-        return false;
-    };
-    let count = memory.read_u64(hub + 0x28).unwrap_or(0) as u32;
-    if buckets == 0 || count == 0 {
-        return false;
+/// Ids violating the scheduler's thread bookkeeping outside a dispatched
+/// wave: `(ready_not_queued, no_cpu_unparked)`.
+///
+/// - A thread in `RunState::Ready` with `suspend == 0` must be in the ready
+///   queue; nothing else will ever pick it.
+/// - A thread with no CPU in the table must be a host-parked slice: its CPU
+///   is held by that worker until `drain_host_parked_ready` restores it.
+///
+/// `threads` is `(id, ready, suspended, cpu_present)`. Pure so the rule is
+/// testable without a live scheduler; the CIX snapshot is the only caller.
+fn bookkeeping_violations(
+    threads: &[(u32, bool, bool, bool)],
+    queued: &[u32],
+    parked: &[u32],
+) -> (Vec<u32>, Vec<u32>) {
+    let mut ready_not_queued = Vec::new();
+    let mut no_cpu_unparked = Vec::new();
+    for &(id, ready, suspended, cpu_present) in threads {
+        if ready && !suspended && !queued.contains(&id) {
+            ready_not_queued.push(id);
+        }
+        if !cpu_present && !parked.contains(&id) {
+            no_cpu_unparked.push(id);
+        }
     }
-    let mut node = memory
-        .read_u64(buckets + u64::from(event % count) * 8)
-        .unwrap_or(0);
-    let mut listener = 0u64;
-    for _ in 0..256 {
-        if node == 0 {
-            break;
-        }
-        if memory.read_u32(node).unwrap_or(0) == event {
-            listener = memory.read_u64(node + 8).unwrap_or(0);
-            break;
-        }
-        let next = memory.read_u64(node + 0x28).unwrap_or(0);
-        if next == node {
-            break;
-        }
-        node = next;
-    }
-    for _ in 0..256 {
-        if listener == 0 {
-            break;
-        }
-        if memory.read_u64(listener + 8) == Ok(callback) {
-            return true;
-        }
-        let next = memory.read_u64(listener + 0x10).unwrap_or(0);
-        if next == listener {
-            break;
-        }
-        listener = next;
-    }
-    false
+    (ready_not_queued, no_cpu_unparked)
+}
+
+/// Engagement diagnostic: whether the account-picker callback is registered
+/// for the picker UI event in the hub of the image placed at `image_base`,
+/// gated by `build_hash`. Returns `None` when either input is unknown: an
+/// unknown build must not be walked at per-build offsets, and an unmapped
+/// image has no hub. Read-only and bounded (`engagement::WALK_LIMIT` per
+/// walk); the heartbeat is the only caller.
+///
+/// `image_base` is the placed image's real base (`memory.main_image.base`),
+/// never the reference default: the layout's addresses are RVAs, so a quoted
+/// absolute address means nothing without its base (0x142355ef0 and
+/// 0x152355ef0 are the same callback under different bases).
+fn engagement_engaged(
+    memory: &GuestMemory,
+    image_base: Option<u64>,
+    build_hash: Option<&str>,
+) -> Option<bool> {
+    let (image_base, build_hash) = (image_base?, build_hash?);
+    Some(crate::engagement::detect(memory, image_base, build_hash))
 }
 
 fn any_long_blocked_in(parked: &std::collections::BTreeMap<u32, usize>, turns: usize) -> bool {
@@ -12998,6 +13061,124 @@ mod shared_finish_tests {
             "a deferred slice put its CPU back"
         );
     }
+
+    /// A woken host park must put its thread back in the ready queue even
+    /// when the thread is already `Ready`: the worker only returns after the
+    /// wait ended, and the CPU it carries is the thread's only copy. The old
+    /// Blocked-only queue restored the CPU and left the thread unpickable.
+    #[test]
+    fn a_woken_park_requeues_an_already_ready_thread() {
+        let (state, scheduler, _memory, id) = setup();
+        {
+            let mut table = state.threads.lock().unwrap();
+            table.queue.clear();
+            let thread = table.threads.get_mut(&id).unwrap();
+            thread.run = RunState::Ready;
+            thread.cpu = None; // held by the parked wave worker
+        }
+        scheduler.host_parked.lock().unwrap().insert(id);
+        let engine = crate::dbt::DbtEngine::new(1024 * 1024).unwrap();
+        scheduler
+            .wave_pool
+            .lock()
+            .unwrap()
+            .ready_tx
+            .send(super::ParkedReady {
+                id,
+                cpu: CpuState::new(0x1000, 0x2000),
+                engine,
+            })
+            .unwrap();
+        scheduler.drain_host_parked_ready();
+        let table = state.threads.lock().unwrap();
+        assert!(
+            table.threads[&id].cpu.is_some(),
+            "the woken park did not restore the thread's CPU"
+        );
+        assert!(
+            table.queue.contains(&id),
+            "a woken park left the Ready thread out of the ready queue"
+        );
+    }
+}
+
+#[cfg(test)]
+mod take_thread_tests {
+    use super::{Outcome, Scheduler, Stop};
+    use crate::cpu::CpuState;
+    use crate::imports::ImportRegistry;
+    use crate::memory::GuestMemory;
+    use crate::services::modules::{
+        DetachInit, DynamicModuleRegistration, register_dynamic_module,
+    };
+    use crate::services::{MockClock, ServicesState, register_standard_services};
+    use std::sync::Arc;
+
+    /// A take that cannot start its DLL notification must not keep the CPU:
+    /// `take_thread` removed it from the thread table before
+    /// `begin_notification` refused the start, so the thread would be left
+    /// Ready with no CPU and no host park to restore it (the v94 shape).
+    /// The refused attach cutoff is unconsumed as well, so the attach runs
+    /// when the catalog can accept it.
+    #[test]
+    fn a_refused_notification_start_returns_the_cpu_and_cutoff() {
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let mut registry = ImportRegistry::new();
+        register_standard_services(&mut registry, Arc::clone(&state));
+        let modules = registry.module_catalog.get().expect("module catalog");
+        register_dynamic_module(
+            &registry,
+            DynamicModuleRegistration {
+                name: "notify.dll".into(),
+                base: 0x40_0000,
+                size: 0x1000,
+                exports: None,
+                detach: Some(DetachInit {
+                    tls_callbacks: Vec::new(),
+                    dll_main: 0x40_0100,
+                }),
+                batch_members: Vec::new(),
+            },
+        )
+        .unwrap();
+        // A notification already in flight: the next start is refused.
+        assert_eq!(
+            modules
+                .begin_thread_notification(Some(u64::MAX))
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(modules.notifying());
+        let mut memory = GuestMemory::new();
+        let mut main = CpuState::new(0x1000, 0x2000);
+        main.gs_base = 0x3000;
+        let id = state.attach_scheduler(&main, &memory).unwrap();
+        state
+            .threads
+            .lock()
+            .unwrap()
+            .threads
+            .get_mut(&id)
+            .unwrap()
+            .attach_cutoff = Some(u64::MAX);
+        let scheduler = Scheduler::new(Arc::clone(&state), 1);
+        let taken = scheduler.take_thread(&mut memory, Some(&registry), id);
+        assert!(
+            matches!(taken, Err(Stop::Outcome(Outcome::Fault { .. }))),
+            "a refused notification start must report the ABI fault"
+        );
+        let table = state.threads.lock().unwrap();
+        assert!(
+            table.threads[&id].cpu.is_some(),
+            "a refused notification start took the thread's CPU out of the table"
+        );
+        assert_eq!(
+            table.threads[&id].attach_cutoff,
+            Some(u64::MAX),
+            "a take that never started consumed the attach cutoff"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -13037,8 +13218,9 @@ mod wave_pool_tests {
         }
     }
 
-    /// Every slice of these waves must complete normally: preemption is off,
-    /// so a `Parked` completion would be a bug.
+    /// Every slice of these waves must complete normally: the fixtures only
+    /// execute `hlt`, never block, so a `Parked` completion would be a bug (a
+    /// word park is possible only for a blocked address wait).
     fn completed(completions: Vec<WaveCompletion>) -> Vec<WaveDone> {
         completions
             .into_iter()
@@ -13099,6 +13281,32 @@ mod wave_pool_tests {
             "the worker count grew after the first wave"
         );
         assert_eq!(pool.waves(), 2);
+    }
+
+    /// A parked slice is waiting, not runnable: its worker must not shrink
+    /// the number of runnable slices the wave can start. The pool grows one
+    /// worker for the parked slot (bounded by `MAX_PARALLEL_SLICES`), so two
+    /// jobs still run with one worker parked.
+    #[test]
+    fn a_parked_slice_does_not_shrink_the_wave_width() {
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x1000, 0x1000, MemoryPermissions::READ_WRITE_EXECUTE)
+            .unwrap();
+        memory.write_bytes(0x1000, &[0xF4]).unwrap(); // hlt
+        let mut pool = SlicePool::default();
+        pool.ensure(2);
+        // One worker parked on a long wait, as a Parked completion leaves it.
+        pool.workers[0]
+            .parked
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let done = completed(pool.dispatch(jobs(&memory)));
+        assert_eq!(done.len(), 2, "a parked worker shrank the wave");
+        assert_eq!(
+            pool.worker_count(),
+            3,
+            "the pool did not grow for the parked slot"
+        );
     }
 
     /// The wave hands each slice to `settle` the moment it arrives, not after
@@ -13722,6 +13930,262 @@ mod word_park_default_tests {
         assert_eq!(
             blocked_slice_park(true, true, Some(7u32), true),
             (false, None)
+        );
+    }
+}
+
+#[cfg(test)]
+mod bookkeeping_invariant_tests {
+    use super::bookkeeping_violations;
+
+    /// The CIX snapshot's invariant check: a Ready, unsuspended thread that
+    /// is not queued (it would never run again) and a thread whose CPU left
+    /// the table without a host park (its CPU would be lost) are named;
+    /// suspended Ready threads and host-parked slices are not.
+    #[test]
+    fn flags_ready_threads_missing_from_the_queue_and_threads_without_a_cpu() {
+        // (id, ready, suspended, cpu_present)
+        let facts = [
+            (1, true, false, true),   // ready and queued: fine
+            (2, true, false, true),   // ready but not queued: flagged
+            (3, true, true, true),    // suspended ready: may be out, not flagged
+            (4, false, false, false), // no CPU, host-parked: fine
+            (5, false, false, false), // no CPU, not parked: flagged
+            (6, false, false, true),  // blocked with its CPU: fine
+        ];
+        let queued = [1u32, 4];
+        let parked = [4u32];
+        assert_eq!(
+            bookkeeping_violations(&facts, &queued, &parked),
+            (vec![2], vec![5])
+        );
+        // A consistent state reports nothing.
+        assert_eq!(
+            bookkeeping_violations(&[(1, true, false, true)], &[1], &[]),
+            (Vec::new(), Vec::new())
+        );
+    }
+}
+
+#[cfg(test)]
+mod engagement_diagnostic_tests {
+    use super::engagement_engaged;
+    use crate::engagement::{self, DEFAULT_IMAGE_BASE, GuestWords, KNOWN_LAYOUTS, SERIES_X_1_0_2_1};
+    use crate::memory::{GuestMemory, MemoryPermissions};
+
+    /// A non-default mapping base, as a placed image can have.
+    const BASE: u64 = 0x1_4000_0000;
+
+    /// Guest memory holding the picker hub for the known layout at `BASE`,
+    /// with `callback` in the listener list of the layout's event.
+    fn memory_with_hub(callback: u64) -> GuestMemory {
+        let layout = KNOWN_LAYOUTS[0];
+        let target = layout.resolve(BASE);
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(target.hub & !0xfff, 0x2000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let hub = target.hub + 0x100;
+        let buckets = hub + 0x200;
+        let node = hub + 0x300;
+        let listener = hub + 0x400;
+        memory.write_u64(target.hub, hub).unwrap();
+        memory.write_u64(hub + 0x20, buckets).unwrap();
+        memory.write_u64(hub + 0x28, 4).unwrap();
+        memory
+            .write_u64(buckets + u64::from(layout.event % 4) * 8, node)
+            .unwrap();
+        memory.write_u32(node, layout.event).unwrap();
+        memory.write_u64(node + 8, listener).unwrap();
+        memory.write_u64(listener + 8, callback).unwrap();
+        memory
+    }
+
+    /// The detector resolves the layout against the image's real base: the
+    /// same RVA is quoted as 0x142355ef0 under 0x140000000 and 0x152355ef0
+    /// under 0x150000000, and a hub placed at the former is found there.
+    #[test]
+    fn detects_the_picker_listener_at_a_non_default_image_base() {
+        let layout = KNOWN_LAYOUTS[0];
+        let callback = layout.resolve(BASE).callback;
+        assert_eq!(callback, 0x1_4235_5ef0);
+        assert_eq!(layout.resolve(DEFAULT_IMAGE_BASE).callback, 0x1_5235_5ef0);
+        let memory = memory_with_hub(callback);
+        assert_eq!(
+            engagement_engaged(&memory, Some(BASE), Some(SERIES_X_1_0_2_1.prefix)),
+            Some(true),
+            "the hub at {BASE:#x} was not walked"
+        );
+        // The reference default base is a different address space: reading
+        // there finds no hub, so it can never report the listener engaged.
+        assert_eq!(
+            engagement_engaged(
+                &memory,
+                Some(DEFAULT_IMAGE_BASE),
+                Some(SERIES_X_1_0_2_1.prefix)
+            ),
+            Some(false)
+        );
+    }
+
+    /// An unknown build hash is never walked: every guest read would panic.
+    /// Missing image base or hash degrade to `None` instead of a guess.
+    #[test]
+    fn an_unknown_build_hash_or_missing_input_never_reads() {
+        struct PanicOnRead;
+        impl GuestWords for PanicOnRead {
+            fn read_u32(&self, _: u64) -> Option<u32> {
+                panic!("an unknown build was walked")
+            }
+            fn read_u64(&self, _: u64) -> Option<u64> {
+                panic!("an unknown build was walked")
+            }
+        }
+        assert!(!engagement::detect(&PanicOnRead, BASE, "0000000000000000"));
+        let memory = GuestMemory::new();
+        assert_eq!(engagement_engaged(&memory, None, Some("b99f876b74d4a77f")), None);
+        assert_eq!(engagement_engaged(&memory, Some(BASE), None), None);
+    }
+}
+
+#[cfg(test)]
+mod wave_take_hardening_tests {
+    use super::{Outcome, Scheduler, SliceEngine, Stop, Turn};
+    use crate::cpu::{CpuState, ExitReason};
+    use crate::imports::ImportRegistry;
+    use crate::memory::{GuestMemory, MemoryPermissions};
+    use crate::services::modules::{DetachInit, DynamicModuleRegistration};
+    use crate::services::threads::RunState;
+    use crate::services::{MockClock, ServicesState, register_standard_services};
+    use std::sync::{Arc, Mutex};
+
+    /// A wave slice whose `take_thread` is refused by the module catalog (a
+    /// second DLL notification cannot start while one is in flight) must not
+    /// lose its CPU: it goes back on the ready queue and the next pick has to
+    /// be able to run it, not report `Ended` and strand it Ready/CPU-less.
+    #[test]
+    fn a_refused_notification_keeps_the_threads_cpu_and_queue_slot() {
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let mut registry = ImportRegistry::new();
+        register_standard_services(&mut registry, Arc::clone(&state));
+        let modules = registry.module_catalog.get().expect("module catalog");
+        crate::services::modules::register_dynamic_module(
+            &registry,
+            DynamicModuleRegistration {
+                name: "notify.dll".into(),
+                base: 0x40_0000,
+                size: 0x1000,
+                exports: None,
+                detach: Some(DetachInit {
+                    tls_callbacks: Vec::new(),
+                    dll_main: 0x40_0100,
+                }),
+                batch_members: Vec::new(),
+            },
+        )
+        .unwrap();
+        // Another slice is already notifying: a second begin is refused.
+        assert_eq!(
+            modules
+                .begin_thread_notification(Some(u64::MAX))
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(modules.notifying());
+        let mut memory = GuestMemory::new();
+        let main = CpuState::new(0x1000, 0x2000);
+        let main_id = state.attach_scheduler(&main, &memory).unwrap();
+        state
+            .threads
+            .lock()
+            .unwrap()
+            .threads
+            .get_mut(&main_id)
+            .unwrap()
+            .attach_cutoff = Some(u64::MAX);
+        let scheduler = Scheduler::new(Arc::clone(&state), 1);
+        let stop = scheduler
+            .take_thread(&mut memory, Some(&registry), main_id)
+            .expect_err("the refused notification must fail the take");
+        assert!(matches!(
+            stop,
+            Stop::Outcome(Outcome::Fault {
+                reason: ExitReason::ServiceAbiViolation,
+                ..
+            })
+        ));
+        let table = state.threads.lock().unwrap();
+        let thread = &table.threads[&main_id];
+        assert!(
+            thread.cpu.is_some(),
+            "the refused take dropped the CPU: the thread would be stranded Ready/unqueued"
+        );
+        assert_eq!(
+            thread.attach_cutoff,
+            Some(u64::MAX),
+            "the unconsumed attach cutoff was lost"
+        );
+        assert_eq!(thread.run, RunState::Ready);
+        assert!(
+            table.queue.contains(&main_id),
+            "a Ready thread is missing from the ready queue"
+        );
+    }
+
+    /// The forced wake pass still serves an already-due wait when the ready
+    /// queue is momentarily empty (the deadline path a finite `Sleep` takes:
+    /// `Pending::deadline` -> `deadline_due` -> unconditional forced retry).
+    #[test]
+    fn a_due_wait_runs_when_the_ready_queue_is_empty() {
+        const CODE: u64 = 0x10_0000;
+        const STACK: u64 = 0x20_0000;
+        const TEB: u64 = 0x30_0000;
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let registry = ImportRegistry::new();
+        let exit_latch = Mutex::new(None);
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(
+                CODE,
+                0x1000,
+                MemoryPermissions::READ_EXECUTE,
+                &[0xF4; 0x1000],
+            )
+            .unwrap();
+        memory
+            .map_region(STACK, 0x2000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory
+            .map_region(TEB, 0x2000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let mut main = CpuState::new(CODE, STACK + 0x1000);
+        main.gs_base = TEB + 0x1000;
+        let main_id = state.attach_scheduler(&main, &memory).unwrap();
+        {
+            let mut table = state.threads.lock().unwrap();
+            table.queue.clear();
+            // Deadline 0: already due, like a finite sleep whose deadline has
+            // passed.
+            table.park_address_for_test(main_id, 0x50_0000, Some(0));
+        }
+        let scheduler = Scheduler::new(Arc::clone(&state), 1);
+        let mut engine = SliceEngine::Interpreter {
+            registry: &registry,
+            state: &state,
+            exit_latch: &exit_latch,
+        };
+        let mut report = super::ScheduleReport {
+            outcome: Outcome::BudgetExhausted,
+            instructions: 0,
+            turns: 0,
+            peak_threads: 0,
+            main: main.clone(),
+        };
+        let turn = scheduler.turn(&mut engine, &mut memory, main_id, 10_000, &mut report);
+        assert!(
+            matches!(turn, Turn::Stop(Outcome::Halted)),
+            "the due waiter was not serviced with an empty ready queue"
         );
     }
 }

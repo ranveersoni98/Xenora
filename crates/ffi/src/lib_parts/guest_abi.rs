@@ -14,9 +14,7 @@ pub unsafe extern "C" fn xenora_session_create(abi_version: u32, out_session: *m
         if abi_version != XENORA_ABI_VERSION {
             return XENORA_VERSION_MISMATCH;
         }
-        let Ok(mut slots) = SESSIONS.lock() else {
-            return XENORA_INTERNAL_ERROR;
-        };
+        let mut slots = sessions();
         let index = match slots.iter().position(|slot| slot.generation % 2 == 0) {
             Some(index) => index,
             None if slots.len() < MAX_SESSIONS => {
@@ -53,9 +51,7 @@ pub unsafe extern "C" fn xenora_session_create(abi_version: u32, out_session: *m
 #[unsafe(no_mangle)]
 pub extern "C" fn xenora_session_destroy(session: u64) -> i32 {
     guarded(|| {
-        let Ok(mut slots) = SESSIONS.lock() else {
-            return XENORA_INTERNAL_ERROR;
-        };
+        let mut slots = sessions();
         if !is_live(&slots, session) {
             return XENORA_INVALID_HANDLE;
         }
@@ -78,7 +74,7 @@ pub extern "C" fn xenora_session_destroy(session: u64) -> i32 {
 
 /// The live session's frame loop, or the status to return.
 fn session_loop(session: u64) -> Result<Option<Arc<FrameLoop>>, i32> {
-    let slots = SESSIONS.lock().map_err(|_| XENORA_INTERNAL_ERROR)?;
+    let slots = sessions();
     if !is_live(&slots, session) {
         return Err(XENORA_INVALID_HANDLE);
     }
@@ -91,9 +87,7 @@ pub extern "C" fn xenora_session_start_frame_loop(session: u64, frame_count: u32
         if !(1..=XENORA_FRAME_LOOP_MAX_FRAMES).contains(&frame_count) {
             return XENORA_INVALID_ARGUMENT;
         }
-        let Ok(mut slots) = SESSIONS.lock() else {
-            return XENORA_INTERNAL_ERROR;
-        };
+        let mut slots = sessions();
         if !is_live(&slots, session) {
             return XENORA_INVALID_HANDLE;
         }
@@ -112,9 +106,7 @@ pub extern "C" fn xenora_session_start_interactive_loop(session: u64, frame_coun
         if !(1..=XENORA_FRAME_LOOP_MAX_FRAMES).contains(&frame_count) {
             return XENORA_INVALID_ARGUMENT;
         }
-        let Ok(mut slots) = SESSIONS.lock() else {
-            return XENORA_INTERNAL_ERROR;
-        };
+        let mut slots = sessions();
         if !is_live(&slots, session) {
             return XENORA_INVALID_HANDLE;
         }

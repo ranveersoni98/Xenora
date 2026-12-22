@@ -162,7 +162,6 @@ fn monitorx_mwaitx_waiter_parks_until_the_word_changes() {
         std::env::set_var("XENORA_THREADS", "concurrent");
         std::env::set_var("XENORA_CONCURRENT_PAIR", "1");
         std::env::set_var("XENORA_CONCURRENT_SLICES", "4");
-        std::env::set_var("XENORA_MONITOR_PARK", "1");
     }
     let bytes = image();
     let pe = ParsedPe::parse(&bytes).unwrap();

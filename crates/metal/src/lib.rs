@@ -21,9 +21,25 @@ pub mod frame;
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 pub mod metalfx;
 
+pub mod encoder_status;
+
+pub mod log_state;
+
+pub mod counter_sampling;
+
+pub mod capture;
+
 pub mod texture_detile;
 
 pub mod texture_pipeline;
+
+pub mod resource_state_encoder;
+
+pub mod texture_compression;
+
+pub mod mps_bench;
+
+pub mod rasterization_rate;
 
 pub use compute::{
     BlendDraw, BlendFactor, BlendOperation, BlendPass, BlendState, ColorWriteMask,
@@ -52,9 +68,7 @@ pub use sampler::MetalSampler;
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 mod device_memory;
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-pub use device_memory::{
-    AllocatedReading, MetalDeviceMemory, ResidencyAdvice, ResidencyPressure,
-};
+pub use device_memory::{AllocatedReading, MetalDeviceMemory, ResidencyAdvice, ResidencyPressure};
 
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 pub use frame::MetalFrameBackend;
@@ -71,6 +85,8 @@ pub use texture_pipeline::{
     BindingSlot, BoundSampledTexture, MetalRgba8Texture, Rgba8MipLevel, Rgba8Region,
     Rgba8TextureDesc as MetalRgba8TextureDesc,
 };
+
+pub mod indirect_commands;
 
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 pub mod parallel_encode;
@@ -91,7 +107,15 @@ pub mod uma;
 
 pub use uma::{APPLE_VM_PAGE_SIZE, MAX_UMA_BUFFER_BYTES, UmaRunTiming, UmaSharedBuffer};
 
+pub mod argument_table;
+
 pub mod archive;
+
+pub mod dynamic_library;
+
+pub mod function_constants;
+
+pub mod pipeline_data_set;
 
 pub mod resources;
 

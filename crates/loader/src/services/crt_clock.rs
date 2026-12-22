@@ -277,13 +277,15 @@ fn ascii_time(tm: &Tm) -> Option<[u8; 26]> {
     Some(text)
 }
 
-/// The CRT time conversion buffers. The broken-down time is shared by
-/// gmtime and localtime within a guest thread. The asctime/ctime text buffer
-/// retains Xenora's process-wide behavior.
+/// The CRT time conversion buffers. Both the broken-down time and the
+/// asctime/ctime text buffer are shared by the calls within one guest thread
+/// and independent between guest threads, matching the UCRT's per-thread data
+/// block (`__acrt_ptd` holds `_gmtime_buffer`, `_asctime_buffer` and
+/// `_wasctime_buffer`).
 #[derive(Default)]
 pub(crate) struct ClockServices {
     tm_by_teb: BTreeMap<u64, u64>,
-    ascii_static: u64,
+    ascii_by_teb: BTreeMap<u64, u64>,
 }
 
 impl ClockServices {
@@ -306,11 +308,17 @@ impl ClockServices {
     fn ascii_static(
         &mut self,
         memory: &mut GuestMemory,
+        teb: u64,
     ) -> Result<u64, crate::memory::MemoryError> {
-        if self.ascii_static == 0 {
-            self.ascii_static = memory.map_heap_allocation(PROCESS_HEAP, 26)?;
+        if let Some(&address) = self.ascii_by_teb.get(&teb) {
+            return Ok(address);
         }
-        Ok(self.ascii_static)
+        if self.ascii_by_teb.len() >= MAX_TM_BUFFERS {
+            return Err(MemoryError::AllocationFailed);
+        }
+        let address = memory.map_heap_allocation(PROCESS_HEAP, 26)?;
+        self.ascii_by_teb.insert(teb, address);
+        Ok(address)
     }
 
     /// `_gmtime64` and `gmtime`, and `_localtime64` and `localtime`: the
@@ -393,8 +401,8 @@ impl ClockServices {
         Ok(time as u64)
     }
 
-    /// `asctime` into the shared static buffer. Out-of-range fields are
-    /// `EINVAL` with a null return, per the Microsoft page.
+    /// `asctime` into the calling thread's static buffer. Out-of-range fields
+    /// are `EINVAL` with a null return, per the Microsoft page.
     pub(super) fn ascii_time(
         &mut self,
         memory: &mut GuestMemory,
@@ -423,7 +431,7 @@ impl ClockServices {
             let _ = set_errno(memory, teb, EINVAL);
             return Ok(0);
         };
-        let buffer = self.ascii_static(memory).map_err(fault)?;
+        let buffer = self.ascii_static(memory, teb).map_err(fault)?;
         memory.write_bytes(buffer, &bytes).map_err(fault)?;
         Ok(buffer)
     }
@@ -839,5 +847,60 @@ fn week_of_year(tm: &Tm, first: i32) -> i32 {
 impl crate::services::ServicesState {
     pub(crate) fn crt_clock(&self) -> std::sync::MutexGuard<'_, ClockServices> {
         self.crt_clock.lock().expect("CRT clock state")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_tm(memory: &mut GuestMemory, second: i32) -> u64 {
+        let address = memory
+            .map_heap_allocation(PROCESS_HEAP, 36)
+            .expect("tm allocation");
+        Tm {
+            sec: second,
+            min: 0,
+            hour: 0,
+            mday: 1,
+            mon: 0,
+            year: 100,
+            wday: 6,
+            yday: 0,
+            isdst: 0,
+        }
+        .write(memory, address)
+        .expect("tm write");
+        address
+    }
+
+    fn text(memory: &GuestMemory, address: u64) -> String {
+        let mut bytes = [0u8; 25];
+        memory.read_bytes(address, &mut bytes).expect("asctime text");
+        String::from_utf8(bytes.to_vec()).expect("ascii")
+    }
+
+    #[test]
+    fn asctime_buffer_is_independent_per_guest_thread() {
+        let mut memory = GuestMemory::new();
+        let mut clock = ClockServices::default();
+        let first_tm = write_tm(&mut memory, 1);
+        let second_tm = write_tm(&mut memory, 2);
+
+        let first = clock.ascii_time(&mut memory, 0x1000, first_tm).unwrap();
+        let second = clock.ascii_time(&mut memory, 0x2000, second_tm).unwrap();
+        assert_ne!(first, second, "two guest threads must not share one buffer");
+        assert!(text(&memory, first).contains("00:00:01"));
+        assert!(text(&memory, second).contains("00:00:02"));
+
+        // A later conversion on one thread keeps its own buffer and leaves
+        // the other thread's text untouched.
+        let first_again_tm = write_tm(&mut memory, 3);
+        assert_eq!(
+            clock.ascii_time(&mut memory, 0x1000, first_again_tm).unwrap(),
+            first
+        );
+        assert!(text(&memory, first).contains("00:00:03"));
+        assert!(text(&memory, second).contains("00:00:02"));
     }
 }

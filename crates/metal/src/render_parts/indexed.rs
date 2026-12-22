@@ -76,6 +76,80 @@ pub struct IndexedPass<'a> {
     pub texture: Option<&'a Bc1Upload<'a>>,
 }
 
+/// The fragment variant one draw needs; the depth and indexed passes share
+/// the same two shaders.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FillVariant {
+    Flat,
+    Textured,
+}
+
+impl FillVariant {
+    fn of(fill: DepthFill) -> Self {
+        match fill {
+            DepthFill::Flat(_) => Self::Flat,
+            DepthFill::Bc1Texture => Self::Textured,
+        }
+    }
+
+    fn function(self) -> &'static str {
+        match self {
+            Self::Flat => "depth_flat",
+            Self::Textured => "depth_textured",
+        }
+    }
+}
+
+/// Values built on demand during one pass and kept for the rest of it.
+///
+/// A failed build stores nothing, so a later request retries instead of
+/// treating the failure as a cached value. Passes have at most 16 draws, so
+/// the linear scan is cheaper than a hash map.
+struct PassMemo<K, V> {
+    entries: Vec<(K, V)>,
+}
+
+impl<K, V> Default for PassMemo<K, V> {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+}
+
+/// Identity of a compiled library for the shared pipeline cache, matching
+/// the key `render_rgba8_internal` builds so identical MSL shares entries.
+fn library_identity(source: &str, options: &MTLCompileOptions) -> LibraryIdentity {
+    if crate::archive::library_options_cache_eligible(options) {
+        LibraryIdentity::Hashed(crate::archive::library_cache_id(source, options))
+    } else {
+        LibraryIdentity::Text(source.to_owned())
+    }
+}
+
+impl<K: PartialEq, V> PassMemo<K, V> {
+    /// The value for `key`, building it first if it is not held yet.
+    fn get_or_try_insert_with<E>(
+        &mut self,
+        key: K,
+        build: impl FnOnce() -> Result<V, E>,
+    ) -> Result<&V, E> {
+        if let Some(index) = self.entries.iter().position(|(held, _)| *held == key) {
+            return Ok(&self.entries[index].1);
+        }
+        let value = build()?;
+        self.entries.push((key, value));
+        Ok(&self.entries.last().expect("just pushed").1)
+    }
+
+    fn get(&self, key: &K) -> Option<&V> {
+        self.entries
+            .iter()
+            .find(|(held, _)| held == key)
+            .map(|(_, value)| value)
+    }
+}
+
 impl NativeCompute {
     /// Draw an indexed offscreen pass and read back its colour.
     ///
@@ -115,17 +189,29 @@ impl NativeCompute {
         autoreleasepool(|_| {
             let options = compile_options()?;
             let library = self.compile_library(DEPTH_SOURCE, &options)?;
-            let vertex = find_function(&library, "depth_vertex")?;
-            let flat = self.depth_pipeline(
-                &vertex,
-                &*find_function(&library, "depth_flat")?,
-                MTLPixelFormat::Invalid,
-            )?;
-            let textured = self.depth_pipeline(
-                &vertex,
-                &*find_function(&library, "depth_textured")?,
-                MTLPixelFormat::Invalid,
-            )?;
+            let identity = library_identity(DEPTH_SOURCE, &options);
+            let library_id = match &identity {
+                LibraryIdentity::Hashed(id) => Some(*id),
+                LibraryIdentity::Text(_) => None,
+            };
+            let vertex = self.function_for_library(&library, library_id, "depth_vertex")?;
+            // Build only the fragment variants this pass actually draws, once
+            // each, before encoding starts; the shared pipeline cache reuses
+            // them across passes. A failed build is not stored, so the next
+            // request retries it.
+            let mut pipelines = PassMemo::default();
+            for draw in pass.draws {
+                let variant = FillVariant::of(draw.fill);
+                pipelines.get_or_try_insert_with(variant, || {
+                    self.depth_pipeline(
+                        &vertex,
+                        &*self.function_for_library(&library, library_id, variant.function())?,
+                        ["depth_vertex", variant.function()],
+                        &identity,
+                        MTLPixelFormat::Invalid,
+                    )
+                })?;
+            }
             // Reuse a pooled Shared target when one of this extent is idle:
             // the pass clears it on load and the readback below runs only
             // after completion, so a recycled texture is invisible here.
@@ -200,7 +286,11 @@ impl NativeCompute {
                     encoder.setVertexBuffer_offset_atIndex(Some(&positions), 0, 0);
                     match draw.fill {
                         DepthFill::Flat(rgba) => {
-                            encoder.setRenderPipelineState(&flat);
+                            encoder.setRenderPipelineState(
+                                pipelines
+                                    .get(&FillVariant::Flat)
+                                    .expect("variant requested above"),
+                            );
                             let rgba = rgba.map(|value| f32::from(value) / 255.0);
                             encoder.setFragmentBytes_length_atIndex(
                                 NonNull::from(&rgba).cast(),
@@ -209,7 +299,11 @@ impl NativeCompute {
                             );
                         }
                         DepthFill::Bc1Texture => {
-                            encoder.setRenderPipelineState(&textured);
+                            encoder.setRenderPipelineState(
+                                pipelines
+                                    .get(&FillVariant::Textured)
+                                    .expect("variant requested above"),
+                            );
                             encoder.setFragmentTexture_atIndex(bc1.as_deref(), 0);
                             encoder.setFragmentBytes_length_atIndex(
                                 NonNull::from(&extent).cast(),
@@ -363,4 +457,96 @@ fn validate_depth_pass(pass: &DepthPass<'_>) -> Result<(), MetalError> {
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod pass_memo_tests {
+    use super::*;
+
+    #[test]
+    fn unused_variant_creates_no_pipeline() {
+        let mut memo: PassMemo<FillVariant, u32> = PassMemo::default();
+        let mut builds = 0;
+        for fill in [DepthFill::Flat([1, 2, 3, 4]), DepthFill::Flat([5, 6, 7, 8])] {
+            memo.get_or_try_insert_with(FillVariant::of(fill), || {
+                builds += 1;
+                Ok::<u32, ()>(builds)
+            })
+            .unwrap();
+        }
+        assert_eq!(builds, 1);
+        assert!(memo.get(&FillVariant::Textured).is_none());
+    }
+
+    #[test]
+    fn first_request_creates_one_and_repeats_create_none() {
+        let mut memo: PassMemo<FillVariant, u32> = PassMemo::default();
+        let mut builds = 0;
+        for _ in 0..3 {
+            let value = memo
+                .get_or_try_insert_with(FillVariant::Flat, || {
+                    builds += 1;
+                    Ok::<u32, ()>(builds)
+                })
+                .unwrap();
+            assert_eq!(*value, 1);
+        }
+        assert_eq!(builds, 1);
+    }
+
+    #[test]
+    fn a_different_variant_creates_only_the_missing_one() {
+        let mut memo: PassMemo<FillVariant, u32> = PassMemo::default();
+        let mut builds = 0;
+        let request =
+            |memo: &mut PassMemo<FillVariant, u32>, builds: &mut u32, variant: FillVariant| {
+                *memo
+                    .get_or_try_insert_with(variant, || {
+                        *builds += 1;
+                        Ok::<u32, ()>(*builds)
+                    })
+                    .unwrap()
+            };
+        assert_eq!(request(&mut memo, &mut builds, FillVariant::Flat), 1);
+        assert_eq!(request(&mut memo, &mut builds, FillVariant::Textured), 2);
+        assert_eq!(request(&mut memo, &mut builds, FillVariant::Flat), 1);
+        assert_eq!(builds, 2);
+    }
+
+    #[test]
+    fn a_pass_requests_each_draw_variant_once() {
+        let fills = [
+            DepthFill::Flat([0; 4]),
+            DepthFill::Bc1Texture,
+            DepthFill::Flat([1; 4]),
+        ];
+        let mut memo: PassMemo<FillVariant, u32> = PassMemo::default();
+        let mut builds = 0;
+        for fill in fills {
+            memo.get_or_try_insert_with(FillVariant::of(fill), || {
+                builds += 1;
+                Ok::<u32, ()>(builds)
+            })
+            .unwrap();
+        }
+        assert_eq!(builds, 2);
+    }
+
+    #[test]
+    fn a_failed_creation_is_retried_not_cached() {
+        let mut memo: PassMemo<FillVariant, u32> = PassMemo::default();
+        let mut builds = 0;
+        let first = memo.get_or_try_insert_with(FillVariant::Flat, || {
+            builds += 1;
+            Err::<u32, &str>("no device")
+        });
+        assert_eq!(first, Err("no device"));
+        assert!(memo.get(&FillVariant::Flat).is_none());
+        let second = memo.get_or_try_insert_with(FillVariant::Flat, || {
+            builds += 1;
+            Ok::<u32, &str>(builds)
+        });
+        assert_eq!(second, Ok(&2));
+        assert_eq!(builds, 2);
+    }
 }

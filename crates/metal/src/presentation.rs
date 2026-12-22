@@ -19,11 +19,11 @@ use objc2_core_foundation::CGSize;
 use objc2_foundation::{NSDictionary, NSString};
 use objc2_metal::{
     MTLBlitCommandEncoder, MTLBuffer, MTLClearColor, MTLCommandBuffer, MTLCommandBufferStatus,
-    MTLCommandEncoder, MTLCommandQueue, MTLDevice, MTLDrawable, MTLLoadAction, MTLOrigin,
-    MTLPixelFormat, MTLPrimitiveType, MTLRegion, MTLRenderCommandEncoder, MTLRenderPassDescriptor,
-    MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLResidencySet, MTLResource,
-    MTLResourceOptions, MTLSharedEvent, MTLSize, MTLStorageMode, MTLStoreAction, MTLTexture,
-    MTLTextureDescriptor, MTLTextureType, MTLTextureUsage, MTLViewport,
+    MTLCommandEncoder, MTLCommandQueue, MTLDevice, MTLDrawable, MTLFunction, MTLLoadAction,
+    MTLOrigin, MTLPixelFormat, MTLPrimitiveType, MTLRegion, MTLRenderCommandEncoder,
+    MTLRenderPassDescriptor, MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLResidencySet,
+    MTLResource, MTLResourceOptions, MTLSharedEvent, MTLSize, MTLStorageMode, MTLStoreAction,
+    MTLTexture, MTLTextureDescriptor, MTLTextureType, MTLTextureUsage, MTLViewport,
 };
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 use xenora_texture::{FilterMode, SamplerDesc};
@@ -31,6 +31,7 @@ use xenora_texture::{FilterMode, SamplerDesc};
 use crate::compute::{
     MetalError, NativeCompute, check_command_status, compile_options, find_function,
 };
+use crate::frame::compile_static_library;
 use crate::metalfx::{
     MetalFxLanczosConfig, MetalFxLanczosPrepared, MetalFxLanczosStage, MetalFxMode, MetalFxRoute,
     MetalFxSpatialConfig, MetalFxSpatialPrepared, MetalFxSpatialStage, macos_version,
@@ -946,7 +947,10 @@ pub struct MetalPresenter {
     /// re-enters this presenter, and slot reuse follows the same
     /// retirement rule as `source_ring` (see `StagingBufferRing`).
     staging_buffers: RefCell<StagingBufferRing>,
-    pipelines: Option<PresentPipelines>,
+    /// Present-quad GPU objects, each variant created on first demand in
+    /// `ensure_present_quad`. Empty at construction: nothing here is built
+    /// ahead of a real request.
+    pipelines: PresentPipelines,
     post_processor: Option<Box<dyn PresentationPostProcessor>>,
     last_frame_instant: Option<Instant>,
     stats: PresentationStats,
@@ -1204,18 +1208,125 @@ struct CachedSourceTexture {
     texture: Retained<ProtocolObject<dyn MTLTexture>>,
 }
 
+/// Present-quad GPU objects. Every variant is created on first request and
+/// cached independently: asking for one format or filter never builds its
+/// siblings, and a failed build leaves only its own slot empty so the next
+/// request retries it.
+#[derive(Default)]
 struct PresentPipelines {
-    pipeline_rgba8: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
-    pipeline_bgra8: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
-    sampler_nearest: MetalSampler,
-    sampler_bilinear: MetalSampler,
-    /// Cached quad render-pass descriptor, configured once (clear to
-    /// opaque black, store) at pipeline construction so the per-frame
-    /// quad in `encode_present_quad` only swaps the attachment texture
-    /// instead of allocating a fresh descriptor (and attachments array)
-    /// every frame. The attachment texture is cleared after each encode
-    /// so the cache never pins a drawable between frames.
-    quad_render_pass: Retained<MTLRenderPassDescriptor>,
+    pso_rgba8: Option<Retained<ProtocolObject<dyn MTLRenderPipelineState>>>,
+    pso_bgra8: Option<Retained<ProtocolObject<dyn MTLRenderPipelineState>>>,
+    sampler_nearest: Option<MetalSampler>,
+    sampler_bilinear: Option<MetalSampler>,
+    /// Cached quad render-pass descriptor, configured on first demand
+    /// (clear to opaque black, store) so the per-frame quad in
+    /// `encode_present_quad` only swaps the attachment texture instead of
+    /// allocating a fresh descriptor (and attachments array) every frame.
+    /// The attachment texture is cleared after each encode so the cache
+    /// never pins a drawable between frames.
+    quad_render_pass: Option<Retained<MTLRenderPassDescriptor>>,
+}
+
+impl PresentPipelines {
+    fn pso(
+        &self,
+        format: MTLPixelFormat,
+    ) -> Option<&Retained<ProtocolObject<dyn MTLRenderPipelineState>>> {
+        match format {
+            LAYER_PIXEL_FORMAT => self.pso_bgra8.as_ref(),
+            _ => self.pso_rgba8.as_ref(),
+        }
+    }
+
+    fn pso_slot(
+        &mut self,
+        format: MTLPixelFormat,
+    ) -> &mut Option<Retained<ProtocolObject<dyn MTLRenderPipelineState>>> {
+        match format {
+            LAYER_PIXEL_FORMAT => &mut self.pso_bgra8,
+            _ => &mut self.pso_rgba8,
+        }
+    }
+
+    fn sampler(&self, filter: UpscaleFilter) -> Option<&MetalSampler> {
+        match filter {
+            UpscaleFilter::Bilinear => self.sampler_bilinear.as_ref(),
+            UpscaleFilter::Nearest => self.sampler_nearest.as_ref(),
+        }
+    }
+
+    fn sampler_slot(&mut self, filter: UpscaleFilter) -> &mut Option<MetalSampler> {
+        match filter {
+            UpscaleFilter::Bilinear => &mut self.sampler_bilinear,
+            UpscaleFilter::Nearest => &mut self.sampler_nearest,
+        }
+    }
+}
+
+/// Returns the cached value in `slot`, creating it with `build` on first
+/// request only. A failed build returns its error with the slot still empty,
+/// so nothing is cached as success and the next request retries; a slot that
+/// already holds a value is returned without calling `build` at all.
+fn get_or_try_init<T, E>(
+    slot: &mut Option<T>,
+    build: impl FnOnce() -> Result<T, E>,
+) -> Result<&T, E> {
+    if let Some(value) = slot {
+        return Ok(value);
+    }
+    let value = build()?;
+    Ok(slot.insert(value))
+}
+
+fn present_sampler_desc(filter: UpscaleFilter) -> SamplerDesc {
+    match filter {
+        UpscaleFilter::Bilinear => SamplerDesc {
+            min_filter: FilterMode::Linear,
+            mag_filter: FilterMode::Linear,
+            ..SamplerDesc::nearest_clamp()
+        },
+        UpscaleFilter::Nearest => SamplerDesc::nearest_clamp(),
+    }
+}
+
+fn build_present_pso(
+    device: &ProtocolObject<dyn MTLDevice>,
+    vertex: &ProtocolObject<dyn MTLFunction>,
+    fragment: &ProtocolObject<dyn MTLFunction>,
+    format: MTLPixelFormat,
+) -> Result<Retained<ProtocolObject<dyn MTLRenderPipelineState>>, MetalError> {
+    let desc = MTLRenderPipelineDescriptor::new();
+    desc.setVertexFunction(Some(vertex));
+    desc.setFragmentFunction(Some(fragment));
+    // SAFETY: slot 0 is the single color attachment.
+    unsafe {
+        desc.colorAttachments()
+            .objectAtIndexedSubscript(0)
+            .setPixelFormat(format);
+    }
+    device
+        .newRenderPipelineStateWithDescriptor_error(&desc)
+        .map_err(|error| {
+            MetalError::new(
+                "newRenderPipelineState",
+                error.localizedDescription().to_string(),
+            )
+        })
+}
+
+fn new_quad_render_pass() -> Retained<MTLRenderPassDescriptor> {
+    let pass = MTLRenderPassDescriptor::renderPassDescriptor();
+    // SAFETY: slot 0 is the single color attachment.
+    let attachment = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
+    attachment.setLoadAction(MTLLoadAction::Clear);
+    attachment.setStoreAction(MTLStoreAction::Store);
+    attachment.setClearColor(MTLClearColor {
+        red: 0.0,
+        green: 0.0,
+        blue: 0.0,
+        alpha: 1.0,
+    });
+    pass
 }
 
 struct SubmittedFrame {
@@ -1697,7 +1808,7 @@ impl NativeCompute {
         };
         let queue = Message::retain(self.queue());
         let queue_residency_set = adopt_present_residency_set(&target);
-        let mut presenter = MetalPresenter {
+        let presenter = MetalPresenter {
             flight_limit,
             device: Message::retain(self.device()),
             queue,
@@ -1713,7 +1824,7 @@ impl NativeCompute {
             submitted: VecDeque::with_capacity(flight_limit),
             source_ring: [None, None, None],
             staging_buffers: RefCell::new(StagingBufferRing::new()),
-            pipelines: None,
+            pipelines: PresentPipelines::default(),
             post_processor: None,
             last_frame_instant: None,
             stats: PresentationStats::default(),
@@ -1734,24 +1845,12 @@ impl NativeCompute {
             installed_layer_colorspace,
             layer_colorspace_divergence_logged: false,
         };
-        // Warm the present quad pipelines now, at construction, instead
-        // of lazily on the first quad encode. A lazy first build lands
-        // mid-frame on the presenting thread — after `nextDrawable`
-        // has taken a drawable and before `finish` presents it — so
-        // the opening (or the first real guest frame after clear/upload
-        // loading frames, which never need the quad) stalls with a
-        // drawable held and the pool starved behind it. Building here
-        // also refuses a presenter whose shader/pipeline creation will
-        // fail at startup, not on the first presented frame. This
-        // mirrors SlaktarnVI's lessons: its issue #9 opening cutscene
-        // ran at 3–8 fps while new pipelines were compiled live
-        // (https://github.com/Slaktarn700/SlaktarnVI/issues/9), its
-        // first start builds pipelines before the menu (README,
-        // "Play"), and release 2026-12-08 (#2761) refuses unsupported
-        // cards at the start instead of crashing later. The lazy check
-        // in `ensure_pipelines` stays as a safety net for any future
-        // construction path that skips this call.
-        presenter.ensure_pipelines()?;
+        // Present-quad pipelines, samplers and the quad render pass are
+        // created on first demand in `ensure_present_quad`, never here:
+        // construction performs no shader or PSO work. A runtime that
+        // cannot build them surfaces the Metal error from that first
+        // request (a named operation, never a silent fallback) instead of
+        // refusing an otherwise usable presenter at startup.
         Ok(presenter)
     }
 }
@@ -2152,81 +2251,36 @@ impl MetalPresenter {
         Ok(texture)
     }
 
-    fn ensure_pipelines(&mut self) -> Result<&PresentPipelines, MetalError> {
-        if self.pipelines.is_none() {
-            let options = compile_options()?;
-            let source = NSString::from_str(PRESENT_SHADER_SOURCE);
-            let library = self
-                .device
-                .newLibraryWithSource_options_error(&source, Some(&options))
-                .map_err(|error| {
-                    MetalError::new(
-                        "newLibraryWithSource",
-                        error.localizedDescription().to_string(),
-                    )
-                })?;
-            let vertex = find_function(&library, "xenora_present_vertex")?;
-            let fragment = find_function(&library, "xenora_present_fragment")?;
-            let build_pso = |format: MTLPixelFormat| -> Result<
-                Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
-                MetalError,
-            > {
-                let desc = MTLRenderPipelineDescriptor::new();
-                desc.setVertexFunction(Some(&vertex));
-                desc.setFragmentFunction(Some(&fragment));
-                // SAFETY: slot 0 is the single color attachment.
-                unsafe {
-                    desc.colorAttachments()
-                        .objectAtIndexedSubscript(0)
-                        .setPixelFormat(format);
-                }
-                self.device
-                    .newRenderPipelineStateWithDescriptor_error(&desc)
-                    .map_err(|error| {
-                        MetalError::new(
-                            "newRenderPipelineState",
-                            error.localizedDescription().to_string(),
-                        )
-                    })
-            };
-            let pipeline_rgba8 = build_pso(PRESENT_PIXEL_FORMAT)?;
-            let pipeline_bgra8 = build_pso(LAYER_PIXEL_FORMAT)?;
-            let sampler_nearest = MetalSampler::new(&self.device, SamplerDesc::nearest_clamp())?;
-            let sampler_bilinear = MetalSampler::new(
-                &self.device,
-                SamplerDesc {
-                    min_filter: FilterMode::Linear,
-                    mag_filter: FilterMode::Linear,
-                    ..SamplerDesc::nearest_clamp()
-                },
-            )?;
-            // Configure the cached quad pass once: slot 0 clears to
-            // opaque black and stores, for every frame. Per frame the
-            // quad only sets (and then clears) the attachment texture.
-            let quad_render_pass = MTLRenderPassDescriptor::renderPassDescriptor();
-            // SAFETY: slot 0 is the single color attachment.
-            let quad_attachment = unsafe {
-                quad_render_pass
-                    .colorAttachments()
-                    .objectAtIndexedSubscript(0)
-            };
-            quad_attachment.setLoadAction(MTLLoadAction::Clear);
-            quad_attachment.setStoreAction(MTLStoreAction::Store);
-            quad_attachment.setClearColor(MTLClearColor {
-                red: 0.0,
-                green: 0.0,
-                blue: 0.0,
-                alpha: 1.0,
-            });
-            self.pipelines = Some(PresentPipelines {
-                pipeline_rgba8,
-                pipeline_bgra8,
-                sampler_nearest,
-                sampler_bilinear,
-                quad_render_pass,
-            });
+    /// Creates exactly the present-quad variant this call will use: the PSO
+    /// for `format` and the sampler for `filter`. Each variant is cached
+    /// independently, a cached variant is never rebuilt, and a failed build
+    /// leaves only its own slot empty so the next request retries it without
+    /// disturbing the others. Nothing is created before a real request.
+    fn ensure_present_quad(
+        &mut self,
+        format: MTLPixelFormat,
+        filter: UpscaleFilter,
+    ) -> Result<&PresentPipelines, MetalError> {
+        if self.pipelines.pso(format).is_none() {
+            let device = &self.device;
+            get_or_try_init(self.pipelines.pso_slot(format), || {
+                let options = compile_options()?;
+                let library = compile_static_library(device, PRESENT_SHADER_SOURCE, &options)?;
+                let vertex = find_function(&library, "xenora_present_vertex")?;
+                let fragment = find_function(&library, "xenora_present_fragment")?;
+                build_present_pso(device, &vertex, &fragment, format)
+            })?;
         }
-        Ok(self.pipelines.as_ref().expect("initialized above"))
+        if self.pipelines.sampler(filter).is_none() {
+            let device = &self.device;
+            get_or_try_init(self.pipelines.sampler_slot(filter), || {
+                MetalSampler::new(device, present_sampler_desc(filter))
+            })?;
+        }
+        if self.pipelines.quad_render_pass.is_none() {
+            self.pipelines.quad_render_pass = Some(new_quad_render_pass());
+        }
+        Ok(&self.pipelines)
     }
 
     /// Resize the surface after every submitted frame has completed. Headless
@@ -2418,9 +2472,12 @@ impl MetalPresenter {
     /// This is the `CAMetalDisplayLink` companion to [`Self::acquire_frame`]:
     /// a display-link callback must draw into `update.drawable()` and never
     /// call `nextDrawable` there (the link already vends the drawable for
-    /// that tick). The bounded frames-in-flight retirement, command-buffer
-    /// creation and sequence-event wait mirror `acquire_frame` exactly,
-    /// except the previous frame's signal is not held on the CPU here
+    /// that tick). Command-buffer creation and the sequence-event wait
+    /// mirror `acquire_frame`, but the frames-in-flight retirement is
+    /// non-blocking here: it retires only frames already complete and
+    /// defers the tick with a retryable error otherwise, so the callback
+    /// never waits on the shared presentation event. The previous
+    /// frame's signal is likewise not held on the CPU here
     /// (see `previous_frame_cpu_hold_required`): blocking the link
     /// callback would collapse the flight limit to depth 1 and overrun
     /// the tick's target presentation time. The
@@ -2452,7 +2509,21 @@ impl MetalPresenter {
             let sequence = self.next_sequence;
             if sequence > self.flight_limit as u64 {
                 let required = sequence - self.flight_limit as u64;
-                self.retire_through(required)?;
+                // Never wait here: this runs in the display-link callback
+                // (the main run-loop thread), and blocking it on the
+                // shared presentation event overruns the tick's target
+                // presentation time. Retire only frames already complete;
+                // otherwise defer this tick (no sequence consumed), which
+                // the caller retries on the next tick.
+                if !self.try_retire_through(required)? {
+                    return Err(MetalError::new(
+                        "presentation wait",
+                        format!(
+                            "frame {required} has not completed; display-link acquire \
+                             is non-blocking and defers this tick"
+                        ),
+                    ));
+                }
             }
             if self.width == 0 || self.height == 0 {
                 return Err(MetalError::new(
@@ -2668,17 +2739,48 @@ impl MetalPresenter {
 
     fn retire_through(&mut self, sequence: u64) -> Result<(), MetalError> {
         self.wait_for_frame(sequence)?;
+        self.retire_completed_through(sequence);
+        Ok(())
+    }
+
+    /// Retire already-complete frames up to `sequence` without waiting.
+    /// Returns whether `sequence` is retired afterwards.
+    ///
+    /// The pop target is capped by [`nonblocking_retire_target`] at the
+    /// contiguous completed sequence, so an in-flight frame is never
+    /// popped and its ring/staging slot is never reused while the GPU may
+    /// still read it. A terminal command error or an untracked frame that
+    /// can never signal fails fast through
+    /// [`Self::check_previous_frame_blocker`]; a merely running frame
+    /// defers the tick instead of blocking the caller.
+    fn try_retire_through(&mut self, sequence: u64) -> Result<bool, MetalError> {
+        if sequence <= self.retired_sequence {
+            return Ok(true);
+        }
+        self.check_previous_frame_blocker(sequence)?;
+        let completed = self.completed_sequence();
+        self.retire_completed_through(nonblocking_retire_target(sequence, completed));
+        Ok(self.retired_sequence >= sequence)
+    }
+
+    /// Pop every submitted frame up to `sequence` and fold its GPU
+    /// timestamps into the stats. The caller must already have
+    /// established that each such frame is complete (a successful
+    /// `wait_for_frame`, or a target capped by `completed_sequence`).
+    fn retire_completed_through(&mut self, sequence: u64) {
         while self
             .submitted
             .front()
             .is_some_and(|frame| frame.sequence <= sequence)
         {
-            // `wait_for_frame` succeeded: for a not-yet-retired target it
-            // only returns once every queued frame up to `sequence` was
+            // The caller established completion: `wait_for_frame` only
+            // returns once every queued frame up to `sequence` was
             // observed `Completed` (a terminal status) with its shared
-            // event signaled, so each such command buffer's GPU
-            // timestamps are final. Sample them here, before the frame
-            // is popped. The watermark advances on the first attempt
+            // event signaled, and the non-blocking caller caps
+            // `sequence` at `completed_sequence()`. Each such command
+            // buffer's GPU timestamps are therefore final. Sample them
+            // here, before the frame is popped. The watermark advances
+            // on the first attempt
             // whether or not the timestamps pass the guard, so each
             // sequence is sampled at most once across repeated calls.
             let (frame_sequence, duration_ns) = {
@@ -2699,7 +2801,6 @@ impl MetalPresenter {
             let frame = self.submitted.pop_front().expect("front checked above");
             self.retired_sequence = frame.sequence;
         }
-        Ok(())
     }
 
     fn wait_for_frame(&self, sequence: u64) -> Result<(), MetalError> {
@@ -3244,31 +3345,25 @@ impl PresentFrame<'_> {
         target_extent: (usize, usize),
     ) -> Result<PresentationStageDesc, MetalError> {
         let target_format = self.texture.pixelFormat();
-        self.presenter.ensure_pipelines()?;
-        let pipelines = self.presenter.pipelines.as_ref().expect("ensured above");
-        let pso = match target_format {
-            LAYER_PIXEL_FORMAT => &pipelines.pipeline_bgra8,
-            _ => &pipelines.pipeline_rgba8,
-        };
-        let sampler = match filter {
-            UpscaleFilter::Bilinear => pipelines.sampler_bilinear.raw(),
-            UpscaleFilter::Nearest => pipelines.sampler_nearest.raw(),
-        };
+        let pipelines = self.presenter.ensure_present_quad(target_format, filter)?;
+        let pso = pipelines.pso(target_format).expect("ensured above");
+        let sampler = pipelines.sampler(filter).expect("ensured above").raw();
 
         autoreleasepool(|_| {
-            // Reuse the cached pass descriptor (load/store/clear colour
-            // configured once in `ensure_pipelines`); per frame only the
-            // attachment texture changes. The texture is cleared again
-            // after encoding so the cached descriptor never pins a
-            // drawable between frames — the ended encoder/command
-            // buffer retains what the GPU still needs. This removes the
-            // per-frame descriptor + attachments-array allocations and
-            // the three repeat load/store/clear state sets, with the
-            // same attachment, clear colour and store action as before.
-            let pass = &pipelines.quad_render_pass;
+            // Reuse the cached pass descriptor (store/clear colour
+            // configured on first demand in `ensure_present_quad`); per frame the
+            // attachment texture and the load action change. A full-target
+            // viewport lets the quad overwrite every pixel, so the load
+            // action becomes `DontCare` and the clear write is skipped;
+            // letterbox/pillarbox bars still need the clear. The texture
+            // is cleared again after encoding so the cached descriptor
+            // never pins a drawable between frames — the ended
+            // encoder/command buffer retains what the GPU still needs.
+            let pass = pipelines.quad_render_pass.as_ref().expect("ensured above");
             // SAFETY: slot 0 is the target attachment.
             let attachment = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
             attachment.setTexture(Some(&self.texture));
+            attachment.setLoadAction(load_action_for(viewport_rect, target_extent));
             let encoder = match self.command.renderCommandEncoderWithDescriptor(pass) {
                 Some(encoder) => encoder,
                 None => {
@@ -3803,6 +3898,17 @@ where
     Ok(())
 }
 
+/// Highest sequence a non-blocking retirement may pop, given the sequence
+/// the flight limit requires retired and the presenter's contiguous
+/// completed sequence. Capped at both: never past `required` (that would
+/// retire more than the caller asked for) and never past `completed`
+/// (that would pop an in-flight frame whose ring/staging slot the GPU may
+/// still be reading). Pure so the display-link acquire's no-wait boundary
+/// is testable without a GPU.
+fn nonblocking_retire_target(required: u64, completed: u64) -> u64 {
+    required.min(completed)
+}
+
 /// Whether the timed (`presentDrawable:afterMinimumDuration:`) present path
 /// may be used for a frame: only when construction-time 30 Hz pacing was
 /// requested *and* no `CAMetalDisplayLink` is active, because timed presents
@@ -3957,6 +4063,30 @@ fn present_texture_route(
         PresentTextureRoute::Blit
     } else {
         PresentTextureRoute::Quad
+    }
+}
+
+/// Pure load-action choice for the presentation quad pass. When the
+/// viewport covers the whole target the quad overwrites every pixel, so
+/// the previous contents are dead and `DontCare` avoids a full-target
+/// clear write. Letterbox/pillarbox bars (or any smaller viewport) are
+/// not covered by the quad and must still be cleared to the configured
+/// colour.
+///
+/// Apple documents the semantics of the actions on
+/// <https://developer.apple.com/documentation/metal/mtlloadaction>:
+/// `Clear` discards the existing contents and fills the attachment with
+/// the clear colour, while `DontCare` leaves the contents undefined and
+/// lets the implementation skip the load (and, for a render target that
+/// is fully overwritten, the fill).
+fn load_action_for(
+    viewport: (usize, usize, usize, usize),
+    target: (usize, usize),
+) -> MTLLoadAction {
+    if viewport == (0, 0, target.0, target.1) {
+        MTLLoadAction::DontCare
+    } else {
+        MTLLoadAction::Clear
     }
 }
 
@@ -4439,6 +4569,24 @@ mod tests {
     }
 
     #[test]
+    fn nonblocking_retire_target_never_pops_an_incomplete_frame() {
+        // Nothing completed: the target stays at the retired watermark,
+        // so the display-link acquire pops nothing and returns a
+        // retryable defer instead of waiting.
+        assert_eq!(nonblocking_retire_target(1, 0), 0);
+        assert_eq!(nonblocking_retire_target(5, 0), 0);
+        // Partial completion pops exactly the completed prefix.
+        assert_eq!(nonblocking_retire_target(5, 3), 3);
+        // Coverage is inclusive and never retires past the request.
+        assert_eq!(nonblocking_retire_target(5, 5), 5);
+        assert_eq!(nonblocking_retire_target(5, 9), 5);
+        // Boundary values do not wrap.
+        assert_eq!(nonblocking_retire_target(0, 0), 0);
+        assert_eq!(nonblocking_retire_target(u64::MAX, 7), 7);
+        assert_eq!(nonblocking_retire_target(7, u64::MAX), 7);
+    }
+
+    #[test]
     fn flight_limit_defaults_to_two_and_env_accepts_only_two_or_three() {
         // Default is 2 (pool stays 3); env still honors exactly {2, 3}
         // and refuses everything else, as before.
@@ -4825,6 +4973,37 @@ mod tests {
     }
 
     #[test]
+    fn presentation_quad_load_action_skips_the_clear_only_on_full_coverage() {
+        let target = (1920, 1080);
+        // Full-target viewport: the quad covers every pixel, so the clear
+        // write would be dead and `DontCare` lets Metal skip it.
+        assert_eq!(
+            load_action_for((0, 0, 1920, 1080), target),
+            MTLLoadAction::DontCare
+        );
+        // Letterbox bars (reduced height) and pillarbox bars (reduced
+        // width) are outside the quad and must still be cleared.
+        assert_eq!(
+            load_action_for((0, 0, 1920, 800), target),
+            MTLLoadAction::Clear
+        );
+        assert_eq!(
+            load_action_for((0, 0, 1500, 1080), target),
+            MTLLoadAction::Clear
+        );
+        // A viewport smaller in both axes is likewise not full coverage.
+        assert_eq!(
+            load_action_for((0, 0, 960, 540), target),
+            MTLLoadAction::Clear
+        );
+        // Matching extent at a non-zero origin does not cover the target.
+        assert_eq!(
+            load_action_for((10, 10, 1920, 1080), target),
+            MTLLoadAction::Clear
+        );
+    }
+
+    #[test]
     fn mid_grey_is_byte_exact_through_the_present_copy_chain() {
         // Color contract rule 2 (see PRESENT_PIXEL_FORMAT): the present
         // chain is a byte-exact passthrough for display-encoded bytes.
@@ -5067,22 +5246,207 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires native Metal on Apple Silicon"]
-    fn presenter_warms_present_pipelines_at_construction() {
-        // The quad pipelines must exist before any frame is acquired,
-        // so the first quad encode (often the first real guest frame
-        // after the opening) never compiles a library/PSO while
-        // holding a drawable.
-        let gpu = NativeCompute::new().unwrap();
-        let presenter = gpu.new_headless_presenter(8, 4).unwrap();
-        assert!(
-            presenter.pipelines.is_some(),
-            "present pipelines must be warmed at construction"
+    fn demand_cache_builds_only_the_requested_slot_and_retries_after_failure() {
+        let mut first: Option<u32> = None;
+        let mut second: Option<u32> = None;
+        let mut builds = 0_u32;
+
+        // The first request builds exactly one value.
+        assert_eq!(
+            get_or_try_init(&mut first, || {
+                builds += 1;
+                Ok::<_, ()>(10)
+            }),
+            Ok(&10)
         );
-        let layer_presenter = gpu.new_layer_presenter(8, 4).unwrap();
+        assert_eq!(builds, 1);
+        // An identical repeat builds nothing.
+        assert_eq!(
+            get_or_try_init(&mut first, || {
+                builds += 1;
+                Ok::<_, ()>(10)
+            }),
+            Ok(&10)
+        );
+        assert_eq!(builds, 1);
+        // The sibling slot was never touched.
+        assert!(second.is_none());
+
+        // A failing build is not cached: the error is returned unchanged and
+        // the slot stays empty.
+        assert_eq!(
+            get_or_try_init(&mut second, || {
+                builds += 1;
+                Err::<u32, _>("transient")
+            }),
+            Err("transient")
+        );
+        assert!(second.is_none(), "a failed creation must not be cached");
+        // The failure did not poison the unrelated cached variant.
+        assert_eq!(first, Some(10));
+        // The next request retries and succeeds.
+        assert_eq!(
+            get_or_try_init(&mut second, || {
+                builds += 1;
+                Ok::<_, &str>(20)
+            }),
+            Ok(&20)
+        );
+        assert_eq!(builds, 3);
+        assert_eq!(second, Some(20));
+    }
+
+    #[test]
+    fn present_variants_are_created_only_on_demand() {
+        let Ok(gpu) = NativeCompute::new() else {
+            return;
+        };
+        let mut presenter = gpu.new_headless_presenter(8, 4).unwrap();
+        let allocated_before = gpu.device().currentAllocatedSize();
+        // Construction creates no PSO, sampler or quad pass at all.
+        assert!(presenter.pipelines.pso_rgba8.is_none());
+        assert!(presenter.pipelines.pso_bgra8.is_none());
+        assert!(presenter.pipelines.sampler_nearest.is_none());
+        assert!(presenter.pipelines.sampler_bilinear.is_none());
+        assert!(presenter.pipelines.quad_render_pass.is_none());
+
+        let cold = Instant::now();
+        presenter
+            .ensure_present_quad(PRESENT_PIXEL_FORMAT, UpscaleFilter::Nearest)
+            .unwrap();
+        let cold = cold.elapsed();
+        // Exactly the requested format and filter exist; no sibling variant.
+        assert!(presenter.pipelines.pso_rgba8.is_some());
         assert!(
-            layer_presenter.pipelines.is_some(),
-            "layer present pipelines must be warmed at construction"
+            presenter.pipelines.pso_bgra8.is_none(),
+            "unused PSO variant must not be created"
+        );
+        assert!(presenter.pipelines.sampler_nearest.is_some());
+        assert!(
+            presenter.pipelines.sampler_bilinear.is_none(),
+            "unused sampler variant must not be created"
+        );
+
+        let rgba = Retained::as_ptr(presenter.pipelines.pso_rgba8.as_ref().unwrap());
+        let nearest = presenter.pipelines.sampler_nearest.as_ref().unwrap() as *const MetalSampler;
+        let warm = Instant::now();
+        presenter
+            .ensure_present_quad(PRESENT_PIXEL_FORMAT, UpscaleFilter::Nearest)
+            .unwrap();
+        let warm = warm.elapsed();
+        assert_eq!(
+            Retained::as_ptr(presenter.pipelines.pso_rgba8.as_ref().unwrap()),
+            rgba,
+            "repeated request must reuse the cached PSO"
+        );
+        assert_eq!(
+            presenter.pipelines.sampler_nearest.as_ref().unwrap() as *const MetalSampler,
+            nearest,
+            "repeated request must reuse the cached sampler"
+        );
+
+        // A different format creates only that missing PSO.
+        presenter
+            .ensure_present_quad(LAYER_PIXEL_FORMAT, UpscaleFilter::Nearest)
+            .unwrap();
+        assert!(presenter.pipelines.pso_bgra8.is_some());
+        assert!(
+            presenter.pipelines.sampler_bilinear.is_none(),
+            "format switch must not create the other sampler"
+        );
+
+        // A different filter creates only that missing sampler.
+        presenter
+            .ensure_present_quad(LAYER_PIXEL_FORMAT, UpscaleFilter::Bilinear)
+            .unwrap();
+        assert!(presenter.pipelines.sampler_bilinear.is_some());
+        let allocated_after = gpu.device().currentAllocatedSize();
+        eprintln!(
+            "present variant creation: cold={cold:?} warm={warm:?} pso=2 sampler=2 pass=1 \
+             device_alloc_delta={} bytes (device-wide, parallel tests included)",
+            allocated_after as i64 - allocated_before as i64
+        );
+    }
+
+    #[test]
+    fn unrelated_present_variant_does_not_change_rendered_bytes() {
+        let Ok(gpu) = NativeCompute::new() else {
+            return;
+        };
+        // 4x2 source pixels, scaled to the 8x4 headless target with nearest
+        // sampling so the expected output is exact.
+        let source: Vec<u8> = (0..8u16)
+            .flat_map(|i| {
+                let v = (i * 20) as u8;
+                [v, 255 - v, v / 2, 255]
+            })
+            .collect();
+        let render = |presenter: &mut MetalPresenter| {
+            let mut frame = presenter.acquire_frame().unwrap();
+            frame
+                .encode_present_rgba8_scaled(&source, 4, 2, UpscaleFilter::Nearest, None)
+                .unwrap();
+            let presented = frame.finish_and_wait().unwrap();
+            unsafe { MetalPresenter::read_texture_rgba8(&presented.texture, 8, 4) }.unwrap()
+        };
+
+        let mut plain = gpu.new_headless_presenter(8, 4).unwrap();
+        let plain_pixels = render(&mut plain);
+
+        let mut prebuilt = gpu.new_headless_presenter(8, 4).unwrap();
+        // Build the unrelated bilinear sampler before the nearest present.
+        prebuilt
+            .ensure_present_quad(PRESENT_PIXEL_FORMAT, UpscaleFilter::Bilinear)
+            .unwrap();
+        let prebuilt_pixels = render(&mut prebuilt);
+
+        assert_eq!(
+            plain_pixels, prebuilt_pixels,
+            "creating an unrelated variant must not change the rendered bytes"
+        );
+    }
+
+    #[test]
+    fn present_library_reuses_the_hashed_cache() {
+        use objc2_metal::MTLLibrary;
+        let Ok(gpu) = NativeCompute::new() else {
+            return;
+        };
+        let device = gpu.device();
+        let options = compile_options().unwrap();
+        // A source unique to this test keeps its cache entry out of every
+        // other test's key space: no parallel test can compile, store or
+        // replace it, so pointer identity below is not racy.
+        let source = format!("{PRESENT_SHADER_SOURCE}\n// present-library cache identity probe");
+        let cold_started = Instant::now();
+        let first = compile_static_library(device, &source, &options).unwrap();
+        let cold = cold_started.elapsed();
+        let before = crate::archive::library_cache_stats();
+        let warm_started = Instant::now();
+        let second = compile_static_library(device, &source, &options).unwrap();
+        let warm = warm_started.elapsed();
+        let after = crate::archive::library_cache_stats();
+        assert!(
+            after.memory_hits > before.memory_hits,
+            "the second creation must be a hashed in-memory cache hit"
+        );
+        assert_eq!(
+            Retained::as_ptr(&first),
+            Retained::as_ptr(&second),
+            "the cache must hand back the same compiled library"
+        );
+        let names = first.functionNames();
+        for entry in ["xenora_present_vertex", "xenora_present_fragment"] {
+            assert!(
+                names.iter().any(|name| name.to_string() == entry),
+                "{entry} must exist in the shared library"
+            );
+            find_function(&first, entry).unwrap();
+            find_function(&second, entry).unwrap();
+        }
+        eprintln!(
+            "present library: cold={cold:?} warm={warm:?} shared_functions={}",
+            names.len()
         );
     }
 

@@ -43,8 +43,11 @@ impl PreparedRenderTargetFormat {
         }
     }
     /// Map a documented `DXGI_FORMAT` code to a Metal render-target format.
+    ///
+    /// An unlisted code is counted as a host default (see
+    /// [`host_default_counts`]) before `None` is returned.
     #[must_use]
-    pub const fn from_dxgi(format: u32) -> Option<Self> {
+    pub fn from_dxgi(format: u32) -> Option<Self> {
         match format {
             28 => Some(Self::Rgba8Unorm),
             87 => Some(Self::Bgra8Unorm),
@@ -55,7 +58,13 @@ impl PreparedRenderTargetFormat {
             91 => Some(Self::Bgra8Srgb),
             24 => Some(Self::Rgb10A2Unorm),
             26 => Some(Self::Rg11B10Float),
-            _ => None,
+            _ => {
+                record_host_default(
+                    &HOST_DEFAULT_UNKNOWN_COLOR_FORMAT,
+                    "unknown DXGI color format",
+                );
+                None
+            }
         }
     }
 
@@ -94,14 +103,23 @@ pub enum PreparedDepthFormat {
 
 impl PreparedDepthFormat {
     /// Map a documented `DXGI_FORMAT` code to a Metal depth/stencil format.
+    ///
+    /// An unlisted code is counted as a host default (see
+    /// [`host_default_counts`]) before `None` is returned.
     #[must_use]
-    pub const fn from_dxgi(format: u32) -> Option<Self> {
+    pub fn from_dxgi(format: u32) -> Option<Self> {
         match format {
             0 => Some(Self::None),
             40 => Some(Self::Depth32Float),
             45 => Some(Self::Depth24UnormStencil8),
             20 => Some(Self::Depth32FloatStencil8),
-            _ => None,
+            _ => {
+                record_host_default(
+                    &HOST_DEFAULT_UNKNOWN_DEPTH_FORMAT,
+                    "unknown DXGI depth format",
+                );
+                None
+            }
         }
     }
 
@@ -337,7 +355,70 @@ mod color_contract_tests {
             Some(PreparedRenderTargetFormat::Rgba16Float)
         );
         assert!(!PreparedRenderTargetFormat::Rgba16Float.is_srgb());
-        assert_eq!(PreparedRenderTargetFormat::from_dxgi(999), None);
+        // Unknown DXGI codes are covered by the host-default counter tests.
+    }
+}
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Process-wide tally of the places where this layer substitutes a default
+/// for requested state instead of carrying the request through: an unlisted
+/// DXGI color or depth format, and a reflected binding index too large for
+/// the recorded `u8` slot ABI (which is silently dropped).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct HostDefaultCounts {
+    /// DXGI color format codes with no Metal mapping.
+    pub unknown_color_format: u64,
+    /// DXGI depth/stencil format codes with no Metal mapping.
+    pub unknown_depth_format: u64,
+    /// Reflected binding indices above `u8::MAX`, left out of the slot list.
+    pub dropped_binding_slot: u64,
+}
+
+static HOST_DEFAULT_UNKNOWN_COLOR_FORMAT: AtomicU64 = AtomicU64::new(0);
+static HOST_DEFAULT_UNKNOWN_DEPTH_FORMAT: AtomicU64 = AtomicU64::new(0);
+static HOST_DEFAULT_DROPPED_BINDING_SLOT: AtomicU64 = AtomicU64::new(0);
+
+/// Snapshot of the process-wide host-default tallies.
+#[must_use]
+pub fn host_default_counts() -> HostDefaultCounts {
+    HostDefaultCounts {
+        unknown_color_format: HOST_DEFAULT_UNKNOWN_COLOR_FORMAT.load(Ordering::Relaxed),
+        unknown_depth_format: HOST_DEFAULT_UNKNOWN_DEPTH_FORMAT.load(Ordering::Relaxed),
+        dropped_binding_slot: HOST_DEFAULT_DROPPED_BINDING_SLOT.load(Ordering::Relaxed),
+    }
+}
+
+/// Whether a `XENORA_METAL_HOST_DEFAULTS` value asks for the per-event
+/// diagnostic line. Unset or `0` keeps it quiet; any other value enables it.
+fn host_default_diagnostics_requested(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|value| value != "0")
+}
+
+/// Count one host default and, when `XENORA_METAL_HOST_DEFAULTS` is set to a
+/// value other than `0`, print the `[metal-host-defaults]` diagnostic line.
+fn record_host_default(counter: &AtomicU64, label: &str) {
+    counter.fetch_add(1, Ordering::Relaxed);
+    if host_default_diagnostics_requested(std::env::var_os("XENORA_METAL_HOST_DEFAULTS").as_deref())
+    {
+        let counts = host_default_counts();
+        eprintln!(
+            "[metal-host-defaults] {label}: unknown_color_format={} unknown_depth_format={} dropped_binding_slot={}",
+            counts.unknown_color_format, counts.unknown_depth_format, counts.dropped_binding_slot,
+        );
+    }
+}
+
+/// Narrow a reflected binding index into the `u8` slot space. An index above
+/// `u8::MAX` cannot be addressed by the recorded ABI; it is counted and left
+/// out rather than truncated onto a different slot.
+fn binding_slot(index: usize) -> Option<u8> {
+    match u8::try_from(index) {
+        Ok(slot) => Some(slot),
+        Err(_) => {
+            record_host_default(&HOST_DEFAULT_DROPPED_BINDING_SLOT, "binding index above u8");
+            None
+        }
     }
 }
 
@@ -348,7 +429,7 @@ fn collect_binding_slots(
     let mut slots = Vec::new();
     for binding in bindings {
         if binding.r#type() == kind && binding.isUsed() {
-            if let Ok(slot) = u8::try_from(binding.index()) {
+            if let Some(slot) = binding_slot(binding.index()) {
                 slots.push(slot);
             }
         }
@@ -356,4 +437,44 @@ fn collect_binding_slots(
     slots.sort_unstable();
     slots.dedup();
     slots
+}
+
+#[cfg(test)]
+mod host_default_counter_tests {
+    use super::*;
+
+    #[test]
+    fn unknown_color_format_is_counted() {
+        let before = host_default_counts().unknown_color_format;
+        assert_eq!(PreparedRenderTargetFormat::from_dxgi(999), None);
+        assert_eq!(host_default_counts().unknown_color_format, before + 1);
+    }
+
+    #[test]
+    fn unknown_depth_format_is_counted() {
+        let before = host_default_counts().unknown_depth_format;
+        assert_eq!(PreparedDepthFormat::from_dxgi(999), None);
+        assert_eq!(host_default_counts().unknown_depth_format, before + 1);
+    }
+
+    #[test]
+    fn binding_index_above_u8_is_counted_and_dropped() {
+        let before = host_default_counts().dropped_binding_slot;
+        assert_eq!(binding_slot(3), Some(3));
+        assert_eq!(binding_slot(usize::from(u8::MAX)), Some(u8::MAX));
+        assert_eq!(host_default_counts().dropped_binding_slot, before);
+        assert_eq!(binding_slot(usize::from(u8::MAX) + 1), None);
+        assert_eq!(host_default_counts().dropped_binding_slot, before + 1);
+    }
+
+    #[test]
+    fn host_default_diagnostics_switch_reads_the_environment_value() {
+        use std::ffi::OsStr;
+        assert!(!host_default_diagnostics_requested(None));
+        assert!(!host_default_diagnostics_requested(Some(OsStr::new("0"))));
+        assert!(host_default_diagnostics_requested(Some(OsStr::new("1"))));
+        assert!(host_default_diagnostics_requested(Some(OsStr::new(
+            "metal"
+        ))));
+    }
 }

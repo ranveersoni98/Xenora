@@ -1,9 +1,13 @@
 # Concurrent guest executor: design
 
-Status: in progress. The concurrent executor runs the title (concurrent mode
-boots and presents without overlap), and overlapping waves of guest slices are
-implemented but opt-in (`XENORA_CONCURRENT_PAIR=1`; the wave width is
-`XENORA_CONCURRENT_SLICES`, default 2, capped by the host's cores). See
+Status: in progress. Phase 1 (host threads under one execution token, Mach word
+waits) is implemented and opt-in as `XENORA_THREADS=host`; the token-free
+executor (`XENORA_HOST_FREE_THREADS=1`) and phase 2's per-thread engines over
+shared arenas (`XENORA_THREADS=concurrent`) are implemented but opt-in; real
+overlap still needs `XENORA_CONCURRENT_PAIR=1` (wave width
+`XENORA_CONCURRENT_SLICES`, default 2, capped by the host's cores). Phase 3's
+Mach ULW waits on addressable guest words are the default. With no options the
+scheduler stays cooperative and runs one guest thread at a time. See
 `docs/progress.md`, "The submitter lost post".
 
 The one recorded paired abort was an unhandled breakpoint (`0x80000003` at
@@ -25,7 +29,8 @@ deliberately leaves semaphores unposted, relying on the woken thread
 re-checking on another core. Measured on this PE: the splash job-graph node
 never completes (`dc2/0/2 cb2`), the account-picker engagement getter is never
 called, `engagement=false` and the picker ring flag is 0 in every heartbeat.
-WinMac runs the same title because Wine gives it real preemptive threads.
+A reference Wine-based port runs the same title because Wine gives it real
+preemptive threads.
 
 Native-only constraint: no Wine, Rosetta, CrossOver, MoltenVK/Vulkan or
 OpenGL fallback. Everything below is ARM64 macOS with Metal.
@@ -34,13 +39,21 @@ OpenGL fallback. Everything below is ARM64 macOS with Metal.
 
 - `host_threads`: `ExecutionToken`, `HostExecutor`/`TokenGuard`, `HostParker`,
   Mach ULW word waits (`os_sync_wait_on_address`), value-keyed `WordWatch`,
-  `park_on_word`.
+  `park_on_word`, and the lock-free MONITORX/MWAITX park registry.
+- `HostExecutor`'s token-free mode (`XENORA_HOST_FREE_THREADS=1`, default
+  off): bodies run at once on their own host threads and token
+  relinquish/reacquire become no-ops.
 - `SharedCodeArena` (one `JitMemory` behind a lock), `SharedLinkArena`,
-  `SharedBlockCache` (one publication per key), `DbtEngine::new_shared`.
+  `SharedBlockCache` (one publication per key), and `DbtEngine::sibling`:
+  per-guest-thread engines over those shared structures with one shared
+  verification epoch and JIT reclamation disabled for the family.
+- `GuestAccess`: the unchanged `Exclusive` single-executor path and the
+  region-locked `Shared` path with the quiescence gate for exclusive windows.
 - `GuestWord`: a reserved guest word with a stable host address exposed as an
   atomic (tested with a cross-thread ULW wait/wake on real guest memory).
 - `tso`: release stores, acquire loads, explicit StoreLoad fence.
-- Persistent host slice worker running guest slices on a host thread.
+- Persistent host slice worker and wave pool running guest slices on host
+  threads.
 
 ## Memory model
 
@@ -50,26 +63,34 @@ OpenGL fallback. Everything below is ARM64 macOS with Metal.
 - x86-TSO is preserved by `tso::TsoWord` (release store, acquire load,
   StoreLoad fence) for guest-visible shared words; the DBT emitter already
   brackets locked RMWs with `dmb ish`.
-- Guest memory that is not a reserved word stays owned by the executing
-  thread under the existing per-slice discipline; the executor phase 2 adds
-  per-thread access windows so two threads never hold conflicting `&mut` on
-  the same region at once.
+- Guest memory that is not a reserved word stays under the per-slice
+  discipline: an exclusive slice owns it outright, and overlapping shared
+  slices go through the region-locked `SharedMemory` handle with the
+  quiescence gate around exclusive windows, so no two threads hold conflicting
+  `&mut` on the same region at once.
 
 ## Thread model
 
-Phase 1 (now): keep one execution token, but let a blocked guest thread park
-on the real host object (already partly done through `HostParker`). This
-removes idle-sleep latency but cannot break the recorder/submitter cycle,
-which needs both threads to run.
+Phase 1 (implemented, opt-in `XENORA_THREADS=host`): guest slices run on host
+threads under one execution token, and a blocked guest thread parks on the
+real host object instead of sleep-polling. The token keeps guest memory and
+HLE state sequential, so this removes idle-sleep latency but cannot break the
+recorder/submitter cycle, which needs both threads to run.
 
-Phase 2: drop the token for guest code. Each guest thread runs on its own
-host thread with its own `DbtEngine` built by `new_shared` over the shared
-arenas and caches. The HLE services already use `Mutex`, so service state
-stays safe; guest memory uses reserved words plus the per-thread windows.
+Phase 2 (partly implemented, opt-in): `XENORA_THREADS=concurrent` gives every
+guest thread except main its own `DbtEngine::sibling` over the shared code
+arena, link arena and block cache, while the scheduler still runs one guest
+thread at a time. `XENORA_HOST_FREE_THREADS=1` (default off) drops the
+execution token in the host executor so bodies genuinely run at once; the
+default stays token-serialized because guest memory windows and HLE state are
+not yet per-thread. Real overlap of slices additionally needs
+`XENORA_CONCURRENT_PAIR=1`, which runs a wave of slices through the
+region-locked `GuestAccess::Shared` path.
 
-Phase 3: waits become Mach ULW on guest words (`GuestWord`), with
-`WordWatch` delivering the wake from the guest's own release store. HLE
-handle waits keep their existing waitable queues.
+Phase 3 (implemented, default): waits on addressable 1/2/4-byte dense guest
+words go through Mach ULW (`GuestWord` plus `WordWatch`), with the guest's own
+release store delivering the wake, and the MONITORX/MWAITX park is always on.
+HLE handle waits keep their existing waitable queues.
 
 ## What the concurrent executor now does
 
@@ -101,21 +122,46 @@ handle waits keep their existing waitable queues.
 - The shared code arena is sized for the whole engine family in concurrent
   mode (256 MiB floor on this host) because the family never reclaims it.
 
+### Defaults and the v94 wedge
+
+None of the overlap modes is the default. The scheduler keeps the cooperative
+one-slice dispatch unless `XENORA_THREADS` selects `host` or `concurrent`, and
+even `concurrent` stays one-slice unless `XENORA_CONCURRENT_PAIR=1` requests a
+wave. All-cores overlap was once tried as the default and rolled back: in the
+v94 paired run at width 10 the guest wedged at qpc ~0.49e9 with an empty ready
+queue while threads marked Ready had CPUs that were no longer in the thread
+table. That invariant - a Ready thread whose CPU is missing from the table, so
+nothing can ever dispatch it - is not yet explained. The CIX bookkeeping
+diagnostic (`bookkeeping_violations`, printed under `XENORA_CIX_SCHED_TRACE`)
+now names such threads when it happens again, and
+`crates/loader/tests/all_cores_ready_queue.rs` guards the ready-queue
+invariants; it is not a reproduction of the wedge.
+
 ## Verification plan
 
-- Unit/differential: DBT suites in both modes (already 95/95 scheduler,
-  237 DBT with shared structures).
+- Unit/differential: the DBT suite in both modes, the scheduler suite, and the
+  shared-memory access tests (including the debug replay oracle).
 - Concurrency litmus: TSO store-buffering tests, token-exclusivity tests,
   parked-waiter wake tests (committed with the primitives).
+- Synthetic 1:1 fixtures: `crates/loader/tests/real_threads_1to1.rs` (a
+  four-thread semaphore ring and a two-thread event ping-pong under a guest
+  spinlock, in paired mode across all host cores), `thread_stress.rs`,
+  `pair_mode_handoff.rs`, `monitorx_wait.rs` and `all_cores_ready_queue.rs`.
 - Live acceptance: a Xenora run where two guest threads execute concurrently
   and a log shows `XUserAddAsync` from the title or `bink_real_open_hits>0`.
   Until that line exists, no reachability is claimed.
 
-## Risks
+## Remaining blockers for a 1:1 default
 
-- Guest memory aliasing (`&mut` windows) is the main unsafety; it must be
-  proven with the debug oracle comparing against the exact region search.
+- The v94 Ready-not-queued invariant above is unexplained.
+- Guest memory aliasing is the main unsafety: overlapping slices still rely on
+  region locks plus the quiescence gate, and the token-free executor is off
+  until memory windows and HLE state are per-thread.
+- A parked slice still holds its wave slot unless
+  `XENORA_PREEMPTIVE_WAITS=1`; guest-lock parking
+  (`XENORA_PREEMPTIVE_GUEST_LOCKS=1`) has hung on an owner cycle.
+- The title's job-graph stall exists without overlap too; pairing shifts its
+  milestones later rather than fixing them, so no account-page, movie or Bink
+  reachability is claimed.
 - Shared code retirement needs quiescence (no thread executing a block while
   its arena slot is reused).
-- HLE ordering changes can surface guest asserts; keep the cooperative
-  scheduler as the default until the concurrent path is validated.

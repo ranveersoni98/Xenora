@@ -248,6 +248,14 @@ pub enum IdentityError {
     InvalidGameRecord(String),
     InvalidMicrosoftGameConfig(&'static str),
     DirectoryCollision(String),
+    /// An existing directory holds a `game.json` that cannot be understood
+    /// (corrupt, unreadable, or written by a newer schema). Resolution stops
+    /// instead of creating a second directory or overwriting the record.
+    AmbiguousGameRecord {
+        identity: String,
+        path: PathBuf,
+        reason: String,
+    },
 }
 
 impl fmt::Display for IdentityError {
@@ -262,6 +270,15 @@ impl fmt::Display for IdentityError {
             Self::DirectoryCollision(name) => {
                 write!(f, "every game directory candidate for {name:?} is occupied")
             }
+            Self::AmbiguousGameRecord {
+                identity,
+                path,
+                reason,
+            } => write!(
+                f,
+                "cannot resolve {identity:?}: the existing game record at {} is unusable ({reason}); it was left untouched. Repair or remove it, or pass a different --game-name",
+                path.display()
+            ),
         }
     }
 }
@@ -1104,9 +1121,13 @@ pub fn resolve_game_directory(
                 record,
             });
         }
-        if let Some(mut record) = read_record(&path)
-            && record.matches_identity(identity)
-        {
+        // A record we cannot understand is never skipped in favour of the
+        // next candidate: that silently splits one title across two
+        // directories. Report it and leave the file untouched instead.
+        let Some(mut record) = read_record(&path).into_record(identity, &path)? else {
+            continue;
+        };
+        if record.matches_identity(identity) {
             record.last_seen_at = now.to_owned();
             record.add_alias(identity);
             if let Some(executable) = executable {
@@ -1125,16 +1146,16 @@ pub fn resolve_game_directory(
     let name = format!("{base}-{}", &digest[..8]);
     let path = root.join(&name);
     if path.exists() {
-        if let Some(record) = read_record(&path)
-            && record.matches_identity(identity)
-        {
-            return Ok(ResolvedGameDirectory {
-                directory: name,
-                path,
-                record,
-            });
+        match read_record(&path).into_record(identity, &path)? {
+            Some(record) if record.matches_identity(identity) => {
+                return Ok(ResolvedGameDirectory {
+                    directory: name,
+                    path,
+                    record,
+                });
+            }
+            _ => return Err(IdentityError::DirectoryCollision(identity.to_owned())),
         }
-        return Err(IdentityError::DirectoryCollision(identity.to_owned()));
     }
     let record = GameRecord::new(identity, source, executable, now);
     write_record(&path, &record)?;
@@ -1145,11 +1166,77 @@ pub fn resolve_game_directory(
     })
 }
 
-fn read_record(directory: &Path) -> Option<GameRecord> {
+/// The outcome of looking for `game.json` in one directory.
+///
+/// The variants are kept apart so a caller can tell "there is no record" from
+/// "there is a record I must not touch"; only the first may lead to treating
+/// the directory as free or reusable.
+#[derive(Debug)]
+enum GameRecordRead {
+    /// No `game.json` exists in the directory.
+    Missing,
+    /// A supported record was read. A version 1 record is migrated in memory.
+    Present(GameRecord),
+    /// The file exists but is not a valid record (bad JSON or bad fields).
+    Corrupt(String),
+    /// The file exists but could not be opened or read.
+    Unreadable(io::Error),
+    /// The record declares a schema version newer than this binary supports.
+    UnsupportedVersion(u32),
+}
+
+impl GameRecordRead {
+    /// The readable record, `None` when there is no record, or an actionable
+    /// error when the record is ambiguous.
+    fn into_record(
+        self,
+        identity: &str,
+        directory: &Path,
+    ) -> Result<Option<GameRecord>, IdentityError> {
+        let reason = match self {
+            Self::Missing => return Ok(None),
+            Self::Present(record) => return Ok(Some(record)),
+            Self::Corrupt(reason) => format!("it is not a valid record: {reason}"),
+            Self::Unreadable(error) => format!("it could not be read: {error}"),
+            Self::UnsupportedVersion(version) => format!(
+                "its schema version {version} is newer than the supported {GAME_RECORD_SCHEMA_VERSION}; update Xenora"
+            ),
+        };
+        Err(IdentityError::AmbiguousGameRecord {
+            identity: identity.to_owned(),
+            path: directory.join(GAME_RECORD_FILE),
+            reason,
+        })
+    }
+}
+
+fn read_record(directory: &Path) -> GameRecordRead {
     let path = directory.join(GAME_RECORD_FILE);
-    let text = paths::read_bounded_string(&path, MAX_GAME_RECORD_BYTES).ok()?;
-    let value = json::parse_strict(&text, MAX_GAME_RECORD_BYTES).ok()?;
-    GameRecord::from_value(&value).ok()
+    let text = match paths::read_bounded_string(&path, MAX_GAME_RECORD_BYTES) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return GameRecordRead::Missing,
+        Err(error) => return GameRecordRead::Unreadable(error),
+    };
+    let value = match json::parse_strict(&text, MAX_GAME_RECORD_BYTES) {
+        Ok(value) => value,
+        Err(error) => return GameRecordRead::Corrupt(error.to_string()),
+    };
+    // A future schema is a different problem from malformed JSON: the record
+    // may be perfectly valid, just written by a newer Xenora.
+    let stored_version = value
+        .as_object()
+        .and_then(|object| object.get("schema_version"))
+        .and_then(Value::as_i64)
+        .and_then(|version| u32::try_from(version).ok());
+    if let Some(version) = stored_version
+        && version > GAME_RECORD_SCHEMA_VERSION
+    {
+        return GameRecordRead::UnsupportedVersion(version);
+    }
+    match GameRecord::from_value(&value) {
+        Ok(record) => GameRecordRead::Present(record),
+        Err(error) => GameRecordRead::Corrupt(error.to_string()),
+    }
 }
 
 /// Find an existing directory whose record names `identity` directly or as an
@@ -1165,7 +1252,7 @@ fn find_matching_record(root: &Path, identity: &str) -> io::Result<Option<(Strin
         if !file_type.is_dir() {
             continue;
         }
-        let Some(record) = read_record(&entry.path()) else {
+        let GameRecordRead::Present(record) = read_record(&entry.path()) else {
             continue;
         };
         if record.matches_identity(identity) {
@@ -1475,20 +1562,137 @@ mod tests {
         assert_eq!(renamed.record.identity, "Old Name");
     }
 
+    /// The directories under `root`, excluding the resolution lock file.
+    fn directory_names(root: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name != GAME_DIRECTORIES_LOCK)
+            .collect();
+        names.sort();
+        names
+    }
+
     #[test]
-    fn a_corrupt_record_is_never_stolen() {
+    fn a_malformed_record_is_reported_and_never_stolen() {
         let root = TempDir::new("corrupt");
         let occupied = root.0.join("Same");
         fs::create_dir_all(&occupied).unwrap();
-        fs::write(occupied.join(GAME_RECORD_FILE), b"{not json").unwrap();
+        let path = occupied.join(GAME_RECORD_FILE);
+        fs::write(&path, b"{not json").unwrap();
+        let error =
+            resolve_game_directory(&root.0, "Same", IdentitySource::PeProductName, None, NOW)
+                .unwrap_err();
+        assert!(matches!(error, IdentityError::AmbiguousGameRecord { .. }));
+        assert_eq!(fs::read(&path).unwrap(), b"{not json");
+        // No second directory was created next to the unusable record.
+        assert_eq!(directory_names(&root.0), ["Same"]);
+    }
+
+    #[test]
+    fn an_interrupted_write_leaves_a_temporary_that_is_not_a_record() {
+        let root = TempDir::new("interrupted");
+        let occupied = root.0.join("Same");
+        fs::create_dir_all(&occupied).unwrap();
+        let temporary = occupied.join(format!(".{GAME_RECORD_FILE}.{}.0.tmp", std::process::id()));
+        fs::write(&temporary, b"{\"schema_version\":2").unwrap();
         let resolved =
             resolve_game_directory(&root.0, "Same", IdentitySource::PeProductName, None, NOW)
                 .unwrap();
+        // The half-written temporary is not a record: the directory stays
+        // occupied and nothing is written into it.
         assert_eq!(resolved.directory, "Same-2");
-        assert_eq!(
-            fs::read(occupied.join(GAME_RECORD_FILE)).unwrap(),
-            b"{not json"
-        );
+        assert!(!occupied.join(GAME_RECORD_FILE).exists());
+        assert_eq!(fs::read(&temporary).unwrap(), b"{\"schema_version\":2");
+    }
+
+    #[test]
+    fn a_future_schema_version_is_reported_and_preserved() {
+        let root = TempDir::new("future");
+        let occupied = root.0.join("Same");
+        fs::create_dir_all(&occupied).unwrap();
+        let path = occupied.join(GAME_RECORD_FILE);
+        let future = format!("{{\"schema_version\":{}}}", GAME_RECORD_SCHEMA_VERSION + 1);
+        fs::write(&path, &future).unwrap();
+        let error =
+            resolve_game_directory(&root.0, "Same", IdentitySource::PeProductName, None, NOW)
+                .unwrap_err();
+        match error {
+            IdentityError::AmbiguousGameRecord { reason, .. } => {
+                assert!(reason.contains("newer"), "{reason}");
+            }
+            other => panic!("expected an ambiguous record, got {other:?}"),
+        }
+        assert_eq!(fs::read_to_string(&path).unwrap(), future);
+        assert_eq!(directory_names(&root.0), ["Same"]);
+    }
+
+    #[test]
+    fn an_unreadable_record_is_reported_and_preserved() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = TempDir::new("permissions");
+        let occupied = root.0.join("Same");
+        fs::create_dir_all(&occupied).unwrap();
+        let path = occupied.join(GAME_RECORD_FILE);
+        fs::write(&path, b"{\"schema_version\":2}").unwrap();
+        let mut permissions = fs::metadata(&path).unwrap().permissions();
+        permissions.set_mode(0o000);
+        fs::set_permissions(&path, permissions).unwrap();
+        let result =
+            resolve_game_directory(&root.0, "Same", IdentitySource::PeProductName, None, NOW);
+        // Restore the mode before asserting so cleanup always works.
+        let mut permissions = fs::metadata(&path).unwrap().permissions();
+        permissions.set_mode(0o600);
+        fs::set_permissions(&path, permissions).unwrap();
+        if fs::read(&path).is_ok() {
+            // A privileged process ignores mode bits; there is nothing to
+            // verify in that case.
+            return;
+        }
+        let error = result.unwrap_err();
+        match error {
+            IdentityError::AmbiguousGameRecord { reason, .. } => {
+                assert!(reason.contains("read"), "{reason}");
+            }
+            other => panic!("expected an ambiguous record, got {other:?}"),
+        }
+        assert_eq!(fs::read(&path).unwrap(), b"{\"schema_version\":2}");
+        assert_eq!(directory_names(&root.0), ["Same"]);
+    }
+
+    #[test]
+    fn concurrent_resolution_of_one_identity_agrees_on_one_directory() {
+        use std::sync::{Arc, Barrier};
+        let root = TempDir::new("concurrent");
+        let barrier = Arc::new(Barrier::new(8));
+        let mut workers = Vec::new();
+        for worker in 0..8 {
+            let root = root.0.clone();
+            let barrier = Arc::clone(&barrier);
+            workers.push(std::thread::spawn(move || {
+                barrier.wait();
+                let resolved = resolve_game_directory(
+                    &root,
+                    "Concurrent Game",
+                    IdentitySource::PeProductName,
+                    Some(&format!("worker-{worker}.exe")),
+                    NOW,
+                )
+                .unwrap();
+                resolved.directory
+            }));
+        }
+        let directories: Vec<String> = workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap())
+            .collect();
+        assert!(directories.windows(2).all(|pair| pair[0] == pair[1]));
+        assert_eq!(directories[0], "Concurrent-Game");
+        assert_eq!(directory_names(&root.0), ["Concurrent-Game"]);
+        let GameRecordRead::Present(record) = read_record(&root.0.join("Concurrent-Game")) else {
+            panic!("expected one readable record");
+        };
+        assert_eq!(record.executables.len(), 8);
     }
 
     #[test]
@@ -1516,6 +1720,31 @@ mod tests {
         let expected = format!("Busy-{}", &sha256::hex_digest(b"Busy")[..8]);
         assert_eq!(resolved.directory, expected);
         assert!(resolved.path.is_dir());
+    }
+
+    /// A `game.json` that cannot be read (corrupt JSON, or a schema newer
+    /// than this binary) is treated as an occupied directory and never
+    /// overwritten, but it is also not quarantined or reported: resolution
+    /// silently falls through to a second directory. This pins that shape so
+    /// the behavior is visible; see the run-state and achievements stores for
+    /// the quarantine-or-read-only handling this record lacks.
+    #[test]
+    fn an_unreadable_game_record_is_left_alone_and_a_second_directory_is_used() {
+        let root = TempDir::new("unreadable-record");
+        let first = root.0.join("Grand Theft Auto VI");
+        fs::create_dir_all(&first).unwrap();
+        let path = first.join(GAME_RECORD_FILE);
+        fs::write(&path, b"{not json").unwrap();
+        let resolved = resolve_game_directory(
+            &root.0,
+            "Grand Theft Auto VI",
+            IdentitySource::PeProductName,
+            None,
+            NOW,
+        )
+        .unwrap();
+        assert_ne!(resolved.directory, "Grand Theft Auto VI");
+        assert_eq!(fs::read(&path).unwrap(), b"{not json");
     }
 
     #[test]

@@ -729,6 +729,8 @@ fn compile_with_uncached(
     // Wave-uniform values: identical in every lane of an RDNA wave.
     let mut uniform = Vec::with_capacity(operations.len());
     let mut operand_scratch: Vec<Value> = Vec::with_capacity(4);
+    // Reused across wave-mask emissions instead of one fresh Vec per operation.
+    let mut cone_scratch: Vec<bool> = Vec::new();
     for (index, &(offset, operation)) in operations.iter().enumerate() {
         let dest = Value(index);
         uniform.push(match operation {
@@ -754,13 +756,13 @@ fn compile_with_uncached(
                 operand_scratch.iter().all(|value| uniform[value.0])
             },
         });
-        let thread = |value: Value| value.to_string();
+        let thread = |value: Value| Name::value(value);
         // Stream common assignments into both outputs without allocating a pair of lines.
         let mut assign = |step: fmt::Arguments<'_>, expression: fmt::Arguments<'_>| {
             let _ = writeln!(ir, "{offset:04x}: {dest} = {step}");
             let _ = writeln!(msl, "    uint {dest} = {expression};");
         };
-        let (step, statement) = match operation {
+        match operation {
             Op::Load(width) => {
                 let mnemonic = match width {
                     BufferLoadWidth::U8 => "load.u8",
@@ -784,34 +786,49 @@ fn compile_with_uncached(
                 left_hi,
                 right_lo,
                 right_hi,
-            } => (
-                format!(
+            } => emit_lines(
+                &mut ir,
+                &mut msl,
+                offset,
+                format_args!(
                     "{dest} = test.uniform {}.u64 [{left_lo}, {left_hi}], [{right_lo}, {right_hi}]",
                     if not_equal { "NotEqual" } else { "Equal" }
                 ),
-                format!("uint {dest} = {};", operation.expression(&thread, "", "")),
+                format_args!("uint {dest} = {};", operation.expression(&thread, "", "")),
             ),
             Op::ScalarBitTest {
                 expected,
                 low,
                 high,
                 bit_index,
-            } => (
-                match high {
-                    Some(high) => format!(
-                        "{dest} = bittest.uniform.{} [{low}, {high}], {bit_index}",
-                        u32::from(expected)
-                    ),
-                    None => format!(
-                        "{dest} = bittest.uniform.{} {low}, {bit_index}",
-                        u32::from(expected)
-                    ),
-                },
-                format!("uint {dest} = {};", operation.expression(&thread, "", "")),
-            ),
-            Op::ScalarLoad { word, old } => (
-                format!("{dest} = load.uniform.u32 input[{word}], {old}"),
-                format!("uint {dest} = {};", operation.expression(&thread, "", "")),
+            } => {
+                let expected = u32::from(expected);
+                if let Some(high) = high {
+                    emit_lines(
+                        &mut ir,
+                        &mut msl,
+                        offset,
+                        format_args!(
+                            "{dest} = bittest.uniform.{expected} [{low}, {high}], {bit_index}"
+                        ),
+                        format_args!("uint {dest} = {};", operation.expression(&thread, "", "")),
+                    );
+                } else {
+                    emit_lines(
+                        &mut ir,
+                        &mut msl,
+                        offset,
+                        format_args!("{dest} = bittest.uniform.{expected} {low}, {bit_index}"),
+                        format_args!("uint {dest} = {};", operation.expression(&thread, "", "")),
+                    );
+                }
+            }
+            Op::ScalarLoad { word, old } => emit_lines(
+                &mut ir,
+                &mut msl,
+                offset,
+                format_args!("{dest} = load.uniform.u32 input[{word}], {old}"),
+                format_args!("uint {dest} = {};", operation.expression(&thread, "", "")),
             ),
             Op::Constant(value) => {
                 assign(
@@ -877,8 +894,11 @@ fn compile_with_uncached(
                 );
                 continue;
             }
-            Op::Ternary(kind, first, second, third) => (
-                format!(
+            Op::Ternary(kind, first, second, third) => emit_lines(
+                &mut ir,
+                &mut msl,
+                offset,
+                format_args!(
                     "{dest} = {} {first}, {second}, {third}",
                     match kind {
                         VectorTernary::Med3F32 => "ternary.Med3F32",
@@ -905,7 +925,7 @@ fn compile_with_uncached(
                         VectorTernary::Med3U32 => "ternary.Median3U32",
                     }
                 ),
-                format!("uint {dest} = {};", operation.expression(&thread, "", "")),
+                format_args!("uint {dest} = {};", operation.expression(&thread, "", "")),
             ),
             Op::Packed {
                 op,
@@ -914,12 +934,15 @@ fn compile_with_uncached(
                 select,
             } => {
                 let suffix = packed_select_ir_suffix(select);
-                (
-                    format!(
+                emit_lines(
+                    &mut ir,
+                    &mut msl,
+                    offset,
+                    format_args!(
                         "{dest} = packed.{} {first}, {second}{suffix}",
                         packed_ir_name(op)
                     ),
-                    format!("uint {dest} = {};", operation.expression(&thread, "", "")),
+                    format_args!("uint {dest} = {};", operation.expression(&thread, "", "")),
                 )
             }
             Op::PackedMad {
@@ -930,20 +953,26 @@ fn compile_with_uncached(
                 select,
             } => {
                 let suffix = packed_select_ir_suffix(select);
-                (
-                    format!(
+                emit_lines(
+                    &mut ir,
+                    &mut msl,
+                    offset,
+                    format_args!(
                         "{dest} = packed.{} {first}, {second}, {third}{suffix}",
                         packed_ir_name(op)
                     ),
-                    format!("uint {dest} = {};", operation.expression(&thread, "", "")),
+                    format_args!("uint {dest} = {};", operation.expression(&thread, "", "")),
                 )
             }
-            Op::PackedDot(kind, first, second, third) => (
-                format!(
+            Op::PackedDot(kind, first, second, third) => emit_lines(
+                &mut ir,
+                &mut msl,
+                offset,
+                format_args!(
                     "{dest} = packed.{} {first}, {second}, {third}",
                     packed_ir_name(kind)
                 ),
-                format!("uint {dest} = {};", operation.expression(&thread, "", "")),
+                format_args!("uint {dest} = {};", operation.expression(&thread, "", "")),
             ),
             Op::PackedF16 {
                 op,
@@ -955,12 +984,15 @@ fn compile_with_uncached(
             } => {
                 let suffix =
                     packed_neg_suffix(low_neg, high_neg) + &packed_select_ir_suffix(select);
-                (
-                    format!(
+                emit_lines(
+                    &mut ir,
+                    &mut msl,
+                    offset,
+                    format_args!(
                         "{dest} = packed.{} {first}, {second}{suffix}",
                         packed_ir_name(op)
                     ),
-                    format!("uint {dest} = {};", operation.expression(&thread, "", "")),
+                    format_args!("uint {dest} = {};", operation.expression(&thread, "", "")),
                 )
             }
             Op::PackedF16Fma {
@@ -974,12 +1006,15 @@ fn compile_with_uncached(
             } => {
                 let suffix =
                     packed_neg_suffix(low_neg, high_neg) + &packed_select_ir_suffix(select);
-                (
-                    format!(
+                emit_lines(
+                    &mut ir,
+                    &mut msl,
+                    offset,
+                    format_args!(
                         "{dest} = packed.{} {first}, {second}, {third}{suffix}",
                         packed_ir_name(op)
                     ),
-                    format!("uint {dest} = {};", operation.expression(&thread, "", "")),
+                    format_args!("uint {dest} = {};", operation.expression(&thread, "", "")),
                 )
             }
             Op::ScalarBranch { target, taken } => {
@@ -1002,20 +1037,26 @@ fn compile_with_uncached(
                 signed,
                 left,
                 right,
-            } => (
-                format!(
+            } => emit_lines(
+                &mut ir,
+                &mut msl,
+                offset,
+                format_args!(
                     "{dest} = test.uniform {relation:?}.{} {left}, {right}",
                     if signed { "i32" } else { "u32" }
                 ),
-                format!("uint {dest} = {};", operation.expression(&thread, "", "")),
+                format_args!("uint {dest} = {};", operation.expression(&thread, "", "")),
             ),
             Op::MergeRuntime {
                 mask,
                 active,
                 inactive,
-            } => (
-                format!("{dest} = merge.runtime {mask}, {active}, {inactive}"),
-                format!(
+            } => emit_lines(
+                &mut ir,
+                &mut msl,
+                offset,
+                format_args!("{dest} = merge.runtime {mask}, {active}, {inactive}"),
+                format_args!(
                     "uint {dest} = {};",
                     operation.expression(&thread, "", "(index & 31u)")
                 ),
@@ -1024,9 +1065,12 @@ fn compile_with_uncached(
                 mask,
                 active,
                 inactive,
-            } => (
-                format!("{dest} = merge.lanes mask=0x{mask:08x}, {active}, {inactive}"),
-                format!(
+            } => emit_lines(
+                &mut ir,
+                &mut msl,
+                offset,
+                format_args!("{dest} = merge.lanes mask=0x{mask:08x}, {active}, {inactive}"),
+                format_args!(
                     "uint {dest} = {};",
                     operation.expression(&thread, "", "(index & 31u)")
                 ),
@@ -1036,9 +1080,12 @@ fn compile_with_uncached(
                 mask,
                 fallthrough,
                 taken,
-            } => (
-                format!("{dest} = join.{test} {mask}, {fallthrough}, {taken}"),
-                format!("uint {dest} = {};", operation.expression(&thread, "", "")),
+            } => emit_lines(
+                &mut ir,
+                &mut msl,
+                offset,
+                format_args!("{dest} = join.{test} {mask}, {fallthrough}, {taken}"),
+                format_args!("uint {dest} = {};", operation.expression(&thread, "", "")),
             ),
             Op::VccArithmetic {
                 primitive,
@@ -1046,12 +1093,15 @@ fn compile_with_uncached(
                 right,
                 mask,
                 flag,
-            } => (
-                format!(
+            } => emit_lines(
+                &mut ir,
+                &mut msl,
+                offset,
+                format_args!(
                     "{dest} = vcc.{primitive:?}{suffix} {left}, {right}, {mask}",
                     suffix = if flag { ".flag" } else { "" }
                 ),
-                format!(
+                format_args!(
                     "uint {dest} = {};",
                     operation.expression(&thread, "", "(index & 31u)")
                 ),
@@ -1073,8 +1123,9 @@ fn compile_with_uncached(
                     index,
                     exec,
                     exec_runtime,
+                    &mut cone_scratch,
                     vec![flag],
-                    |name| name(flag),
+                    |name| name(flag).into_owned(),
                 )?;
                 continue;
             }
@@ -1122,26 +1173,31 @@ fn compile_with_uncached(
                     index,
                     exec,
                     exec_runtime,
+                    &mut cone_scratch,
                     inputs,
                     |name| {
                         let (left, right) = if let Some((hi0, hi1)) = high {
                             let pair = |lo, hi| {
-                                format!("((ulong({}) << 32u) | ulong({}))", name(hi), name(lo))
+                                Name::heap(format!(
+                                    "((ulong({}) << 32u) | ulong({}))",
+                                    name(hi),
+                                    name(lo)
+                                ))
                             };
                             (pair(src0, hi0), pair(src1, hi1))
                         } else {
                             (name(src0), name(src1))
                         };
-                        let modify = |value: String, bit: u8| {
+                        let modify = |value: Name, bit: u8| {
                             let abs = abs & (1 << bit) != 0;
                             let neg = neg & (1 << bit) != 0;
                             match (neg, abs) {
                                 (false, false) => value,
-                                (true, false) => format!("({value} ^ 0x80000000u)"),
-                                (false, true) => format!("({value} & 0x7fffffffu)"),
-                                (true, true) => {
-                                    format!("(({value} & 0x7fffffffu) ^ 0x80000000u)")
-                                }
+                                (true, false) => Name::heap(format!("({value} ^ 0x80000000u)")),
+                                (false, true) => Name::heap(format!("({value} & 0x7fffffffu)")),
+                                (true, true) => Name::heap(format!(
+                                    "(({value} & 0x7fffffffu) ^ 0x80000000u)"
+                                )),
                             }
                         };
                         let (left, right) = (modify(left, 0), modify(right, 1));
@@ -1150,39 +1206,53 @@ fn compile_with_uncached(
                 )?;
                 continue;
             }
-            Op::FlatLoad { offset, component } => {
+            Op::FlatLoad {
+                offset: byte_offset,
+                component,
+            } => {
                 let word = format!("w{dest}");
-                (
-                    format!("{dest} = flat.load.u32 input[({offset} >> 2) + {component}]"),
-                    format!(
-                        "uint {word} = (({offset}) >> 2) + {component}u;
+                emit_lines(
+                    &mut ir,
+                    &mut msl,
+                    offset,
+                    format_args!(
+                        "{dest} = flat.load.u32 input[({byte_offset} >> 2) + {component}]"
+                    ),
+                    format_args!(
+                        "uint {word} = (({byte_offset}) >> 2) + {component}u;
     uint {dest} = {word} < grid ? input[{word}] : 0u;"
                     ),
                 )
             }
             Op::FlatStore {
-                offset,
+                offset: byte_offset,
                 value,
                 component,
-            } => (
-                format!("flat.store.u32 output[({offset} >> 2) + {component}], {value}"),
-                format!(
-                    "{{ uint flatw{dest} = (({offset}) >> 2) + {component}u; if (flatw{dest} < grid * 4u) {{ output[flatw{dest}] = {value}; }} }}"
+            } => emit_lines(
+                &mut ir,
+                &mut msl,
+                offset,
+                format_args!("flat.store.u32 output[({byte_offset} >> 2) + {component}], {value}"),
+                format_args!(
+                    "{{ uint flatw{dest} = (({byte_offset}) >> 2) + {component}u; if (flatw{dest} < grid * 4u) {{ output[flatw{dest}] = {value}; }} }}"
                 ),
             ),
-            Op::ScratchLoad { kind, .. } => (
-                format!("{dest} = scratch.load.{} private", kind.mnemonic()),
-                format!("uint {dest} = {};", operation.expression(&thread, "", "")),
+            Op::ScratchLoad { kind, .. } => emit_lines(
+                &mut ir,
+                &mut msl,
+                offset,
+                format_args!("{dest} = scratch.load.{} private", kind.mnemonic()),
+                format_args!("uint {dest} = {};", operation.expression(&thread, "", "")),
             ),
             Op::ScratchStore {
-                offset,
+                offset: byte_offset,
                 value,
                 component,
                 width_bytes,
                 kind,
                 imm,
             } => {
-                let base = format!("(long({offset}) + long({imm}))");
+                let base = format!("(long({byte_offset}) + long({imm}))");
                 let mut stores = String::new();
                 for byte in 0..kind.bytes() {
                     let shift = byte * 8;
@@ -1191,9 +1261,12 @@ fn compile_with_uncached(
                         " xenora_scratch[uint({base} + {index})] = uchar(({value} >> {shift}u) & 0xffu);"
                     ));
                 }
-                (
-                    format!("scratch.store.{} private, {value}", kind.mnemonic()),
-                    format!(
+                emit_lines(
+                    &mut ir,
+                    &mut msl,
+                    offset,
+                    format_args!("scratch.store.{} private, {value}", kind.mnemonic()),
+                    format_args!(
                         "if (long(0) <= {base} && {base} + {width_bytes} <= long(64)) {{{stores} }}"
                     ),
                 )
@@ -1237,22 +1310,37 @@ fn compile_with_uncached(
                         }
                     }
                 };
-                (format!("{mnemonic} output[index], {value}"), statement)
+                emit_lines(
+                    &mut ir,
+                    &mut msl,
+                    offset,
+                    format_args!("{mnemonic} output[index], {value}"),
+                    statement,
+                )
             }
-            Op::LaneIndex => (
-                format!("{dest} = lane.index"),
-                format!("uint {dest} = index;"),
+            Op::LaneIndex => emit_lines(
+                &mut ir,
+                &mut msl,
+                offset,
+                format_args!("{dest} = lane.index"),
+                format_args!("uint {dest} = index;"),
             ),
-            Op::DsLaneAddress => (
-                format!("{dest} = ds.lane_byte_address"),
-                format!(
+            Op::DsLaneAddress => emit_lines(
+                &mut ir,
+                &mut msl,
+                offset,
+                format_args!("{dest} = ds.lane_byte_address"),
+                format_args!(
                     "uint {dest} = {};",
                     operation.expression(&thread, "index", "")
                 ),
             ),
-            Op::BufferLoad { address, component } => (
-                format!("{dest} = buffer.load.u32 input[{address} + {component}]"),
-                format!("uint {dest} = {};", operation.expression(&thread, "", "")),
+            Op::BufferLoad { address, component } => emit_lines(
+                &mut ir,
+                &mut msl,
+                offset,
+                format_args!("{dest} = buffer.load.u32 input[{address} + {component}]"),
+                format_args!("uint {dest} = {};", operation.expression(&thread, "", "")),
             ),
             Op::BufferStore {
                 address,
@@ -1267,16 +1355,22 @@ fn compile_with_uncached(
                 } else {
                     format!("output[{word}] = {value};")
                 };
-                (
-                    format!("buffer.store.u32 output[{address} + {component}], {value}"),
-                    format!("if ({word} < grid) {{ {store} }}"),
+                emit_lines(
+                    &mut ir,
+                    &mut msl,
+                    offset,
+                    format_args!("buffer.store.u32 output[{address} + {component}], {value}"),
+                    format_args!("if ({word} < grid) {{ {store} }}"),
                 )
             }
             Op::TypedBufferLoad {
                 address, component, ..
-            } => (
-                format!("{dest} = tbuffer.load.u32 input[{address} + {component}]"),
-                format!("uint {dest} = {};", operation.expression(&thread, "", "")),
+            } => emit_lines(
+                &mut ir,
+                &mut msl,
+                offset,
+                format_args!("{dest} = tbuffer.load.u32 input[{address} + {component}]"),
+                format_args!("uint {dest} = {};", operation.expression(&thread, "", "")),
             ),
             Op::TypedBufferStore {
                 address,
@@ -1293,14 +1387,20 @@ fn compile_with_uncached(
                 } else {
                     format!("output[{word}] = {value};")
                 };
-                (
-                    format!("tbuffer.store.u32 output[{address} + {component}], {value}"),
-                    format!("if ({base} + {components}ul <= ulong(grid)) {{ {store} }}"),
+                emit_lines(
+                    &mut ir,
+                    &mut msl,
+                    offset,
+                    format_args!("tbuffer.store.u32 output[{address} + {component}], {value}"),
+                    format_args!("if ({base} + {components}ul <= ulong(grid)) {{ {store} }}"),
                 )
             }
-            Op::BufferAtomicAdd { address, value } => (
-                format!("{dest} = buffer.atomic.add.u32 output[{address}], {value}"),
-                format!(
+            Op::BufferAtomicAdd { address, value } => emit_lines(
+                &mut ir,
+                &mut msl,
+                offset,
+                format_args!("{dest} = buffer.atomic.add.u32 output[{address}], {value}"),
+                format_args!(
                     "uint {dest} = 0u; if ({address} < grid) {{ {dest} = atomic_fetch_add_explicit(&output[{address}], {value}, memory_order_relaxed); }}"
                 ),
             ),
@@ -1308,35 +1408,48 @@ fn compile_with_uncached(
                 address,
                 source,
                 compare,
-            } => (
-                format!(
+            } => emit_lines(
+                &mut ir,
+                &mut msl,
+                offset,
+                format_args!(
                     "{dest} = buffer.atomic.cmpswap.u32 output[{address}], {source}, {compare}"
                 ),
-                format!(
+                format_args!(
                     "uint {dest} = 0u; if ({address} < grid) {{ uint expected = atomic_load_explicit(&output[{address}], memory_order_relaxed); while (expected == {compare}) {{ if (atomic_compare_exchange_weak_explicit(&output[{address}], &expected, {source}, memory_order_relaxed, memory_order_relaxed)) {{ break; }} }} {dest} = expected; }}"
                 ),
             ),
             Op::DsWrite {
                 address,
                 value,
-                offset,
+                offset: byte_offset,
                 width,
             } => {
-                let (ir, ds) = match width {
+                let (step, ds) = match width {
                     None => (
-                        format!("ds.write.b32 {address}, {value} offset={offset}"),
-                        ds_store(ds_index(address, u32::from(offset)), value.to_string()),
+                        format!("ds.write.b32 {address}, {value} offset={byte_offset}"),
+                        ds_store(ds_index(address, u32::from(byte_offset)), value.to_string()),
                     ),
                     Some(DataShareWriteWidth::Byte) => (
-                        format!("ds.write.b8 {address}, {value} offset={offset}"),
-                        emit_ds_narrow_store(address, value, offset, DataShareWriteWidth::Byte),
+                        format!("ds.write.b8 {address}, {value} offset={byte_offset}"),
+                        emit_ds_narrow_store(
+                            address,
+                            value,
+                            byte_offset,
+                            DataShareWriteWidth::Byte,
+                        ),
                     ),
                     Some(DataShareWriteWidth::Halfword) => (
-                        format!("ds.write.b16 {address}, {value} offset={offset}"),
-                        emit_ds_narrow_store(address, value, offset, DataShareWriteWidth::Halfword),
+                        format!("ds.write.b16 {address}, {value} offset={byte_offset}"),
+                        emit_ds_narrow_store(
+                            address,
+                            value,
+                            byte_offset,
+                            DataShareWriteWidth::Halfword,
+                        ),
                     ),
                 };
-                (ir, ds)
+                emit_lines(&mut ir, &mut msl, offset, step, ds)
             }
             Op::DsWrite2 {
                 address,
@@ -1345,8 +1458,11 @@ fn compile_with_uncached(
                 offset0,
                 offset1,
                 stride,
-            } => (
-                format!(
+            } => emit_lines(
+                &mut ir,
+                &mut msl,
+                offset,
+                format_args!(
                     "ds.write2{}.b32 {address}, {first}, {second} offset0={offset0} offset1={offset1}",
                     if stride == DataSharePairStride::St64 {
                         "st64"
@@ -1354,7 +1470,7 @@ fn compile_with_uncached(
                         ""
                     }
                 ),
-                format!(
+                format_args!(
                     "{{ uint ds_a0 = {address} + {}u; uint ds_a1 = {address} + {}u; {}\n    if (ds_a0 != ds_a1) {{ {} }} }}",
                     stride.byte_offset(offset0),
                     stride.byte_offset(offset1),
@@ -1364,7 +1480,7 @@ fn compile_with_uncached(
             ),
             Op::DsRead {
                 address,
-                offset,
+                offset: byte_offset,
                 second,
                 width,
             } => {
@@ -1375,17 +1491,23 @@ fn compile_with_uncached(
                         DataShareReadWidth::U16 => "u16",
                         DataShareReadWidth::I16 => "i16",
                     };
-                    (
-                        format!("{dest} = ds.read.{label} {address} offset={offset}"),
-                        emit_ds_narrow_load(dest, address, offset, width),
+                    emit_lines(
+                        &mut ir,
+                        &mut msl,
+                        offset,
+                        format_args!("{dest} = ds.read.{label} {address} offset={byte_offset}"),
+                        emit_ds_narrow_load(dest, address, byte_offset, width),
                     )
                 } else {
-                    (
-                        format!(
-                            "{dest} = ds.read{}.b32 {address} offset={offset}",
+                    emit_lines(
+                        &mut ir,
+                        &mut msl,
+                        offset,
+                        format_args!(
+                            "{dest} = ds.read{}.b32 {address} offset={byte_offset}",
                             if second { "2.second" } else { "" }
                         ),
-                        ds_load(dest.to_string(), ds_index(address, u32::from(offset))),
+                        ds_load(dest.to_string(), ds_index(address, u32::from(byte_offset))),
                     )
                 }
             }
@@ -1393,15 +1515,16 @@ fn compile_with_uncached(
                 kind,
                 address,
                 value,
-                offset,
+                offset: byte_offset,
                 returns,
             } => {
-                let index = ds_index(address, u32::from(offset));
+                let index = ds_index(address, u32::from(byte_offset));
                 let suffix = if returns { ".rtn" } else { "" };
-                match kind {
+                let (step, statement) = match kind {
                     DsAtomicKind::Add => {
-                        let ir =
-                            format!("ds.atomic_add{suffix}.u32 {address}, {value} offset={offset}");
+                        let step = format!(
+                            "ds.atomic_add{suffix}.u32 {address}, {value} offset={byte_offset}"
+                        );
                         let call = format!(
                             "atomic_fetch_add_explicit(&xenora_lds[{index}], {value}, memory_order_relaxed);"
                         );
@@ -1410,12 +1533,14 @@ fn compile_with_uncached(
                         } else {
                             call
                         };
-                        (ir, statement)
+                        (step, statement)
                     }
                     DsAtomicKind::AddF32 => {
                         let out = returns.then(|| dest.to_string());
                         (
-                            format!("ds.atomic_add{suffix}.f32 {address}, {value} offset={offset}"),
+                            format!(
+                                "ds.atomic_add{suffix}.f32 {address}, {value} offset={byte_offset}"
+                            ),
                             emit_ds_cas(
                                 &index,
                                 &value.to_string(),
@@ -1433,7 +1558,7 @@ fn compile_with_uncached(
                         let out = returns.then(|| dest.to_string());
                         (
                             format!(
-                                "ds.atomic_{name}{suffix}.b32 {address}, {value} offset={offset}"
+                                "ds.atomic_{name}{suffix}.b32 {address}, {value} offset={byte_offset}"
                             ),
                             emit_ds_bitwise(bitwise, &index, &value.to_string(), out.as_deref()),
                         )
@@ -1449,7 +1574,7 @@ fn compile_with_uncached(
                         let out = returns.then(|| dest.to_string());
                         (
                             format!(
-                                "ds.atomic_{name}{suffix}.{ty} {address}, {value} offset={offset}"
+                                "ds.atomic_{name}{suffix}.{ty} {address}, {value} offset={byte_offset}"
                             ),
                             emit_ds_minmax(op, &index, &value.to_string(), out.as_deref()),
                         )
@@ -1464,7 +1589,7 @@ fn compile_with_uncached(
                         let out = returns.then(|| dest.to_string());
                         (
                             format!(
-                                "ds.atomic_{name}{suffix}.u32 {address}, {value} offset={offset}"
+                                "ds.atomic_{name}{suffix}.u32 {address}, {value} offset={byte_offset}"
                             ),
                             emit_ds_arith(op, &index, &value.to_string(), out.as_deref()),
                         )
@@ -1484,7 +1609,7 @@ fn compile_with_uncached(
                         );
                         (
                             format!(
-                                "ds.atomic_{name}{suffix}.b32 {address}, {operands} offset={offset}"
+                                "ds.atomic_{name}{suffix}.b32 {address}, {operands} offset={byte_offset}"
                             ),
                             emit_ds_exchange(
                                 op,
@@ -1495,7 +1620,8 @@ fn compile_with_uncached(
                             ),
                         )
                     }
-                }
+                };
+                emit_lines(&mut ir, &mut msl, offset, step, statement);
             }
             Op::DsPermute {
                 selection,
@@ -1503,7 +1629,7 @@ fn compile_with_uncached(
                 previous,
                 exec,
             } => {
-                let (ir, selected, scatter) = match selection {
+                let (step, selected, scatter) = match selection {
                     DsLaneSelection::Indexed {
                         address,
                         byte_offset,
@@ -1556,19 +1682,28 @@ fn compile_with_uncached(
                     body.push_str("threadgroup_barrier(mem_flags::mem_threadgroup);\n");
                 }
                 body.push('}');
-                (ir, body)
+                emit_lines(&mut ir, &mut msl, offset, step, body)
             }
-            Op::DsBarrier => (
-                "barrier.threadgroup".to_string(),
-                "threadgroup_barrier(mem_flags::mem_threadgroup);".to_string(),
+            Op::DsBarrier => emit_lines(
+                &mut ir,
+                &mut msl,
+                offset,
+                "barrier.threadgroup",
+                "threadgroup_barrier(mem_flags::mem_threadgroup);",
             ),
-            Op::ImageStoreBarrier => (
-                "barrier.texture".to_string(),
-                "threadgroup_barrier(mem_flags::mem_texture);".to_string(),
+            Op::ImageStoreBarrier => emit_lines(
+                &mut ir,
+                &mut msl,
+                offset,
+                "barrier.texture",
+                "threadgroup_barrier(mem_flags::mem_texture);",
             ),
-            Op::Reuse(source) => (
-                format!("{dest} = reuse.u32 {source}"),
-                format!("uint {dest} = {source};"),
+            Op::Reuse(source) => emit_lines(
+                &mut ir,
+                &mut msl,
+                offset,
+                format_args!("{dest} = reuse.u32 {source}"),
+                format_args!("uint {dest} = {source};"),
             ),
             Op::ImageStore {
                 x,
@@ -1608,9 +1743,12 @@ fn compile_with_uncached(
                 } else {
                     "image_store"
                 };
-                (
-                    format!("{form}.2d.rgba8 tex0, ({x}, {y}, {mip}) exec=0x{exec:08x}"),
-                    format!(
+                emit_lines(
+                    &mut ir,
+                    &mut msl,
+                    offset,
+                    format_args!("{form}.2d.rgba8 tex0, ({x}, {y}, {mip}) exec=0x{exec:08x}"),
+                    format_args!(
                         "{{ uint bad = 0u; if (!((({mip}) < tex0.get_num_mip_levels()) && (({x}) < tex0.get_width({mip})) && (({y}) < tex0.get_height({mip})))) {{ bad |= {IMAGE_STORE_FAULT_BOUNDS}u; }} if ({finite}) {{ bad |= {IMAGE_STORE_FAULT_DATA}u; }} if (bad != 0u{active}) {{ atomic_fetch_or_explicit(fault, bad, memory_order_relaxed); }} if (bad == 0u{active}) {{ tex0.write(float4({red}, {green}, {blue}, {alpha}), uint2({x}, {y}), {mip}); }} }}"
                     ),
                 )
@@ -1619,20 +1757,26 @@ fn compile_with_uncached(
                 component,
                 explicit_mip,
                 ..
-            } => (
-                format!(
+            } => emit_lines(
+                &mut ir,
+                &mut msl,
+                offset,
+                format_args!(
                     "{dest} = image_load{}.2d.f32 tex0[{channel}]",
                     if explicit_mip { "_mip" } else { "" },
                     channel = ["r", "g", "b", "a"][usize::from(component)],
                 ),
-                format!("uint {dest} = {};", operation.expression(&thread, "", "")),
+                format_args!("uint {dest} = {};", operation.expression(&thread, "", "")),
             ),
-            Op::ImageGetResInfo { component, .. } => (
-                format!(
+            Op::ImageGetResInfo { component, .. } => emit_lines(
+                &mut ir,
+                &mut msl,
+                offset,
+                format_args!(
                     "{dest} = image_get_resinfo.2d.u32 tex0[{name}]",
                     name = ["width", "height", "depth", "mip_count"][usize::from(component)],
                 ),
-                format!("uint {dest} = {};", operation.expression(&thread, "", "")),
+                format_args!("uint {dest} = {};", operation.expression(&thread, "", "")),
             ),
             Op::Gather4 {
                 u,
@@ -1647,11 +1791,14 @@ fn compile_with_uncached(
                 } else {
                     format!(" && ((0x{exec:08x}u >> (index & 31u)) & 1u) != 0u")
                 };
-                (
-                    format!(
+                emit_lines(
+                    &mut ir,
+                    &mut msl,
+                    offset,
+                    format_args!(
                         "gather4.2d.f32 tex0, samp0, ({u}, {v})[{channel}][{gather_index}] exec=0x{exec:08x}"
                     ),
-                    format!(
+                    format_args!(
                         "{{ uint bad = 0u; if (!xenora_finite({u}) || !xenora_finite({v})) {{ bad |= {SAMPLE_FAULT_COORDINATES}u; }} if (bad != 0u{active}) {{ atomic_fetch_or_explicit(fault, bad, memory_order_relaxed); }} }}
     uint {dest} = {};",
                         operation.expression(&thread, "", "")
@@ -1674,11 +1821,14 @@ fn compile_with_uncached(
                 } else {
                     format!(" && ((0x{exec:08x}u >> (index & 31u)) & 1u) != 0u")
                 };
-                (
-                    format!(
+                emit_lines(
+                    &mut ir,
+                    &mut msl,
+                    offset,
+                    format_args!(
                         "sample_d.2d.f32 tex0, samp0, ({dudx}, {dvdx}, {dudy}, {dvdy}, {u}, {v})[{channel}] exec=0x{exec:08x}"
                     ),
-                    format!(
+                    format_args!(
                         "uint sample_d_safe_mip_{dest} = 0u;\n    {{ uint bad = 0u; if (!xenora_finite({u}) || !xenora_finite({v})) {{ bad |= {SAMPLE_FAULT_COORDINATES}u; }} if (!xenora_finite({dudx}) || !xenora_finite({dvdx}) || !xenora_finite({dudy}) || !xenora_finite({dvdy})) {{ bad |= {SAMPLE_FAULT_LOD}u; }}
     float sample_d_f0 = max(abs(as_type<float>({dudx})) * float(tex0.get_width(0u)), abs(as_type<float>({dvdx})) * float(tex0.get_height(0u)));
     float sample_d_f1 = max(abs(as_type<float>({dudy})) * float(tex0.get_width(0u)), abs(as_type<float>({dvdy})) * float(tex0.get_height(0u)));
@@ -1724,18 +1874,20 @@ fn compile_with_uncached(
                 } else {
                     format!(" && ((0x{exec:08x}u >> (index & 31u)) & 1u) != 0u")
                 };
-                (
-                    format!("{form} tex0, samp0, ({u}, {v}){level}[{channel}] exec=0x{exec:08x}"),
-                    format!(
+                emit_lines(
+                    &mut ir,
+                    &mut msl,
+                    offset,
+                    format_args!(
+                        "{form} tex0, samp0, ({u}, {v}){level}[{channel}] exec=0x{exec:08x}"
+                    ),
+                    format_args!(
                         "{{ uint bad = 0u; if (!xenora_finite({u}) || !xenora_finite({v})) {{ bad |= {SAMPLE_FAULT_COORDINATES}u; }}{lod_check} if (bad != 0u{active}) {{ atomic_fetch_or_explicit(fault, bad, memory_order_relaxed); }} }}\n    uint {dest} = {};",
                         operation.expression(&thread, "", "")
                     ),
                 )
             }
-        };
-        // Writing to a String is infallible.
-        let _ = writeln!(ir, "{offset:04x}: {step}");
-        let _ = writeln!(msl, "    {statement}");
+        }
     }
     msl.push_str("}\n");
     Ok(CompiledShader {
@@ -1745,6 +1897,20 @@ fn compile_with_uncached(
         compute_output: Some(output_memory),
         used_sampler_slots: Vec::new(),
     })
+}
+
+/// Append one lifted operation to the IR and MSL buffers in place. Both
+/// buffers are pre-sized for the operation count, so this avoids the
+/// per-operation temporary `String` pair the match below used to build.
+fn emit_lines(
+    ir: &mut String,
+    msl: &mut String,
+    offset: impl fmt::LowerHex,
+    step: impl fmt::Display,
+    statement: impl fmt::Display,
+) {
+    let _ = writeln!(ir, "{offset:04x}: {step}");
+    let _ = writeln!(msl, "    {statement}");
 }
 
 /// Wave32 source lane selected by the immediate in AMD guide section 12.13.1.
@@ -1805,10 +1971,12 @@ fn emit_lane_mask(
     index: usize,
     exec: u32,
     exec_runtime: Option<Value>,
+    cone: &mut Vec<bool>,
     mut pending: Vec<Value>,
-    predicate: impl FnOnce(&dyn Fn(Value) -> String) -> String,
+    predicate: impl FnOnce(&dyn Fn(Value) -> Name) -> String,
 ) -> Result<(), CompileError> {
-    let mut cone = vec![false; index];
+    cone.clear();
+    cone.resize(index, false);
     while let Some(value) = pending.pop() {
         if uniform[value.0] || cone[value.0] {
             continue;
@@ -1837,9 +2005,9 @@ fn emit_lane_mask(
     }
     let name = |value: Value| {
         if cone[value.0] {
-            format!("l{}", value.0)
+            Name::lane(value.0)
         } else {
-            value.to_string()
+            Name::value(value)
         }
     };
     let dest = Value(index);
@@ -1859,15 +2027,21 @@ fn emit_lane_mask(
             );
         }
     }
-    let gate = match exec_runtime {
-        Some(mask) => format!("({mask} >> lane)"),
-        None => format!("(0x{exec:08x}u >> lane)"),
-    };
-    let _ = writeln!(
-        msl,
-        "        uint pass = {};\n        {dest} |= ({gate} & pass) << lane;\n    }}",
-        predicate(&name)
-    );
+    let pass = predicate(&name);
+    match exec_runtime {
+        Some(mask) => {
+            let _ = writeln!(
+                msl,
+                "        uint pass = {pass};\n        {dest} |= (({mask} >> lane) & pass) << lane;\n    }}"
+            );
+        }
+        None => {
+            let _ = writeln!(
+                msl,
+                "        uint pass = {pass};\n        {dest} |= ((0x{exec:08x}u >> lane) & pass) << lane;\n    }}"
+            );
+        }
+    }
     Ok(())
 }
 
@@ -1944,7 +2118,7 @@ fn scalar_load_pending(scalars: &[ScalarValue]) -> bool {
 #[cfg(test)]
 mod finite_legacy_tests {
     use super::{
-        Binary, BufferLoadWidth, CompareRelation, Op, Value, VectorBinary, VectorTernary,
+        Binary, BufferLoadWidth, CompareRelation, Name, Op, Value, VectorBinary, VectorTernary,
         VectorUnary, finite_f32_values,
     };
 
@@ -1959,7 +2133,7 @@ mod finite_legacy_tests {
     /// Facts-aware text of `operations[index]` (a legacy multiply here).
     fn legacy_text(operations: &[(usize, Op)], index: usize) -> String {
         let facts = finite_f32_values(operations);
-        let name = |value: Value| value.to_string();
+        let name = |value: Value| Name::value(value);
         operations[index]
             .1
             .expression_with_finite_facts(&name, "", "", &|value| {
@@ -1969,7 +2143,7 @@ mod finite_legacy_tests {
 
     /// The no-facts text the pre-existing `expression` entry produces.
     fn plain_text(operations: &[(usize, Op)], index: usize) -> String {
-        let name = |value: Value| value.to_string();
+        let name = |value: Value| Name::value(value);
         operations[index].1.expression(&name, "", "")
     }
 

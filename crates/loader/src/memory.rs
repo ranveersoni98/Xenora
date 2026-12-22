@@ -664,6 +664,16 @@ impl DenseRegion {
         self.bytes.get_mut().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Run one exclusive window over the bytes through the region's own
+    /// write lock. Unlike [`Self::get_mut`], this needs only `&self`: a
+    /// shared executor slice can mutate the region without fabricating a
+    /// `&mut GuestMemory`, and the lock serializes the window against every
+    /// concurrent shared reader and writer of the same region.
+    pub(crate) fn with_exclusive<R>(&self, run: impl FnOnce(&mut Vec<u8>) -> R) -> R {
+        let mut bytes = self.bytes.write().unwrap_or_else(|e| e.into_inner());
+        run(&mut bytes)
+    }
+
     /// Shared read of `range` into `dst`, safe from several host threads.
     pub(crate) fn read(&self, range: std::ops::Range<usize>, dst: &mut [u8]) {
         dst.copy_from_slice(&self.guard()[range]);
@@ -1301,6 +1311,35 @@ impl GuestMemory {
         self.time_stamp_counter = value.wrapping_add(1);
         value
     }
+
+    /// Run one exclusive window over the dense region containing `address`,
+    /// needing only `&self`.
+    ///
+    /// The region's own lock is the interior mutability that makes the
+    /// exclusive view sound while other host threads keep using
+    /// `&GuestMemory` for shared reads and writes (the concurrent executor's
+    /// `SharedMemory` handle). Returns `None` when no committed region covers
+    /// `address`, the region is a guard or not writable, or its backing is
+    /// not dense.
+    pub fn with_dense_exclusive<R>(
+        &self,
+        address: u64,
+        run: impl FnOnce(&mut Vec<u8>) -> R,
+    ) -> Option<R> {
+        let (_, region) = self.first_ending_after(address)?;
+        let region_end = region.base + region.data.len() as u64;
+        if region.guard
+            || !region.permissions.write
+            || address < region.base
+            || address.checked_add(1)? > region_end
+        {
+            return None;
+        }
+        let RegionData::Dense(bytes) = &region.data else {
+            return None;
+        };
+        Some(bytes.with_exclusive(run))
+    }
 }
 
 include!("memory_parts/regions.rs");
@@ -1888,5 +1927,71 @@ impl GuestMemory {
             .wave49_commit_gpu_va(0x200000)
             .map_err(|error| format!("fixture GPU VA commit: {error:?}"))?;
         Ok((memory, addr))
+    }
+}
+
+#[cfg(test)]
+mod region_exclusive_window_tests {
+    use super::{GuestMemory, MemoryPermissions, RegionData};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+
+    /// A shared reader holds the region's read lock while another thread asks
+    /// for the exclusive window through `&GuestMemory`. The window must not
+    /// enter - and so cannot alias the reader's view - until the reader drops
+    /// its guard; once it does, the window sees and rewrites the bytes.
+    #[test]
+    fn exclusive_region_window_cannot_alias_a_shared_reader() {
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(0x4000, 0x40, MemoryPermissions::READ_WRITE, &[0u8; 0x40])
+            .unwrap();
+
+        let attempted = AtomicBool::new(false);
+        let entered = AtomicBool::new(false);
+        let (held_tx, held_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+
+        std::thread::scope(|scope| {
+            let memory_ref = &memory;
+            let attempted_ref = &attempted;
+            let entered_ref = &entered;
+            let reader = scope.spawn(move || {
+                let (_, region) = memory_ref.first_ending_after(0x4000).unwrap();
+                let RegionData::Dense(bytes) = &region.data else {
+                    panic!("0x4000 is dense");
+                };
+                let _guard = bytes.guard();
+                held_tx.send(()).unwrap();
+                // The window's thread announces its attempt, then blocks on
+                // the write lock this read guard holds.
+                while !attempted_ref.load(Ordering::SeqCst) {
+                    std::hint::spin_loop();
+                }
+                assert!(
+                    !entered_ref.load(Ordering::SeqCst),
+                    "exclusive window entered while a shared reader held the region"
+                );
+                release_rx.recv().unwrap();
+            });
+
+            held_rx.recv().unwrap();
+            let writer = scope.spawn(|| {
+                attempted.store(true, Ordering::SeqCst);
+                memory
+                    .with_dense_exclusive(0x4000, |bytes| {
+                        entered.store(true, Ordering::SeqCst);
+                        bytes[0] = 0xab;
+                    })
+                    .expect("0x4000 is a writable dense region");
+            });
+
+            release_tx.send(()).unwrap();
+            reader.join().unwrap();
+            writer.join().unwrap();
+        });
+
+        assert!(entered.load(Ordering::SeqCst));
+        assert_eq!(memory.read_u8(0x4000).unwrap(), 0xab);
     }
 }

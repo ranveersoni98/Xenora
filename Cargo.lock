@@ -587,6 +587,9 @@ dependencies = [
 [[package]]
 name = "xenora-audio"
 version = "0.1.0"
+dependencies = [
+ "xenora-xaudio2",
+]
 
 [[package]]
 name = "xenora-benchmarks"

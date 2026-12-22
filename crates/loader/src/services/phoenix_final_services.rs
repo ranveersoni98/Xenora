@@ -2,10 +2,9 @@
 //! Bounded desktop service implementations. All state stays in the guest model.
 use super::{CURRENT_THREAD, GuestObject, ServicesState};
 use crate::cpu::ExitReason;
-use crate::imports::{CallbackStart, CallbackStep, CallbackTask, ImportRegistry, ServiceStatus};
+use crate::imports::{CallbackStart, ImportRegistry, ServiceStatus};
 use crate::memory::{GuestMemory, MemoryError};
-use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 const LIMIT: ExitReason = ExitReason::IllegalInstruction(0xfe);
 fn fault(e: MemoryError) -> ExitReason {
     ExitReason::MemoryFault(e)
@@ -100,34 +99,61 @@ fn wnf_query(
     Ok(0)
 }
 
-// APC delivery is intentionally limited to the main thread queuing work for
-// itself. Cross-thread scheduling, pre-start callbacks, and other alertable
-// wait APIs are not covered by this bounded implementation.
-type Queue = Arc<Mutex<VecDeque<(u64, u64)>>>;
-struct ApcTask {
-    queue: Queue,
-    remaining: usize,
-}
-impl CallbackTask for ApcTask {
-    fn resume(&mut self, _: u64, _: u64, _: &mut GuestMemory) -> Result<CallbackStep, ExitReason> {
-        let mut queue = self.queue.lock().expect("guest APC queue");
-        if queue.is_empty() {
-            return Ok(CallbackStep::Return(0xc0));
+// User APCs are queued per guest thread (the queue and alert state live in
+// the thread table) and are delivered by alertable waits. Classic alerts
+// (`NtAlertThread`) are not modeled; the alert-by-thread-id futex pair is
+// separate and registered in `threads`.
+const THREAD_SET_CONTEXT: u32 = 0x10;
+
+/// Target thread id for an APC service, resolving the pseudo handle, a real
+/// thread handle, or the main-thread object `OpenThread` can name. Returns a
+/// Win32 error to report in the caller's last error.
+fn apc_target(state: &ServicesState, teb: u64, handle: u64) -> Result<u32, u32> {
+    if handle == CURRENT_THREAD {
+        return Ok(state.thread_id_of(teb));
+    }
+    let objects = state.objects.lock().expect("guest object state");
+    match objects.handles.get(&handle) {
+        Some(GuestObject::Waitable {
+            state: object,
+            access,
+        }) => {
+            if access & THREAD_SET_CONTEXT == 0 {
+                return Err(5);
+            }
+            match &*object.lock().expect("guest waitable state") {
+                super::events::Waitable::Thread { id, .. } => Ok(*id),
+                _ => Err(50),
+            }
         }
-        if self.remaining == 0 {
-            return Err(LIMIT);
+        Some(GuestObject::Thread(access)) if access & THREAD_SET_CONTEXT != 0 => {
+            Ok(state.thread_id)
         }
-        self.remaining -= 1;
-        let (entry, data) = queue.pop_front().expect("checked queue");
-        Ok(CallbackStep::Call {
-            entry,
-            args: [data, 0, 0, 0],
-        })
+        Some(GuestObject::Thread(_)) => Err(5),
+        _ => Err(6),
     }
 }
+
+fn queue_apc(
+    state: &ServicesState,
+    teb: u64,
+    handle: u64,
+    routine: u64,
+    args: [u64; 4],
+    memory: &GuestMemory,
+) -> Result<u32, u32> {
+    let id = apc_target(state, teb, handle)?;
+    if routine == 0 || memory.fetch_instruction_byte(routine).is_err() {
+        return Err(87);
+    }
+    if state.push_apc(id, super::threads::ApcEntry { routine, args }) {
+        Ok(id)
+    } else {
+        Err(1816)
+    }
+}
+
 fn register_apc(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
-    let queue: Queue = Arc::default();
-    let q = Arc::clone(&queue);
     let st = Arc::clone(state);
     registry.register_with_status(
         "kernel32.dll",
@@ -135,27 +161,10 @@ fn register_apc(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         ServiceStatus::Partial,
         move |a, c, m| {
             let teb = c.gs_base;
-            if st.thread_id_of(teb) != st.thread_id || !st.main_thread_alive() {
-                return st.fail(teb, 50, 0);
+            match queue_apc(&st, teb, a.rdx, a.rcx, [a.r8, 0, 0, 0], m) {
+                Ok(_) => Ok(1),
+                Err(error) => st.fail(teb, error, 0),
             }
-            if a.rdx != CURRENT_THREAD {
-                let objects = st.objects.lock().expect("guest object state");
-                match objects.handles.get(&a.rdx) {
-                    Some(GuestObject::Thread(access)) if access & 0x10 != 0 => {}
-                    Some(GuestObject::Thread(_)) => return st.fail(teb, 5, 0),
-                    Some(GuestObject::Waitable { .. }) => return st.fail(teb, 50, 0),
-                    _ => return st.fail(teb, 6, 0),
-                }
-            }
-            if a.rcx == 0 || m.fetch_instruction_byte(a.rcx).is_err() {
-                return st.fail(teb, 87, 0);
-            }
-            let mut queue = q.lock().expect("guest APC queue");
-            if queue.len() >= 1024 {
-                return st.fail(teb, 1816, 0);
-            }
-            queue.push_back((a.rcx, a.r8));
-            Ok(1)
         },
     );
     registry.alias(
@@ -164,23 +173,45 @@ fn register_apc(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         "QueueUserAPC",
     );
     let st = Arc::clone(state);
-    registry.attach_phoenix_callback("kernel32.dll", "SleepEx", move |a, teb, _, _| {
-        if a.rdx != 0 && st.thread_id_of(teb) == st.thread_id {
-            let first = queue.lock().expect("guest APC queue").pop_front();
-            if let Some((entry, data)) = first {
-                return Ok(CallbackStart::Call {
-                    task: Box::new(ApcTask {
-                        queue: Arc::clone(&queue),
-                        remaining: 4095,
-                    }),
-                    entry,
-                    args: [data, 0, 0, 0],
-                });
+    registry.register_with_status(
+        "ntdll.dll",
+        "NtQueueApcThread",
+        ServiceStatus::Partial,
+        move |a, c, m| {
+            let teb = c.gs_base;
+            const STATUS_SUCCESS: u32 = 0;
+            const STATUS_INVALID_HANDLE: u32 = 0xc000_0008;
+            const STATUS_ACCESS_DENIED: u32 = 0xc000_0022;
+            const STATUS_INVALID_PARAMETER: u32 = 0xc000_000d;
+            const STATUS_INSUFFICIENT_RESOURCES: u32 = 0xc000_009a;
+            match queue_apc(
+                &st,
+                teb,
+                a.rcx,
+                a.rdx,
+                [a.r8, a.r9, a.get(4, m).map_err(fault)?, 0],
+                m,
+            ) {
+                Ok(_) => Ok(u64::from(STATUS_SUCCESS)),
+                Err(5) => Ok(u64::from(STATUS_ACCESS_DENIED)),
+                Err(6) => Ok(u64::from(STATUS_INVALID_HANDLE)),
+                Err(87) => Ok(u64::from(STATUS_INVALID_PARAMETER)),
+                Err(1816) => Ok(u64::from(STATUS_INSUFFICIENT_RESOURCES)),
+                Err(error) => Ok(u64::from(0xc000_0000 | error)),
             }
+        },
+    );
+    let st = Arc::clone(state);
+    registry.attach_phoenix_callback("kernel32.dll", "SleepEx", move |a, teb, _, _| {
+        if a.rdx != 0
+            && let Some(start) = super::threads::begin_apc(&st, teb)
+        {
+            return Ok(start);
         }
         super::sysinfo::sleep_typed(&st, teb, a.rcx as u32).map(CallbackStart::Return)
     });
 }
+
 fn read_wide(m: &GuestMemory, p: u64) -> Result<String, ExitReason> {
     if p == 0 {
         return Ok(String::new());

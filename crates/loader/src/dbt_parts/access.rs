@@ -84,8 +84,24 @@ pub(crate) struct SharedPermit {
 }
 
 impl SharedPermit {
+    /// Join the gate as a shared slice. A new slice waits while an exclusive
+    /// window is queued or held, exactly like a block: the window lends
+    /// `&mut GuestMemory` derived from this shared reference, and a slice
+    /// that got in early could touch memory outside a block (block lookup,
+    /// decode and compile all read guest code) before its first
+    /// [`Self::enter_block`]. A nested slice on the window's own thread
+    /// bypasses the wait, as in `enter_block`, so re-entered guest code
+    /// cannot deadlock on its own window.
     fn enter() -> Self {
         let mut state = EXECUTOR_GATE.lock();
+        if EXCLUSIVE_DEPTH.with(std::cell::Cell::get) == 0 {
+            while state.exclusive || state.exclusive_waiters > 0 {
+                state = EXECUTOR_GATE
+                    .resumed
+                    .wait(state)
+                    .unwrap_or_else(|e| e.into_inner());
+            }
+        }
         state.shared += 1;
         Self { _private: () }
     }
@@ -294,5 +310,57 @@ impl<'a> GuestAccess<'a> {
             Self::Exclusive(_) => None,
             Self::Shared { _permit, .. } => Some(_permit.enter_block()),
         }
+    }
+}
+
+#[cfg(test)]
+mod access_tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    /// The gate is process-global and other tests use it too, so wait for a
+    /// window the test owns instead of assuming an idle gate.
+    fn exclusive_window() -> ExclusiveWindow {
+        loop {
+            if let Some(window) = ExclusiveWindow::enter() {
+                return window;
+            }
+        }
+    }
+
+    /// A shared slice created while an exclusive window is held must wait.
+    /// The window lends `&mut GuestMemory` derived from the shared reference,
+    /// and a slice that got in early touches memory outside a block (block
+    /// lookup, decode and compile all read guest code) before its first
+    /// `enter_block`, so the gate must cover the slice's whole life, not just
+    /// its blocks.
+    #[test]
+    fn shared_access_waits_for_an_exclusive_window() {
+        let window = exclusive_window();
+        let (tx, rx) = mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let _permit = SharedPermit::enter();
+            let _ = tx.send(());
+        });
+        assert!(
+            rx.recv_timeout(Duration::from_millis(200)).is_err(),
+            "a shared access started while an exclusive window was held"
+        );
+        drop(window);
+        rx.recv_timeout(Duration::from_secs(20))
+            .expect("shared access never started after the window was released");
+        waiter.join().unwrap();
+    }
+
+    /// The window's own thread re-enters guest code from a service, so a
+    /// nested shared slice must not wait on the window it is running under
+    /// (that would deadlock: the window cannot be released until the nested
+    /// slice returns).
+    #[test]
+    fn shared_access_on_the_window_thread_does_not_wait_for_itself() {
+        let window = exclusive_window();
+        let _permit = SharedPermit::enter();
+        drop(window);
     }
 }

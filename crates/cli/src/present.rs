@@ -116,6 +116,30 @@ fn parse_usize(value: &str, name: &str) -> Result<usize, String> {
         .map_err(|_| format!("expected a positive integer for {name}"))
 }
 
+/// Host-side wait after one window-loop iteration, or `None` when the
+/// iteration needs none.
+///
+/// The window's `CAMetalLayer` keeps `displaySyncEnabled` on (the layer
+/// default, and the presenter refuses to acquire a drawable without it), so
+/// an acquired frame has already been paced: `nextDrawable` waits for the
+/// display to recycle a drawable
+/// (<https://developer.apple.com/documentation/quartzcore/cametallayer/nextdrawable()>),
+/// and Apple's guidance for a vsync-on loop is to follow the display's
+/// cadence rather than a fixed timer
+/// (<https://raw.githubusercontent.com/apple/game-porting-toolkit/main/game-porting-skills/skills/presenting-metal-drawables/references/frame-pacing.md>).
+/// Sleeping a fixed interval on top of that both drifts off the refresh grid
+/// (16 ms is not a 60 Hz frame) and delays the next AppKit event pump. An
+/// iteration that acquired nothing -- a minimized window's zero-sized layer
+/// -- is not paced at all, so it keeps the fixed wait instead of spinning.
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+fn iteration_wait(presented: bool) -> Option<Duration> {
+    if presented {
+        None
+    } else {
+        Some(FRAME_INTERVAL)
+    }
+}
+
 fn color(sequence: u64) -> [u8; 4] {
     [
         (sequence.wrapping_mul(3) % 256) as u8,
@@ -270,21 +294,26 @@ fn run_window(options: &Options) -> Result<(), String> {
                     .resize(width, height)
                     .map_err(|error| error.to_string())?;
             }
-            let frame = match presenter.acquire_frame() {
-                Ok(frame) => frame,
+            let presented = match presenter.acquire_frame() {
+                Ok(frame) => {
+                    frame
+                        .encode_clear(color(sequence))
+                        .map_err(|error| error.to_string())?;
+                    frame.finish().map_err(|error| error.to_string())?;
+                    true
+                }
                 Err(error) if width == 0 || height == 0 => {
                     println!("presentation drawable unavailable while minimized: {error}");
-                    sleep(FRAME_INTERVAL);
-                    continue;
+                    false
                 }
                 Err(error) => return Err(error.to_string()),
             };
-            frame
-                .encode_clear(color(sequence))
-                .map_err(|error| error.to_string())?;
-            frame.finish().map_err(|error| error.to_string())?;
-            submitted += 1;
-            sleep(FRAME_INTERVAL);
+            if presented {
+                submitted += 1;
+            }
+            if let Some(wait) = iteration_wait(presented) {
+                sleep(wait);
+            }
         }
         pump_events(&app);
         presenter.flush().map_err(|error| error.to_string())?;
@@ -318,4 +347,21 @@ fn pump_events(app: &objc2_app_kit::NSApplication) {
 #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
 fn run_window(_options: &Options) -> Result<(), String> {
     Err("window presentation requires native ARM64 macOS".to_string())
+}
+
+// The window path itself needs a GPU and an AppKit run loop, so these cover
+// only its pure pacing policy.
+#[cfg(all(test, target_arch = "aarch64", target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_presented_iteration_adds_no_fixed_sleep_under_display_sync() {
+        assert_eq!(iteration_wait(true), None);
+    }
+
+    #[test]
+    fn an_unpaced_iteration_waits_one_frame_interval() {
+        assert_eq!(iteration_wait(false), Some(FRAME_INTERVAL));
+    }
 }

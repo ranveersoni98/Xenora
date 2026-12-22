@@ -10,6 +10,7 @@ use super::{
     ERROR_NOT_ENOUGH_MEMORY, ERROR_NOT_SUPPORTED, GuestObject, ObjectState, ServicesState,
 };
 use crate::cpu::ExitReason;
+use crate::imports::CallbackStart;
 use crate::memory::{GuestMemory, MemoryError};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
@@ -775,12 +776,11 @@ fn insert_mutex(
 }
 
 /// `WaitForSingleObject`/`WaitForSingleObjectEx`: park the caller until the
-/// object signals or the timeout elapses. A nonzero `alertable` is refused
-/// with `ERROR_NOT_SUPPORTED`: APCs are not delivered by guest waits (the
-/// only modelled APC queue is the main thread's `SleepEx` queue in
-/// `phoenix_final_services`), so the wait cannot honour its documented
-/// `WAIT_IO_COMPLETION` contract and must not silently block instead. A
-/// blocked import restarts here through the resume machinery.
+/// object signals or the timeout elapses. This direct handler refuses a
+/// nonzero `alertable` with `ERROR_NOT_SUPPORTED`: a plain host call cannot
+/// run guest APC code. Engine dispatch goes through `start_wait_single`,
+/// which delivers queued APCs and returns `WAIT_IO_COMPLETION` only after one
+/// ran. A blocked import restarts here through the resume machinery.
 pub(super) fn wait_for_single(
     state: &Arc<ServicesState>,
     memory: &mut GuestMemory,
@@ -835,10 +835,11 @@ pub(super) fn wait_for_single(
 
 /// `SignalObjectAndWait`: signal one object and park on another atomically.
 /// A blocked import restarts here with only the wait pending, exactly as the
-/// handwritten service resumed it. A nonzero `alertable` is refused with
-/// `ERROR_NOT_SUPPORTED` before the signal: APCs are not delivered by guest
-/// waits, and refusing after signaling would leave the first object signaled
-/// by a call that failed.
+/// handwritten service resumed it. This direct handler refuses a nonzero
+/// `alertable` with `ERROR_NOT_SUPPORTED` before the signal: it cannot run
+/// guest APC code, and refusing after signaling would leave the first object
+/// signaled by a call that failed. Engine dispatch uses
+/// `start_signal_and_wait`.
 pub(super) fn signal_object_and_wait(
     state: &Arc<ServicesState>,
     teb: u64,
@@ -892,6 +893,132 @@ pub(super) fn wait_for_multiple(
     }
     run_pending_children_for_wait(state, handles, memory);
     wait_for_objects(state, teb, handles, all != 0, timeout).map(|value| value as u32)
+}
+
+/// Dispatched `WaitForSingleObjectEx` start: an alertable wait first runs any
+/// queued user APC (returning WAIT_IO_COMPLETION after it), otherwise it is
+/// the ordinary single-object wait. The direct handler above still refuses
+/// `alertable` because a plain host call cannot run guest APC code.
+pub(super) fn start_wait_single(
+    state: &Arc<ServicesState>,
+    memory: &mut GuestMemory,
+    teb: u64,
+    handle: u64,
+    timeout: u32,
+    alertable: u32,
+    extended: bool,
+) -> Result<CallbackStart, ExitReason> {
+    if alertable != 0
+        && let Some(start) = super::threads::begin_apc(state, teb)
+    {
+        return Ok(start);
+    }
+    wait_for_single(state, memory, teb, handle, timeout, 0, extended)
+        .map(|value| CallbackStart::Return(u64::from(value)))
+}
+
+/// Dispatched `WaitForMultipleObjectsEx` start; see [`start_wait_single`].
+pub(super) fn start_wait_multiple(
+    state: &Arc<ServicesState>,
+    memory: &mut GuestMemory,
+    teb: u64,
+    count: u32,
+    address: u64,
+    all: u32,
+    timeout: u32,
+    alertable: u32,
+    extended: bool,
+) -> Result<CallbackStart, ExitReason> {
+    if alertable != 0
+        && let Some(start) = super::threads::begin_apc(state, teb)
+    {
+        return Ok(start);
+    }
+    wait_for_multiple(
+        state, memory, teb, count, address, all, timeout, 0, extended,
+    )
+    .map(|value| CallbackStart::Return(u64::from(value)))
+}
+
+/// Signal `handle` without waiting, for the APC path of
+/// `SignalObjectAndWait`: Windows signals the first object before it runs a
+/// queued APC, and the APC path must not consume a signal from the second.
+fn signal_object_handle(state: &ServicesState, teb: u64, handle: u64) -> Result<(), u32> {
+    let objects = state.objects.lock().expect("guest object state");
+    let Some(GuestObject::Waitable {
+        state: signal,
+        access,
+    }) = objects.handles.get(&handle)
+    else {
+        return Err(ERROR_INVALID_HANDLE);
+    };
+    let signal = Arc::clone(signal);
+    let access = *access;
+    let wake = signal_waitable(
+        &mut signal.lock().expect("guest waitable state"),
+        access,
+        teb,
+    )?;
+    if wake {
+        wake_object_waiters(state);
+    }
+    Ok(())
+}
+
+/// Wait on one already-validated handle without signaling anything.
+fn wait_on_object_handle(
+    state: &Arc<ServicesState>,
+    teb: u64,
+    handle: u64,
+    timeout: u32,
+) -> Result<u64, ExitReason> {
+    let object = {
+        let objects = state.objects.lock().expect("guest object state");
+        match waitable_for_handle(objects.handles.get(&handle), handle) {
+            Ok(object) => Arc::clone(object),
+            Err(error) => return state.fail(teb, error, WAIT_FAILED),
+        }
+    };
+    wait_for_resolved_objects(state, teb, &[&object], &[handle], false, timeout)
+}
+
+/// Dispatched `SignalObjectAndWait` start. When an APC is already queued the
+/// first object is still signaled, then the APC runs and the call returns
+/// WAIT_IO_COMPLETION without touching the second object.
+pub(super) fn start_signal_and_wait(
+    state: &Arc<ServicesState>,
+    teb: u64,
+    signal: u64,
+    wait: u64,
+    timeout: u32,
+    alertable: u32,
+) -> Result<CallbackStart, ExitReason> {
+    if alertable != 0 {
+        let was_parked = state
+            .threads
+            .lock()
+            .expect("guest thread table")
+            .waits
+            .contains_key(&teb);
+        // A fresh call signals first, even when APC delivery wins over the
+        // wait below. A parked call already signaled on its first entry.
+        if !was_parked && let Err(error) = signal_object_handle(state, teb, signal) {
+            return state
+                .fail(teb, error, WAIT_FAILED)
+                .map(CallbackStart::Return);
+        }
+        if let Some(start) = super::threads::begin_apc(state, teb) {
+            return Ok(start);
+        }
+        if was_parked {
+            return signal_object_and_wait(state, teb, signal, wait, timeout, 0)
+                .map(|value| CallbackStart::Return(u64::from(value)));
+        }
+        return wait_on_object_handle(state, teb, wait, timeout)
+            .map(|value| CallbackStart::Return(u64::from(value)));
+    }
+    signal_object_and_wait(state, teb, signal, wait, timeout, 0)
+        .map(|value| CallbackStart::Return(u64::from(value)))
 }
 
 pub(super) fn waitable_for_handle(
@@ -1119,7 +1246,14 @@ pub(super) fn wait_for_objects(
 /// (a pulse releases every waiter parked at the time), and neither are
 /// manual-reset events or thread objects (no consumption to steal), nor
 /// a mutex's current owner re-acquiring it recursively (it already
-/// holds the mutex, so it steals nothing from the waiter).
+/// holds the mutex, so it steals nothing from the waiter). A multi-object
+/// wait-all waiter is not reserved for either: it cannot consume one
+/// member until every member is ready, so preserving a single unit for it
+/// withholds that unit from threads that could use it now -- including the
+/// thread that must ready its other members, which is a cooperative-
+/// scheduler deadlock. It may be starved by fresh bargers instead, but it
+/// can never be blocked by a unit it could not have taken; the
+/// scheduler's oldest-first dispatch still favours it.
 ///
 /// The scan uses `try_lock`: callers may already hold the object table
 /// (the handle-based park path does), and a contended or poisoned
@@ -1156,7 +1290,9 @@ fn parked_reservations(
         reserved[index] = table.waits.iter().any(|(&waiter, pending)| {
             !suspended.contains(&waiter)
                 && waiter != teb
-                && matches!(pending, Pending::Objects(wait) if wait.objects.iter().any(|parked| Arc::ptr_eq(parked, object)))
+                && matches!(pending, Pending::Objects(wait)
+                    if (!wait.all || wait.objects.len() == 1)
+                        && wait.objects.iter().any(|parked| Arc::ptr_eq(parked, object)))
         });
     }
     reserved
@@ -1443,16 +1579,29 @@ fn resume_parked_wait_reserved(
             reserved,
         )
     };
-    // Hybrid word wake: either a host helper observed the guest's own
-    // release store on the parked futex word, or the scheduler's bounded
-    // futex recheck (XENORA_FUTEX_RECHECK=1) decided the waiter has
-    // waited long enough to re-CAS on its own. The wait completes
-    // without consuming a semaphore count: the futex manager's protocol
-    // is that the woken thread re-checks its lock word and re-parks if it
-    // is still held. Only single-object waits are eligible; wait-all
-    // keeps its latch semantics.
+    // Hybrid word wake: a host helper observed the parked futex word
+    // change, or the scheduler's bounded futex recheck
+    // (XENORA_FUTEX_RECHECK=1) decided the waiter has waited long enough.
     let word_woken = !pending.all && pending.objects.len() == 1 && state.take_word_woken(teb);
-    let result = satisfied.or_else(|| word_woken.then_some(Ok(WAIT_OBJECT_0)));
+    // A semaphore wait is a counting permit: the guest's wait wrapper
+    // (PE 0x144e7f340) parks on the slot semaphore and unconditionally
+    // unregisters its waiter slot (0x144e7f370) as soon as the wait
+    // returns. Completing it from a word change without consuming a
+    // count therefore frees a slot that the futex word can still name;
+    // the next waiter on that word then gets `0x1455aa3b0 == false`
+    // forever (that helper returns false for a slot whose byte has bit 7
+    // set, i.e. a free slot), which is the observed livelock, and a pop
+    // can also run on an empty queue. Only a genuine semaphore signal
+    // completes such a wait; the release path already bumps the wake
+    // generation, so a real post retries the waiter. Event and mutex
+    // waits keep the recheck: they are latch/state objects whose waiter
+    // re-evaluates after a spurious return rather than balancing a count.
+    let counting_wait = pending.objects.len() == 1
+        && matches!(
+            &*pending.objects[0].lock().expect("guest waitable state"),
+            Waitable::Semaphore { .. }
+        );
+    let result = satisfied.or_else(|| (!counting_wait && word_woken).then_some(Ok(WAIT_OBJECT_0)));
     // Correlated resume trace (sampled like park, or filtered to one
     // waitable): log completed waits with waiter TEB, inner identities
     // and the wake generation at resume.
@@ -3469,7 +3618,7 @@ mod tests {
     }
 
     #[test]
-    fn bounded_futex_recheck_resumes_a_parked_wait_without_consuming_a_count() {
+    fn bounded_futex_recheck_does_not_fabricate_a_semaphore_completion() {
         let (state, memory) = test_state();
         let semaphore =
             create_semaphore_typed(&state, &memory, TEST_TEB, 0, 0, 1, 0, true).unwrap();
@@ -3481,11 +3630,59 @@ mod tests {
             Some(Err(ExitReason::GuestBlocked))
         ));
         // The scheduler's bounded recheck marks the TEB exactly like a word
-        // wake: the wait reports success and the guest re-CASes...
+        // wake. A word change is not a signal: the title's wait wrapper
+        // unregisters its futex slot unconditionally after the wait, so a
+        // fabricated return without a consumed count would free a slot the
+        // futex word may still name. The wait must stay parked.
         state.note_word_woken(waiter);
-        assert_eq!(resume_wait(&state, waiter), Some(Ok(WAIT_OBJECT_0)));
-        // ...without taking the semaphore token that was never posted.
+        assert!(matches!(
+            resume_wait(&state, waiter),
+            Some(Err(ExitReason::GuestBlocked))
+        ));
         match &*waitable.lock().unwrap() {
+            Waitable::Semaphore { count, .. } => assert_eq!(*count, 0),
+            _ => panic!("expected a semaphore"),
+        }
+    }
+
+    #[test]
+    fn word_wake_does_not_free_a_futex_slot_the_word_still_names() {
+        // Models the title's slot protocol (PE 0x140006180/0x1455aa3b0/
+        // 0x144e7f340/0x144e7f370): a waiter registers on slot `s` of the
+        // futex word, parks on the slot semaphore, and unregisters on
+        // return. If Xenora completes the park from a word change alone,
+        // the slot is freed while the word still names it; the next
+        // register on `s` must then fail (0x1455aa3b0 returns false for a
+        // free slot) forever. Here the slot's refcount is the semaphore:
+        // a fabricated completion leaves no token, so the slot cannot be
+        // re-registered.
+        let (state, mut memory) = test_state();
+        let slot = create_semaphore_typed(&state, &memory, TEST_TEB, 0, 0, 1, 0, true).unwrap();
+        let slot_state = waitable_arc(&state, slot);
+        let waiter = TEST_TEB + 0x1000;
+        park_wait(&state, waiter, vec![Arc::clone(&slot_state)], false);
+        assert!(matches!(
+            resume_wait(&state, waiter),
+            Some(Err(ExitReason::GuestBlocked))
+        ));
+        // A word change (another waiter arriving, or the wake helper
+        // detaching the slot) is not a posted permit.
+        state.note_word_woken(waiter);
+        assert!(
+            matches!(
+                resume_wait(&state, waiter),
+                Some(Err(ExitReason::GuestBlocked))
+            ),
+            "the parked wait must not complete without a semaphore token"
+        );
+        // The genuine producer still posts, and that completes the wait
+        // by consuming the count (the slot refcount stays balanced).
+        assert_eq!(
+            release_semaphore_typed(&state, &mut memory, TEST_TEB, slot, 1, 0).unwrap(),
+            1
+        );
+        assert_eq!(resume_wait(&state, waiter), Some(Ok(WAIT_OBJECT_0)));
+        match &*slot_state.lock().unwrap() {
             Waitable::Semaphore { count, .. } => assert_eq!(*count, 0),
             _ => panic!("expected a semaphore"),
         }
@@ -4125,11 +4322,11 @@ mod tests {
 
     #[test]
     fn alertable_waits_are_refused_instead_of_silently_blocking() {
-        // APCs are not delivered by guest waits (only the main thread's
-        // SleepEx queue exists), so the alertable forms cannot honour their
-        // WAIT_IO_COMPLETION contract. They must fail explicitly - even for an
-        // already-signaled object - instead of blocking like the
-        // non-alertable form.
+        // The direct handler cannot run guest APC code, so it must fail
+        // explicitly - even for an already-signaled object - instead of
+        // blocking like the non-alertable form. Engine dispatch goes through
+        // the callback start, which delivers APCs (see
+        // `apc_queued_to_parked_alertable_waiter_wakes_it_and_runs`).
         let (state, mut memory) = test_state();
         let event = create_event_typed(&state, TEST_TEB, 0, 1, 1, 0).unwrap();
         assert_eq!(
@@ -4412,6 +4609,39 @@ mod tests {
         assert_eq!(mutex_owner_recursion(&waitable), (None, 0, false));
         assert_eq!(resume_wait(&state, worker), Some(Ok(WAIT_OBJECT_0)));
         assert_eq!(mutex_owner_recursion(&waitable), (Some(worker), 1, false));
+        state.detach_scheduler(&mut memory, None);
+    }
+
+    #[test]
+    fn wait_all_waiter_does_not_reserve_a_unit_it_cannot_consume() {
+        // A parked wait-all waiter over [semaphore S, event E] cannot take S
+        // until E is also signaled. Reserving S's posted count for it blocks
+        // every other thread that only needs S -- including a thread that
+        // would signal E -- so a fresh wait on S must still take the count.
+        // (Windows semaphores make no FIFO promise: a later wait may win.)
+        let (state, mut memory) = test_state();
+        attach_main(&state, &memory);
+        let semaphore =
+            create_semaphore_typed(&state, &memory, TEST_TEB, 0, 1, 1, 0, true).unwrap();
+        let event = create_event_typed(&state, TEST_TEB, 0, 0, 0, 0).unwrap();
+        let worker = TEST_TEB + 0x1000;
+        let fresh = TEST_TEB + 0x2000;
+        park_wait(
+            &state,
+            worker,
+            vec![waitable_arc(&state, semaphore), waitable_arc(&state, event)],
+            true,
+        );
+        // The wait-all cannot proceed while E is unsignaled.
+        assert!(matches!(
+            resume_wait(&state, worker),
+            Some(Err(ExitReason::GuestBlocked))
+        ));
+        assert_eq!(
+            wait_for_single(&state, &mut memory, fresh, semaphore, 0, 0, false).unwrap(),
+            WAIT_OBJECT_0 as u32,
+            "the wait-all waiter cannot consume S alone, so S must not be reserved"
+        );
         state.detach_scheduler(&mut memory, None);
     }
 
@@ -4793,6 +5023,93 @@ mod tests {
         }
         assert_eq!(count, 1000);
         assert!(poll_trace_due(count));
+    }
+
+    #[test]
+    fn apc_queued_to_parked_alertable_waiter_wakes_it_and_runs() {
+        let (state, mut memory) = test_state();
+        attach_main(&state, &memory);
+        let event = create_event_typed(&state, TEST_TEB, 0, 0, 0, 0).unwrap();
+        // The alertable wait parks on the unsignaled event.
+        assert!(matches!(
+            start_wait_single(&state, &mut memory, TEST_TEB, event, INFINITE, 1, true),
+            Err(ExitReason::GuestBlocked)
+        ));
+        assert!(matches!(
+            state.threads.lock().unwrap().waits.get(&TEST_TEB),
+            Some(Pending::Objects(_))
+        ));
+        let generation = state.hooks.wake_generation();
+        assert!(state.push_apc(
+            state.thread_id,
+            crate::services::threads::ApcEntry {
+                routine: 0x1234,
+                args: [7, 0, 0, 0],
+            }
+        ));
+        assert!(
+            state.hooks.wake_generation() > generation,
+            "queueing an APC must wake the parked waiter"
+        );
+        let started = start_wait_single(&state, &mut memory, TEST_TEB, event, INFINITE, 1, true)
+            .expect("the woken wait delivers its APC");
+        let CallbackStart::Call {
+            mut task,
+            entry,
+            args,
+        } = started
+        else {
+            panic!("expected the APC to run, got a plain return");
+        };
+        assert_eq!(entry, 0x1234);
+        assert_eq!(args, [7, 0, 0, 0]);
+        // The interrupted wait is over: it must not re-park after the APC.
+        assert!(!state.threads.lock().unwrap().waits.contains_key(&TEST_TEB));
+        // Only after the APC actually ran does the task report
+        // WAIT_IO_COMPLETION, and it never reports it with an empty queue
+        // and no APC run.
+        assert!(matches!(
+            task.resume(0, TEST_TEB, &mut memory),
+            Ok(crate::imports::CallbackStep::Return(0xc0))
+        ));
+        assert!(state.take_apc(TEST_TEB).is_none());
+    }
+
+    #[test]
+    fn apc_does_not_interrupt_a_non_alertable_wait() {
+        let (state, mut memory) = test_state();
+        attach_main(&state, &memory);
+        let event = create_event_typed(&state, TEST_TEB, 0, 0, 0, 0).unwrap();
+        assert!(state.push_apc(
+            state.thread_id,
+            crate::services::threads::ApcEntry {
+                routine: 0x1234,
+                args: [7, 0, 0, 0],
+            }
+        ));
+        // A zero-timeout poll reports the object state, not the APC.
+        assert!(matches!(
+            start_wait_single(&state, &mut memory, TEST_TEB, event, 0, 0, true),
+            Ok(CallbackStart::Return(value)) if value == WAIT_TIMEOUT
+        ));
+        // A blocking non-alertable wait parks and leaves the APC queued.
+        assert!(matches!(
+            start_wait_single(&state, &mut memory, TEST_TEB, event, INFINITE, 0, true),
+            Err(ExitReason::GuestBlocked)
+        ));
+        let queued = state
+            .threads
+            .lock()
+            .unwrap()
+            .apcs
+            .get(&state.thread_id)
+            .map(|apcs| apcs.queue.len());
+        assert_eq!(
+            queued,
+            Some(1),
+            "the APC must stay queued for a later alertable wait"
+        );
+        state.threads.lock().unwrap().waits.remove(&TEST_TEB);
     }
 }
 

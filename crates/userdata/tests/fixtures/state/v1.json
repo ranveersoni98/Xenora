@@ -1,0 +1,9 @@
+{
+  "schema_version": 1,
+  "last_launched_at": "2026-12-21T18:04:11Z",
+  "last_exit_code": 0,
+  "last_backend": "metal",
+  "launch_count": 3,
+  "total_playtime_seconds": 4200,
+  "last_presented_frame": 12345
+}

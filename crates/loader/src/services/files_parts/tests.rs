@@ -862,4 +862,33 @@ mod tests {
         }
         assert_eq!(state.open_handle_count(), 0);
     }
+
+    /// Microbenchmark of the symlink-free `drive_follow` fast path (and a
+    /// correctness check that the fast path returns the path unchanged, no
+    /// matter the follow matrix). Prints ns/iter under `--nocapture`; the
+    /// timing itself is not asserted, so it never flakes the suite.
+    #[test]
+    fn drive_follow_without_symlinks_is_identity_and_is_measured() {
+        let objects = ObjectState::default();
+        let path = "data\\levels\\chapter3\\assets.rpf";
+        for follow_final in [true, false] {
+            assert_eq!(
+                objects.drive_follow(path, follow_final).as_deref(),
+                Some(path)
+            );
+        }
+        let iterations = 2_000_000u32;
+        let start = std::time::Instant::now();
+        let mut total = 0usize;
+        for _ in 0..iterations {
+            total += std::hint::black_box(objects.drive_follow(std::hint::black_box(path), true))
+                .unwrap()
+                .len();
+        }
+        let elapsed = start.elapsed();
+        eprintln!(
+            "drive_follow: {iterations} iters in {elapsed:?} = {:.1} ns/iter (total {total})",
+            elapsed.as_nanos() as f64 / iterations as f64
+        );
+    }
 }

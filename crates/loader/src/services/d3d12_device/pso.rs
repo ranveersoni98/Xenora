@@ -2133,6 +2133,10 @@ static SLOT86_PIPELINE_CACHE_HITS: std::sync::atomic::AtomicU64 =
 /// Deferred handles promoted at bind from a landed background compile.
 static SLOT86_PREWARM_PROMOTIONS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
+/// Creation requests that reused an already-handed-out deferred COM
+/// object for identical pipeline content instead of allocating another
+/// (SLOT86_DEFERRED_REUSE). Diagnostic; feeds no decision.
+static SLOT86_DEFERRED_REUSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Real native pipeline compiles started (synchronous creation path and
 /// background prewarm workers alike) -- the "actual compiler
 /// invocations" counter, as opposed to guest requests or cache hits.
@@ -2451,6 +2455,14 @@ struct Slot86SharedSnapshot {
     snapshot: Arc<Slot86DeferredRetrySnapshot>,
     used_digest: [u8; 32],
     lasting: bool,
+    /// First deferred COM object handed out for this content, if any
+    /// (SLOT86_DEFERRED_REUSE). A later creation of the same content
+    /// AddRefs it instead of allocating another `DxilPipeline` object,
+    /// exactly as the compiled-pipeline cache path reuses its object.
+    /// Validated against the retry entry's snapshot identity before use,
+    /// so a released/promoted object or a reused guest address falls
+    /// through to a fresh allocation.
+    deferred: Option<u64>,
 }
 
 /// Snapshots shared by pipeline-cache key: lazy creation records one
@@ -2460,15 +2472,84 @@ static SLOT86_RETRY_SNAPSHOT_SHARING: Mutex<crate::graphics::Lru<Vec<u8>, Slot86
     Mutex::new(crate::graphics::Lru::new());
 
 /// Short-lock peek at the sharing map: clones the entry's `Arc` (and
-/// copies the two small fields) without building a snapshot, cloning
+/// copies the small fields) without building a snapshot, cloning
 /// codes, or hashing anything. `slot86_register_deferred_retry`
 /// consults this before building, so a sharing hit costs no snapshot
 /// construction at all. The lookup counts as a use for LRU retention.
-fn slot86_sharing_peek(cache_key: &[u8]) -> Option<Slot86SharedSnapshot> {
+/// When `deferred` is given, a hit also records it as the entry's
+/// reusable COM object.
+fn slot86_sharing_peek(cache_key: &[u8], deferred: Option<u64>) -> Option<Slot86SharedSnapshot> {
     let mut sharing = SLOT86_RETRY_SNAPSHOT_SHARING
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    sharing.get(&cache_key.to_vec()).cloned()
+    let entry = sharing.get_mut(cache_key)?;
+    if let Some(deferred) = deferred {
+        entry.deferred = Some(deferred);
+    }
+    Some(entry.clone())
+}
+
+/// Reuses the deferred COM object already handed out for this pipeline
+/// content (SLOT86_DEFERRED_REUSE), AddRef'ing it and writing it to
+/// `out`. Returns true on reuse; false falls through to the existing
+/// native-compile/allocation path. The retry entry for the candidate
+/// must still own the sharing entry's exact snapshot `Arc`, which rules
+/// out a released or promoted object and a guest address reused for
+/// different content. Lock order: sharing (peek, dropped), retry
+/// registry (dropped), Objects -- never nested.
+fn slot86_reuse_deferred_pipeline(
+    objects: &Mutex<Objects>,
+    device: u64,
+    cache_key: Option<&Vec<u8>>,
+    m: &mut GuestMemory,
+    out: u64,
+) -> Result<bool, ExitReason> {
+    let Some(cache_key) = cache_key else {
+        return Ok(false);
+    };
+    let Some(shared) = slot86_sharing_peek(cache_key, None) else {
+        return Ok(false);
+    };
+    let Some(deferred) = shared.deferred else {
+        return Ok(false);
+    };
+    let retry_matches = SLOT86_DEFERRED_RETRIES
+        .lock()
+        .map(|retries| {
+            retries
+                .get(&slot86_deferred_retry_key(objects, deferred))
+                .is_some_and(|entry| {
+                    entry.terminal_refusal.is_none()
+                        && entry
+                            .snapshot
+                            .as_ref()
+                            .is_some_and(|current| Arc::ptr_eq(current, &shared.snapshot))
+                })
+        })
+        .unwrap_or(false);
+    if !retry_matches {
+        return Ok(false);
+    }
+    {
+        let mut o = objects.lock().map_err(|_| FAULT)?;
+        if o.0.len() >= PHOENIX_CXXIII_MAX_COM_OBJECTS {
+            return Ok(false);
+        }
+        let Some(object) = o.0.get_mut(&deferred) else {
+            return Ok(false);
+        };
+        if object.parent != Some(device)
+            || object.kind != Kind::DxilPipeline
+            || object.handle != GraphicsHandle::NULL
+            || object.references == u32::MAX
+        {
+            return Ok(false);
+        }
+        object.references += 1;
+    }
+    m.write_u64(out, deferred)
+        .map_err(ExitReason::MemoryFault)?;
+    Ok(true)
 }
 
 /// The lasting class of a recorded snapshot, single-sourced from the
@@ -2483,7 +2564,7 @@ fn slot86_sharing_peek(cache_key: &[u8]) -> Option<Slot86SharedSnapshot> {
 /// those locks and then the registry lock, so the order is sound).
 fn slot86_snapshot_is_lasting(snapshot: &Slot86DeferredRetrySnapshot) -> bool {
     if let Some(cache_key) = &snapshot.cache_key {
-        if let Some(entry) = slot86_sharing_peek(cache_key) {
+        if let Some(entry) = slot86_sharing_peek(cache_key, None) {
             return entry.lasting;
         }
     }
@@ -2508,6 +2589,13 @@ struct Slot86SnapshotParts<'a> {
     numeric: &'a [crate::cci::PhoenixV3Program],
     v36_root: Option<GraphicsHandle>,
     depth_stencil: Option<([u32; 2], [u32; 7])>,
+    /// Spec and census-record encodings the creation attempt already
+    /// produced for its pipeline cache key (pso.rs:5621-5622). The
+    /// snapshot's used-pipeline identity hashes exactly these bytes, so
+    /// re-encoding them here would repeat two allocations and the
+    /// whole ABI/record walk for every distinct deferred pipeline.
+    spec_bytes: &'a [u8],
+    records_bytes: &'a [u8],
     cache_key: Option<&'a Vec<u8>>,
     /// `ServicesState` token for the snapshot's deferred
     /// compile-dedup key (see the snapshot's `compile_key` field);
@@ -2538,8 +2626,8 @@ fn slot86_build_snapshot(
     let used_digest = slot86_used_digest_parts(
         parts.vertex_code_digest,
         parts.pixel_code_digest,
-        &slot86_pso_cache_spec_bytes(parts.spec),
-        &slot86_pso_cache_records_bytes(parts.numeric),
+        parts.spec_bytes,
+        parts.records_bytes,
         parts.depth_stencil,
     );
     let lasting = slot86_retry_is_lasting_memoized(
@@ -2624,7 +2712,7 @@ fn slot86_register_deferred_retry(
     // just-built duplicate is dropped).
     let shared = match parts
         .cache_key
-        .and_then(|cache_key| slot86_sharing_peek(cache_key))
+        .and_then(|cache_key| slot86_sharing_peek(cache_key, Some(pipeline)))
     {
         Some(entry) => {
             SLOT86_SHARING_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2651,7 +2739,8 @@ fn slot86_register_deferred_retry(
                             sharing.pop_lru();
                         }
                     }
-                    if let Some(existing) = sharing.get(cache_key) {
+                    if let Some(existing) = sharing.get_mut(cache_key) {
+                        existing.deferred = Some(pipeline);
                         Arc::clone(&existing.snapshot)
                     } else {
                         let snapshot = Arc::clone(&built);
@@ -2661,6 +2750,7 @@ fn slot86_register_deferred_retry(
                                 snapshot: built,
                                 used_digest,
                                 lasting,
+                                deferred: Some(pipeline),
                             },
                         );
                         snapshot
@@ -3102,10 +3192,11 @@ pub fn slot86_flush_used_pipelines() {
         .lock()
         .map_or(0, |cache| cache.map.len());
     eprintln!(
-        "[SLOT86-CREATION-COUNTS] guest_pso_requests={guest_pso_requests} unique_native_pipelines={unique_native_pipelines} compiler_invocations={} cache_hits={} early_memo_hits={early_memo_hits} pipeline_cache_hits={pipeline_cache_hits} prewarm_promotions={prewarm_promotions} deferred_registrations={} sharing_hits={} sharing_misses={} sharing_no_key={} compile_ms={} compile_max_ms={} compile_failures={} bind_waits={} bind_wait_ms={} bind_wait_max_ms={} bind_wait_failed={} bind_wait_failed_ms={} wait_allowance_exhausted={} prewarm_landed={}",
+        "[SLOT86-CREATION-COUNTS] guest_pso_requests={guest_pso_requests} unique_native_pipelines={unique_native_pipelines} compiler_invocations={} cache_hits={} early_memo_hits={early_memo_hits} pipeline_cache_hits={pipeline_cache_hits} prewarm_promotions={prewarm_promotions} deferred_registrations={} deferred_reuses={} sharing_hits={} sharing_misses={} sharing_no_key={} compile_ms={} compile_max_ms={} compile_failures={} bind_waits={} bind_wait_ms={} bind_wait_max_ms={} bind_wait_failed={} bind_wait_failed_ms={} wait_allowance_exhausted={} prewarm_landed={}",
         SLOT86_COMPILER_INVOCATIONS.load(Relaxed),
         early_memo_hits + pipeline_cache_hits + prewarm_promotions,
         SLOT86_DEFERRED_REGISTRATIONS.load(Relaxed),
+        SLOT86_DEFERRED_REUSES.load(Relaxed),
         SLOT86_SHARING_HITS.load(Relaxed),
         SLOT86_SHARING_MISSES.load(Relaxed),
         SLOT86_SHARING_NO_KEY.load(Relaxed),
@@ -5597,6 +5688,19 @@ fn slot86_create_pipeline_state(
             return Ok(0);
         }
     }
+    // SLOT86_DEFERRED_REUSE: this exact pipeline content was already
+    // handed out as a deferred COM object (a different guest stream can
+    // derive the same pipeline key). Reuse it -- the deferred analogue of
+    // the exact pipeline cache above -- instead of paying another native
+    // compile attempt and COM allocation during the boot enumeration.
+    // The helper validates that the object is still an uncompiled
+    // `DxilPipeline` on this device and that its retry entry still owns
+    // this content's snapshot, so the bind/retry path is unchanged.
+    if slot86_reuse_deferred_pipeline(objects, a.rcx, pipeline_cache_key.as_ref(), m, a.r9)? {
+        SLOT86_DEFERRED_REUSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        slot86_live_milestone();
+        return Ok(0);
+    }
     // Lazy compile-on-first-bind (larp model): record the retry snapshot
     // and hand out a deferred handle immediately; the existing
     // retry-on-bind path compiles on first use. Opt in with
@@ -5654,6 +5758,8 @@ fn slot86_create_pipeline_state(
                 numeric: &numeric,
                 v36_root: v36_root_signature,
                 depth_stencil: pipeline_depth_stencil,
+                spec_bytes: &spec_bytes,
+                records_bytes: &records_bytes,
                 cache_key: pipeline_cache_key.as_ref(),
                 state_token: std::ptr::addr_of!(*state) as usize,
                 screen,
@@ -5865,6 +5971,8 @@ fn slot86_create_pipeline_state(
                 numeric: &numeric,
                 v36_root: v36_root_signature,
                 depth_stencil: pipeline_depth_stencil,
+                spec_bytes: &spec_bytes,
+                records_bytes: &records_bytes,
                 cache_key: pipeline_cache_key.as_ref(),
                 state_token: std::ptr::addr_of!(*state) as usize,
                 screen,
@@ -6205,6 +6313,79 @@ mod pso_tests {
     }
 
     #[test]
+    fn pso_snapshot_hashes_the_callers_spec_and_record_encodings() {
+        // The creation attempt encodes the spec and the census records
+        // once for its pipeline cache key and hands those exact bytes to
+        // the retry snapshot, whose used-pipeline identity hashes them.
+        // A build that re-encoded from `spec`/`numeric` would ignore the
+        // marker bytes passed here and reproduce the real-content digest.
+        let (_state, registry, objects, mut m, device) = device_setup();
+        write_vs_ps_stream(&mut m);
+        m.write_u64(0x20920, 0xdead_beef).unwrap();
+        assert_eq!(slot86(&registry, &mut m, device, 0x20900, 0x20920), 0);
+        let deferred = m.read_u64(0x20920).unwrap();
+        let snapshot = {
+            let key = slot86_deferred_retry_key(&objects, deferred);
+            let retries = SLOT86_DEFERRED_RETRIES.lock().unwrap();
+            Arc::clone(
+                retries
+                    .get(&key)
+                    .expect("retry entry recorded")
+                    .snapshot
+                    .as_ref()
+                    .expect("retryable snapshot"),
+            )
+        };
+        let vdig = slot86_code_digest(&snapshot.vertex_code);
+        let pdig = slot86_code_digest(&snapshot.pixel_code);
+        let marker_spec = b"caller-supplied-spec-encoding";
+        let marker_records = b"caller-supplied-record-encoding";
+        let parts = Slot86SnapshotParts {
+            device_ptr: snapshot.device_ptr,
+            dev_handle: snapshot.dev_handle,
+            vertex_code: &snapshot.vertex_code,
+            pixel_code: &snapshot.pixel_code,
+            spec: &snapshot.spec,
+            numeric: &snapshot.numeric,
+            v36_root: snapshot.v36_root,
+            depth_stencil: snapshot.depth_stencil,
+            spec_bytes: marker_spec,
+            records_bytes: marker_records,
+            cache_key: None,
+            state_token: snapshot.state_token,
+            screen: snapshot.screen,
+            is_compute_descriptor: false,
+            pixel_container: &snapshot.pixel_code,
+            pixel_digest: None,
+            vertex_code_digest: &vdig,
+            pixel_code_digest: &pdig,
+        };
+        let (built, used_digest, _lasting) = slot86_build_snapshot(&parts);
+        assert_eq!(
+            used_digest,
+            slot86_used_digest_parts(
+                &vdig,
+                &pdig,
+                marker_spec,
+                marker_records,
+                snapshot.depth_stencil
+            )
+        );
+        assert_ne!(
+            used_digest,
+            slot86_used_digest_parts(
+                &vdig,
+                &pdig,
+                &slot86_pso_cache_spec_bytes(&snapshot.spec),
+                &slot86_pso_cache_records_bytes(&snapshot.numeric),
+                snapshot.depth_stencil
+            ),
+            "the snapshot must not re-encode the spec or the records"
+        );
+        assert_eq!(built.used_digest, used_digest);
+    }
+
+    #[test]
     fn pso_digest_keys_preserve_equality_without_debug_tail() {
         // Key version 2: identical inputs -> identical keys, a changed
         // code digest or a changed ABI field -> a different key (the
@@ -6455,6 +6636,7 @@ mod pso_tests {
                     snapshot: Arc::clone(&original),
                     used_digest: original.used_digest,
                     lasting: false,
+                    deferred: None,
                 },
             );
         }
@@ -6462,6 +6644,8 @@ mod pso_tests {
         let poison_ps = b"poison-pixel-not-the-fixture-code".to_vec();
         let vdig = slot86_code_digest(&poison_vs);
         let pdig = slot86_code_digest(&poison_ps);
+        let spec_bytes = slot86_pso_cache_spec_bytes(&original.spec);
+        let records_bytes = slot86_pso_cache_records_bytes(&original.numeric);
         let parts = Slot86SnapshotParts {
             device_ptr: original.device_ptr,
             dev_handle: original.dev_handle,
@@ -6471,6 +6655,8 @@ mod pso_tests {
             numeric: &original.numeric,
             v36_root: original.v36_root,
             depth_stencil: original.depth_stencil,
+            spec_bytes: &spec_bytes,
+            records_bytes: &records_bytes,
             cache_key: Some(&unique_key),
             state_token: original.state_token,
             screen: original.screen,
@@ -6553,6 +6739,7 @@ mod pso_tests {
                     snapshot: Arc::new(probe.clone()),
                     used_digest: probe.used_digest,
                     lasting: true,
+                    deferred: None,
                 },
             );
         }
@@ -7840,6 +8027,8 @@ mod pso_tests {
             );
         let vertex_digest = slot86_code_digest(&snapshot.vertex_code);
         let pixel_digest = slot86_code_digest(&snapshot.pixel_code);
+        let spec_bytes = slot86_pso_cache_spec_bytes(&snapshot.spec);
+        let records_bytes = slot86_pso_cache_records_bytes(&snapshot.numeric);
         let parts = Slot86SnapshotParts {
             device_ptr: snapshot.device_ptr,
             dev_handle: snapshot.dev_handle,
@@ -7849,6 +8038,8 @@ mod pso_tests {
             numeric: &snapshot.numeric,
             v36_root: snapshot.v36_root,
             depth_stencil: snapshot.depth_stencil,
+            spec_bytes: &spec_bytes,
+            records_bytes: &records_bytes,
             cache_key: snapshot.cache_key.as_ref(),
             state_token: snapshot.state_token,
             screen: snapshot.screen,
@@ -8860,6 +9051,58 @@ mod pso_tests {
         // The re-queued compile runs to an outcome like any prewarm
         // (still no backend here, so it records a fresh failure).
         wait_prewarm_settled(&objects, deferred);
+    }
+
+    #[test]
+    fn pso_deferred_creation_reuses_object_for_identical_pipeline_key() {
+        // SLOT86_DEFERRED_REUSE: two different raw streams that derive
+        // the same exact pipeline cache key must share one deferred COM
+        // object (AddRef), exactly as the compiled pipeline cache shares
+        // its object. Before the reuse check the second creation
+        // allocated another DxilPipeline object and registered another
+        // retry entry.
+        let (_state, registry, objects, mut m, device) = device_setup();
+        // No backend installed: creation records a deferred handle.
+        write_vs_ps_stream(&mut m);
+        m.write_u64(0x20920, 0xdead_beef).unwrap();
+        assert_eq!(slot86(&registry, &mut m, device, 0x20900, 0x20920), 0);
+        let first = m.read_u64(0x20920).unwrap();
+        assert_ne!(first, 0);
+        assert_eq!(deferred_kind(&objects, first), Kind::DxilPipeline);
+        wait_prewarm_settled(&objects, first);
+        let objects_after_first = object_count(&objects);
+        let reuses_before = SLOT86_DEFERRED_REUSES.load(Ordering::SeqCst);
+
+        // Same parsed pipeline, different raw stream bytes: an unknown
+        // subobject stops the parser's walk and is ignored, so every
+        // input of the exact pipeline key is unchanged, while the
+        // early-outcome key (which hashes the raw stream) differs and
+        // cannot short-circuit this attempt.
+        let len = m.read_u64(0x20800).unwrap() as usize;
+        m.write_bytes(0x21000 + len as u64, &[0x7f, 0, 0, 0, 0, 0, 0, 0])
+            .unwrap();
+        m.write_u64(0x20800, (len + 8) as u64).unwrap();
+        m.write_u64(0x20928, 0xdead_beef).unwrap();
+        assert_eq!(slot86(&registry, &mut m, device, 0x20900, 0x20928), 0);
+        let second = m.read_u64(0x20928).unwrap();
+        assert_eq!(
+            second, first,
+            "identical pipeline content reuses the deferred COM object"
+        );
+        assert_eq!(
+            object_count(&objects),
+            objects_after_first,
+            "no second deferred COM allocation"
+        );
+        assert_eq!(
+            objects.lock().unwrap().0.get(&first).unwrap().references,
+            2,
+            "the reused object is AddRef'd for the second guest handle"
+        );
+        assert_eq!(
+            SLOT86_DEFERRED_REUSES.load(Ordering::SeqCst),
+            reuses_before + 1
+        );
     }
 
     #[test]

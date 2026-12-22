@@ -614,6 +614,7 @@ fn json_string(output: &mut String, value: &str) {
 mod tests {
     use super::*;
     use std::process::Stdio;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
     fn fake_worker(script: &str, limit: Duration) -> Report {
@@ -843,5 +844,55 @@ mod tests {
         }
         out_of_order.extend([STAGE, 1, 0, Stage::NativeGuestFramePresented as u8]);
         assert_eq!(Report::decode(&out_of_order, true).protocol, "malformed");
+    }
+
+    struct CountingDisplay<'a>(&'a AtomicUsize);
+
+    impl fmt::Display for CountingDisplay<'_> {
+        fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            formatter.write_str("counting display")
+        }
+    }
+
+    fn in_process_reporter() -> (Reporter, UnixStream) {
+        let (worker, supervisor) = UnixStream::pair().unwrap();
+        let reporter = Reporter(Some(Arc::new(Mutex::new(Writer {
+            channel: worker,
+            terminal: false,
+            record: Vec::new(),
+        }))));
+        (reporter, supervisor)
+    }
+
+    #[test]
+    fn a_terminal_stream_does_not_format_later_failures() {
+        let (reporter, _supervisor) = in_process_reporter();
+        // A non-stage record ends the stream: send discards everything after it.
+        reporter.guest_exit(0);
+        let format_calls = AtomicUsize::new(0);
+        reporter.failed(FailurePhase::Execution, CountingDisplay(&format_calls));
+        assert_eq!(format_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn failure_record_framing_is_unchanged() {
+        let (reporter, supervisor) = in_process_reporter();
+        reporter.failed(FailurePhase::Admission, "bad");
+        supervisor.set_nonblocking(true).unwrap();
+        let mut reader = &supervisor;
+        let mut bytes = Vec::new();
+        let mut chunk = [0u8; 64];
+        loop {
+            match reader.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(read) => bytes.extend_from_slice(&chunk[..read]),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(error) => panic!("reading diagnostic record: {error}"),
+            }
+        }
+        let mut expected = vec![FAILURE, 5, 0, FailurePhase::Admission as u8, 0];
+        expected.extend_from_slice(b"bad");
+        assert_eq!(bytes, expected);
     }
 }

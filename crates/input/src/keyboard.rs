@@ -87,11 +87,11 @@ pub mod keycode {
     pub const RIGHT_OPTION: u16 = 0x3D;
     /// `kVK_RightControl`.
     pub const RIGHT_CONTROL: u16 = 0x3E;
-    /// `kVK_ANSI_KeypadAdd`, the numeric keypad's `+`.
+    /// `kVK_ANSI_KeypadPlus`, the numeric keypad's `+`.
     pub const KEYPAD_ADD: u16 = 0x45;
     /// `kVK_ANSI_KeypadEnter`, the numeric keypad's Enter key.
     pub const KP_ENTER: u16 = 0x4C;
-    /// `kVK_ANSI_KeypadSubtract`, the numeric keypad's `-`.
+    /// `kVK_ANSI_KeypadMinus`, the numeric keypad's `-`.
     pub const KEYPAD_SUBTRACT: u16 = 0x4E;
     /// `kVK_ANSI_Keypad0`.
     pub const KEYPAD_0: u16 = 0x52;
@@ -330,6 +330,9 @@ const MAX_KEY_CODE: u16 = 0x7F;
 /// The number of key-code slots in the by-key binding index.
 const KEY_SLOTS: usize = MAX_KEY_CODE as usize + 1;
 
+/// The number of 64-bit words in the held-key bitmap.
+const KEY_WORDS: usize = KEY_SLOTS.div_ceil(64);
+
 /// One binding: a physical macOS key and the gamepad target it drives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct KeyBinding {
@@ -451,13 +454,6 @@ impl KeyboardConfig {
     }
 }
 
-/// One held key and the time it was pressed, in milliseconds.
-#[derive(Clone, Copy, Debug, Default)]
-struct Held {
-    key: u16,
-    pressed_at: u64,
-}
-
 /// Turns keyboard events into a gamepad snapshot.
 ///
 /// The translator holds no clock of its own: every call carries the current
@@ -465,12 +461,16 @@ struct Held {
 /// snapshot.
 pub struct KeyboardTranslator {
     config: KeyboardConfig,
-    /// Held keys, in no significant order: every snapshot rule (button
+    /// Bit `k` of word `k / 64` is set while key `k` is held.
+    ///
+    /// A bitmap makes the held test, the press and the release O(1), and
+    /// `state` walks exactly the held keys. The walk order is key-code
+    /// order, which is no significant order: every snapshot rule (button
     /// OR, trigger set, per-direction maximum) is order-independent.
-    /// At most one entry per bound key, and there are at most
-    /// `MAX_BINDINGS` bound keys, so the fixed array cannot fill.
-    held: [Held; MAX_BINDINGS],
-    held_count: usize,
+    held: [u64; KEY_WORDS],
+    /// The press time of each held key, in milliseconds, indexed by key
+    /// code. Only entries whose `held` bit is set are meaningful.
+    pressed_at: [u64; KEY_SLOTS],
     /// The bindings grouped by key code, preserving configuration order
     /// within each key.
     grouped: [Option<KeyBinding>; MAX_BINDINGS],
@@ -511,8 +511,8 @@ impl KeyboardTranslator {
         }
         Ok(Self {
             config,
-            held: [Held::default(); MAX_BINDINGS],
-            held_count: 0,
+            held: [0; KEY_WORDS],
+            pressed_at: [0; KEY_SLOTS],
             grouped,
             spans,
         })
@@ -551,9 +551,8 @@ impl KeyboardTranslator {
 
     /// True when the key is currently held.
     pub(crate) fn is_held(&self, key: u16) -> bool {
-        self.held[..self.held_count]
-            .iter()
-            .any(|held| held.key == key)
+        let index = key as usize;
+        index < KEY_SLOTS && self.held[index / 64] & (1 << (index % 64)) != 0
     }
 
     /// Records a key-down event.
@@ -568,16 +567,9 @@ impl KeyboardTranslator {
         if self.is_held(key) {
             return true;
         }
-        // Cannot be full: held keys are distinct bound keys, and there
-        // are at most MAX_BINDINGS of those.
-        debug_assert!(self.held_count < MAX_BINDINGS);
-        if self.held_count < MAX_BINDINGS {
-            self.held[self.held_count] = Held {
-                key,
-                pressed_at: now_ms,
-            };
-            self.held_count += 1;
-        }
+        let index = key as usize;
+        self.held[index / 64] |= 1 << (index % 64);
+        self.pressed_at[index] = now_ms;
         true
     }
 
@@ -590,25 +582,19 @@ impl KeyboardTranslator {
         if !self.is_bound(key) {
             return false;
         }
-        if let Some(index) = self.held[..self.held_count]
-            .iter()
-            .position(|held| held.key == key)
-        {
-            self.held_count -= 1;
-            let last = self.held_count;
-            self.held[index] = self.held[last];
-        }
+        let index = key as usize;
+        self.held[index / 64] &= !(1 << (index % 64));
         true
     }
 
     /// Releases every held key.
     pub fn release_all(&mut self) {
-        self.held_count = 0;
+        self.held = [0; KEY_WORDS];
     }
 
     /// True when at least one bound key is held.
     pub fn is_active(&self) -> bool {
-        self.held_count > 0
+        self.held != [0; KEY_WORDS]
     }
 
     /// The gamepad snapshot for the given time, in milliseconds.
@@ -617,20 +603,24 @@ impl KeyboardTranslator {
         let mut left = [0.0_f64; 4];
         let mut right = [0.0_f64; 4];
 
-        for held in &self.held[..self.held_count] {
-            let factor = self.ramp_factor(now_ms, held.pressed_at);
-            for binding in self.bindings_of(held.key).iter().flatten() {
-                match binding.target {
-                    Target::Button(bit) => state.buttons |= bit,
-                    Target::LeftTrigger => state.left_trigger = u8::MAX,
-                    Target::RightTrigger => state.right_trigger = u8::MAX,
-                    Target::LeftStick(direction) => {
-                        let index = direction_index(direction);
-                        left[index] = left[index].max(factor);
-                    }
-                    Target::RightStick(direction) => {
-                        let index = direction_index(direction);
-                        right[index] = right[index].max(factor);
+        for (word_index, mut bits) in self.held.iter().copied().enumerate() {
+            while bits != 0 {
+                let key = (word_index * 64 + bits.trailing_zeros() as usize) as u16;
+                bits &= bits - 1;
+                let factor = self.ramp_factor(now_ms, self.pressed_at[key as usize]);
+                for binding in self.bindings_of(key).iter().flatten() {
+                    match binding.target {
+                        Target::Button(bit) => state.buttons |= bit,
+                        Target::LeftTrigger => state.left_trigger = u8::MAX,
+                        Target::RightTrigger => state.right_trigger = u8::MAX,
+                        Target::LeftStick(direction) => {
+                            let index = direction_index(direction);
+                            left[index] = left[index].max(factor);
+                        }
+                        Target::RightStick(direction) => {
+                            let index = direction_index(direction);
+                            right[index] = right[index].max(factor);
+                        }
                     }
                 }
             }
@@ -687,7 +677,7 @@ fn stick_vector(factors: &[f64; 4], magnitude: f64) -> (i16, i16) {
 
 #[cfg(test)]
 mod tests {
-    use super::{KeyboardConfig, KeyboardTranslator, Target, keycode};
+    use super::{KeyBinding, KeyboardConfig, KeyboardTranslator, Target, keycode};
     use crate::pad::buttons;
 
     #[test]
@@ -766,5 +756,92 @@ mod tests {
         translator.key_down(keycode::SHIFT, 0);
         translator.key_down(keycode::SPACE, 0);
         assert_eq!(translator.state(0).buttons, buttons::A | buttons::X);
+    }
+
+    #[test]
+    fn releasing_keys_out_of_press_order_leaves_the_others_held() {
+        // Mixed words of the held bitmap (0x0D and 0x31 are in word 0,
+        // 0x7B and 0x7E in word 1) and mixed target kinds: a release must
+        // clear exactly its own key, whatever position it had.
+        let mut translator = KeyboardTranslator::new(KeyboardConfig::default());
+        for key in [
+            keycode::ANSI_W,
+            keycode::UP_ARROW,
+            keycode::SPACE,
+            keycode::LEFT_ARROW,
+            keycode::ANSI_Z,
+        ] {
+            assert!(translator.key_down(key, 0), "key {key:#x} is bound");
+        }
+        // Release the most recent keys first, then an older one.
+        assert!(translator.key_up(keycode::ANSI_Z, 1));
+        assert!(translator.key_up(keycode::LEFT_ARROW, 1));
+        assert!(translator.key_up(keycode::UP_ARROW, 1));
+        let state = translator.state(1);
+        assert_eq!(state.buttons, buttons::A);
+        assert_eq!(state.left_trigger, 0);
+        assert_eq!((state.left_x, state.left_y), (0, 32767));
+        assert!(translator.is_active());
+        // A repeat of a held key changes nothing, and the last releases
+        // empty the set.
+        assert!(translator.key_down(keycode::ANSI_W, 2));
+        assert!(translator.key_up(keycode::ANSI_W, 1));
+        assert!(translator.key_up(keycode::SPACE, 1));
+        assert!(!translator.is_active());
+        assert_eq!(translator.state(1).left_y, 0);
+    }
+
+    #[test]
+    fn a_full_binding_table_is_tracked_across_both_bitmap_words() {
+        // 64 bindings at even key codes 0x00..=0x7E: the exact capacity,
+        // spread over both 64-bit words of the held bitmap.
+        let bindings = (0..64)
+            .map(|index| KeyBinding {
+                key: index * 2,
+                target: Target::Button(buttons::A),
+            })
+            .collect();
+        let mut translator = KeyboardTranslator::new(KeyboardConfig {
+            bindings,
+            ..KeyboardConfig::default()
+        });
+        for index in 0..64 {
+            assert!(translator.key_down(index * 2, 0));
+        }
+        assert_eq!(translator.state(0).buttons, buttons::A);
+        // Releasing the keys of the second word leaves the first word set.
+        for index in 32..64 {
+            assert!(translator.key_up(index * 2, 1));
+        }
+        for index in 0..32 {
+            assert!(translator.is_held(index * 2), "key {:#x}", index * 2);
+        }
+        for index in 32..64 {
+            assert!(!translator.is_held(index * 2), "key {:#x}", index * 2);
+        }
+        assert_eq!(translator.state(1).buttons, buttons::A);
+        for index in 0..32 {
+            assert!(translator.key_up(index * 2, 2));
+        }
+        assert!(!translator.is_active());
+    }
+
+    #[test]
+    fn release_all_clears_the_held_set_and_a_late_key_up_changes_nothing() {
+        let mut translator = KeyboardTranslator::new(KeyboardConfig {
+            ramp_ms: 100,
+            ..KeyboardConfig::default()
+        });
+        assert!(translator.key_down(keycode::ANSI_D, 0));
+        assert!(translator.key_down(keycode::SPACE, 0));
+        translator.release_all();
+        assert!(!translator.is_active());
+        assert_eq!(translator.state(50).left_x, 0);
+        // A key-up for a key released by `release_all` is a no-op.
+        assert!(translator.key_up(keycode::ANSI_D, 60));
+        assert!(!translator.is_active());
+        // A fresh press restarts the ramp from its own time.
+        assert!(translator.key_down(keycode::ANSI_D, 100));
+        assert_eq!(translator.state(150).left_x, 16384);
     }
 }

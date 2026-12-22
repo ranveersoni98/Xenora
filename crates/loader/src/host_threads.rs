@@ -13,6 +13,19 @@
 //! Both primitives are built to lose no wakeup: a wake that arrives
 //! before its park is remembered in the generation word, so the park
 //! returns immediately instead of sleeping forever.
+//!
+//! Addressable guest words park through the Mach ULW primitives
+//! (`os_sync_wait_on_address` / `os_sync_wake_by_address_*`) by default:
+//! the word registry and the MONITORX/MWAITX park are always on. The
+//! generation-counted [`HostParker`] and [`WaitPark`] remain the fallback
+//! for waits that have no guest word to wait on.
+//!
+//! `XENORA_HOST_FREE_THREADS=1` (default off) is the first step of phase 2:
+//! [`HostExecutor`] then starts every body on its own host thread without
+//! taking the token, so two guest bodies run at the same time and
+//! synchronize only through the guest's own words (waited on with the Mach
+//! ULW primitives above). The token stays the default because guest memory
+//! windows and HLE state are not yet per-thread.
 
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
@@ -136,8 +149,8 @@ pub(crate) fn wake_u64(addr: &AtomicU64, all: bool) {
 /// keyed by guest address: the word's host address plus a waiter count.
 /// A guest store that hits an entry wakes the waiters blocked in
 /// [`wait_on_u32`] on that host word, so the guest's own release CAS is
-/// the wake source - no fabricated permit. Opt-in via
-/// `XENORA_WORD_WATCH=1`; entries exist only while a waiter is parked.
+/// the wake source - no fabricated permit. Always active; entries exist
+/// only while a waiter is parked.
 pub(crate) struct WordWatch {
     /// guest address -> (host address, value observed at park, waiters)
     entries: Mutex<std::collections::BTreeMap<u64, (usize, u32, usize)>>,
@@ -154,18 +167,12 @@ impl WordWatch {
         }
     }
 
-    /// The process-wide registry: enabled by `XENORA_WORD_WATCH=1` or by the
-    /// preemptive-wait mode, whose parked slices wait on the guest word
-    /// itself instead of only on the global wake generation.
+    /// The process-wide registry, always present: addressable guest words
+    /// wait through Mach ULW by default. The `Option` return keeps callers
+    /// that probe for the registry source-compatible; it is never `None`.
     pub(crate) fn global() -> Option<&'static WordWatch> {
-        static WATCH: std::sync::OnceLock<Option<WordWatch>> = std::sync::OnceLock::new();
-        WATCH
-            .get_or_init(|| {
-                (std::env::var_os("XENORA_WORD_WATCH").is_some_and(|v| v == "1")
-                    || preemptive_waits_enabled())
-                .then(WordWatch::new)
-            })
-            .as_ref()
+        static WATCH: std::sync::OnceLock<WordWatch> = std::sync::OnceLock::new();
+        Some(WATCH.get_or_init(WordWatch::new))
     }
 
     /// Register a waiter on the 4-byte word at guest `address` whose host
@@ -179,20 +186,32 @@ impl WordWatch {
         entry.1 = expected;
         entry.2 += 1;
         drop(entries);
-        self.active.fetch_add(1, Ordering::Relaxed);
+        // Release: the entry fields above must be visible to a store path
+        // that observes this count (it then takes the same entry lock).
+        self.active.fetch_add(1, Ordering::Release);
         WordWatchGuard {
             watch: self,
             address,
         }
     }
 
+    /// Whether any waiter is registered: one acquire load, no lock.
+    pub(crate) fn has_waiters(&self) -> bool {
+        self.active.load(Ordering::Acquire) != 0
+    }
+
     /// A guest store of `len` bytes at `address` touched the word: wake
     /// every waiter on it. Cheap miss: one map probe under the lock only
     /// when the registry is non-empty.
     pub(crate) fn on_store(&self, address: u64, len: u64) {
-        if self.active.load(Ordering::Relaxed) == 0 {
+        if !self.has_waiters() {
             return;
         }
+        self.on_store_watched(address, len);
+    }
+
+    /// [`Self::on_store`] for a caller that already observed a waiter.
+    fn on_store_watched(&self, address: u64, len: u64) {
         let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         // A watched word is 4 bytes, so an entry starting up to 3 bytes
         // before the store still overlaps it (the previous range started at
@@ -208,8 +227,10 @@ impl WordWatch {
             // a word that actually left its parked value wakes, because a
             // same-value store is no release.
             let _ = watched;
-            let word = unsafe { &*(host as *const AtomicU32) };
-            if waiters > 1 || word.load(Ordering::Acquire) != expected {
+            // SAFETY: as above: a registered entry's host word is a live,
+            // aligned 4-byte guest word for the waiter's whole wait.
+            let word = crate::tso::TsoU32::from_atomic(unsafe { &*(host as *const AtomicU32) });
+            if waiters > 1 || word.load_acquire() != expected {
                 unsafe { os_sync_wake_by_address_all(host as *mut u8, 4, 0) };
             }
         }
@@ -219,7 +240,7 @@ impl WordWatch {
     /// word now holds: a `WakeByAddress` returns its waiter even when the
     /// value is unchanged, so the parked word wait must end too.
     pub(crate) fn wake_address(&self, address: u64) {
-        if self.active.load(Ordering::Relaxed) == 0 {
+        if !self.has_waiters() {
             return;
         }
         let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
@@ -237,7 +258,7 @@ impl WordWatch {
     /// parked on a word (which the generation notify cannot reach) still
     /// leaves before its worker is joined.
     pub(crate) fn wake_all(&self) {
-        if self.active.load(Ordering::Relaxed) == 0 {
+        if !self.has_waiters() {
             return;
         }
         let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
@@ -264,7 +285,7 @@ impl Drop for WordWatchGuard {
             }
         }
         drop(entries);
-        self.watch.active.fetch_sub(1, Ordering::Relaxed);
+        self.watch.active.fetch_sub(1, Ordering::Release);
     }
 }
 
@@ -289,13 +310,28 @@ pub(crate) fn park_on_word(
     changed
 }
 
-/// Notify the word registry (when enabled) that the guest stored `len`
-/// bytes at `address`. One relaxed load while no waiter is parked.
+/// Notify the word registries that the guest stored `len` bytes at
+/// `address`. While no waiter is parked this is two counter loads and
+/// nothing else, exactly the fast path the registries already had.
 pub(crate) fn note_guest_store(address: u64, len: u64) {
-    if let Some(watch) = WordWatch::global() {
-        watch.on_store(address, len);
+    let watch = WordWatch::global();
+    let word_waiters = watch.is_some_and(WordWatch::has_waiters);
+    let monitor_mask = MONITOR_PARK_MASK.load(Ordering::Acquire);
+    if !word_waiters && monitor_mask == 0 {
+        return;
     }
-    note_monitor_store(address, len);
+    // The guest store already happened on this host thread as a plain copy
+    // (`GuestMemory`), and the wake below is an opaque syscall. x86 orders
+    // that store before the later loads and wake; ARM does not, so publish
+    // it with the full StoreLoad fence first (a one-way release store would
+    // not order store-then-load). Only paid while a waiter is registered.
+    crate::tso::store_load_fence();
+    if word_waiters && let Some(watch) = watch {
+        watch.on_store_watched(address, len);
+    }
+    if monitor_mask != 0 {
+        note_monitor_store_mask(address, len, monitor_mask);
+    }
 }
 
 /// Wake a watched word by guest address (a `WakeByAddress` on it): the
@@ -379,10 +415,15 @@ fn reserve_monitor_park(address: u64, host: usize, expected: u32) -> Option<Moni
 /// Wake monitor waiters whose word a guest store of `len` bytes at `address`
 /// touched. One relaxed mask load while nobody is parked.
 fn note_monitor_store(address: u64, len: u64) {
-    let mut mask = MONITOR_PARK_MASK.load(Ordering::Acquire);
+    let mask = MONITOR_PARK_MASK.load(Ordering::Acquire);
     if mask == 0 {
         return;
     }
+    note_monitor_store_mask(address, len, mask);
+}
+
+/// [`note_monitor_store`] for a caller that already read the published mask.
+fn note_monitor_store_mask(address: u64, len: u64, mut mask: u32) {
     let end = address.saturating_add(len.max(1));
     while mask != 0 {
         let index = mask.trailing_zeros() as usize;
@@ -402,12 +443,23 @@ fn note_monitor_store(address: u64, len: u64) {
         // before releasing the slot, so a slot seen here is alive (or was and
         // is being reused, in which case the address check above only admits a
         // wake for the same word, which is at worst spurious).
-        let word = unsafe { &*(host as *const AtomicU32) };
-        if word.load(Ordering::Acquire) != expected {
+        // SAFETY: same live aligned word.
+        let word = crate::tso::TsoU32::from_atomic(unsafe { &*(host as *const AtomicU32) });
+        if word.load_acquire() != expected {
             // SAFETY: same live aligned word.
             unsafe { os_sync_wake_by_address_all(host as *mut u8, 4, 0) };
         }
     }
+}
+
+/// Whether MWAITX may actually park on the monitored word: always true, so
+/// an addressable monitored word uses the Mach ULW park by default. This is
+/// not a claim that parking helps every title: the first live paired run with
+/// the park on stalled earlier than every run without it (markers never left
+/// 108), so that evidence remains in the changelog and a run that regresses
+/// should be diagnosed rather than silently switched back off.
+pub(crate) fn monitor_park_enabled() -> bool {
+    true
 }
 
 /// Park on the 4-byte guest word at `address` (host address `host`) while it
@@ -416,16 +468,6 @@ fn note_monitor_store(address: u64, len: u64) {
 /// read and this call is seen by the kernel's compare (no lost wake).
 /// Returns whether the word changed. When every slot is busy the wait still
 /// happens, just without the store-side wake.
-/// `XENORA_MONITOR_PARK=1`, latched once: whether MWAITX may actually park on
-/// the monitored word. Off by default: the first live paired run with the park
-/// on stalled earlier than every run without it (markers never left 108), so
-/// the park stays opt-in until a run shows it helps.
-pub(crate) fn monitor_park_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED
-        .get_or_init(|| std::env::var_os("XENORA_MONITOR_PARK").is_some_and(|value| value == "1"))
-}
-
 pub(crate) fn park_on_monitor(
     address: u64,
     host: usize,
@@ -447,8 +489,8 @@ pub(crate) fn park_on_monitor(
 /// reaches [`note_guest_store`]) instead of an inline CAS that would write
 /// the word invisibly to the registry. One relaxed load when disabled.
 pub(crate) fn word_watch_active() -> bool {
-    MONITOR_PARK_MASK.load(Ordering::Relaxed) != 0
-        || WordWatch::global().is_some_and(|watch| watch.active.load(Ordering::Relaxed) != 0)
+    MONITOR_PARK_MASK.load(Ordering::Acquire) != 0
+        || WordWatch::global().is_some_and(WordWatch::has_waiters)
 }
 
 /// The single execution token: only its holder runs guest code.
@@ -480,6 +522,22 @@ impl ExecutionToken {
     }
 }
 
+/// Parses the `XENORA_HOST_FREE_THREADS` value: only `1` enables the
+/// free-running executor; unset and every other value keep the token.
+fn parse_free_threads(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
+/// `XENORA_HOST_FREE_THREADS=1`, latched once: whether [`HostExecutor`]
+/// drops the execution token for guest bodies. Default off, so phase 1 keeps
+/// one token and existing behavior is unchanged.
+pub(crate) fn free_threads_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        parse_free_threads(std::env::var("XENORA_HOST_FREE_THREADS").ok().as_deref())
+    })
+}
+
 /// Runs guest-thread bodies on host threads under one [`ExecutionToken`].
 ///
 /// The token keeps guest execution single-threaded, so guest memory and
@@ -488,33 +546,63 @@ impl ExecutionToken {
 /// another body run, which is exactly the preemption the guest's lock
 /// protocols assume. Bodies run one at a time and in spawn order of
 /// acquisition; the executor adds no scheduling of its own.
+///
+/// With `XENORA_HOST_FREE_THREADS=1` the executor drops the token instead
+/// (see [`free_threads_enabled`]): every body runs immediately on its own
+/// host thread and [`TokenGuard`] becomes a no-op, so the guest's own
+/// synchronization words are the only thing that orders the bodies.
 #[derive(Clone)]
 pub(crate) struct HostExecutor {
     token: std::sync::Arc<ExecutionToken>,
+    /// `XENORA_HOST_FREE_THREADS=1`: spawn bodies without the token.
+    free: bool,
 }
 
 impl HostExecutor {
     pub(crate) fn new() -> Self {
+        Self::with_free(free_threads_enabled())
+    }
+
+    /// A token-free executor, for tests that must not depend on the
+    /// process-wide latched environment.
+    #[cfg(test)]
+    fn new_free() -> Self {
+        Self::with_free(true)
+    }
+
+    fn with_free(free: bool) -> Self {
         Self {
             token: std::sync::Arc::new(ExecutionToken::new()),
+            free,
         }
     }
 
     /// Run `body` on a new host thread. `body` is called with the token
     /// held and a guard that releases it on return; it may
     /// [`TokenGuard::relinquish`] before a blocking wait and reacquire
-    /// afterwards.
+    /// afterwards. In free-thread mode the guard is inert and the body runs
+    /// at once.
     pub(crate) fn spawn<F, R>(&self, body: F) -> std::thread::JoinHandle<R>
     where
         F: FnOnce(&mut TokenGuard<'_>) -> R + Send + 'static,
         R: Send + 'static,
     {
         let token = std::sync::Arc::clone(&self.token);
+        let free = self.free;
         std::thread::spawn(move || {
-            token.acquire();
-            let mut guard = TokenGuard {
-                token: &token,
-                held: true,
+            let mut guard = if free {
+                TokenGuard {
+                    token: &token,
+                    held: false,
+                    free: true,
+                }
+            } else {
+                token.acquire();
+                TokenGuard {
+                    token: &token,
+                    held: true,
+                    free: false,
+                }
             };
             let result = body(&mut guard);
             guard.restore();
@@ -534,6 +622,9 @@ impl HostExecutor {
 pub(crate) struct TokenGuard<'a> {
     token: &'a ExecutionToken,
     held: bool,
+    /// Free-thread mode: `relinquish`/`reacquire` are no-ops because the
+    /// body never held the token.
+    free: bool,
 }
 
 impl TokenGuard<'_> {
@@ -549,7 +640,7 @@ impl TokenGuard<'_> {
     /// Reacquire the token after a blocking wait, before touching guest
     /// state again.
     pub(crate) fn reacquire(&mut self) {
-        if !self.held {
+        if !self.held && !self.free {
             self.token.acquire();
             self.held = true;
         }
@@ -854,6 +945,95 @@ mod tests {
         assert!(watch.entries.lock().unwrap().is_empty());
     }
 
+    /// The Mach ULW word paths are the default, with no environment switch:
+    /// the process-wide registry exists and MWAITX may park.
+    #[test]
+    fn mach_word_wait_is_the_default() {
+        assert!(
+            WordWatch::global().is_some(),
+            "the word registry must be present without an opt-in"
+        );
+        assert!(
+            monitor_park_enabled(),
+            "MWAITX must use the Mach ULW park without an opt-in"
+        );
+    }
+
+    /// The default registry (not a test-local one) wakes a parked word waiter
+    /// when the guest store path reports the store.
+    #[test]
+    fn default_word_watch_park_wakes_on_guest_store() {
+        let watch = WordWatch::global().expect("the word registry is always on");
+        let word = Arc::new(AtomicU32::new(0));
+        let host = word.as_ptr() as usize;
+        let guest = 0x7000_1000u64;
+        let waiter = std::thread::spawn(move || {
+            park_on_word(watch, guest, host, 0, Some(Duration::from_secs(5)))
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        word.store(1, Ordering::SeqCst);
+        note_guest_store(guest, 4);
+        assert!(
+            waiter.join().unwrap(),
+            "the guest store did not wake the default word park"
+        );
+    }
+
+    /// Store-load litmus at the `note_guest_store` adoption point: each
+    /// thread stores its own word, reports the store (the StoreLoad fence
+    /// runs while a word is watched), then loads the other thread's word with
+    /// an acquire load. x86 forbids both loads reading 0; without the fence
+    /// Apple Silicon's store buffers can produce exactly that.
+    #[test]
+    fn note_guest_store_fences_store_load_while_watching() {
+        let watch: &'static WordWatch = Box::leak(Box::new(WordWatch::new()));
+        let watched = AtomicU32::new(0);
+        let guest = 0x7000_4000u64;
+        for _ in 0..2_000 {
+            let _guard = watch.watch(guest, watched.as_ptr() as usize, 0);
+            let x = Arc::new(crate::tso::TsoU32::new(0));
+            let y = Arc::new(crate::tso::TsoU32::new(0));
+            let (x1, y1) = (Arc::clone(&x), Arc::clone(&y));
+            let first = std::thread::spawn(move || {
+                x1.store_relaxed(1);
+                note_guest_store(guest, 4);
+                y1.load_acquire()
+            });
+            let (x2, y2) = (Arc::clone(&x), Arc::clone(&y));
+            let second = std::thread::spawn(move || {
+                y2.store_relaxed(1);
+                note_guest_store(guest, 4);
+                x2.load_acquire()
+            });
+            let (a, b) = (first.join().unwrap(), second.join().unwrap());
+            assert!(
+                !(a == 0 && b == 0),
+                "both loads read 0: note_guest_store did not fence StoreLoad"
+            );
+        }
+    }
+
+    /// A store-side wake through the default registry also releases a bare
+    /// Mach ULW wait, the shape the scheduler's address park uses.
+    #[test]
+    fn default_word_watch_wakes_a_bare_word_wait() {
+        let watch = WordWatch::global().expect("the word registry is always on");
+        let word = Arc::new(AtomicU32::new(0));
+        let host = word.as_ptr() as usize;
+        let guest = 0x7000_2000u64;
+        let _guard = watch.watch(guest, host, 0);
+        let waiter_word = Arc::clone(&word);
+        let waiter =
+            std::thread::spawn(move || wait_on_u32(&waiter_word, 0, Some(Duration::from_secs(5))));
+        std::thread::sleep(Duration::from_millis(20));
+        word.store(1, Ordering::SeqCst);
+        note_guest_store(guest, 4);
+        assert!(
+            waiter.join().unwrap(),
+            "the guest store did not wake the Mach ULW wait"
+        );
+    }
+
     #[test]
     fn word_wait_returns_immediately_when_value_differs() {
         let word = AtomicU32::new(5);
@@ -1058,6 +1238,58 @@ mod tests {
             vec!["a-start", "b-start", "b-end", "a-end"],
             "a blocked body must not stop the other body"
         );
+    }
+
+    /// The env switch is off unless it is exactly `1`, so the default keeps
+    /// the token.
+    #[test]
+    fn free_threads_switch_only_accepts_one() {
+        assert!(!parse_free_threads(None));
+        assert!(!parse_free_threads(Some("0")));
+        assert!(!parse_free_threads(Some("true")));
+        assert!(parse_free_threads(Some("1")));
+    }
+
+    /// Two bodies run at the same time without the token and hand a word
+    /// back and forth with the Mach ULW wait/wake primitives. Under the
+    /// token the waiter would hold it while parked, the writer could never
+    /// run, and both waits would time out.
+    #[test]
+    fn free_executor_hands_a_word_between_two_host_threads() {
+        let executor = HostExecutor::new_free();
+        let word = Arc::new(AtomicU32::new(0));
+
+        let waiter = {
+            let executor = executor.clone();
+            let word = Arc::clone(&word);
+            executor.spawn(move |guard| {
+                // Free-thread mode: neither call may block on the token.
+                guard.relinquish();
+                guard.reacquire();
+                assert!(
+                    wait_on_u32(&word, 0, Some(Duration::from_secs(5))),
+                    "the writer never ran: the bodies were still serialized"
+                );
+                word.store(2, Ordering::Release);
+                wake_u32(&word, true);
+            })
+        };
+        let writer = {
+            let executor = executor.clone();
+            let word = Arc::clone(&word);
+            executor.spawn(move |_guard| {
+                word.store(1, Ordering::Release);
+                wake_u32(&word, true);
+                assert!(
+                    wait_on_u32(&word, 1, Some(Duration::from_secs(5))),
+                    "the waiter never answered"
+                );
+                assert_eq!(word.load(Ordering::Acquire), 2);
+            })
+        };
+        waiter.join().unwrap();
+        writer.join().unwrap();
+        assert_eq!(word.load(Ordering::Acquire), 2);
     }
 
     #[test]

@@ -297,6 +297,22 @@ const fn sentinel_probe_outcome(
     }
 }
 
+/// One wait slice for a timed shared-event poll, in whole milliseconds:
+/// never zero while a budget remains, and never above `cap_ms`.
+///
+/// `MTLSharedEvent.wait(untilSignaledValue:timeoutMS:)` blocks for at
+/// most the timeout it is given, so a zero-millisecond timeout leaves no
+/// room to block: the call returns immediately and the caller's loop
+/// busy-spins (here while holding the queue order lock). Truncating a
+/// sub-millisecond remainder to whole milliseconds yields exactly zero,
+/// so the slice is floored at one millisecond; the render fence does the
+/// same (`.max(1)` in `render_parts/fence.rs::queue_wait`).
+fn event_wait_slice_ms(remaining: Duration, cap_ms: u64) -> u64 {
+    u64::try_from(remaining.as_millis())
+        .unwrap_or(u64::MAX)
+        .clamp(1, cap_ms.max(1))
+}
+
 /// Whether a submission on the current generation must encode the
 /// GPU wait for its predecessor. The first value of a generation
 /// (after queue replacement) has no same-generation predecessor: its
@@ -1797,10 +1813,10 @@ impl MetalTimeline {
             }
             match &wake_event {
                 Some(event) => {
-                    let millis = u64::try_from(remaining.as_millis())
-                        .unwrap_or(0)
-                        .min(SENTINEL_POLL_MS);
-                    event.waitUntilSignaledValue_timeoutMS(1, millis);
+                    event.waitUntilSignaledValue_timeoutMS(
+                        1,
+                        event_wait_slice_ms(remaining, SENTINEL_POLL_MS),
+                    );
                 }
                 None => std::thread::sleep(Duration::from_millis(SENTINEL_POLL_MS).min(remaining)),
             }
@@ -2044,16 +2060,17 @@ impl Drop for MetalTimelineSubmission<'_> {
 mod tests {
     use std::cell::Cell;
     use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
     use super::{
         DEPENDENCY_POLL_MS, FenceEpochChain, MAX_TIMELINE_DEPENDENCIES, MetalError,
         MetalTimelineDependency, MetalTimelineQueue, QOS_CLASS_BACKGROUND, QOS_CLASS_DEFAULT,
         QOS_CLASS_UNSPECIFIED, QOS_CLASS_USER_INITIATED, QOS_CLASS_USER_INTERACTIVE,
-        QOS_CLASS_UTILITY, SENTINEL_PROBE_SLOT, SENTINEL_SLOTS, SentinelProbeOutcome,
-        TimelineEntry, TimelineSharedEvent, fail_pending_generation, first_not_satisfied,
-        hold_dependencies_on_cpu, order_owed_signals, predecessor_wait_needed,
-        sentinel_probe_outcome, sentinel_slot_for, sentinel_suspect, timeline_submit_qos_promotion,
-        validate_timeline_dependencies,
+        QOS_CLASS_UTILITY, SENTINEL_POLL_MS, SENTINEL_PROBE_SLOT, SENTINEL_SLOTS,
+        SentinelProbeOutcome, TimelineEntry, TimelineSharedEvent, event_wait_slice_ms,
+        fail_pending_generation, first_not_satisfied, hold_dependencies_on_cpu, order_owed_signals,
+        predecessor_wait_needed, sentinel_probe_outcome, sentinel_slot_for, sentinel_suspect,
+        timeline_submit_qos_promotion, validate_timeline_dependencies,
     };
 
     fn dependency(scheduler: u64, value: u64) -> MetalTimelineDependency {
@@ -2575,6 +2592,55 @@ mod tests {
         assert_eq!(sentinel_probe_outcome(false, true, true), Dead);
         // Neither landed, terminal, nor timed out is not a verdict.
         assert_eq!(sentinel_probe_outcome(false, false, false), Unknown);
+    }
+
+    #[test]
+    fn probe_wait_slice_never_requests_a_zero_millisecond_wait() {
+        // A sub-millisecond remainder truncates to zero whole milliseconds.
+        // A zero-millisecond timed wait cannot block, so the probe would
+        // busy-spin while holding the queue order lock; the slice must be
+        // floored at one millisecond instead.
+        assert_eq!(
+            event_wait_slice_ms(Duration::from_micros(1), SENTINEL_POLL_MS),
+            1
+        );
+        assert_eq!(
+            event_wait_slice_ms(Duration::from_micros(999), SENTINEL_POLL_MS),
+            1
+        );
+        assert_eq!(
+            event_wait_slice_ms(Duration::from_millis(1), SENTINEL_POLL_MS),
+            1
+        );
+        // A zero remainder is only reachable through callers that already
+        // returned on it, but it still never yields a no-block wait.
+        assert_eq!(event_wait_slice_ms(Duration::ZERO, SENTINEL_POLL_MS), 1);
+    }
+
+    #[test]
+    fn probe_wait_slice_keeps_whole_milliseconds_up_to_the_cap() {
+        assert_eq!(
+            event_wait_slice_ms(Duration::from_millis(3), SENTINEL_POLL_MS),
+            3
+        );
+        // Boundary included: a remainder equal to the cap is not shortened.
+        assert_eq!(
+            event_wait_slice_ms(Duration::from_millis(SENTINEL_POLL_MS), SENTINEL_POLL_MS),
+            SENTINEL_POLL_MS
+        );
+        // The one-second probe budget never turns into a longer block than
+        // the poll slice, so mark/status are always re-checked in time.
+        assert_eq!(
+            event_wait_slice_ms(
+                Duration::from_millis(SENTINEL_POLL_MS + 1),
+                SENTINEL_POLL_MS
+            ),
+            SENTINEL_POLL_MS
+        );
+        assert_eq!(
+            event_wait_slice_ms(Duration::from_secs(1), SENTINEL_POLL_MS),
+            SENTINEL_POLL_MS
+        );
     }
 
     #[test]

@@ -1,0 +1,10 @@
+[package]
+name = "xenora-userdata"
+description = "Bounded JSON, atomic files, advisory locking and versioned user-data schemas"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true

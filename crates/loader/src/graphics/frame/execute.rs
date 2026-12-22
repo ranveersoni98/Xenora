@@ -31,6 +31,14 @@ const SYNCHRONOUS_TIMEOUT: Duration = Duration::from_secs(30);
 /// Bytes one plan may snapshot from guest memory.
 const MAX_PLAN_BYTES: usize = 256 << 20;
 
+/// One-draw pass vectors allocated by the current thread while planning.
+/// Consecutive draws merge into one pass, so the pass vector is reused; the
+/// merged-draw test checks that this happens once, not once per draw.
+#[cfg(test)]
+thread_local! {
+    static DRAW_PASS_ALLOCATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 const WRITE_STATES: u32 =
     ResourceStates::RENDER_TARGET.0 | ResourceStates::COPY_DEST.0 | ResourceStates::DEPTH_WRITE.0;
 const BUFFER_READ_STATES: u32 = ResourceStates::VERTEX_AND_CONSTANT_BUFFER.0
@@ -437,6 +445,9 @@ struct Planner<'a> {
     version: u64,
     snapshot_bytes: usize,
     results: usize,
+    /// The one-draw pass reused while consecutive draws merge, so recording a
+    /// draw does not allocate a fresh vector every time.
+    single_draw: Vec<Draw>,
     plan: Plan,
 }
 
@@ -1006,6 +1017,7 @@ fn plan(
         version: state.version,
         snapshot_bytes: 0,
         results: 0,
+        single_draw: Vec::new(),
         plan: Plan {
             ops: Vec::new(),
             states: HashMap::new(),

@@ -21,11 +21,12 @@
 //! pays for the reads of its watched words per instruction and nothing
 //! else.
 //!
-//! Coverage is the interpreter, which includes the shared-semantics
-//! instructions the DBT runs through `x86_exec::execute`, but not guest
-//! accesses performed inline by translated DBT blocks. Those would need a
-//! hook in the guest memory access path (`memory_parts/access.rs`) or the
-//! DBT helpers (`dbt_parts/runtime.rs`).
+//! Coverage is the instructions stepped through [`crate::cpu::Interpreter`]
+//! (the interpreter engine). Accesses performed by translated DBT blocks,
+//! including the shared-semantics instructions they run directly through
+//! `x86_exec::execute`, are not sampled. Covering those needs a hook in the
+//! guest memory access path (`memory_parts/access.rs`) or the DBT helpers
+//! (`dbt_parts/runtime.rs`), which this change does not touch.
 
 use crate::memory::GuestMemory;
 use std::sync::OnceLock;
@@ -432,12 +433,12 @@ mod tests {
     #[test]
     fn parses_addresses_widths_prefixes_and_duplicates() {
         let parsed =
-            parse_spec("0x157129230, 1571c0f10:u32,0X1571C0F10:u64,0x157129230:u32,bad,0x1:u16,");
+            parse_spec("0x157129230, 1571c0f10:u32,0X1571C0F10:u64,0x157129230:u32,zzz,0x1:u16,");
         assert_eq!(
             parsed.words,
             vec![u64_word(0x157129230), u32_word(0x1571c0f10)]
         );
-        assert_eq!(parsed.rejected, vec!["bad", "0x1:u16"]);
+        assert_eq!(parsed.rejected, vec!["zzz", "0x1:u16"]);
         assert_eq!(parsed.truncated, 0);
     }
 

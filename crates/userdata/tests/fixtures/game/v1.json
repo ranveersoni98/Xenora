@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "identity": "Grand Theft Auto VI",
+  "identity_source": "microsoft_game_config.override_display_name",
+  "aliases": [
+    "GTA VI"
+  ],
+  "created_at": "2026-12-21T18:04:11Z",
+  "last_seen_at": "2026-12-21T18:04:11Z",
+  "executables": [
+    "game_scarlett_master.exe"
+  ]
+}

@@ -389,17 +389,36 @@ impl MetalFrameBackend {
             // Validation forbids sampling a bound attachment. There are no
             // guest fences inside a submission, and an upload, clear, readback
             // or attachment change always ends a run. Never clone draw packets.
-            let clear = match (op, tail.first()) {
-                (
-                    Op::ClearColor { id, color },
-                    Some(Op::RenderPass {
-                        color: Some(next), ..
-                    }),
-                ) if id == next => Some(*color),
-                _ => None,
-            };
-            if clear.is_some() {
+            //
+            // A clear immediately before a pass on the same target folds into
+            // that pass's load action instead of a second encoder: Apple
+            // documents the clear as a write at the start of a render pass,
+            // and a standalone clear pass pays for a full pass of its own.
+            // Planes a depth clear does not name keep a load action.
+            let mut color_clear = None;
+            let mut depth_clear = None;
+            if let (
+                Op::ClearColor { id, color },
+                Some(Op::RenderPass {
+                    color: Some(next), ..
+                }),
+            ) = (op, tail.first())
+                && id == next
+            {
+                color_clear = Some(*color);
                 ops = tail;
+            }
+            if let [
+                Op::ClearDepthStencil { id, depth, stencil },
+                Op::RenderPass {
+                    depth: Some(next), ..
+                },
+                ..,
+            ] = ops
+                && id == next
+            {
+                depth_clear = Some((*depth, *stencil));
+                ops = &ops[1..];
             }
             if let Op::RenderPass { color, depth, .. } = &ops[0] {
                 let mut count = 0;
@@ -422,7 +441,14 @@ impl MetalFrameBackend {
                     count += draws.len();
                     end += 1;
                 }
-                self.encode_pass(command, *color, *depth, &ops[..end], clear)?;
+                self.encode_pass(
+                    command,
+                    *color,
+                    *depth,
+                    &ops[..end],
+                    color_clear,
+                    depth_clear,
+                )?;
                 encoders += 1;
                 ops = &ops[end..];
                 continue;
@@ -851,6 +877,7 @@ impl MetalFrameBackend {
         depth: Option<u64>,
         passes: &[Op],
         clear: Option<[f32; 4]>,
+        depth_clear: Option<(Option<f32>, Option<u8>)>,
     ) -> Result<(), FrameError> {
         let target = |backend: &Self, id: Option<u64>| {
             id.map(|id| {
@@ -885,14 +912,27 @@ impl MetalFrameBackend {
             attachment.setStoreAction(MTLStoreAction::Store);
         }
         if let Some((desc, texture)) = &depth {
+            // The folded clear names the planes to overwrite; the others keep
+            // whatever the target held.
+            let (clear_depth, clear_stencil) = depth_clear.unwrap_or_default();
             let attachment = pass.depthAttachment();
             attachment.setTexture(Some(texture));
-            attachment.setLoadAction(MTLLoadAction::Load);
+            if let Some(value) = clear_depth {
+                attachment.setClearDepth(f64::from(value));
+                attachment.setLoadAction(MTLLoadAction::Clear);
+            } else {
+                attachment.setLoadAction(MTLLoadAction::Load);
+            }
             attachment.setStoreAction(MTLStoreAction::Store);
             if desc.format.has_stencil() {
                 let attachment = pass.stencilAttachment();
                 attachment.setTexture(Some(texture));
-                attachment.setLoadAction(MTLLoadAction::Load);
+                if let Some(value) = clear_stencil {
+                    attachment.setClearStencil(u32::from(value));
+                    attachment.setLoadAction(MTLLoadAction::Clear);
+                } else {
+                    attachment.setLoadAction(MTLLoadAction::Load);
+                }
                 attachment.setStoreAction(MTLStoreAction::Store);
             }
         }
@@ -1289,5 +1329,162 @@ impl FrameBackend for MetalFrameBackend {
 
     fn pipeline_cache(&self) -> PipelineCacheStats {
         self.cache
+    }
+}
+
+#[cfg(all(test, feature = "gpu-tests"))]
+mod tests {
+    use xenora_frame::{VertexStream, Viewport};
+
+    use super::*;
+
+    const TARGET: u64 = 1;
+    const DEPTH: u64 = 2;
+    const IDENTITY: [f32; 16] = [
+        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+    ];
+
+    fn surface(width: u32, height: u32, format: Format) -> TextureDesc {
+        TextureDesc {
+            width,
+            height,
+            mip_levels: 1,
+            format,
+            render_target: !format.is_depth(),
+            depth_stencil: format.is_depth(),
+        }
+    }
+
+    fn constants(values: &[f32]) -> BufferSlice {
+        let mut bytes: Vec<u8> = values
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+        bytes.resize(256, 0);
+        BufferSlice::snapshot(bytes)
+    }
+
+    /// A triangle that covers the whole target at clip-space depth `z`.
+    fn cover(size: u32, z: f32) -> Draw {
+        let corners = [
+            ([-1.0f32, 1.0, z, 1.0], [1.0f32; 4]),
+            ([3.0, 1.0, z, 1.0], [1.0; 4]),
+            ([-1.0, -3.0, z, 1.0], [1.0; 4]),
+        ];
+        let mut vertices = Vec::new();
+        for (position, attribute) in corners {
+            vertices.extend(position.iter().flat_map(|value| value.to_le_bytes()));
+            vertices.extend(attribute.iter().flat_map(|value| value.to_le_bytes()));
+        }
+        let mut call = Draw {
+            pipeline: PipelineDesc::color(Program::Color, Format::Rgba8Unorm),
+            viewport: Viewport {
+                x: 0.0,
+                y: 0.0,
+                width: size as f32,
+                height: size as f32,
+                min_depth: 0.0,
+                max_depth: 1.0,
+            },
+            scissor: None,
+            vertices: VertexStream {
+                data: BufferSlice::snapshot(vertices),
+                stride: 32,
+            },
+            elements: Elements::Range { first: 0, count: 3 },
+            vertex_constants: constants(&IDENTITY),
+            pixel_constants: constants(&[1.0; 4]),
+            texture: None,
+            sampler: None,
+            occluders: None,
+            instances: None,
+            instance_count: 1,
+            start_instance: 0,
+            stencil_reference: 0,
+        };
+        call.pipeline.depth = Some(DepthState {
+            format: Format::D32Float,
+            test: true,
+            write: true,
+            compare: CompareFunction::Less,
+            stencil: StencilMode::Disabled,
+        });
+        call
+    }
+
+    fn wait(backend: &mut MetalFrameBackend, ops: &[Op]) -> Vec<Readback> {
+        let mut submission = backend.submit(ops).expect("submit");
+        submission
+            .wait(Duration::from_secs(20))
+            .expect("execution")
+            .expect("completion")
+    }
+
+    #[test]
+    fn a_depth_clear_folds_into_the_following_pass() {
+        let gpu = NativeCompute::new().expect("native Metal device");
+        let mut backend = MetalFrameBackend::new(&gpu).expect("frame backend");
+        let size = 16;
+        backend
+            .create_texture(TARGET, surface(size, size, Format::Rgba8Unorm))
+            .expect("target");
+        backend
+            .create_texture(DEPTH, surface(size, size, Format::D32Float))
+            .expect("depth");
+        let results = wait(
+            &mut backend,
+            &[
+                Op::ClearDepthStencil {
+                    id: DEPTH,
+                    depth: Some(1.0),
+                    stencil: None,
+                },
+                Op::RenderPass {
+                    color: Some(TARGET),
+                    depth: Some(DEPTH),
+                    draws: vec![cover(size, 0.5)],
+                },
+                Op::ReadTexture {
+                    id: DEPTH,
+                    level: 0,
+                },
+            ],
+        );
+        // The clear is the pass's load action, so one encoder serves both.
+        assert_eq!(backend.last_render_encoder_count(), 1);
+        // The clear ran before the draws: 1.0 let every pixel through the
+        // less test and 0.5 replaced it. A clear after the draws would leave
+        // 1.0, and no clear at all would leave the created 0.0.
+        let bytes: &[u8] = AsRef::<[u8]>::as_ref(&*results[0]);
+        let depths: Vec<f32> = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|word| f32::from_le_bytes(*word))
+            .collect();
+        assert!(depths.iter().all(|depth| *depth == 0.5), "{depths:?}");
+
+        // A clear with no matching pass after it still needs its own encoder,
+        // so the fold must not swallow it.
+        let mut plain = cover(size, 0.5);
+        plain.pipeline.depth = None;
+        wait(
+            &mut backend,
+            &[
+                Op::ClearDepthStencil {
+                    id: DEPTH,
+                    depth: Some(1.0),
+                    stencil: None,
+                },
+                Op::RenderPass {
+                    color: Some(TARGET),
+                    depth: None,
+                    draws: vec![plain],
+                },
+            ],
+        );
+        assert_eq!(backend.last_render_encoder_count(), 2);
+        backend.destroy_texture(DEPTH);
+        backend.destroy_texture(TARGET);
     }
 }

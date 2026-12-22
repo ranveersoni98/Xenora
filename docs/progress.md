@@ -1795,6 +1795,36 @@ other runs, so this is an ordering or visibility problem in the per-thread
 mount state, not a missing host file. The exact reason the lookup fails is
 unresolved (evidence class U).
 
+### Startup phase protocol and the circular permit wait (2026-12-21, evidence class S)
+
+Static decode of the startup sync block at `0x14a210cb8` (PE VAs, class S):
+it owns semaphores A-D (guest handles `0x768/0x76c/0x770/0x774`) and mutex M
+(`0x778`). Boot `0x1423ceed0` creates them and starts the sync thread
+`0x1423cefb0`; the thread posts B (`0x76c`) once, then loops: poll A, run
+`0x1423cf210`, which consumes C (`0x770`) and posts D (`0x774`). The boot
+driver `0x1423ca960` posts C and waits D per stage, and releases allocator
+permits on word `0x147528488` only at the end of stage 5. Stage 2 sets flag
+byte `0x147528484 = 1`; the sync step's `xchg` reads it and then tries to
+acquire a permit on `0x147528488`, blocking at `0x1400062d0` when the word is
+contended. A later static decode refuted the circular-wait link: `0x140006180` is the
+acquire/wait helper and `0x1400062d0` is the release/wake helper, so the sync
+step grants a permit rather than waiting for one. The remaining lead is a
+slot-table livelock: a hybrid word wake can complete a parked object wait
+without consuming the semaphore token, after which the guest frees the slot
+while the futex word still names it.
+
+### Skip path re-run without the forced splash (2026-12-21, evidence class L)
+
+v95 ran the title with `XENORA_FILE_PATH_TRACE=1` and without
+`XENORA_FORCE_INTRO_SPLASH`. This time the skip-path `int3` at guest
+`0x152237178` did not fire: `appdata0.rpf` was admitted and opened
+(`[phoenix-cvii] OpenFile ... handle=0x6f8`, log line 907), the run passed
+qpc ~90M (the earlier skip-path run died at ~56M) and reached qpc ~7.7e9
+with 23 live threads, 6 native pipelines and `presents=0` before it was
+stopped. It still spends its time in the same guest futex spin. So the
+forced-splash flag is not required, and the per-thread mount-state theory
+gained no support from this run; the wait wedge remains the blocker.
+
 ## Remaining work
 
 The proposed 32-byte Xbox descriptor heap layout remains unverified (evidence

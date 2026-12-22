@@ -533,6 +533,15 @@ fn fence_set_event(
 /// `u64::MAX` is the reserved sentinel and is never written; a cell still
 /// holding it counts as unpublished, so the next real value overwrites it.
 ///
+/// Publication is monotonic: a cell that already holds a value at or
+/// above `value` is left alone. `value` is always a completed value
+/// sampled earlier, and a concurrent signal (parallel wave workers) can
+/// publish a newer one before the write lands; rewinding the cell would
+/// then contradict the monotonic completed value (Apple: a shared event's
+/// value "increases monotonically" and is only updated to a larger value)
+/// and could re-park a woken `WaitOnAddress` waiter whose comparand is the
+/// rewound value, losing its wake.
+///
 /// This is the synchronous refresh the CPU `FenceSignal` and `QueueSignal`
 /// paths in `command_method` call after applying their signal and before
 /// returning, so a guest thread rescheduling on another service call
@@ -558,7 +567,12 @@ fn sync_fence_completed_cell(
     if value == u64::MAX {
         return Ok(false);
     }
-    if m.read_u64(cell).is_ok_and(|current| current == value) {
+    // Never rewind a published cell (see the monotonic publication note in
+    // the doc comment). The sentinel is not a completed value, so a real
+    // value still overwrites it.
+    if m.read_u64(cell)
+        .is_ok_and(|current| current != u64::MAX && current >= value)
+    {
         return Ok(false);
     }
     m.write_u64(cell, value).map_err(ExitReason::MemoryFault)?;
@@ -998,6 +1012,37 @@ mod fence_wait_tests {
             "a real value must overwrite a sentinel left in the cell"
         );
         assert_eq!(memory.read_u64(cell).unwrap(), 7);
+    }
+
+    /// A published cell mirrors a monotonic completed value, so a stale
+    /// sample must never move it backwards: another wave worker can
+    /// publish a newer value between this caller's read and its write
+    /// (`fence_completed_cell` drops the graphics lock before syncing an
+    /// existing cell). A rewind to a woken `WaitOnAddress` waiter's
+    /// comparand would re-park that waiter and lose its wake. The
+    /// `u64::MAX` sentinel is not a completed value, so it is still
+    /// overwritten.
+    #[test]
+    fn cell_sync_never_rewinds_a_published_value() {
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x10000, 8192, crate::memory::MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let cell = 0x10000;
+        memory.write_u64(cell, 9).unwrap();
+        assert_eq!(
+            sync_fence_completed_cell(Some(cell), &mut memory, 5),
+            Ok(false),
+            "a value the cell already passed must not be republished"
+        );
+        assert_eq!(memory.read_u64(cell).unwrap(), 9);
+        memory.write_u64(cell, u64::MAX).unwrap();
+        assert_eq!(
+            sync_fence_completed_cell(Some(cell), &mut memory, 5),
+            Ok(true),
+            "the unpublished sentinel is still overwritten by a real value"
+        );
+        assert_eq!(memory.read_u64(cell).unwrap(), 5);
     }
 
     #[test]

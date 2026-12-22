@@ -50,9 +50,28 @@ fn mark_present_tokens_flipped(planes: &[crate::graphics::PresentPlane]) {
     push_flipped_tokens(&mut flipped, &tokens[..token_len]);
 }
 
+/// Resolve a process-wide flag through `cell` at most once. Split out so
+/// the caching is testable without touching the real environment.
+fn cached_flag(cell: &std::sync::OnceLock<bool>, read: impl FnOnce() -> bool) -> bool {
+    *cell.get_or_init(read)
+}
+
+/// Whether the opt-in PresentX plane diagnostic is enabled. Present runs
+/// once per frame and `std::env::var_os` walks the process environment on
+/// every call, so the answer is resolved once and cached, as
+/// `exceptions_parts::raise_resume` does for its trace flag. The variable
+/// is a launch-time setting; changing it later in the process has no
+/// effect.
+fn plane_log_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    cached_flag(&ENABLED, || {
+        std::env::var_os("XENORA_PHOENIX_V36_9_PLANE_LOG").is_some_and(|v| v == "1")
+    })
+}
+
 // Optional diagnostics for bounded 72-byte PresentX records.
 fn phoenix_v36_9_log_planes(m: &GuestMemory, planes: u64, desc: u64) {
-    if !std::env::var_os("XENORA_PHOENIX_V36_9_PLANE_LOG").is_some_and(|v| v == "1") {
+    if !plane_log_enabled() {
         return;
     }
     if planes == 0 || planes > crate::graphics::MAX_PRESENT_PLANES as u64 || desc == 0 {
@@ -509,6 +528,34 @@ fn present_x_pumps_fence_cells_when_queue_unresolved() {
         7,
         "present pumps and syncs fence cells even with an unregistered queue"
     );
+}
+
+#[test]
+fn plane_log_flag_is_resolved_once_not_per_present() {
+    // The plane diagnostic is consulted on every Present. Its source (the
+    // process environment) must be read once, not once per frame.
+    let cell = std::sync::OnceLock::new();
+    let reads = std::cell::Cell::new(0);
+    for _ in 0..4 {
+        assert!(cached_flag(&cell, || {
+            reads.set(reads.get() + 1);
+            true
+        }));
+    }
+    assert_eq!(reads.get(), 1, "an enabled flag is read once across presents");
+    // A disabled flag is cached too: no re-read on later presents.
+    let cell = std::sync::OnceLock::new();
+    let reads = std::cell::Cell::new(0);
+    for _ in 0..4 {
+        assert!(!cached_flag(&cell, || {
+            reads.set(reads.get() + 1);
+            false
+        }));
+    }
+    assert_eq!(reads.get(), 1, "a disabled flag is read once across presents");
+    // The production accessor is backed by the same cache: after the first
+    // call its cell is resolved and later calls cannot consult the source.
+    assert_eq!(plane_log_enabled(), plane_log_enabled());
 }
 
 #[test]

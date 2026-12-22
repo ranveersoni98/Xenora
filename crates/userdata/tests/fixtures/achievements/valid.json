@@ -1,0 +1,36 @@
+{
+  "schema_version": 1,
+  "game": {
+    "identity": "Grand Theft Auto VI",
+    "identity_source": "microsoft_game_config.default_display_name",
+    "directory": "Grand-Theft-Auto-VI",
+    "executable": "GTAVI.exe",
+    "executable_sha256": "9f2c0d4e6a8b1c3d5e7f90123456789abcdef0123456789abcdef0123456789a",
+    "service_configuration_id": "00000000-0000-0000-0000-000000000000"
+  },
+  "profiles": {
+    "player-one": {
+      "display_name": "Player One",
+      "xuid": "2533274812345678",
+      "xuid_kind": "reported_by_title",
+      "updated_at": "2026-12-21T18:04:11Z",
+      "achievements": [
+        {
+          "id": "3",
+          "xbox_id": "3",
+          "name": null,
+          "description": null,
+          "progress": 100,
+          "unlocked": true,
+          "unlocked_at": "2026-12-21T18:04:11Z",
+          "first_seen_at": "2026-12-20T22:11:05Z",
+          "last_reported_at": "2026-12-21T18:04:11Z",
+          "sources": [
+            "xboxlive_progress_update"
+          ]
+        }
+      ]
+    }
+  },
+  "recovery": null
+}

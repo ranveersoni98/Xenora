@@ -470,13 +470,13 @@
         // `THREAD_SET_RIGHTS` = THREAD_SET_INFORMATION 0x20 |
         // THREAD_SET_LIMITED_INFORMATION 0x400) sets that thread's own
         // stored priority - the value is recorded, never scheduled on.
-        // Host-side, the priority is also mapped to an effective QoS
-        // (`tasks::record_guest_thread_priority_host_qos`):
-        // THREAD_PRIORITY_IDLE (-15) reads as DEFAULT while a startup
-        // elevation window is active and as the true idle class
-        // (BACKGROUND) after it releases (steady-world signal or
-        // startup end). The guest-visible value GetThreadPriority
-        // returns is the recorded priority either way.
+        // Host-side the priority maps to no QoS at all
+        // (`tasks::guest_thread_priority_host_qos` returns `None` for
+        // every admitted value): the reference sets no thread QoS and the
+        // cooperative scheduler does not weight its ready queue by guest
+        // priority, so the host thread's QoS is left as it was. The
+        // guest-visible value GetThreadPriority returns is the recorded
+        // priority either way.
         if handle == CURRENT_THREAD && context.state.current_worker(context.teb).is_some() {
             return context.state.fail(context.teb, ERROR_NOT_SUPPORTED, false);
         }
@@ -494,7 +494,9 @@
         }
         thread.thread_priorities.insert(key, priority);
         drop(thread);
-        crate::tasks::record_guest_thread_priority_host_qos(key, priority);
+        if let Some(qos) = crate::tasks::guest_thread_priority_host_qos(priority) {
+            crate::tasks::apply_host_qos(qos);
+        }
         Ok(true)
     }
 

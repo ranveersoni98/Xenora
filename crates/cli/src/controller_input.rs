@@ -1153,7 +1153,12 @@ impl MenuGate {
         self.press_sequence[step.min(len - 1)]
     }
 
-    fn update(&mut self, sample: Option<(u64, u64)>, now_ms: u64) -> (u16, MenuGateEvent) {
+    fn update(
+        &mut self,
+        sample: Option<(u64, u64)>,
+        now_ms: u64,
+        engaged: bool,
+    ) -> (u16, MenuGateEvent) {
         if self.stopped {
             return (0, MenuGateEvent::None);
         }
@@ -1182,6 +1187,16 @@ impl MenuGate {
             } else {
                 self.consecutive_menu_frames = 0;
             }
+        }
+        // The loader's engagement watch saw the account-picker callback
+        // registered: the start screen is interactive now, whatever the
+        // presented-frame draw counts say. Treat it exactly like the
+        // draw-count detection below, once.
+        if engaged && !self.detected {
+            self.detected = true;
+            self.screen_since_ms = now_ms;
+            self.next_press_ms = now_ms;
+            event = MenuGateEvent::Detected;
         }
         if !self.detected {
             return (0, event);
@@ -1992,10 +2007,12 @@ fn poll_loop(
         // One menu-gate update per tick (only under the synth
         // opt-in, so the sampling lock is never taken otherwise).
         let menu_buttons = if synth_press {
-            let sample = guest
-                .upgrade()
-                .and_then(|state| presented_frame_sample(&mut menu_presentation, &state));
-            let (buttons, event) = menu_gate.update(sample, now_ms);
+            let guest_state = guest.upgrade();
+            let engaged = guest_state.as_ref().is_some_and(|state| state.engagement());
+            let sample = guest_state
+                .as_ref()
+                .and_then(|state| presented_frame_sample(&mut menu_presentation, state));
+            let (buttons, event) = menu_gate.update(sample, now_ms, engaged);
             match event {
                 MenuGateEvent::Detected => eprintln!(
                     "{}",
@@ -3695,21 +3712,24 @@ mod tests {
         let mut gate = MenuGate::default();
         // No presented frame ever observed: timed fallback stays on.
         assert!(!gate.saw_presented_frame);
-        assert_eq!(gate.update(None, 0), (0, MenuGateEvent::None));
+        assert_eq!(gate.update(None, 0, false), (0, MenuGateEvent::None));
         assert!(!gate.saw_presented_frame);
         // The never-presented default sample (index 0) is ignored.
-        assert_eq!(gate.update(Some((0, 10)), 8), (0, MenuGateEvent::None));
+        assert_eq!(
+            gate.update(Some((0, 10)), 8, false),
+            (0, MenuGateEvent::None)
+        );
         assert!(!gate.saw_presented_frame);
         // 29 menu-shaped frames: still no press. Repeated polls of
         // the same frame_index must not double-count.
         for index in 1..30u64 {
             assert_eq!(
-                gate.update(Some((index, 6)), index * 33),
+                gate.update(Some((index, 6)), index * 33, false),
                 (0, MenuGateEvent::None),
                 "frame {index}"
             );
             assert_eq!(
-                gate.update(Some((index, 6)), index * 33 + 8),
+                gate.update(Some((index, 6)), index * 33 + 8, false),
                 (0, MenuGateEvent::None),
                 "same frame {index} polled again"
             );
@@ -3718,34 +3738,86 @@ mod tests {
         // 30th consecutive frame at >=6 draws detects and presses now.
         let detected_at = 30 * 33;
         assert_eq!(
-            gate.update(Some((30, 6)), detected_at),
+            gate.update(Some((30, 6)), detected_at, false),
             (buttons::A, MenuGateEvent::Detected)
         );
         // Held 200 ms, then up until the next 3 s grid point.
         assert_eq!(
-            gate.update(None, detected_at + 199),
+            gate.update(None, detected_at + 199, false),
             (buttons::A, MenuGateEvent::None)
         );
         assert_eq!(
-            gate.update(None, detected_at + 200),
+            gate.update(None, detected_at + 200, false),
             (0, MenuGateEvent::None)
         );
         assert_eq!(
-            gate.update(None, detected_at + 2_999),
+            gate.update(None, detected_at + 2_999, false),
             (0, MenuGateEvent::None)
         );
         assert_eq!(
-            gate.update(None, detected_at + 3_000),
+            gate.update(None, detected_at + 3_000, false),
             (buttons::A, MenuGateEvent::PressStarted)
         );
         assert_eq!(
-            gate.update(None, detected_at + 3_199),
+            gate.update(None, detected_at + 3_199, false),
             (buttons::A, MenuGateEvent::None)
         );
         assert_eq!(
-            gate.update(None, detected_at + 3_200),
+            gate.update(None, detected_at + 3_200, false),
             (0, MenuGateEvent::None)
         );
+    }
+
+    #[test]
+    fn menu_gate_engagement_detects_once_without_presented_frames() {
+        use xenora_input::buttons;
+        let mut gate = MenuGate::default();
+        // Engagement alone detects: no presented frame is needed, and the
+        // press starts on the same tick as draw-count detection would.
+        assert_eq!(
+            gate.update(None, 500, true),
+            (buttons::A, MenuGateEvent::Detected)
+        );
+        assert!(gate.detected);
+        assert!(!gate.saw_presented_frame);
+        assert_eq!((gate.screen_since_ms, gate.next_press_ms), (500, 500));
+        // Once: a later engaged tick is an ordinary press-window tick.
+        assert_eq!(
+            gate.update(None, 600, true),
+            (buttons::A, MenuGateEvent::None)
+        );
+    }
+
+    #[test]
+    fn menu_gate_draw_count_still_detects_without_engagement() {
+        use xenora_input::buttons;
+        let mut gate = MenuGate::default();
+        for index in 1..30u64 {
+            assert_eq!(
+                gate.update(Some((index, 10)), index * 33, false),
+                (0, MenuGateEvent::None)
+            );
+        }
+        assert_eq!(
+            gate.update(Some((30, 10)), 30 * 33, false),
+            (buttons::A, MenuGateEvent::Detected)
+        );
+    }
+
+    #[test]
+    fn menu_gate_no_detection_without_engagement_or_draws() {
+        let mut gate = MenuGate::default();
+        // Thin presented frames never reach the draw threshold...
+        for index in 1..=29u64 {
+            assert_eq!(
+                gate.update(Some((index, 5)), index * 33, false),
+                (0, MenuGateEvent::None)
+            );
+        }
+        // ...and neither engagement nor the streak is present at the end.
+        assert!(!gate.detected);
+        assert_eq!(gate.update(None, 2_000, false), (0, MenuGateEvent::None));
+        assert!(!gate.detected);
     }
 
     #[test]
@@ -3756,7 +3828,7 @@ mod tests {
         let mut feed = |gate: &mut MenuGate, draws: u64| {
             index += 1;
             now += 33;
-            gate.update(Some((index, draws)), now)
+            gate.update(Some((index, draws)), now, false)
         };
         for _ in 0..29 {
             assert_eq!(feed(&mut gate, 10), (0, MenuGateEvent::None));
@@ -3782,27 +3854,27 @@ mod tests {
         use xenora_input::buttons;
         let mut gate = MenuGate::default();
         for index in 1..=30u64 {
-            gate.update(Some((index, 10)), index * 33);
+            gate.update(Some((index, 10)), index * 33, false);
         }
         assert!(gate.detected);
         let detected_at = 30 * 33;
         // In-window press, then a >50-draw frame stops everything.
         assert_eq!(
-            gate.update(None, detected_at + 100),
+            gate.update(None, detected_at + 100, false),
             (buttons::A, MenuGateEvent::None)
         );
         assert_eq!(
-            gate.update(Some((31, 51)), detected_at + 1_000),
+            gate.update(Some((31, 51)), detected_at + 1_000, false),
             (0, MenuGateEvent::StoppedHeavy)
         );
         // Permanent: later menu-shaped frames and press times do
         // nothing, and no second stop event fires.
         assert_eq!(
-            gate.update(Some((32, 10)), detected_at + 3_000),
+            gate.update(Some((32, 10)), detected_at + 3_000, false),
             (0, MenuGateEvent::None)
         );
         assert_eq!(
-            gate.update(None, detected_at + 6_000),
+            gate.update(None, detected_at + 6_000, false),
             (0, MenuGateEvent::None)
         );
         assert!(gate.stopped);
@@ -3814,25 +3886,25 @@ mod tests {
         let mut gate = MenuGate::default();
         let detected_at = 990u64;
         for index in 1..=30u64 {
-            gate.update(Some((index, 10)), index * 33);
+            gate.update(Some((index, 10)), index * 33, false);
         }
         assert_eq!(gate.screen_since_ms, detected_at);
         // Still pressing just before the deadline (177 s is a grid
         // point: 990 + 59*3000 = 177_990, held for 200 ms).
         assert_eq!(
-            gate.update(None, detected_at + 177_000),
+            gate.update(None, detected_at + 177_000, false),
             (buttons::A, MenuGateEvent::PressStarted)
         );
         assert_eq!(
-            gate.update(None, detected_at + 179_999),
+            gate.update(None, detected_at + 179_999, false),
             (0, MenuGateEvent::None)
         );
         assert_eq!(
-            gate.update(None, detected_at + 180_000),
+            gate.update(None, detected_at + 180_000, false),
             (0, MenuGateEvent::StoppedTimeout)
         );
         assert_eq!(
-            gate.update(None, detected_at + 183_000),
+            gate.update(None, detected_at + 183_000, false),
             (0, MenuGateEvent::None),
             "stopped is permanent"
         );
@@ -3843,15 +3915,18 @@ mod tests {
         use xenora_input::buttons;
         let mut gate = MenuGate::default();
         for index in 1..=30u64 {
-            gate.update(Some((index, 10)), index * 33);
+            gate.update(Some((index, 10)), index * 33, false);
         }
         // Poll stalls from detection+200ms to detection+10s: the
         // missed windows are skipped arithmetically, next press is
         // the first grid point after now (detection + 12 s).
-        assert_eq!(gate.update(None, 990 + 10_000), (0, MenuGateEvent::None));
+        assert_eq!(
+            gate.update(None, 990 + 10_000, false),
+            (0, MenuGateEvent::None)
+        );
         assert_eq!(gate.next_press_ms, 990 + 12_000);
         assert_eq!(
-            gate.update(None, 990 + 12_000),
+            gate.update(None, 990 + 12_000, false),
             (buttons::A, MenuGateEvent::PressStarted)
         );
     }
@@ -3889,7 +3964,7 @@ mod tests {
         let mut gate = MenuGate::with_buttons(&[buttons::DPAD_DOWN, buttons::A]);
         for index in 1..=29u64 {
             assert_eq!(
-                gate.update(Some((index, 10)), index * 33),
+                gate.update(Some((index, 10)), index * 33, false),
                 (0, MenuGateEvent::None),
                 "frame {index}"
             );
@@ -3898,37 +3973,37 @@ mod tests {
         // second half is A — never a Down|A chord.
         let detected_at = 990u64;
         assert_eq!(
-            gate.update(Some((30, 10)), detected_at),
+            gate.update(Some((30, 10)), detected_at, false),
             (buttons::DPAD_DOWN, MenuGateEvent::Detected)
         );
         assert_eq!(
-            gate.update(None, detected_at + 99),
+            gate.update(None, detected_at + 99, false),
             (buttons::DPAD_DOWN, MenuGateEvent::None)
         );
         assert_eq!(
-            gate.update(None, detected_at + 100),
+            gate.update(None, detected_at + 100, false),
             (buttons::A, MenuGateEvent::None)
         );
         assert_eq!(
-            gate.update(None, detected_at + 199),
+            gate.update(None, detected_at + 199, false),
             (buttons::A, MenuGateEvent::None)
         );
         // Window ends at 200 ms; cadence is unchanged (next press
         // starts the sequence again 3 s after detection).
         assert_eq!(
-            gate.update(None, detected_at + 200),
+            gate.update(None, detected_at + 200, false),
             (0, MenuGateEvent::None)
         );
         assert_eq!(
-            gate.update(None, detected_at + 2_999),
+            gate.update(None, detected_at + 2_999, false),
             (0, MenuGateEvent::None)
         );
         assert_eq!(
-            gate.update(None, detected_at + 3_000),
+            gate.update(None, detected_at + 3_000, false),
             (buttons::DPAD_DOWN, MenuGateEvent::PressStarted)
         );
         assert_eq!(
-            gate.update(None, detected_at + 3_100),
+            gate.update(None, detected_at + 3_100, false),
             (buttons::A, MenuGateEvent::None)
         );
     }

@@ -671,6 +671,9 @@ pub fn run_package_startup_with_entry_observer(
         size: images[entry_image].pe.size_of_image,
         entry_point: reservations[entry_image].entry_point.unwrap_or(0),
     });
+    if let Some((state, _)) = &scheduler {
+        state.set_build_hash(crate::engagement::build_hash_hex(images[entry_image].bytes));
+    }
 
     // Reserve the harness regions before any later step allocates guest
     // memory (relocation writes only, but service data bindings allocate

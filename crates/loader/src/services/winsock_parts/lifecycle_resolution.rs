@@ -567,4 +567,3 @@ fn concurrent_first_inet_ntoa_calls_share_one_static_buffer() {
          the CRT static buffer must be allocated once and shared"
     );
 }
-

@@ -2576,9 +2576,7 @@ impl DbtEngine {
                 && registry.is_service_trampoline(cpu.rip)
             {
                 self.metrics.service_calls += 1;
-                let Some(dispatched) =
-                    access.with_exclusive(|memory| registry.dispatch(cpu.rip, cpu, memory))
-                else {
+                let Some(dispatched) = registry.dispatch_with_access(cpu.rip, cpu, access) else {
                     // The exclusive window stayed busy: retry this
                     // trampoline on a later slice (the service has not run
                     // and RIP is unchanged).

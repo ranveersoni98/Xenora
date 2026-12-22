@@ -3,7 +3,7 @@
 //! Bounded manual work and completion ports for synthetic runtime services.
 //! The caller supplies monotonic time, allowing deterministic dispatch in tests.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -17,11 +17,6 @@ pub(crate) const QOS_CLASS_BACKGROUND: u32 = 0x09;
 pub(crate) const QOS_CLASS_UTILITY: u32 = 0x11;
 /// Apple `QOS_CLASS_DEFAULT` raw value (`<sys/qos.h>`); see [`QOS_CLASS_BACKGROUND`].
 pub(crate) const QOS_CLASS_DEFAULT: u32 = 0x15;
-/// Apple `QOS_CLASS_USER_INITIATED` raw value (`<sys/qos.h>`); see [`QOS_CLASS_BACKGROUND`].
-pub(crate) const QOS_CLASS_USER_INITIATED: u32 = 0x19;
-/// Guest `THREAD_PRIORITY_IDLE` (`winbase.h`): recorded verbatim for the
-/// guest, mapped host-side by [`guest_thread_priority_host_qos`].
-pub(crate) const GUEST_THREAD_PRIORITY_IDLE: i32 = -15;
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 unsafe extern "C" {
@@ -131,24 +126,9 @@ impl StartupProgress {
 static STARTUP_ELEVATION_COUNT: AtomicU32 = AtomicU32::new(0);
 static STARTUP_GENERATION: AtomicU64 = AtomicU64::new(0);
 static STARTUP_PROGRESS: Mutex<StartupProgress> = Mutex::new(StartupProgress::EMPTY);
-/// Host-side effective QoS per guest thread id, derived from the recorded
-/// guest priority by [`guest_thread_priority_host_qos`]. The guest-visible
-/// priority itself is unchanged and the cooperative scheduler does not
-/// read this map; it exists so the IDLE clamp is a real host-side mapping
-/// (and a future scheduler seam), not a discarded computation. Cleared
-/// when a new startup window begins, because thread ids restart with
-/// each session's `ServicesState`.
-static GUEST_THREAD_HOST_QOS: Mutex<BTreeMap<u32, (i32, u32)>> = Mutex::new(BTreeMap::new());
 
 fn lock_startup_progress() -> std::sync::MutexGuard<'static, StartupProgress> {
     match STARTUP_PROGRESS.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    }
-}
-
-fn lock_guest_thread_host_qos() -> std::sync::MutexGuard<'static, BTreeMap<u32, (i32, u32)>> {
-    match GUEST_THREAD_HOST_QOS.lock() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
     }
@@ -162,10 +142,9 @@ pub(crate) fn startup_qos_elevation_active() -> bool {
 
 /// Begin a startup elevation window and return its generation. Nested
 /// begins share the running window (same generation, no progress reset);
-/// the first begin of a session resets the progress tracker and the
-/// guest-thread QoS registry. The matching [`end_startup_qos_elevation`]
-/// is idempotent, including after a steady-world release already zeroed
-/// the count.
+/// the first begin of a session resets the progress tracker. The matching
+/// [`end_startup_qos_elevation`] is idempotent, including after a
+/// steady-world release already zeroed the count.
 pub(crate) fn begin_startup_qos_elevation() -> u64 {
     let mut progress = lock_startup_progress();
     let current = STARTUP_GENERATION.load(Ordering::Relaxed);
@@ -173,7 +152,6 @@ pub(crate) fn begin_startup_qos_elevation() -> u64 {
         progress.reset();
         let next = current.wrapping_add(1).max(1);
         STARTUP_GENERATION.store(next, Ordering::Relaxed);
-        lock_guest_thread_host_qos().clear();
         next
     } else {
         current
@@ -182,9 +160,7 @@ pub(crate) fn begin_startup_qos_elevation() -> u64 {
     generation
 }
 
-/// End one startup window begun by [`begin_startup_qos_elevation`]. When
-/// the last holder ends, guest threads recorded at IDLE are swept back
-/// to their true idle host class ([`QOS_CLASS_BACKGROUND`]).
+/// End one startup window begun by [`begin_startup_qos_elevation`].
 pub(crate) fn end_startup_qos_elevation(_generation: u64) {
     loop {
         let current = STARTUP_ELEVATION_COUNT.load(Ordering::Relaxed);
@@ -195,9 +171,6 @@ pub(crate) fn end_startup_qos_elevation(_generation: u64) {
             .compare_exchange(current, current - 1, Ordering::SeqCst, Ordering::Relaxed)
             .is_ok()
         {
-            if current == 1 {
-                restore_idle_guest_thread_qos();
-            }
             return;
         }
     }
@@ -213,7 +186,6 @@ pub(crate) fn note_startup_frame(generation: u64, presents: u64, draws: u64) -> 
     let released = lock_startup_progress().note(presents, draws);
     if released {
         STARTUP_ELEVATION_COUNT.store(0, Ordering::SeqCst);
-        restore_idle_guest_thread_qos();
     }
     released
 }
@@ -229,54 +201,16 @@ fn startup_qos_floor(requested: u32, elevation_active: bool) -> u32 {
     }
 }
 
-/// Host QoS for a recorded guest thread priority. `THREAD_PRIORITY_IDLE`
-/// is clamped to DEFAULT during the startup window and restored to the
-/// true idle class (BACKGROUND, the lowest QoS class) afterwards; the
-/// remaining admitted guest priorities map monotonically. Host-side
-/// only: the guest-visible priority and cooperative scheduling are
-/// unchanged.
-pub(crate) fn guest_thread_priority_host_qos(priority: i32, elevation_active: bool) -> u32 {
-    match priority {
-        GUEST_THREAD_PRIORITY_IDLE => {
-            if elevation_active {
-                QOS_CLASS_DEFAULT
-            } else {
-                QOS_CLASS_BACKGROUND
-            }
-        }
-        -2..=-1 => QOS_CLASS_UTILITY,
-        0 => QOS_CLASS_DEFAULT,
-        _ => QOS_CLASS_USER_INITIATED,
-    }
-}
-
-/// Record the host-side effective QoS for a guest thread id whose
-/// priority was just set. Called by `SetThreadPriority` after the
-/// guest-visible value is stored.
-pub(crate) fn record_guest_thread_priority_host_qos(thread_id: u32, priority: i32) {
-    let qos = guest_thread_priority_host_qos(priority, startup_qos_elevation_active());
-    lock_guest_thread_host_qos().insert(thread_id, (priority, qos));
-}
-
-/// The host-side effective QoS recorded for a guest thread id, if any.
-/// Query seam for tests and a future scheduler consumer; the
-/// cooperative scheduler deliberately does not read it yet.
-#[allow(dead_code)]
-pub(crate) fn guest_thread_host_qos(thread_id: u32) -> Option<u32> {
-    lock_guest_thread_host_qos()
-        .get(&thread_id)
-        .map(|&(_, qos)| qos)
-}
-
-/// Sweep guest IDLE threads back to their true idle host class. Runs
-/// when the last startup holder ends or the steady-world signal fires.
-fn restore_idle_guest_thread_qos() {
-    let mut registry = lock_guest_thread_host_qos();
-    for (priority, qos) in registry.values_mut() {
-        if *priority == GUEST_THREAD_PRIORITY_IDLE {
-            *qos = QOS_CLASS_BACKGROUND;
-        }
-    }
+/// Host QoS a guest `SetThreadPriority` value asks the host thread to
+/// adopt. Policy: none. Guest thread priority is guest-visible state
+/// only - the reference sets no thread QoS, and the cooperative
+/// scheduler does not weight the ready queue by it - so this returns
+/// `None` for every admitted value and `SetThreadPriority` leaves the
+/// host QoS untouched. The startup elevation floor in
+/// [`apply_host_qos`] is a separate policy for loader worker pools, not
+/// a consumer of this mapping.
+pub(crate) fn guest_thread_priority_host_qos(_priority: i32) -> Option<u32> {
+    None
 }
 
 /// Identifier issued by a task queue and never reused within that queue.
@@ -977,8 +911,6 @@ fn host_qos_class_constants_match_apple_sys_qos_h() {
     assert_eq!(QOS_CLASS_BACKGROUND, 0x09);
     assert_eq!(QOS_CLASS_UTILITY, 0x11);
     assert_eq!(QOS_CLASS_DEFAULT, 0x15);
-    assert_eq!(QOS_CLASS_USER_INITIATED, 0x19);
-    assert_eq!(GUEST_THREAD_PRIORITY_IDLE, -15);
 }
 
 #[cfg(test)]
@@ -988,7 +920,7 @@ fn startup_qos_floor_raises_only_below_default_during_the_window() {
         assert_eq!(startup_qos_floor(below, true), QOS_CLASS_DEFAULT);
         assert_eq!(startup_qos_floor(below, false), below);
     }
-    for at_or_above in [QOS_CLASS_DEFAULT, QOS_CLASS_USER_INITIATED, 0x21] {
+    for at_or_above in [QOS_CLASS_DEFAULT, 0x19, 0x21] {
         assert_eq!(startup_qos_floor(at_or_above, true), at_or_above);
         assert_eq!(startup_qos_floor(at_or_above, false), at_or_above);
     }
@@ -996,29 +928,22 @@ fn startup_qos_floor_raises_only_below_default_during_the_window() {
 
 #[cfg(test)]
 #[test]
-fn guest_thread_priority_host_qos_clamps_idle_only_during_startup() {
-    // THREAD_PRIORITY_IDLE: clamped to DEFAULT in the window, true idle
-    // (lowest class) restored afterwards.
-    assert_eq!(
-        guest_thread_priority_host_qos(GUEST_THREAD_PRIORITY_IDLE, true),
-        QOS_CLASS_DEFAULT
-    );
-    assert_eq!(
-        guest_thread_priority_host_qos(GUEST_THREAD_PRIORITY_IDLE, false),
-        QOS_CLASS_BACKGROUND
-    );
-    assert_eq!(guest_thread_priority_host_qos(-2, true), QOS_CLASS_UTILITY);
-    assert_eq!(guest_thread_priority_host_qos(-1, false), QOS_CLASS_UTILITY);
-    assert_eq!(guest_thread_priority_host_qos(0, true), QOS_CLASS_DEFAULT);
-    assert_eq!(guest_thread_priority_host_qos(0, false), QOS_CLASS_DEFAULT);
-    assert_eq!(
-        guest_thread_priority_host_qos(2, false),
-        QOS_CLASS_USER_INITIATED
-    );
-    assert_eq!(
-        guest_thread_priority_host_qos(15, true),
-        QOS_CLASS_USER_INITIATED
-    );
+fn guest_thread_priority_maps_to_no_host_qos() {
+    // Pinned policy: the reference sets no thread QoS, so every priority
+    // `SetThreadPriority` admits (-15, -2..=2, 15) maps to nothing. The
+    // guest-visible value is the whole effect; changing this test means
+    // deliberately adopting a host-QoS policy.
+    for priority in [-15, -2, -1, 0, 1, 2, 15] {
+        assert_eq!(
+            guest_thread_priority_host_qos(priority),
+            None,
+            "priority {priority} must not request a host QoS"
+        );
+    }
+    // Values outside the admitted set have no mapping either.
+    for priority in [-16, -3, 3, 14, 16, i32::MIN, i32::MAX] {
+        assert_eq!(guest_thread_priority_host_qos(priority), None);
+    }
 }
 
 #[cfg(test)]
@@ -1067,11 +992,9 @@ fn startup_progress_regression_resets_the_advance_count() {
 
 #[cfg(test)]
 #[test]
-fn startup_elevation_window_releases_and_restores_guest_idle() {
+fn startup_elevation_window_releases_on_steady_world() {
     let generation = begin_startup_qos_elevation();
     assert!(startup_qos_elevation_active());
-    record_guest_thread_priority_host_qos(4242, GUEST_THREAD_PRIORITY_IDLE);
-    assert_eq!(guest_thread_host_qos(4242), Some(QOS_CLASS_DEFAULT));
     assert!(!note_startup_frame(generation, 0, STARTUP_STEADY_DRAWS));
     let mut released = false;
     for presents in 1..=STARTUP_STEADY_FRAMES {
@@ -1079,14 +1002,9 @@ fn startup_elevation_window_releases_and_restores_guest_idle() {
     }
     assert!(released, "30 advancing presents with draws must release");
     assert!(!startup_qos_elevation_active());
-    // The release swept the recorded IDLE thread to its true idle class.
-    assert_eq!(guest_thread_host_qos(4242), Some(QOS_CLASS_BACKGROUND));
-    // A stale end after release is a no-op, and re-recording while
-    // inactive maps to the true idle class directly.
+    // A stale end after release is a no-op.
     end_startup_qos_elevation(generation);
     assert!(!startup_qos_elevation_active());
-    record_guest_thread_priority_host_qos(4242, GUEST_THREAD_PRIORITY_IDLE);
-    assert_eq!(guest_thread_host_qos(4242), Some(QOS_CLASS_BACKGROUND));
     // A stale generation cannot note into a later window.
     let next = begin_startup_qos_elevation();
     assert_ne!(next, generation);

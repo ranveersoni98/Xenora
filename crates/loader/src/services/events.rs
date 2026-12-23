@@ -1051,8 +1051,10 @@ pub(super) fn waitable_for_handle(
 /// flag (which another call may consume via `take_switch`), so every
 /// object-wake site also bumps the wake generation the scheduler samples
 /// to retry blocked threads -- the same pairing the WakeByAddress sites
-/// use. Without the bump a parked waiter is only retried on the
-/// scheduler's rate-limited probe pass even though its object changed.
+/// use. The object's own condition is the primary wake for a waiter parked
+/// by `park_on_object_wait` (the call sites notify it under the object
+/// lock); the generation bump covers the other wait shapes parked on
+/// `host_threads::WaitPark` and any retry the scheduler still owes them.
 fn wake_object_waiters(state: &ServicesState) {
     state.hooks.signal();
     state.hooks.bump_wake_generation();

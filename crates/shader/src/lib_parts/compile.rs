@@ -1115,6 +1115,8 @@ fn compile_with_uncached(
                     ir,
                     "{offset:04x}: {dest} = wave.carry {flag} exec=0x{exec:08x}"
                 );
+                operand_scratch.clear();
+                operand_scratch.push(flag);
                 emit_lane_mask(
                     &mut msl,
                     &operations,
@@ -1124,7 +1126,7 @@ fn compile_with_uncached(
                     exec,
                     exec_runtime,
                     &mut cone_scratch,
-                    vec![flag],
+                    &mut operand_scratch,
                     |name| name(flag).into_owned(),
                 )?;
                 continue;
@@ -1155,16 +1157,13 @@ fn compile_with_uncached(
                     ir,
                     "{offset:04x}: {dest} = wave.mask {name} {left}, {right}{target} exec=0x{exec:08x}"
                 );
-                let inputs = if matches!(
+                operand_scratch.clear();
+                if !matches!(
                     op.relation(),
                     xenora_decoder::CompareRelation::False | xenora_decoder::CompareRelation::True
                 ) {
-                    Vec::new()
-                } else {
-                    let mut inputs = Vec::with_capacity(4);
-                    operation.operands_into(&mut inputs);
-                    inputs
-                };
+                    operation.operands_into(&mut operand_scratch);
+                }
                 emit_lane_mask(
                     &mut msl,
                     &operations,
@@ -1174,7 +1173,7 @@ fn compile_with_uncached(
                     exec,
                     exec_runtime,
                     &mut cone_scratch,
-                    inputs,
+                    &mut operand_scratch,
                     |name| {
                         let (left, right) = if let Some((hi0, hi1)) = high {
                             let pair = |lo, hi| {
@@ -1972,7 +1971,7 @@ fn emit_lane_mask(
     exec: u32,
     exec_runtime: Option<Value>,
     cone: &mut Vec<bool>,
-    mut pending: Vec<Value>,
+    pending: &mut Vec<Value>,
     predicate: impl FnOnce(&dyn Fn(Value) -> Name) -> String,
 ) -> Result<(), CompileError> {
     cone.clear();
@@ -2001,7 +2000,7 @@ fn emit_lane_mask(
             });
         }
         cone[value.0] = true;
-        operation.operands_into(&mut pending);
+        operation.operands_into(pending);
     }
     let name = |value: Value| {
         if cone[value.0] {

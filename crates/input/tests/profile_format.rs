@@ -88,6 +88,20 @@ vibration = 0.5
 }
 
 #[test]
+fn a_leading_byte_order_mark_is_ignored() {
+    // Windows editors may save a text configuration with a UTF-8 BOM. The
+    // marker is not part of the first line, so the profile must read the
+    // same as the file without it instead of rejecting the header.
+    let text = "xenora-input-profile 1\nname = Couch\nfamily = dualsense\n";
+    let marked = format!("\u{feff}{text}");
+    assert_eq!(
+        Profile::from_text(&marked),
+        Profile::from_text(text),
+        "a leading BOM must not change the parsed profile"
+    );
+}
+
+#[test]
 fn bind_lines_replace_the_default_bindings() {
     let text = "\
 xenora-input-profile 1

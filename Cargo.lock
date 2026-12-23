@@ -566,6 +566,7 @@ dependencies = [
  "xenora-save",
  "xenora-shader",
  "xenora-texture",
+ "xenora-userdata",
 ]
 
 [[package]]

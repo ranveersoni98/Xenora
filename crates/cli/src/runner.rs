@@ -1016,7 +1016,40 @@ impl Options {
     }
 }
 
+/// Feed per-game file configuration into unset environment switches before
+/// option parsing. The worker inherits what the supervisor set, so it is
+/// skipped here to avoid resolving the game directory twice.
+fn apply_userdata_configuration(args: &[OsString]) {
+    if args.iter().any(|arg| arg == "--worker") {
+        return;
+    }
+    let (mut executable, mut microsoft_game_config) = (None, None);
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.to_str() {
+            Some("--") => break,
+            Some("--pe") if executable.is_none() => {
+                executable = iter.next().map(PathBuf::from);
+            }
+            Some("--microsoft-game-config") if microsoft_game_config.is_none() => {
+                microsoft_game_config = iter.next().map(PathBuf::from);
+            }
+            _ => {}
+        }
+    }
+    let Some(executable) = executable else {
+        return;
+    };
+    if let Err(error) =
+        xenora::user_config::apply_run_configuration(&executable, microsoft_game_config.as_deref())
+    {
+        eprintln!("[userdata] configuration not applied: {error}");
+    }
+}
+
 pub fn command(args: impl IntoIterator<Item = OsString>) -> ExitCode {
+    let args: Vec<OsString> = args.into_iter().collect();
+    apply_userdata_configuration(&args);
     let options = match Options::parse(args) {
         Ok(options) => options,
         Err(error) => {

@@ -70,6 +70,9 @@ struct Bits<'a> {
     data: &'a [u8],
     /// Next unread byte (may run past the end once phantom words are used).
     pos: usize,
+    /// The buffered bits, left-aligned: the next bit to read is bit 63 and
+    /// the `count` valid bits occupy the top of the word. Bits below them are
+    /// always zero, so consuming is a shift and peeking is a shift.
     acc: u64,
     count: u32,
     /// Phantom zero bits at the bottom of the buffer, loaded past the end of
@@ -90,27 +93,32 @@ impl<'a> Bits<'a> {
 
     fn fill(&mut self, need: u32) {
         while self.count < need {
-            let low = self.data.get(self.pos).copied();
-            let high = self.data.get(self.pos + 1).copied();
-            let word = u64::from(low.unwrap_or(0)) | u64::from(high.unwrap_or(0)) << 8;
-            if low.is_none() {
-                self.phantom += 16;
-            }
+            let word = match self.data.get(self.pos..self.pos + 2) {
+                Some(pair) => u16::from_le_bytes([pair[0], pair[1]]),
+                None => {
+                    let low = self.data.get(self.pos).copied();
+                    let high = self.data.get(self.pos + 1).copied();
+                    if low.is_none() {
+                        self.phantom += 16;
+                    }
+                    u16::from(low.unwrap_or(0)) | u16::from(high.unwrap_or(0)) << 8
+                }
+            };
             self.pos += 2;
-            self.acc = (self.acc << 16) | word;
+            self.acc |= u64::from(word) << (48 - self.count);
             self.count += 16;
         }
     }
 
-    /// The next `n` (at most 16) bits without consuming them.
+    /// The next `n` (1 to 16) bits without consuming them.
     fn peek(&mut self, n: u32) -> u32 {
         self.fill(n);
-        ((self.acc >> (self.count - n)) & ((1u64 << n) - 1)) as u32
+        (self.acc >> (64 - n)) as u32
     }
 
     fn consume(&mut self, n: u32) -> Result<()> {
+        self.acc <<= n;
         self.count -= n;
-        self.acc &= (1u64 << self.count) - 1;
         if self.count < self.phantom {
             return Err(CompressError::Truncated);
         }

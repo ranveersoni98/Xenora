@@ -505,6 +505,17 @@ fn for_each_tile_run(
             for tx in 0..layout.tiles_x {
                 let tile_w = (layout.desc.width - tx * layout.tile_width).min(layout.tile_width);
                 let tile_base = (ty * layout.tiles_x + tx) * layout.tile_bytes;
+                if tile_w == layout.tile_width {
+                    // Whole tile: every precomputed run is used at full length,
+                    // so the per-run column cursor and clipping branch drop out.
+                    for run in row_runs {
+                        visit(
+                            tile_base + run.elem as usize * elem_bytes,
+                            run.len as usize * elem_bytes,
+                        );
+                    }
+                    continue;
+                }
                 let mut lx = 0usize;
                 for run in row_runs {
                     if lx >= tile_w {

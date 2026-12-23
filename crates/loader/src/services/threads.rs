@@ -571,16 +571,151 @@ impl CallbackTask for ApcTask {
     }
 }
 
-/// Take one queued APC for the thread owning `teb` and begin running it.
-/// The wait the APC interrupts, if any, ends here: its `Pending` entry is
-/// removed so the thread does not re-park after the APC returns.
-pub(super) fn begin_apc(state: &Arc<ServicesState>, teb: u64) -> Option<CallbackStart> {
-    // Snapshot the APC and end the interrupted wait under one hold of the
-    // thread table; the guard is gone before the callback runs. A guest APC
-    // routine may re-enter the waiting service (or queue another APC), so
-    // delivery must never keep the table locked across the call.
-    let entry = state.take_apc_interrupting_wait(teb)?;
-    Some(CallbackStart::Call {
+/// What a continuously running guest body found at one safe point.
+///
+/// A body that never returns to a scheduler polls this at every translated
+/// block boundary and before it blocks in a wait. The two work kinds are
+/// ordered: a DLL thread notification owns the thread while it runs, so
+/// queued APCs wait for it (Windows does not deliver them during a loader
+/// notification).
+pub(super) enum SafePoint {
+    /// Nothing is queued for this thread.
+    Idle,
+    /// A DLL thread notification is in flight and this body owns it for the
+    /// duration of the step. Run it through [`NotificationStep`], then drop
+    /// the step before the next safe point: queued APCs are delivered only
+    /// after it completes.
+    Notification(NotificationStep),
+    /// One user APC, ready to enter through the callback dispatcher.
+    Apc(CallbackStart),
+}
+
+/// The notification work of one safe point: the in-flight
+/// [`ThreadNotification`] and the CPU it must run on, taken out of the
+/// thread table.
+///
+/// While the step is alive the table records the thread as
+/// notification-running, so nested safe points (callbacks are guest code and
+/// poll at their own block boundaries) keep APCs queued. Dropping the step
+/// without completing the notification puts both back for the next boundary;
+/// completing it leaves the thread's notification entry cleared.
+pub(super) struct NotificationStep {
+    state: Arc<ServicesState>,
+    id: u32,
+    notification: Option<ThreadNotification>,
+    cpu: Option<CpuState>,
+    complete: bool,
+}
+
+impl NotificationStep {
+    /// CPU the notification runs on.
+    pub(super) fn cpu(&mut self) -> &mut CpuState {
+        self.cpu.as_mut().expect("notification step CPU")
+    }
+
+    /// The notification being continued.
+    pub(super) fn notification(&mut self) -> &mut ThreadNotification {
+        self.notification.as_mut().expect("notification step")
+    }
+
+    /// Whether the current callback returned to the notification's frame.
+    pub(super) fn valid_return(&self) -> bool {
+        match (&self.notification, &self.cpu) {
+            (Some(notification), Some(cpu)) => notification.valid_return(cpu),
+            _ => false,
+        }
+    }
+
+    /// Advance to the notification's next callback. `true` means a callback
+    /// is ready to run; `false` means the notification completed and its
+    /// saved context was restored.
+    pub(super) fn next(&mut self, memory: &mut GuestMemory) -> Result<bool, ExitReason> {
+        let more = self
+            .notification
+            .as_mut()
+            .expect("notification step")
+            .next(self.cpu.as_mut().expect("notification step CPU"), memory)?;
+        if !more {
+            self.complete = true;
+        }
+        Ok(more)
+    }
+}
+
+impl Drop for NotificationStep {
+    fn drop(&mut self) {
+        let (Some(notification), Some(cpu)) = (self.notification.take(), self.cpu.take()) else {
+            return;
+        };
+        let mut table = self.state.threads.lock().expect("guest thread table");
+        table.notification_steps.remove(&self.id);
+        if let Some(thread) = table.threads.get_mut(&self.id) {
+            if !self.complete {
+                thread.notification = Some(notification);
+            }
+            thread.cpu = Some(cpu);
+        }
+        if self.complete
+            && let Some(modules) = table.module_catalog.get()
+        {
+            modules.end_thread_notification();
+        }
+    }
+}
+
+/// Snapshot a safe point for the body running on `teb`, at a block boundary
+/// or at the moment it blocks.
+///
+/// The thread table is held only long enough to snapshot the work and end
+/// the wait an APC interrupts; the returned [`CallbackStart`] is built after
+/// the guard is gone. An APC routine may re-enter the wait service (or queue
+/// another APC), so delivery must never keep the table locked across the
+/// call.
+///
+/// A thread with a pending notification must have its CPU in the table at
+/// the boundary: the step runs the notification on it. A body that owns its
+/// CPU deposits it at the run boundary first (see `end_direct_thread`).
+pub(super) fn safe_point(state: &Arc<ServicesState>, teb: u64) -> SafePoint {
+    let entry = {
+        let mut table = state.threads.lock().expect("guest thread table");
+        let id = state.thread_id_locked(&table, teb);
+        // A notification step owns the thread until it is dropped: APCs stay
+        // queued even at nested block boundaries inside its callbacks.
+        if table.notification_steps.contains(&id) {
+            return SafePoint::Idle;
+        }
+        if let Some(notification) = table
+            .threads
+            .get_mut(&id)
+            .and_then(|thread| thread.notification.take())
+        {
+            let Some(cpu) = table
+                .threads
+                .get_mut(&id)
+                .and_then(|thread| thread.cpu.take())
+            else {
+                table
+                    .threads
+                    .get_mut(&id)
+                    .expect("thread with a notification")
+                    .notification = Some(notification);
+                return SafePoint::Idle;
+            };
+            table.notification_steps.insert(id);
+            return SafePoint::Notification(NotificationStep {
+                state: Arc::clone(state),
+                id,
+                notification: Some(notification),
+                cpu: Some(cpu),
+                complete: false,
+            });
+        }
+        match table.take_apc_at_safe_point(id, teb) {
+            Some(entry) => entry,
+            None => return SafePoint::Idle,
+        }
+    };
+    SafePoint::Apc(CallbackStart::Call {
         task: Box::new(ApcTask {
             state: Arc::clone(state),
             teb,
@@ -589,6 +724,16 @@ pub(super) fn begin_apc(state: &Arc<ServicesState>, teb: u64) -> Option<Callback
         entry: entry.routine,
         args: entry.args,
     })
+}
+
+/// Take one queued APC for the thread owning `teb` and begin running it.
+/// The wait the APC interrupts, if any, ends here: its `Pending` entry is
+/// removed so the thread does not re-park after the APC returns.
+pub(super) fn begin_apc(state: &Arc<ServicesState>, teb: u64) -> Option<CallbackStart> {
+    match safe_point(state, teb) {
+        SafePoint::Apc(start) => Some(start),
+        SafePoint::Idle | SafePoint::Notification(_) => None,
+    }
 }
 
 /// Event-specific readiness snapshot for one parked thread (Codex §5A):
@@ -764,6 +909,20 @@ pub(crate) struct ThreadTable {
     pub(crate) threads: BTreeMap<u32, GuestThread>,
     /// Ready threads in the order they run.
     pub(crate) queue: VecDeque<u32>,
+    /// Created threads run on direct host bodies instead of the cooperative
+    /// ready queue. Only the direct executor sets it (through
+    /// [`ServicesState::set_direct_bodies`]); it stays false everywhere else,
+    /// so the queue remains the only dispatch source on the cooperative path.
+    direct_bodies: bool,
+    /// Threads created for direct execution: a direct body owns their CPU
+    /// while it runs, so they are not in `queue`. This is the explicit
+    /// pending state the scheduler and wake pass can consult instead of
+    /// inferring it from a missing CPU. `end_thread` removes the entry.
+    direct: BTreeSet<u32>,
+    /// Threads whose DLL notification is owned by a live
+    /// [`NotificationStep`]. APCs stay queued while an id is here, even at
+    /// nested block boundaries inside the notification's callbacks.
+    notification_steps: BTreeSet<u32>,
     pub(super) waits: BTreeMap<u64, Pending>,
     /// Per-thread user APC queues, keyed by thread id (ids are never
     /// reused). Kept across a scheduler detach so an APC queued for the
@@ -824,6 +983,26 @@ fn guest_lock_parking_enabled() -> bool {
 }
 
 impl ThreadTable {
+    /// Whether created guest threads run on direct host bodies instead of
+    /// the cooperative ready queue.
+    pub(super) fn direct_bodies(&self) -> bool {
+        self.direct_bodies
+    }
+
+    /// Select direct-body bookkeeping for threads created from now on.
+    /// Existing entries keep their current state; the direct executor calls
+    /// this before creating guest threads and the cooperative scheduler
+    /// never does.
+    pub(super) fn set_direct_bodies(&mut self, enabled: bool) {
+        self.direct_bodies = enabled;
+    }
+
+    /// Whether thread `id` was created for direct execution and therefore
+    /// has no ready-queue entry.
+    pub(super) fn is_direct(&self, id: u32) -> bool {
+        self.direct.contains(&id)
+    }
+
     pub(crate) fn cix_defer_sleep(&self, id: u32, now: u64) -> bool {
         self.threads.get(&id).is_some_and(|thread| {
             thread.exit.is_none() && cix_sleep_not_due(self.waits.get(&thread.teb), now)
@@ -1705,6 +1884,30 @@ impl ThreadTable {
             .map(|(&id, _)| id)
     }
 
+    /// Take the oldest APC queued to thread `id` at a body safe point and
+    /// end the wait it interrupts, in the caller's existing table hold.
+    ///
+    /// Popping the APC and removing the wait separately left a window in
+    /// which a concurrent `resume_wait` could satisfy and consume the parked
+    /// wait's object: the call would then report `WAIT_IO_COMPLETION` for a
+    /// wait that already completed, and the consumed signal would be lost.
+    /// One hold makes the snapshot atomic. The caller must release the table
+    /// before running the APC: an APC routine may re-enter the wait service
+    /// (or queue another APC), which takes this same table.
+    pub(super) fn take_apc_at_safe_point(&mut self, id: u32, teb: u64) -> Option<ApcEntry> {
+        let entry = self.apcs.get_mut(&id)?.queue.pop_front()?;
+        if self.apcs.get(&id).is_some_and(|apcs| apcs.queue.is_empty()) {
+            self.apcs.remove(&id);
+        }
+        self.waits.remove(&teb);
+        debug_assert!(
+            !self.waits.contains_key(&teb),
+            "APC delivery left the interrupted wait parked"
+        );
+        debug_assert!(entry.routine != 0, "APC queue held a null routine");
+        Some(entry)
+    }
+
     fn by_object(&mut self, object: &Arc<Mutex<Waitable>>) -> Option<&mut GuestThread> {
         self.threads
             .values_mut()
@@ -1880,6 +2083,27 @@ impl ServicesState {
             .module_catalog = catalog;
     }
 
+    /// Switch created guest threads between the cooperative ready queue and
+    /// direct host bodies. The direct executor sets this before it creates
+    /// threads; with it off (the default and every cooperative caller) a
+    /// created thread is queued exactly as before. A direct thread is marked
+    /// in the table's pending set instead of being queued, so
+    /// [`safe_point`] and the wake paths still find it by TEB or id.
+    pub(crate) fn set_direct_bodies(&self, enabled: bool) {
+        self.threads
+            .lock()
+            .expect("guest thread table")
+            .set_direct_bodies(enabled);
+    }
+
+    /// Whether created guest threads run on direct host bodies.
+    pub(crate) fn direct_bodies(&self) -> bool {
+        self.threads
+            .lock()
+            .expect("guest thread table")
+            .direct_bodies()
+    }
+
     /// Adopt the calling context as the main guest thread.
     pub(crate) fn attach_scheduler(
         &self,
@@ -1979,6 +2203,7 @@ impl ServicesState {
         }
         table.threads.clear();
         table.queue.clear();
+        table.direct.clear();
         table.waits.clear();
         drop(table);
         self.hooks.switch.store(SWITCH_NONE, Ordering::SeqCst);
@@ -2085,19 +2310,43 @@ impl ServicesState {
 
     /// Record a thread's exit code, signal its object and reclaim its state.
     pub(crate) fn end_thread(&self, id: u32, code: u32, memory: &mut GuestMemory) {
-        let thread = {
+        let _ = self.reclaim_thread(id, code, memory);
+    }
+
+    /// Exit path of a thread that ran on a direct host body: the same
+    /// teardown as [`Self::end_thread`], and it returns the thread's saved
+    /// CPU instead of dropping it. A direct body keeps its CPU outside the
+    /// table while it runs and stores it back at the run boundary; the
+    /// context (and the engine state it carries) then survives the removal
+    /// of the table entry. `None` means the thread was already reclaimed.
+    pub(crate) fn end_direct_thread(
+        &self,
+        id: u32,
+        code: u32,
+        memory: &mut GuestMemory,
+    ) -> Option<CpuState> {
+        self.reclaim_thread(id, code, memory)
+    }
+
+    /// Shared teardown of [`Self::end_thread`] and
+    /// [`Self::end_direct_thread`]: remove the thread's table entry, its
+    /// queue position (absent for a direct thread) and its per-thread
+    /// records, then release its guest resources. Returns the CPU that was
+    /// still saved in the entry, if any.
+    fn reclaim_thread(&self, id: u32, code: u32, memory: &mut GuestMemory) -> Option<CpuState> {
+        let (thread, cpu) = {
             let mut table = self.threads.lock().expect("guest thread table");
-            let Some(thread) = table.threads.remove(&id) else {
-                return;
-            };
+            let mut thread = table.threads.remove(&id)?;
             table.queue.retain(|&queued| queued != id);
+            table.direct.remove(&id);
             table.waits.remove(&thread.teb);
             table.apcs.remove(&id);
             table.alerted.remove(&id);
             if let Some(slot) = thread.slot {
                 table.slots.remove(&slot);
             }
-            thread
+            let cpu = thread.cpu.take();
+            (thread, cpu)
         };
         // Process shutdown may have signaled this object already, before
         // the caller left the dispatcher and the scheduler reclaimed it.
@@ -2157,6 +2406,7 @@ impl ServicesState {
             }
         }
         self.hooks.signal();
+        cpu
     }
 
     /// A lock or one-time initialization other threads may wait for changed.
@@ -2226,31 +2476,6 @@ impl ServicesState {
             table.apcs.remove(&id);
         }
         entry
-    }
-
-    /// Take the oldest APC queued to the thread owning `teb` and end the wait
-    /// it interrupts in the same critical section. Popping the APC and
-    /// removing the wait separately left a window in which a concurrent
-    /// `resume_wait` could satisfy and consume the parked wait's object: the
-    /// call would then report `WAIT_IO_COMPLETION` for a wait that already
-    /// completed, and the consumed signal would be lost. One guard makes the
-    /// snapshot atomic, and lets the caller drop it before running the guest
-    /// callback.
-    fn take_apc_interrupting_wait(&self, teb: u64) -> Option<ApcEntry> {
-        let mut table = self.threads.lock().expect("guest thread table");
-        let id = self.thread_id_locked(&table, teb);
-        let apcs = table.apcs.get_mut(&id)?;
-        let entry = apcs.queue.pop_front()?;
-        if apcs.queue.is_empty() {
-            table.apcs.remove(&id);
-        }
-        table.waits.remove(&teb);
-        debug_assert!(
-            !table.waits.contains_key(&teb),
-            "APC delivery left the interrupted wait parked"
-        );
-        debug_assert!(entry.routine != 0, "APC queue held a null routine");
-        Some(entry)
     }
 
     /// Set the sticky alert-by-thread-id bit for `id`. Returns false when no
@@ -2618,7 +2843,15 @@ impl ServicesState {
                 fls_cleanup_started: false,
             },
         );
-        table.queue.push_back(id);
+        // A thread the direct executor will run on its own host body is not
+        // a queue entry: the explicit pending set is its record, and the body
+        // takes the CPU from the table when it starts. The cooperative path
+        // (the default) is unchanged and queues every created thread.
+        if table.direct_bodies() {
+            table.direct.insert(id);
+        } else {
+            table.queue.push_back(id);
+        }
         // Capped lifecycle trace for DLL-created decode workers: a start PC
         // inside the placed real Bink image (derived above, never a
         // hardcoded base). `requested` is the guest's `dwStackSize` before
@@ -4990,6 +5223,311 @@ mod phoenix_cix_tests {
             Some(0x3333),
             "the APC queued by the callback did not run"
         );
+    }
+
+    #[test]
+    fn apc_queued_while_a_direct_body_runs_is_delivered_at_the_next_block_boundary() {
+        // A body that never returns to a scheduler runs block after block on
+        // its own host thread and polls the safe point at each boundary. The
+        // APC is queued while the body sits between boundary 4 and boundary
+        // 5; boundary 5 must take it, and the table must be free when the
+        // APC task runs because the routine may re-enter the wait service.
+        let (state, _memory, _main_teb, worker_teb, worker_id) = attached_with_worker();
+        let (at_boundary, boundary) = std::sync::mpsc::channel();
+        let (queued, resume_body) = std::sync::mpsc::channel();
+        let body_state = Arc::clone(&state);
+        let body = std::thread::spawn(move || {
+            for block in 1..=16u64 {
+                if block == 5 {
+                    at_boundary.send(()).unwrap();
+                    resume_body.recv().unwrap();
+                }
+                if let SafePoint::Apc(start) = safe_point(&body_state, worker_teb) {
+                    return (block, start);
+                }
+            }
+            panic!("the direct body ran 16 blocks without a safe point taking the APC");
+        });
+        boundary.recv().unwrap();
+        assert!(state.push_apc(
+            worker_id,
+            ApcEntry {
+                routine: 0x4444,
+                args: [7, 0, 0, 0],
+            }
+        ));
+        queued.send(()).unwrap();
+        let (block, start) = body.join().unwrap();
+        assert_eq!(
+            block, 5,
+            "the APC ran at a boundary other than the next one"
+        );
+        assert!(
+            state.threads.try_lock().is_ok(),
+            "the safe point returned while holding the thread table"
+        );
+        let CallbackStart::Call {
+            mut task,
+            entry,
+            args,
+        } = start
+        else {
+            panic!("the safe point returned instead of starting the APC");
+        };
+        assert_eq!(entry, 0x4444);
+        assert_eq!(args, [7, 0, 0, 0]);
+        // The task's own next take locks the table: this would deadlock if
+        // the safe point had kept it locked across the delivery.
+        assert!(state.push_apc(
+            worker_id,
+            ApcEntry {
+                routine: 0x5555,
+                args: [0; 4],
+            }
+        ));
+        let mut memory = GuestMemory::new();
+        match task.resume(0, worker_teb, &mut memory).unwrap() {
+            CallbackStep::Call { entry, .. } => assert_eq!(entry, 0x5555),
+            CallbackStep::Return(_) => panic!("the APC queued behind the body did not run"),
+        }
+        assert!(matches!(
+            task.resume(0, worker_teb, &mut memory).unwrap(),
+            CallbackStep::Return(0xc0)
+        ));
+    }
+
+    #[test]
+    fn apc_queued_for_a_blocked_body_is_delivered_at_the_block_wait() {
+        // The other safe point: the body is already parked in a wait. Taking
+        // the APC must end that wait in the same table hold, so the body does
+        // not re-park after the APC returns.
+        let (state, _memory, _main_teb, worker_teb, worker_id) = attached_with_worker();
+        let event =
+            super::super::events::create_event_typed(&state, worker_teb, 0, 0, 0, 0).unwrap();
+        let event_arc = waitable(&state, event);
+        {
+            let mut table = state.threads.lock().unwrap();
+            table.waits.insert(
+                worker_teb,
+                Pending::Objects(PendingWait {
+                    objects: vec![event_arc],
+                    pulse_epochs: vec![0],
+                    all: false,
+                    deadline: None,
+                }),
+            );
+            table.threads.get_mut(&worker_id).unwrap().run = RunState::Blocked(1);
+        }
+        assert!(state.push_apc(
+            worker_id,
+            ApcEntry {
+                routine: 0x6666,
+                args: [0; 4],
+            }
+        ));
+        let start = match safe_point(&state, worker_teb) {
+            SafePoint::Apc(start) => start,
+            _ => panic!("the block-wait safe point did not deliver the APC"),
+        };
+        assert!(
+            !state
+                .threads
+                .lock()
+                .unwrap()
+                .waits
+                .contains_key(&worker_teb),
+            "the delivered APC left the interrupted wait parked"
+        );
+        let CallbackStart::Call { entry, .. } = start else {
+            panic!("the block-wait safe point returned instead of starting the APC");
+        };
+        assert_eq!(entry, 0x6666);
+    }
+
+    #[test]
+    fn safe_point_defers_apcs_while_a_dll_notification_is_in_flight() {
+        // A DLL thread notification owns the thread: the safe point reports
+        // it and leaves the APC queued. Once the notification finishes, the
+        // next safe point takes the APC.
+        let (state, _memory, _main_teb, worker_teb, worker_id) = attached_with_worker();
+        // The notification saves the CPU it interrupts, so start it from the
+        // worker's own context: the step runs on exactly that CPU.
+        let cpu = state
+            .threads
+            .lock()
+            .unwrap()
+            .threads
+            .get(&worker_id)
+            .unwrap()
+            .cpu
+            .as_ref()
+            .unwrap()
+            .clone();
+        let notification = ThreadNotification::new(&cpu, VecDeque::new(), None).unwrap();
+        {
+            let mut table = state.threads.lock().unwrap();
+            table.threads.get_mut(&worker_id).unwrap().notification = Some(notification);
+        }
+        assert!(state.push_apc(
+            worker_id,
+            ApcEntry {
+                routine: 0x7777,
+                args: [0; 4],
+            }
+        ));
+        let mut step = match safe_point(&state, worker_teb) {
+            SafePoint::Notification(step) => step,
+            _ => panic!("the safe point reported instead of stepping the notification"),
+        };
+        assert_eq!(
+            state
+                .threads
+                .lock()
+                .unwrap()
+                .apcs
+                .get(&worker_id)
+                .map(|apcs| apcs.queue.len()),
+            Some(1),
+            "an APC ran during a DLL thread notification"
+        );
+        let stack = (step.cpu().get(Register::Rsp) & !15) - 40;
+        step.cpu().set(Register::Rsp, stack + 8);
+        step.cpu().rip = crate::tls::TLS_CALLBACK_RETURN;
+        assert!(step.valid_return());
+        assert!(!step.next(&mut GuestMemory::new()).unwrap());
+        drop(step);
+        assert!(matches!(safe_point(&state, worker_teb), SafePoint::Apc(_)));
+    }
+
+    #[test]
+    fn apc_queued_during_a_notification_runs_after_the_notification_step() {
+        // The notification step is not a terminal report: while it owns the
+        // thread a nested safe point keeps the APC queued, and once the
+        // notification completes the next safe point delivers it. This is
+        // the anti-starvation direction: an in-flight notification must not
+        // hold the APC forever.
+        let (state, _memory, _main_teb, worker_teb, worker_id) = attached_with_worker();
+        let mut cpu = CpuState::new(0x1000, 0x2000);
+        cpu.gs_base = worker_teb;
+        {
+            let mut table = state.threads.lock().unwrap();
+            table.threads.get_mut(&worker_id).unwrap().notification =
+                Some(ThreadNotification::new(&cpu, VecDeque::new(), None).unwrap());
+        }
+        assert!(state.push_apc(
+            worker_id,
+            ApcEntry {
+                routine: 0x9999,
+                args: [5, 6, 7, 8],
+            }
+        ));
+        let mut step = match safe_point(&state, worker_teb) {
+            SafePoint::Notification(step) => step,
+            _ => panic!("the safe point did not step the in-flight notification"),
+        };
+        // Nested boundary inside the notification: the step still owns the
+        // thread, so the APC stays queued.
+        assert!(matches!(safe_point(&state, worker_teb), SafePoint::Idle));
+        assert_eq!(
+            state
+                .threads
+                .lock()
+                .unwrap()
+                .apcs
+                .get(&worker_id)
+                .map(|apcs| apcs.queue.len()),
+            Some(1),
+            "a nested boundary delivered the APC during the notification"
+        );
+        assert!(!step.next(&mut GuestMemory::new()).unwrap());
+        drop(step);
+        let start = match safe_point(&state, worker_teb) {
+            SafePoint::Apc(start) => start,
+            _ => panic!("the APC was starved after the notification completed"),
+        };
+        assert!(matches!(start, CallbackStart::Call { entry: 0x9999, .. }));
+    }
+
+    #[test]
+    fn direct_thread_create_and_exit_keep_no_queue_entry_and_return_the_cpu() {
+        // A thread created for direct execution is recorded as direct-pending
+        // instead of being pushed to the cooperative ready queue. Its APC is
+        // still delivered at a safe point, and its exit path removes every
+        // per-thread record while handing the saved CPU back to the body
+        // instead of dropping it.
+        let (state, mut memory, main_teb, _worker_teb, _worker_id) = attached_with_worker();
+        const ID_OUT: u64 = 0x9000;
+        memory
+            .map_region(ID_OUT, 0x1000, crate::memory::MemoryPermissions::READ_WRITE)
+            .unwrap();
+        state.set_direct_bodies(true);
+        assert!(state.direct_bodies());
+        assert_ne!(
+            state
+                .create_thread(
+                    main_teb,
+                    &mut memory,
+                    &ThreadRequest {
+                        stack: 0,
+                        start: 0x1234,
+                        parameter: 0x99,
+                        suspended: false,
+                        reservation: false,
+                        id_output: ID_OUT,
+                    },
+                )
+                .unwrap(),
+            0
+        );
+        let id = memory.read_u32(ID_OUT).unwrap();
+        let teb = {
+            let table = state.threads.lock().unwrap();
+            let thread = table.threads.get(&id).expect("direct thread");
+            assert!(table.is_direct(id), "the direct thread was not marked");
+            assert!(
+                !table.queue.contains(&id),
+                "the direct thread was pushed to the ready queue"
+            );
+            assert!(thread.cpu.is_some(), "the direct thread has no CPU to run");
+            thread.teb
+        };
+        // The safe point finds a direct thread by TEB even with no queue
+        // entry, and delivers the queued APC.
+        assert!(state.push_apc(
+            id,
+            ApcEntry {
+                routine: 0x8888,
+                args: [1, 2, 3, 4],
+            }
+        ));
+        let start = match safe_point(&state, teb) {
+            SafePoint::Apc(start) => start,
+            _ => panic!("the direct thread's safe point did not deliver the APC"),
+        };
+        assert!(matches!(start, CallbackStart::Call { entry: 0x8888, .. }));
+        assert_eq!(
+            state.finish_thread_exit(id, 7),
+            ExitReason::GuestThreadExited
+        );
+        let returned = state
+            .end_direct_thread(id, 7, &mut memory)
+            .expect("the direct exit path did not return the thread's CPU");
+        assert_eq!(returned.rip, 0x1234);
+        let table = state.threads.lock().unwrap();
+        assert!(
+            !table.threads.contains_key(&id),
+            "the thread entry survived"
+        );
+        assert!(
+            !table.queue.contains(&id),
+            "the exit path left a queue entry"
+        );
+        assert!(!table.is_direct(id), "the direct pending entry survived");
+        assert!(!table.waits.contains_key(&teb), "the wait entry survived");
+        assert!(!table.apcs.contains_key(&id), "the APC queue survived");
+        assert!(!table.alerted.contains(&id), "the alert bit survived");
+        drop(table);
+        state.detach_scheduler(&mut memory, None);
     }
 
     #[test]

@@ -925,10 +925,26 @@ mod tests {
     #[test]
     fn exported_json_message_redacts_other_homes_and_credentials() {
         for (message, expected, secret) in [
-            ("at /Users/other/Library/Cache", "at <home>/Library/Cache", "other"),
-            ("at /home/x/.cache/xenora", "at <home>/.cache/xenora", "/home/x"),
-            ("request failed: token=abc", "request failed: token=<redacted>", "abc"),
-            ("auth password: hunter2", "auth password: <redacted>", "hunter2"),
+            (
+                "at /Users/other/Library/Cache",
+                "at <home>/Library/Cache",
+                "other",
+            ),
+            (
+                "at /home/x/.cache/xenora",
+                "at <home>/.cache/xenora",
+                "/home/x",
+            ),
+            (
+                "request failed: token=abc",
+                "request failed: token=<redacted>",
+                "abc",
+            ),
+            (
+                "auth password: hunter2",
+                "auth password: <redacted>",
+                "hunter2",
+            ),
             ("header Bearer abc", "header Bearer <redacted>", "abc"),
         ] {
             let mut json = String::new();

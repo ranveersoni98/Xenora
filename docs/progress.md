@@ -1893,6 +1893,38 @@ the wave width, and the unexplained v94 wedge are unchanged. Verified by the
 `scheduler::host_executor_tests::free_switch_controls_slice_overlap` (1
 passed: unset and `=1` reach peak 2 in-flight slices, `=0` stays at peak 1).
 
+### 1:1 host threads: the intended model (2026-12-23)
+
+Evidence class S (source and committed tests read; no new run).
+
+`docs/executor-design.md` now states the final intended model instead of the
+earlier phase list: one host OS thread per guest thread, kernel waits that
+block only the waiting host thread on the guest object, and no guest scheduler
+for guest threads. The cooperative scheduler stays only as the
+`XENORA_THREADS=cooperative` fallback.
+
+Implemented today and recorded there: the token-free host executor
+(`XENORA_HOST_FREE_THREADS=0` restores the token), preemptive waits in the
+concurrent executor (on by default, `XENORA_PREEMPTIVE_WAITS=0` for A/B; guest
+locks still behind `XENORA_PREEMPTIVE_GUEST_LOCKS=1`, default off), the
+uncapped worker pool (bounded only by the 512 MiB stack budget, the 128-thread
+guest cap and the instruction budget; `XENORA_CONCURRENT_SLICES` is no longer
+read), per-body CPU ownership (the slice body owns and returns its
+`CpuState`), and object-condition waits (a blocked wait registers on each
+named object and the signal paths notify under the object lock, with the 1 s
+backstop as a safety net).
+
+Still to implement, recorded as design targets and not claimed as working: a
+scoped direct executor that joins at run boundaries instead of per wave, an
+explicit direct-pending thread state, APC safe points for directly running
+threads, and per-thread exclusive-window accounting in place of the global
+quiescence gate.
+
+The known wedge is unchanged and unexplained: the v94 width-10 paired run
+wedged at qpc ~0.49e9 with an empty ready queue while Ready threads had no CPU
+in the thread table, and `one_to_one_stress` wedges at round ~220 on this host
+on an unmodified `HEAD` checkout as well. No fix is claimed.
+
 ## Remaining work
 
 The proposed 32-byte Xbox descriptor heap layout remains unverified (evidence

@@ -5,6 +5,7 @@
 //! Provides validated RGBA8 2D texture allocation, mip upload, and binding definitions
 //! for compute kernels and future translated pixel shader stages.
 
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::ptr::NonNull;
 
@@ -176,6 +177,36 @@ fn set_staging_buffer_purgeable(buffer: &ProtocolObject<dyn MTLBuffer>, state: M
     }
 }
 
+/// Whether a texture's contents still need a one-time re-optimization for
+/// CPU access after [`MetalRgba8Texture::upload_sampled`] finished them with
+/// an `optimizeContentsForGPUAccess` blit.
+///
+/// Modelled as a two-state machine rather than a `bool` so the "at most one
+/// CPU-access blit" property is a pure transition that can be unit-tested
+/// without a GPU: only `GpuOptimized` requests a blit, and requesting it
+/// always lands in `CpuAccessible`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ContentsLayout {
+    /// CPU `replaceRegion` writes need no preparation: the contents were
+    /// never GPU-optimized, a CPU-access optimize already ran, or the
+    /// runtime cannot encode one.
+    CpuAccessible,
+    /// `optimizeContentsForGPUAccess` ran and no CPU-access optimize has
+    /// been issued since.
+    GpuOptimized,
+}
+
+impl ContentsLayout {
+    /// Consume a pending re-optimization: returns the layout afterwards
+    /// and whether an `optimizeContentsForCPUAccess` blit must be encoded.
+    fn take_cpu_reoptimization(self) -> (Self, bool) {
+        match self {
+            Self::GpuOptimized => (Self::CpuAccessible, true),
+            Self::CpuAccessible => (Self::CpuAccessible, false),
+        }
+    }
+}
+
 /// Safe wrapper owning a native Metal sampled 2D texture.
 ///
 /// The historical name says RGBA8: every constructor except
@@ -193,12 +224,16 @@ pub struct MetalRgba8Texture {
     pixel_format: MTLPixelFormat,
     /// Whether `replaceRegion` can write the texture directly.
     cpu_writable: bool,
-    /// Set when [`Self::upload_sampled`] finished its contents with an
-    /// `optimizeContentsForGPUAccess` blit. It is a plain flag, not cleared
-    /// by [`Self::upload_mip`] (which takes `&self`): a later `upload_mip`
-    /// re-optimizes for CPU access first, which is idempotent, so keeping
-    /// the flag set is correct at the cost of one redundant blit there.
-    gpu_optimized: bool,
+    /// Contents layout for CPU writes, tracked across the `&self` upload
+    /// methods in a `Cell`. [`Self::upload_sampled`] and
+    /// [`Self::upload_r8_sampled`] mark it [`ContentsLayout::GpuOptimized`]
+    /// when their `optimizeContentsForGPUAccess` blit actually encoded;
+    /// [`Self::ensure_cpu_access`] consumes that state with exactly one
+    /// `optimizeContentsForCPUAccess` blit and records
+    /// [`ContentsLayout::CpuAccessible`], so every later `upload_mip` or
+    /// `upload_region` on the same texture skips the blit and its
+    /// completion wait instead of repeating them.
+    contents_layout: Cell<ContentsLayout>,
     /// Staging buffer retained between staged uploads on this texture so
     /// a per-frame `update_staged` reuses it instead of allocating a new
     /// Metal buffer every call. It only ever holds bytes being staged by
@@ -351,7 +386,7 @@ impl MetalRgba8Texture {
                 desc,
                 pixel_format: format,
                 cpu_writable: storage == MTLStorageMode::Shared,
-                gpu_optimized: false,
+                contents_layout: Cell::new(ContentsLayout::CpuAccessible),
                 staging_buffer: None,
                 staging_residency_set: None,
             })
@@ -430,11 +465,14 @@ impl MetalRgba8Texture {
     /// GPU-optimized layout, which is the wrong layout for a CPU
     /// `replaceRegion`. Re-optimize for CPU access first (one completed
     /// blit on a throwaway queue; this path is the exception, not the
-    /// upload hot path, which never sets the flag). The flag is left
-    /// set because the upload methods take `&self`; re-optimizing an
-    /// already CPU-optimized texture is a no-op in Metal.
+    /// upload hot path, which never marks the layout GPU-optimized). The
+    /// layout is consumed here, so only the first CPU write after a
+    /// sampled upload pays the blit; later writes find the contents already
+    /// CPU-accessible and encode nothing. An error leaves the state
+    /// pending, so a retry can still re-optimize.
     fn ensure_cpu_access(&self) -> Result<(), MetalError> {
-        if !self.gpu_optimized {
+        let (after, needed) = self.contents_layout.get().take_cpu_reoptimization();
+        if !needed {
             return Ok(());
         }
         let device = self.texture.device();
@@ -445,6 +483,10 @@ impl MetalRgba8Texture {
             )
         })?;
         self.encode_optimize_blit(&queue, false)?;
+        // A runtime that lacks the selector cannot ever re-optimize, so
+        // recording the CPU-accessible state here also stops the futile
+        // per-upload attempt.
+        self.contents_layout.set(after);
         Ok(())
     }
 
@@ -516,10 +558,11 @@ impl MetalRgba8Texture {
     ///
     /// The one-shot shape matters: optimization is worthwhile only once no
     /// further CPU writes are expected, so individual `upload_mip` calls do
-    /// not optimize, and a later `upload_mip` on the returned texture first
-    /// re-optimizes for CPU access (see there). The blit runs on a
-    /// throwaway queue from `device` and is waited to completion, matching
-    /// the synchronous contract of the other upload paths; on a runtime
+    /// not optimize, and the first later `upload_mip` on the returned
+    /// texture re-optimizes for CPU access (see there) exactly once. The
+    /// blit runs on a throwaway queue from `device` and is waited to
+    /// completion, matching the synchronous contract of the other upload
+    /// paths; on a runtime
     /// without the selector the optimization is skipped and the texture
     /// simply stays in the plain layout. Lossless compression only: texel
     /// values are unchanged, so sampled results and `read_back` bytes are
@@ -529,16 +572,18 @@ impl MetalRgba8Texture {
         desc: Rgba8TextureDesc,
         mips: &[Rgba8MipLevel<'_>],
     ) -> Result<Self, MetalError> {
-        let mut texture = Self::allocate_sampled(device, desc)?;
+        let texture = Self::allocate_sampled(device, desc)?;
         for mip in mips {
             texture.upload_mip(mip)?;
         }
         let queue = device.newCommandQueue().ok_or_else(|| {
             MetalError::new("newCommandQueue", "queue for GPU optimization unavailable")
         })?;
-        // `&mut` is available here, so the flag is exact: it is set only
-        // when the optimize blit actually encoded and completed.
-        texture.gpu_optimized = texture.encode_optimize_blit(&queue, true)?;
+        // The layout is marked only when the optimize blit actually encoded
+        // and completed.
+        if texture.encode_optimize_blit(&queue, true)? {
+            texture.contents_layout.set(ContentsLayout::GpuOptimized);
+        }
         Ok(texture)
     }
 
@@ -570,7 +615,7 @@ impl MetalRgba8Texture {
                 format!("expected {expected} bytes for {width}x{height} R8 data"),
             ));
         }
-        let mut texture = Self::allocate_with_storage_format(
+        let texture = Self::allocate_with_storage_format(
             device,
             desc,
             MTLStorageMode::Shared,
@@ -582,7 +627,9 @@ impl MetalRgba8Texture {
         let queue = device.newCommandQueue().ok_or_else(|| {
             MetalError::new("newCommandQueue", "queue for GPU optimization unavailable")
         })?;
-        texture.gpu_optimized = texture.encode_optimize_blit(&queue, true)?;
+        if texture.encode_optimize_blit(&queue, true)? {
+            texture.contents_layout.set(ContentsLayout::GpuOptimized);
+        }
         Ok(texture)
     }
 
@@ -1599,6 +1646,31 @@ mod tests {
         let rw = compute_rw_usage();
         assert!(rw.contains(MTLTextureUsage::ShaderRead));
         assert!(rw.contains(MTLTextureUsage::ShaderWrite));
+    }
+
+    #[test]
+    fn cpu_reoptimization_is_consumed_at_most_once() {
+        // A texture finished by a sampled upload is GPU-optimized. Four
+        // subsequent CPU writes must encode exactly one CPU-access blit:
+        // the first consumes the state, the rest see an already
+        // CPU-accessible layout. (Measured here as the number of blits the
+        // decision requests, not as GPU time.)
+        let mut layout = ContentsLayout::GpuOptimized;
+        let mut blits = 0;
+        for _ in 0..4 {
+            let (after, needed) = layout.take_cpu_reoptimization();
+            layout = after;
+            if needed {
+                blits += 1;
+            }
+        }
+        assert_eq!(blits, 1, "only the first CPU write may re-optimize");
+        assert_eq!(layout, ContentsLayout::CpuAccessible);
+        // A texture that was never GPU-optimized never requests a blit.
+        assert_eq!(
+            ContentsLayout::CpuAccessible.take_cpu_reoptimization(),
+            (ContentsLayout::CpuAccessible, false)
+        );
     }
 
     #[test]

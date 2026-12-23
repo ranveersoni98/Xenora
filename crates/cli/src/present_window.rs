@@ -1236,6 +1236,31 @@ fn frame_wait(
     }
 }
 
+/// The frame-rate range requested from the display link as
+/// `(minimum, maximum, preferred)`: the guest frame rate pinned on all
+/// three fields -- Apple documents that equal minimum and maximum is
+/// equivalent to the older `preferredFramesPerSecond` -- capped to the
+/// display's maximum refresh rate when that is known and lower.
+///
+/// The guest rate is A/B-configurable up to 240 Hz
+/// (`xenora_loader::scheduler`), but a display may top out at 60 or
+/// 120 Hz. `CAMetalDisplayLink.preferredFrameRateRange`'s documentation
+/// says the system takes the device's hardware capabilities into
+/// account, but a range entirely above what the display can do is a
+/// request the link cannot honor; capping keeps the request inside the
+/// hardware's range and lets the startup readback check distinguish a
+/// real divergence from the expected clamp. A non-positive display
+/// maximum (no screen yet, or an AppKit value of 0) means unknown and
+/// applies no cap. Pure so the policy is testable without a window.
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+fn display_link_frame_rate_range(guest_hz: f32, display_max_hz: Option<f32>) -> (f32, f32, f32) {
+    let hz = match display_max_hz {
+        Some(max) if max > 0.0 => guest_hz.min(max),
+        _ => guest_hz,
+    };
+    (hz, hz, hz)
+}
+
 /// Pause update for one window-loop turn: `Some(desired)` when the
 /// desired state differs from what the loop last applied, `None` when it
 /// already matches. `CAMetalDisplayLink.isPaused` is an ordinary
@@ -3095,10 +3120,22 @@ where
             // sim's own rate site would double/quadruple game speed —
             // the longroad oracle's `Kind::SimRate` rule.
             let guest_frame_rate_hz = xenora_loader::scheduler::guest_frame_rate_hz() as f32;
+            // Query the display's own maximum before requesting a range:
+            // the guest rate can be set above it (up to 240 Hz), and the
+            // link can only run at rates the display supports. The same
+            // value is logged below and used to cap the request.
+            let maximum_frames_per_second = window
+                .screen()
+                .map(|screen| screen.maximumFramesPerSecond());
+            let display_max_hz = maximum_frames_per_second
+                .filter(|max| *max > 0)
+                .map(|max| max as f32);
+            let requested_range =
+                display_link_frame_rate_range(guest_frame_rate_hz, display_max_hz);
             link.setPreferredFrameRateRange(CAFrameRateRange {
-                minimum: guest_frame_rate_hz,
-                maximum: guest_frame_rate_hz,
-                preferred: guest_frame_rate_hz,
+                minimum: requested_range.0,
+                maximum: requested_range.1,
+                preferred: requested_range.2,
             });
             link.setPaused(false);
             let run_loop = NSRunLoop::currentRunLoop();
@@ -3114,14 +3151,14 @@ where
             // run loop, i.e. inside the loop.
             presenter.borrow_mut().set_display_link_active(true);
             let range = link.preferredFrameRateRange();
-            if range.preferred != guest_frame_rate_hz {
+            if range.preferred != requested_range.2 {
                 eprintln!(
-                    "[display-link] WARNING: preferred frame rate readback {} Hz diverged from the guest frame-interval rate {} Hz (xenora_loader::scheduler::guest_frame_rate_hz, XENORA_GUEST_FRAME_RATE_HZ); present pacing and guest sim interval disagree, so guest speed may be wrong",
-                    range.preferred, guest_frame_rate_hz
+                    "[display-link] WARNING: preferred frame rate readback {} Hz diverged from the requested {} Hz (guest frame-interval rate {} Hz from xenora_loader::scheduler::guest_frame_rate_hz, XENORA_GUEST_FRAME_RATE_HZ; the request is capped to the display maximum when lower); present pacing and guest sim interval may disagree",
+                    range.preferred, requested_range.2, guest_frame_rate_hz
                 );
             }
-            let maximum_frames_per_second = match window.screen() {
-                Some(screen) => screen.maximumFramesPerSecond().to_string(),
+            let maximum_frames_per_second = match maximum_frames_per_second {
+                Some(maximum) => maximum.to_string(),
                 None => "unavailable".to_string(),
             };
             eprintln!(
@@ -4599,6 +4636,43 @@ fn display_link_flight_limit_explicitly_two_matches_only_the_legacy_pin() {
     assert!(!display_link_flight_limit_explicitly_two(Some("3".into())));
     assert!(!display_link_flight_limit_explicitly_two(Some("".into())));
     assert!(!display_link_flight_limit_explicitly_two(Some("4".into())));
+}
+
+#[cfg(all(test, target_arch = "aarch64", target_os = "macos"))]
+#[test]
+fn display_link_frame_rate_range_caps_guest_rate_to_display_maximum() {
+    // The ordinary case: a 30 Hz guest on a 120 Hz display stays pinned
+    // to 30 (equal min/max is the fixed-rate form Apple documents).
+    assert_eq!(
+        display_link_frame_rate_range(30.0, Some(120.0)),
+        (30.0, 30.0, 30.0)
+    );
+    // The guest rate is configurable up to 240 Hz; a 120 Hz display must
+    // never be asked for a range entirely above its capability.
+    assert_eq!(
+        display_link_frame_rate_range(240.0, Some(120.0)),
+        (120.0, 120.0, 120.0)
+    );
+    // Exactly at the display maximum is not a cap.
+    assert_eq!(
+        display_link_frame_rate_range(60.0, Some(60.0)),
+        (60.0, 60.0, 60.0)
+    );
+    // Unknown display rate (no screen yet, or AppKit reports 0): the
+    // guest rate is requested unchanged.
+    assert_eq!(
+        display_link_frame_rate_range(240.0, None),
+        (240.0, 240.0, 240.0)
+    );
+    assert_eq!(
+        display_link_frame_rate_range(240.0, Some(0.0)),
+        (240.0, 240.0, 240.0)
+    );
+    // A display slower than the guest still yields a valid fixed range.
+    assert_eq!(
+        display_link_frame_rate_range(30.0, Some(24.0)),
+        (24.0, 24.0, 24.0)
+    );
 }
 
 #[cfg(all(test, target_arch = "aarch64", target_os = "macos"))]

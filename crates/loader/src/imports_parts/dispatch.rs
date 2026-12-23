@@ -841,14 +841,14 @@ mod shared_dispatch_tests {
             let (ready_tx, ready_rx) = std::sync::mpsc::channel();
             let memory = &memory;
             scope.spawn(move || {
-                let access = GuestAccess::shared(memory);
+                let access = GuestAccess::shared(memory).expect("shared access");
                 ready_tx.send(()).unwrap();
                 std::thread::sleep(Duration::from_millis(400));
                 drop(access);
             });
             ready_rx.recv().unwrap();
 
-            let mut access = GuestAccess::shared(&memory);
+            let mut access = GuestAccess::shared(&memory).expect("shared access");
             let started = Instant::now();
             let dispatched = registry.dispatch_with_access(address, &mut cpu, &mut access);
             let elapsed = started.elapsed();

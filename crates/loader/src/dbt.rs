@@ -2931,7 +2931,15 @@ impl DbtEngine {
             } else {
                 None
             };
-            let block_permit = access.enter_block();
+            let Ok(block_permit) = access.enter_block() else {
+                // A window held the gate past the bound: retry this slice
+                // later rather than run the block beside it.
+                return ExecutionResult {
+                    instructions_executed: instructions_count,
+                    final_state: cpu.clone(),
+                    exit_reason: ExitReason::GuestYield,
+                };
+            };
             let insns_in_block = unsafe { block_fn(cpu_raw_ptr, &mut ctx) };
             drop(block_permit);
             if let Some(host) = saved_fpcr {

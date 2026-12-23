@@ -382,7 +382,16 @@ fn identify_within(
         raw_guess
     };
     let mut trailer = Trailer::default();
-    let source = |name: &str| form.field(name).map(|field| field.extract(raw));
+    // Look the family's field list up once: `form.field(name)` rescans all of
+    // FIELDS for the family on every call, and this path asks for up to three
+    // source fields.
+    let fields = form.fields();
+    let source = |name: &str| {
+        fields
+            .iter()
+            .find(|field| field.name == name)
+            .map(|field| field.extract(raw))
+    };
     match form.family {
         EncodingFamily::Sop1 | EncodingFamily::Sop2 | EncodingFamily::Sopc => {
             trailer.literal = [source("SSRC0"), source("SSRC1")]

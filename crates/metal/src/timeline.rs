@@ -33,10 +33,12 @@
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
+use block2::RcBlock;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSString;
@@ -633,8 +635,60 @@ pub struct MetalTimelineCompletion {
     pub wait_seconds: f64,
 }
 
+/// Completion latch for one committed timeline command buffer.
+///
+/// Metal runs the buffer's completed handler at a terminal state (success
+/// or error), on an internal thread; the handler marks this latch and wakes
+/// a collector parked on it. A collector therefore sleeps until the GPU is
+/// done instead of re-checking the fence event every 10 ms.
+struct SubmissionCompletion {
+    completed: Mutex<bool>,
+    changed: Condvar,
+}
+
+impl SubmissionCompletion {
+    fn new() -> Self {
+        Self {
+            completed: Mutex::new(false),
+            changed: Condvar::new(),
+        }
+    }
+
+    fn lock_completed(&self) -> MutexGuard<'_, bool> {
+        self.completed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Record terminal completion and release every parked collector.
+    fn mark_completed(&self) {
+        let mut completed = self.lock_completed();
+        *completed = true;
+        drop(completed);
+        self.changed.notify_all();
+    }
+
+    /// Park until completed or `timeout`; returns whether it completed.
+    /// A mark that lands before the wait is observed immediately, so a
+    /// completion can never be lost between the check and the park.
+    fn wait_timeout(&self, timeout: Duration) -> bool {
+        let mut completed = self.lock_completed();
+        if !*completed && !timeout.is_zero() {
+            let (guard, _) = self
+                .changed
+                .wait_timeout(completed, timeout)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            completed = guard;
+        }
+        *completed
+    }
+}
+
 struct TimelineEntry {
     command: Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>,
+    /// Marks when the committed command buffer reaches a terminal state;
+    /// `collect` parks on it instead of polling the fence event.
+    completion: Arc<SubmissionCompletion>,
     result: Option<Result<MetalTimelineCompletion, MetalError>>,
     queue: MetalTimelineQueue,
     value: u64,
@@ -1262,6 +1316,7 @@ impl MetalTimeline {
         // probes, order lock): that is the CPU wait the frame trace reports.
         let cpu_wait_seconds = submit_started.elapsed().as_secs_f64();
         autoreleasepool(|_| {
+            let completion = Arc::new(SubmissionCompletion::new());
             let (id, value) = {
                 let mut state = self.state();
                 self.retire_locked(&mut state);
@@ -1288,6 +1343,7 @@ impl MetalTimeline {
                     id,
                     TimelineEntry {
                         command: None,
+                        completion: Arc::clone(&completion),
                         result: None,
                         queue,
                         value,
@@ -1326,6 +1382,22 @@ impl MetalTimeline {
             let entry = state.entries.get_mut(&id).expect("reserved submission");
             match result {
                 Ok(command) => {
+                    // Release-driven collector wake: the handler runs on
+                    // Metal's completion thread at a terminal state, so a
+                    // parked collector is woken exactly once per buffer
+                    // instead of every 10 ms. It holds only a weak latch,
+                    // so it can never keep a retired command alive.
+                    let handler_completion = Arc::downgrade(&completion);
+                    let handler =
+                        RcBlock::new(move |_: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+                            if let Some(completion) = handler_completion.upgrade() {
+                                completion.mark_completed();
+                            }
+                        });
+                    // SAFETY: Metal copies the block before the buffer can
+                    // reach a terminal state; the handler touches only the
+                    // completion latch, never the command buffer.
+                    unsafe { command.addCompletedHandler(RcBlock::as_ptr(&handler)) };
                     entry.command = Some(command);
                     let commit_started = Instant::now();
                     entry
@@ -1544,7 +1616,7 @@ impl MetalTimeline {
         let budget = timeout.min(TIMELINE_WAIT_LIMIT);
         let started = Instant::now();
         loop {
-            let planned_wait = {
+            let completion = {
                 let mut state = self.state();
                 self.retire_locked(&mut state);
                 let Some(entry) = state.entries.get(&id) else {
@@ -1566,7 +1638,7 @@ impl MetalTimeline {
                     frame_trace_log(queue, value, &result, phases, wall_seconds);
                     return Ok(Some(result));
                 }
-                state.chain_mut(queue).encode_wait(value)
+                Arc::clone(&entry.completion)
             };
             // Retirement may have flagged this (or another) queue
             // suspect: probe it now, outside the state lock. A dead
@@ -1574,22 +1646,16 @@ impl MetalTimeline {
             // the next loop iteration collects the error instead of
             // burning the whole budget on a queue that never runs.
             let _ = self.run_suspect_probes();
-            if started.elapsed() >= budget {
+            let remaining = budget.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
                 return Ok(None);
             }
-            let remaining = budget.saturating_sub(started.elapsed());
-            let millis = u64::try_from(remaining.max(Duration::from_millis(1)).as_millis())
-                .unwrap_or(1)
-                .min(10);
-            match planned_wait {
-                Some((event, raw)) => {
-                    event.waitUntilSignaledValue_timeoutMS(raw, millis);
-                }
-                // Satisfied per the pending-epoch guard but the command
-                // status is not terminal yet; re-check retirement shortly
-                // instead of spinning on an already-signaled event.
-                None => std::thread::sleep(Duration::from_millis(1).min(remaining)),
-            }
+            // Release-driven wait: the command buffer's completed handler
+            // marks the latch at a terminal state, so this thread parks for
+            // the whole remaining budget instead of waking every 10 ms to
+            // re-check the fence event. A mark that landed already returns
+            // immediately and the next iteration retires it.
+            completion.wait_timeout(remaining);
         }
     }
 
@@ -2373,10 +2439,11 @@ mod tests {
         MetalTimelineDependency, MetalTimelineQueue, QOS_CLASS_BACKGROUND, QOS_CLASS_DEFAULT,
         QOS_CLASS_UNSPECIFIED, QOS_CLASS_USER_INITIATED, QOS_CLASS_USER_INTERACTIVE,
         QOS_CLASS_UTILITY, SENTINEL_POLL_MS, SENTINEL_PROBE_SLOT, SENTINEL_SLOTS,
-        SentinelProbeOutcome, TimelineEntry, TimelineSharedEvent, event_wait_slice_ms,
-        fail_pending_generation, first_not_satisfied, hold_dependencies_on_cpu, order_owed_signals,
-        predecessor_wait_needed, sentinel_probe_outcome, sentinel_slot_for, sentinel_suspect,
-        split_gpu_idle, timeline_submit_qos_promotion, validate_timeline_dependencies,
+        SentinelProbeOutcome, SubmissionCompletion, TimelineEntry, TimelineSharedEvent,
+        event_wait_slice_ms, fail_pending_generation, first_not_satisfied,
+        hold_dependencies_on_cpu, order_owed_signals, predecessor_wait_needed,
+        sentinel_probe_outcome, sentinel_slot_for, sentinel_suspect, split_gpu_idle,
+        timeline_submit_qos_promotion, validate_timeline_dependencies,
     };
 
     fn dependency(scheduler: u64, value: u64) -> MetalTimelineDependency {
@@ -3023,6 +3090,7 @@ mod tests {
     ) -> TimelineEntry {
         TimelineEntry {
             command: None,
+            completion: Arc::new(SubmissionCompletion::new()),
             result: None,
             queue,
             value,
@@ -3109,6 +3177,43 @@ mod tests {
                 (MetalTimelineQueue::Copy, 9),
             ]
         );
+    }
+
+    #[test]
+    fn submission_completion_wakes_a_parked_waiter_on_mark() {
+        // OS threading only, no Metal: a collector parked on the latch
+        // must be released by the completed handler's mark, not by its
+        // timeout. The 30 s timeout makes a timeout-driven return
+        // impossible inside the test's 5 s bound.
+        let completion = Arc::new(SubmissionCompletion::new());
+        let waiter_completion = Arc::clone(&completion);
+        let waiter = std::thread::spawn(move || {
+            let started = Instant::now();
+            let completed = waiter_completion.wait_timeout(Duration::from_secs(30));
+            (completed, started.elapsed())
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        completion.mark_completed();
+        let (completed, elapsed) = waiter.join().expect("waiter thread");
+        assert!(completed, "waiter was not released by the mark");
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "waiter returned via timeout instead of the mark: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn submission_completion_timeout_is_bounded_and_an_early_mark_is_observed() {
+        let completion = SubmissionCompletion::new();
+        let started = Instant::now();
+        assert!(!completion.wait_timeout(Duration::from_millis(20)));
+        assert!(started.elapsed() >= Duration::from_millis(20));
+        // A mark that lands before the next wait is never lost: the
+        // collector does not need to re-check the fence event first.
+        completion.mark_completed();
+        let started = Instant::now();
+        assert!(completion.wait_timeout(Duration::from_secs(30)));
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     #[test]

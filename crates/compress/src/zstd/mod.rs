@@ -619,9 +619,16 @@ fn execute_sequences(
         {
             return Err(ZstdError::Corrupt);
         }
-        for _ in 0..sequence.matches {
-            let byte = frame_output[frame_output.len() - offset];
-            frame_output.push(byte);
+        // Copy the match in place. Each chunk is bounded by the bytes already
+        // available at `start`, so an overlapping match (offset < matches) is
+        // replicated exactly as the byte-at-a-time loop did, and a
+        // non-overlapping one becomes a single `memcpy`.
+        let start = frame_output.len() - offset;
+        let mut copied = 0usize;
+        while copied < sequence.matches {
+            let chunk = (sequence.matches - copied).min(frame_output.len() - start);
+            frame_output.extend_from_within(start..start + chunk);
+            copied += chunk;
         }
         if frame_output.len().saturating_sub(dictionary_len) > bounds.max_output
             || frame_output.len() - block_start > bounds.block_max

@@ -186,6 +186,36 @@ impl SharedHostRegion {
         })
     }
 
+    /// Wrap the largest page-aligned interior of `ptr..ptr + len` (capped at
+    /// [`MAX_UMA_BUFFER_BYTES`]) without copying, returning the region and the
+    /// byte offset of the window from `ptr`.
+    ///
+    /// Apple documents `newBufferWithBytesNoCopy:length:options:deallocator:`
+    /// as requiring a page-aligned pointer, a length that is a page multiple
+    /// and an allocation inside one VM region. A dense guest pool is not
+    /// guaranteed to start or end on a page boundary, so this rounds the start
+    /// up and the end down: the head and tail bytes that do not fill a whole
+    /// page are never wrapped or exposed by the returned region. Returns
+    /// `None` when no whole page fits or the address range overflows.
+    ///
+    /// # Safety
+    ///
+    /// `ptr` must point to `len` initialized, readable bytes that stay valid
+    /// for as long as the returned region lives, and `keeper` must keep that
+    /// memory mapped and free of unsynchronized mutation until it is dropped.
+    pub unsafe fn interior_of<K>(ptr: NonNull<u8>, len: usize, keeper: K) -> Option<(Self, usize)>
+    where
+        K: Any + Send + Sync,
+    {
+        let (offset, window) = aligned_uma_window(ptr.as_ptr() as usize, len)?;
+        // SAFETY: the window lies inside `ptr..ptr + len` by construction, is
+        // 16 KiB aligned and a page multiple, and the caller's contract covers
+        // the whole range. `offset < len` so the pointer stays in bounds.
+        let region =
+            unsafe { Self::new(NonNull::new(ptr.as_ptr().add(offset))?, window, keeper) }.ok()?;
+        Some((region, offset))
+    }
+
     /// Attach the guest-write completion hook. Every clone shares it, exactly
     /// like the keeper, so a hook installed before wrapping is still notified
     /// when the last in-flight wrapper completes.
@@ -571,6 +601,23 @@ impl UmaSharedBuffer {
     }
 }
 
+/// Largest 16 KiB-page-aligned window inside `base..base + len`, capped at
+/// [`MAX_UMA_BUFFER_BYTES`], as `(offset_from_base, window_len)`.
+///
+/// Metal's zero-copy buffer wrapper requires a page-aligned pointer and a
+/// page-multiple length, so the window starts at the next page boundary and
+/// ends at the last complete page before `base + len`. `None` when no whole
+/// page fits or the range overflows `usize`. Pure, for unit tests.
+fn aligned_uma_window(base: usize, len: usize) -> Option<(usize, usize)> {
+    let start = base.checked_next_multiple_of(APPLE_VM_PAGE_SIZE)?;
+    let end = base.checked_add(len)? & !(APPLE_VM_PAGE_SIZE - 1);
+    let end = end.min(start.checked_add(MAX_UMA_BUFFER_BYTES)?);
+    if start >= end {
+        return None;
+    }
+    Some((start - base, end - start))
+}
+
 /// Validate a caller range against a logical byte count: the range must
 /// be ordered and end at or before `logical_bytes`. Pure, for unit tests.
 fn checked_logical_range(
@@ -593,7 +640,7 @@ fn checked_logical_range(
 mod tests {
     use super::{
         APPLE_VM_PAGE_SIZE, CompletionHook, MAX_UMA_BUFFER_BYTES, SharedHostRegion,
-        checked_logical_range,
+        aligned_uma_window, checked_logical_range,
     };
     use std::alloc::{Layout, alloc_zeroed, dealloc};
     use std::ops::Range;
@@ -718,6 +765,74 @@ mod tests {
             assert!(SharedHostRegion::new(unaligned, len, ()).is_err());
             assert!(SharedHostRegion::new(ptr, len, ()).is_ok());
         }
+        // SAFETY: allocated above with the same layout, and no region remains.
+        unsafe { dealloc(raw, layout) };
+    }
+
+    #[test]
+    fn aligned_window_keeps_whole_pages_and_caps_at_the_metal_limit() {
+        let page = APPLE_VM_PAGE_SIZE;
+        // Already aligned: the whole page multiple is usable.
+        assert_eq!(aligned_uma_window(page, 3 * page), Some((0, 3 * page)));
+        // A misaligned start drops the head; a ragged end drops the tail.
+        assert_eq!(
+            aligned_uma_window(page + 100, 3 * page),
+            Some((page - 100, 2 * page))
+        );
+        // Exactly the cap is kept; anything past it is clipped, not wrapped.
+        assert_eq!(
+            aligned_uma_window(page, MAX_UMA_BUFFER_BYTES),
+            Some((0, MAX_UMA_BUFFER_BYTES))
+        );
+        assert_eq!(
+            aligned_uma_window(page, MAX_UMA_BUFFER_BYTES + page),
+            Some((0, MAX_UMA_BUFFER_BYTES))
+        );
+        // No whole page fits.
+        assert_eq!(aligned_uma_window(1, page - 1), None);
+        assert_eq!(aligned_uma_window(page, 0), None);
+        // Overflowing address arithmetic is rejected, never wrapped.
+        assert_eq!(aligned_uma_window(usize::MAX - 10, 100), None);
+    }
+
+    #[test]
+    fn interior_of_aliases_only_whole_pages_and_pins_the_keeper() {
+        let page = APPLE_VM_PAGE_SIZE;
+        let total = 4 * page;
+        let layout = Layout::from_size_align(total, page).unwrap();
+        // SAFETY: nonzero size with a power-of-two alignment.
+        let raw = unsafe { alloc_zeroed(layout) };
+        let ptr = NonNull::new(raw).expect("page-aligned host allocation");
+        // SAFETY: `raw` is a live allocation of `total` bytes.
+        unsafe { std::slice::from_raw_parts_mut(raw, total).fill(0x3C) };
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        // Start 100 bytes into the allocation and span three pages: the window
+        // must begin at the next boundary and end at the last complete page.
+        // SAFETY: the range stays inside the allocation and nothing mutates it
+        // while the region is shared; the probe keeper outlives the region.
+        let head = unsafe { NonNull::new(raw.add(100)).unwrap() };
+        let (region, offset) = unsafe {
+            SharedHostRegion::interior_of(head, 3 * page, KeeperProbe(Arc::clone(&drops)))
+                .expect("page-aligned interior")
+        };
+        assert_eq!(offset, page - 100);
+        assert_eq!(region.host_address(), raw as usize + page);
+        assert_eq!(region.len(), 2 * page);
+        // Exact bytes, not a copy: the window aliases the original pages.
+        // SAFETY: `raw` is a live `total`-byte allocation.
+        assert_eq!(region.as_bytes(), unsafe {
+            std::slice::from_raw_parts(raw.add(page), 2 * page)
+        });
+
+        // Too short for one whole page: nothing is wrapped.
+        // SAFETY: the allocation is still live and the call reads nothing.
+        assert!(unsafe { SharedHostRegion::interior_of(ptr, page - 1, ()) }.is_none());
+
+        // The keeper is retained until the last wrapper drops.
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        drop(region);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
         // SAFETY: allocated above with the same layout, and no region remains.
         unsafe { dealloc(raw, layout) };
     }

@@ -23,6 +23,7 @@ pub mod os_log_store;
 pub mod persistent_session;
 pub mod sleep_notifications;
 pub mod startup_environment;
+pub mod user_config;
 
 #[doc(hidden)]
 pub mod worker_endpoint;

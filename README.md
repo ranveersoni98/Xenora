@@ -6,9 +6,13 @@
 
 <p align="center">
   <a href="https://github.com/ranveersoni98/Xenora/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/ranveersoni98/Xenora/actions/workflows/ci.yml/badge.svg?branch=main"></a>
-  <img alt="Apple Silicon" src="https://img.shields.io/badge/macOS-Apple%20Silicon-333333?style=flat-square">
-  <img alt="Metal" src="https://img.shields.io/badge/Graphics-Metal-333333?style=flat-square">
-  <a href="LICENSE"><img alt="GPL-3.0-or-later" src="https://img.shields.io/badge/License-GPL--3.0+-333333?style=flat-square"></a>
+  <img alt="Platform: Apple Silicon" src="https://img.shields.io/badge/platform-Apple%20Silicon-black?logo=apple&logoColor=white">
+  <img alt="macOS 14+" src="https://img.shields.io/badge/macOS-14%2B-blue?logo=apple&logoColor=white">
+  <img alt="UI: SwiftUI" src="https://img.shields.io/badge/UI-SwiftUI-F05138?logo=swift&logoColor=white">
+  <img alt="Engine: Rust" src="https://img.shields.io/badge/engine-Rust-000000?logo=rust&logoColor=white">
+  <img alt="Graphics: Metal" src="https://img.shields.io/badge/graphics-Metal-black?logo=apple&logoColor=white">
+  <a href="LICENSE"><img alt="License: GPL-3.0" src="https://img.shields.io/badge/license-GPL--3.0-blue"></a>
+  <img alt="Status: pre-release" src="https://img.shields.io/badge/status-pre--release-orange">
 </p>
 
 <p align="center">

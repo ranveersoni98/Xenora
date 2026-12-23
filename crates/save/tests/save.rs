@@ -1363,7 +1363,7 @@ fn opening_a_missing_root_creates_it_and_persists_the_first_commit() {
     // the first commit must publish a private snapshot file below it,
     // and a fresh provider must read the committed blob back. This is
     // the shape of a first-ever guest run against the default
-    // `~/Documents/Example Publisher/ExampleGame/saves` root once the service
+    // the title's Documents save root once the service
     // layer opens a session below it.
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)

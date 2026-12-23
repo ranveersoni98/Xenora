@@ -38,7 +38,7 @@ fn game() -> AchievementGame {
         identity: "Example Title".to_owned(),
         identity_source: IdentitySource::MicrosoftGameConfigDefaultDisplayName,
         directory: "Example-Title".to_owned(),
-        executable: "ExampleGame.exe".to_owned(),
+        executable: "ExampleTitle.exe".to_owned(),
         executable_sha256: None,
         service_configuration_id: None,
     }
@@ -239,7 +239,7 @@ fn game_record_v1_fixture_migrates_to_v2() {
         record.executables,
         [ExecutableRecord::named("game_scarlett_master.exe")]
     );
-    assert_eq!(record.aliases, ["ExampleGame"]);
+    assert_eq!(record.aliases, ["Example Title"]);
     assert_eq!(record.display_name, None);
     assert!(record.dlc.is_empty());
     let written = record.to_value();

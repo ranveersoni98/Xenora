@@ -1952,8 +1952,8 @@ fn poll_loop(
     let mut keyboard_tap_retention = TapRetention::default();
     let mut off_tap_retention = TapRetention::default();
     // Opt-in synthetic A/Start pulses for titles whose idle/landing
-    // screen waits for a first button press (measured ExampleGame shape: the
-    // idle screen waits for Start/A forever with no pad connected).
+    // screen waits for a first button press (measured shape for the title:
+    // the idle screen waits for Start/A forever with no pad connected).
     let synth_press = synth_press_enabled(std::env::var_os(SYNTH_START_PRESS_ENV_VAR).as_deref());
     let mut synth_tick: u64 = 0;
     // State-gated menu presses (same opt-in): replaces the timed

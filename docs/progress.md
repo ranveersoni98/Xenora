@@ -1342,7 +1342,7 @@ progress.
 
 ### Reference-port sweep: descriptor walk, graph bodies, CRC paths (2026-12-19)
 
-All Apple Silicon ExampleGame ports under `~/Developer/clones-vi` were swept
+All Apple Silicon ports of the title under `~/Developer/clones-vi` were swept
 (the native Metal reference, the native reference port, larp, the city reference port, the GDK reference,
 the GDK reference-neonframes, native-victory-macos, the Rust reference port, the Metal reference port, vodka,
 the Wine reference launcher) for recursive descriptor traversal, descriptor caching, node

@@ -4,7 +4,7 @@
     "identity": "Example Title",
     "identity_source": "microsoft_game_config.default_display_name",
     "directory": "Example-Title",
-    "executable": "ExampleGame.exe",
+    "executable": "ExampleTitle.exe",
     "executable_sha256": null,
     "service_configuration_id": null
   },

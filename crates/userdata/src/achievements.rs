@@ -1003,7 +1003,7 @@ mod tests {
             identity: "Example Title".to_owned(),
             identity_source: IdentitySource::MicrosoftGameConfigDefaultDisplayName,
             directory: "Example-Title".to_owned(),
-            executable: "ExampleGame.exe".to_owned(),
+            executable: "ExampleTitle.exe".to_owned(),
             executable_sha256: Some("0".repeat(64)),
             service_configuration_id: Some("00000000-0000-0000-0000-000000000000".to_owned()),
         }

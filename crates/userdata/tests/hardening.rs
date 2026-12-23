@@ -85,7 +85,7 @@ fn game() -> AchievementGame {
         identity: "Example Title".to_owned(),
         identity_source: IdentitySource::MicrosoftGameConfigDefaultDisplayName,
         directory: "Example-Title".to_owned(),
-        executable: "ExampleGame.exe".to_owned(),
+        executable: "ExampleTitle.exe".to_owned(),
         executable_sha256: None,
         service_configuration_id: None,
     }

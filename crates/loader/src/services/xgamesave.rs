@@ -59,7 +59,7 @@ enum AsyncValue {
     Status(u64),
 }
 
-/// Default persistent save root: `~/Documents/Example Publisher/ExampleGame/saves`
+/// Default persistent save root: the title's Documents save folder
 /// when `HOME` is absolute, else `None` (caller falls back to a temp dir).
 fn documents_save_root(home: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
     let home = PathBuf::from(home?);

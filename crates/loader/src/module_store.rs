@@ -612,7 +612,7 @@ pub struct ProvisionedModuleStore {
     /// directory scans it once (bounded by
     /// [`BESIDE_EXE_LISTING_MAX_ENTRIES`]) and later probes answer from
     /// the snapshot, re-checking containment per candidate. This mirrors
-    /// upstream/guestpackage `an upstream RPF toolkit/src/archive.rs`: `Archive::open` scans a
+    /// an upstream RPF toolkit (`an upstream RPF toolkit/src/archive.rs`): `Archive::open` scans a
     /// bounded prefix once (`MAGIC_PROBE_BYTES`) for the RPF9 bases and
     /// shares the resulting map via `Arc` instead of rescanning per use.
     /// A file appearing after the snapshot is not seen until the recorded

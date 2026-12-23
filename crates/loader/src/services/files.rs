@@ -56,7 +56,7 @@ const CVIII_SECTOR: u64 = 4096;
 //   persistence at all (an explicit opt-out; the drive stays purely
 //   in-memory, exactly as before this slice).
 // - `XENORA_GUEST_DRIVE_ROOT` unset: the same root the XGameSave store
-//   defaults to, `~/Documents/Example Publisher/ExampleGame/saves` (see
+//   defaults to, the title's Documents save root (see
 //   `documents_save_root` in `xgamesave.rs`), when `HOME` is absolute;
 //   with no usable `HOME` there is no default and persistence stays off
 //   rather than landing in a per-run temporary directory that could
@@ -103,8 +103,8 @@ fn guest_drive_root_from_var(value: Option<std::ffi::OsString>) -> Option<std::p
     path.is_absolute().then_some(path)
 }
 
-/// Default persistent guest-drive root: `~/Documents/Example Publisher/
-/// ExampleGame/saves` when `HOME` is absolute, else `None`. Mirrors
+/// Default persistent guest-drive root: the title's Documents save root
+/// when `HOME` is absolute, else `None`. Mirrors
 /// `documents_save_root` in `xgamesave.rs` exactly, so guest settings
 /// (`<root>/data/7952987A/settings.ini`) persist under the same `saves/`
 /// root as the XGameSave containers, inside the one title folder.
@@ -871,8 +871,8 @@ mod guest_drive_persistence_tests {
     }
 
     /// Root resolution: an unset `XENORA_GUEST_DRIVE_ROOT` falls back to
-    /// `~/Documents/Example Publisher/ExampleGame/saves` (the default XGameSave
-    /// root) when `HOME` is absolute, and to no persistence when it is
+    /// the title's Documents save root (the default XGameSave root) when
+    /// `HOME` is absolute, and to no persistence when it is
     /// not. An explicitly set variable decides alone: absolute selects
     /// it, empty/relative disables persistence outright instead of
     /// falling through to the default.
@@ -918,7 +918,7 @@ mod guest_drive_persistence_tests {
         );
 
         // The default root is exactly the XGameSave default root
-        // `~/Documents/Example Publisher/ExampleGame/saves`, so guest settings
+        // the title's Documents save root, so guest settings
         // land at `saves/data/7952987A/settings.ini` beside the
         // XGameSave containers under the same `saves/` root.
         assert_eq!(

@@ -3,7 +3,7 @@
   "identity": "Example Title",
   "identity_source": "microsoft_game_config.override_display_name",
   "aliases": [
-    "ExampleGame"
+    "Example Title"
   ],
   "created_at": "2026-12-21T18:04:11Z",
   "last_seen_at": "2026-12-21T18:05:00Z",
@@ -15,7 +15,7 @@
   "content_id": null,
   "service_configuration_id": null,
   "cover_art": {
-    "source_path": "/games/ExampleGame/xbs_logo_480.png",
+    "source_path": "/games/ExampleTitle/xbs_logo_480.png",
     "path": null,
     "resolved": false
   },

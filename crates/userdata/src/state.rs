@@ -390,7 +390,7 @@ mod tests {
         let record = crate::identity::GameRecord::new(
             "Example Title",
             crate::identity::IdentitySource::PeProductName,
-            Some("ExampleGame.exe"),
+            Some("ExampleTitle.exe"),
             NOW,
         );
         for forbidden in [

@@ -1464,7 +1464,7 @@ mod tests {
             &first.0,
             "Example Title",
             IdentitySource::PeProductName,
-            Some("ExampleGame.exe"),
+            Some("ExampleTitle.exe"),
             NOW,
         )
         .unwrap();
@@ -1752,17 +1752,19 @@ mod tests {
         let mut record = GameRecord::new(
             "Example Title",
             IdentitySource::MicrosoftGameConfigDefaultDisplayName,
-            Some("ExampleGame.exe"),
+            Some("ExampleTitle.exe"),
             NOW,
         );
-        record.add_alias("ExampleGame");
+        record.add_alias("Example Title");
         record.apply_metadata(&GameMetadata {
             display_name: Some("Example Title".into()),
             publisher: Some("Example Publisher".into()),
             version: Some("1.0.2.1".into()),
             title_id: Some("7952987A".into()),
             product_id: Some("9NL3WWNZLZZN".into()),
-            cover_art: Some(CoverArt::unresolved("/games/ExampleGame/xbs_logo_480.png")),
+            cover_art: Some(CoverArt::unresolved(
+                "/games/ExampleTitle/xbs_logo_480.png",
+            )),
             dlc: vec![DlcRecord {
                 id: "dlc-1".into(),
                 name: Some("Example DLC".into()),
@@ -1771,7 +1773,7 @@ mod tests {
             ..GameMetadata::default()
         });
         record.add_executable_record(ExecutableRecord {
-            name: "ExampleGame.exe".into(),
+            name: "ExampleTitle.exe".into(),
             sha256: Some("0".repeat(64)),
             size: Some(123),
             pe_timestamp: Some(1_700_000_000),
@@ -1793,10 +1795,10 @@ mod tests {
               "schema_version": 1,
               "identity": "Example Title",
               "identity_source": "pe_product_name",
-              "aliases": ["ExampleGame"],
+              "aliases": ["Example Title"],
               "created_at": "2026-12-21T18:04:11Z",
               "last_seen_at": "2026-12-21T18:04:11Z",
-              "executables": ["ExampleGame.exe"]
+              "executables": ["ExampleTitle.exe"]
             }"#,
             MAX_GAME_RECORD_BYTES,
         )
@@ -1804,8 +1806,11 @@ mod tests {
         let record = GameRecord::from_value(&v1).unwrap();
         // Migrated in memory.
         assert_eq!(record.schema_version, GAME_RECORD_SCHEMA_VERSION);
-        assert_eq!(record.aliases, ["ExampleGame"]);
-        assert_eq!(record.executables, [ExecutableRecord::named("ExampleGame.exe")]);
+        assert_eq!(record.aliases, ["Example Title"]);
+        assert_eq!(
+            record.executables,
+            [ExecutableRecord::named("ExampleTitle.exe")]
+        );
         assert_eq!(record.display_name, None);
         assert_eq!(record.title_id, None);
         assert!(record.dlc.is_empty());
@@ -1838,10 +1843,7 @@ mod tests {
               <ShellVisuals DefaultDisplayName="Example Title" PublisherDisplayName="Example Publisher" Square480x480Logo="xbs_logo_480.png" />
             </Game>"#;
         let metadata = parse_package_metadata(xml).unwrap();
-        assert_eq!(
-            metadata.display_name.as_deref(),
-            Some("Example Title")
-        );
+        assert_eq!(metadata.display_name.as_deref(), Some("Example Title"));
         assert_eq!(metadata.publisher.as_deref(), Some("Example Publisher"));
         assert_eq!(metadata.version.as_deref(), Some("1.0.2.1"));
         assert_eq!(metadata.title_id.as_deref(), Some("7952987A"));

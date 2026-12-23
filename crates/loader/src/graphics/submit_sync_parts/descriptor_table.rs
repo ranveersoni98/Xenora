@@ -192,6 +192,7 @@ impl GraphicsContext {
         // of one resource across slots reuse it instead of re-probing.
         let mut span_cache = [None; Self::DESCRIPTOR_SPAN_CACHE_SLOTS];
         let mut span_cache_next = 0usize;
+        let heap_len = heap.slots.len();
         let mut cursor = 0u32;
         for range in ranges {
             let start = if range.offset == DESCRIPTOR_RANGE_OFFSET_APPEND {
@@ -210,7 +211,18 @@ impl GraphicsContext {
                 .checked_add(range.count as usize)
                 .ok_or(GraphicsError::InvalidDescriptor)?;
             for slot in first..last {
+                if slot >= heap_len {
+                    // A named slot past the heap end is a broken table, not
+                    // an empty descriptor: fail closed and name the heap,
+                    // slot and heap length instead of silently dropping it.
+                    return Err(GraphicsError::BackendError(format!(
+                        "[descriptor-table] heap={} slot={slot} is past heap length {heap_len}",
+                        heap.handle.id
+                    )));
+                }
                 let Some(descriptor) = heap.slots.get(slot) else {
+                    // A sparse heap reserves indices without materializing
+                    // empty slots; an in-range miss has nothing to check.
                     continue;
                 };
                 let Some(resource) = Self::descriptor_view_resource(descriptor) else {
@@ -1738,6 +1750,55 @@ mod root_binding_tests {
         assert_eq!(
             g.check_table_descriptors_live(&g.descriptor_heaps[&heap.id], &ranges, 0),
             Err(GraphicsError::ResourceLifetimeViolation)
+        );
+    }
+
+    /// A table range that names a slot past the heap end fails closed with
+    /// the heap, slot and heap length in the error instead of silently
+    /// skipping the missing slot. In-range slots, including empty ones,
+    /// keep their previous pass behaviour.
+    #[test]
+    fn descriptor_table_check_rejects_named_slot_past_heap_end() {
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        let heap = g
+            .create_com_descriptor_heap_at(device, 0, 4, true, Some(0x20_000))
+            .unwrap();
+        let range = |offset: u32, count: u32| Rts0Range {
+            kind: 0,
+            count,
+            register: 0,
+            space: 0,
+            flags: 0,
+            offset,
+        };
+        // Every slot of the heap is in range, so the check still passes.
+        assert!(
+            g.check_table_descriptors_live(&g.descriptor_heaps[&heap.id], &[range(0, 4)], 0)
+                .is_ok()
+        );
+        // A range starting inside but ending one past the heap must not
+        // silently skip slot 4.
+        let err = g
+            .check_table_descriptors_live(&g.descriptor_heaps[&heap.id], &[range(3, 2)], 0)
+            .unwrap_err();
+        assert_eq!(
+            err,
+            GraphicsError::BackendError(format!(
+                "[descriptor-table] heap={} slot=4 is past heap length 4",
+                heap.id
+            ))
+        );
+        // A base already past the end is named the same way.
+        let err = g
+            .check_table_descriptors_live(&g.descriptor_heaps[&heap.id], &[range(0, 1)], 4)
+            .unwrap_err();
+        assert_eq!(
+            err,
+            GraphicsError::BackendError(format!(
+                "[descriptor-table] heap={} slot=4 is past heap length 4",
+                heap.id
+            ))
         );
     }
 

@@ -69,12 +69,21 @@ fn rooted_scheme_name(path: &str) -> String {
     }
 }
 
+/// Whether a path names the title's text database set (`ttdb`). Both the
+/// UI database (`ttdb_ui.ttpf`) and its siblings (`props`, `lighting`,
+/// `vfx`, `platform`) carry the fragment, so a run that opens the family
+/// but never the UI member is distinguishable from one that opens none.
+fn is_ttdb_path(path: &str) -> bool {
+    path.contains("ttdb")
+}
+
 /// Opt-in diagnostic: `XENORA_FILE_PATH_TRACE=1` logs every guest path the
 /// file entrances read - after separator folding and case folding, before
 /// root anchoring - with the key it anchors to. Bounded: the first 64
 /// reads, then every 256th, plus every read whose path names a splash (the
-/// boot flow's `xg:/xbs_splash.png` lookup is what this exists for). Off by
-/// default; the disabled path is one atomic load per read.
+/// boot flow's `xg:/xbs_splash.png` lookup is what this exists for) or a
+/// `ttdb` database (see [`is_ttdb_path`]). Off by default; the disabled
+/// path is one atomic load per read.
 fn trace_guest_path(path: &str, rooted: &str) {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     static ENABLED: AtomicBool = AtomicBool::new(false);
@@ -95,8 +104,26 @@ fn trace_guest_path(path: &str, rooted: &str) {
         ENABLED.store(true, Ordering::Relaxed);
     }
     let total = SEEN.fetch_add(1, Ordering::Relaxed) + 1;
-    if total <= 64 || total % 256 == 0 || path.contains("splash") {
+    if total <= 64 || total % 256 == 0 || path.contains("splash") || is_ttdb_path(path) {
         eprintln!("[file-path] n={total} raw={path:?} rooted={rooted:?}");
+    }
+}
+
+/// Capped ttdb open trace, filtered on [`is_ttdb_path`]: one line per stage
+/// of a `CreateFile` attempt on the text database set (attempt with the
+/// access/share/disposition/flags, resolved key, admission refusal or
+/// opened handle). An `attempt` line with no terminal line is an open that
+/// failed at a gate this trace does not name, exactly the `[bink-file]`
+/// convention. The first 512 lines print, then every 16th.
+fn trace_ttdb_open(path: &str, stage: &str, detail: &str) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static SEEN: AtomicUsize = AtomicUsize::new(0);
+    if !is_ttdb_path(path) {
+        return;
+    }
+    let n = SEEN.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 512 || n % 16 == 0 {
+        eprintln!("[ttdb-open] n={n} stage={stage} path={path:?} {detail}");
     }
 }
 

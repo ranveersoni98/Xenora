@@ -1522,6 +1522,15 @@ fn park_and_recheck_address(
         }
         let remaining =
             deadline.map(|deadline| deadline.saturating_sub(state.clock.performance_count()));
+        // Under the concurrent executor the wave worker hands this blocked
+        // slice back and parks on the word itself via `park_blocked_slice`
+        // (woken directly by the store/`WakeByAddress` path), instead of
+        // sleeping up to two 100 ms ULW slices inside the slice and stalling
+        // the whole wave. Non-concurrent runs keep the bounded in-slice wait
+        // below.
+        if persistent {
+            return Err(ExitReason::GuestBlocked);
+        }
         if remaining == Some(0) {
             let mut table = state.threads.lock().expect("guest thread table");
             table.waits.remove(&teb);
@@ -4419,6 +4428,57 @@ mod concurrent_sync_tests {
             assert_eq!(result, Err(ExitReason::GuestBlocked));
             waiter.join().unwrap();
         });
+        state.detach_scheduler(&mut memory, None);
+    }
+
+    /// Under the concurrent executor an unchanged-word wait with an infinite
+    /// timeout must hand the slice back at once (the wave worker parks on the
+    /// word itself), not sleep a 100 ms ULW slice inside the slice and stall
+    /// the whole wave. The pending entry survives the hand-back, so a signal
+    /// then completes the resumed wait.
+    #[test]
+    fn address_wait_hands_back_immediately_under_concurrent_execution() {
+        // Private words: the registry is process-global and keyed by guest
+        // address, so another test parking on the same word could wake us.
+        const IMMEDIATE_WORD: u64 = 0x12300;
+        const IMMEDIATE_COMPARE: u64 = 0x12308;
+        let (state, mut memory, main, _worker, _) = attached_two_thread_state();
+        memory.write_u32(IMMEDIATE_WORD, 0x11).unwrap();
+        memory.write_u32(IMMEDIATE_COMPARE, 0x11).unwrap();
+        let _concurrent = crate::scheduler::ConcurrentOverride::set(true);
+        let started = Instant::now();
+        assert_eq!(
+            wait_on_address(
+                &state,
+                &memory,
+                main,
+                IMMEDIATE_WORD,
+                IMMEDIATE_COMPARE,
+                4,
+                u32::MAX,
+            ),
+            Err(ExitReason::GuestBlocked)
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(20),
+            "the persistent wait slept a ULW slice instead of handing back: {elapsed:?}"
+        );
+        wake_by_address(&state, IMMEDIATE_WORD, false);
+        assert_eq!(
+            wait_on_address(
+                &state,
+                &memory,
+                main,
+                IMMEDIATE_WORD,
+                IMMEDIATE_COMPARE,
+                4,
+                u32::MAX,
+            ),
+            Ok(true),
+            "the signalled wait did not complete on resume"
+        );
+        assert!(state.threads.lock().unwrap().waits.is_empty());
         state.detach_scheduler(&mut memory, None);
     }
 }

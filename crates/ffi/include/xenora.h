@@ -185,10 +185,35 @@ typedef struct {
 #define XENORA_FIXTURE_FRAME_WIDTH 4u
 #define XENORA_FIXTURE_FRAME_HEIGHT 3u
 
+/* Bits set in xenora_host_memory.available when the host reported the
+ * matching counter. A clear bit means that field is zero because it is
+ * unavailable, never because it was measured as zero. */
+#define XENORA_HOST_MEMORY_RESIDENT            (1u << 0)
+#define XENORA_HOST_MEMORY_PHYSICAL_FOOTPRINT  (1u << 1)
+#define XENORA_HOST_MEMORY_COMPRESSED          (1u << 2)
+#define XENORA_HOST_MEMORY_PURGEABLE_VOLATILE  (1u << 3)
+#define XENORA_HOST_MEMORY_PEAK_FOOTPRINT      (1u << 4)
+
+/* Native process memory counters in bytes, from the same TASK_VM_INFO
+ * capture the runtime memory ledger uses. Check `available` before trusting
+ * a field: an unavailable counter is zero with its bit clear. */
+typedef struct {
+    uint64_t available;
+    uint64_t resident_bytes;
+    uint64_t physical_footprint_bytes;
+    uint64_t compressed_bytes;
+    uint64_t purgeable_volatile_resident_bytes;
+    uint64_t peak_footprint_bytes;
+} xenora_host_memory;
+
 typedef uint64_t xenora_session;
 
 /* The interface version this library implements. */
 uint32_t xenora_abi_version(void);
+
+/* Fill `out` with this process's host-memory counters and return XENORA_OK.
+ * A null `out` returns XENORA_INVALID_ARGUMENT and writes nothing. */
+xenora_status xenora_host_memory_query(xenora_host_memory *out);
 
 /* Create a session. `abi_version` must equal XENORA_ABI_VERSION. */
 xenora_status xenora_session_create(uint32_t abi_version, xenora_session *out_session);

@@ -343,6 +343,11 @@ pub struct Scheduler {
     // dropped when the thread leaves Blocked (`wake` completion arms
     // clear explicitly; `blocked` retains live blocked ids as a backstop).
     sleep_coalesce_park: Mutex<std::collections::BTreeMap<u32, u64>>,
+    // Attach deferrals spent per thread while another DLL notification is in
+    // flight (`ATTACH_DEFERRAL_LIMIT`): a thread with a pending attach cutoff
+    // is put back for a bounded number of retries so the notifying owner can
+    // finish first. Cleared when its attach starts or the thread ends.
+    attach_deferrals: Mutex<std::collections::BTreeMap<u32, u32>>,
     // Consecutive front-requeued turns per thread (see
     // `front_yield_streak_next`): a guest loop whose every slice stops
     // at a signaling service call would otherwise requeue at the front
@@ -496,6 +501,12 @@ pub struct Scheduler {
     /// samples it while the turn loop is wedged and cannot reach the
     /// between-turns snapshot.
     host_parked: std::sync::Arc<Mutex<std::collections::BTreeSet<u32>>>,
+    /// Guest threads a parallel wave has taken but not yet folded back
+    /// (debug/test bookkeeping assertion only). Their CPU is held by the
+    /// wave worker, so the Ready/queued/CPU-or-parked postcondition treats
+    /// them as having one until they settle.
+    #[cfg(any(debug_assertions, test))]
+    wave_in_flight: Mutex<std::collections::BTreeSet<u32>>,
     /// Slices that parked a host worker (diagnostic).
     host_parked_slices: std::sync::atomic::AtomicUsize,
     /// Address-wait slices that parked on their own guest word (diagnostic;
@@ -2969,6 +2980,7 @@ impl Scheduler {
             last_wake_pass_turn: std::sync::atomic::AtomicUsize::new(0),
             wake_gate_skips: std::sync::atomic::AtomicUsize::new(0),
             sleep_coalesce_park: Mutex::new(std::collections::BTreeMap::new()),
+            attach_deferrals: Mutex::new(std::collections::BTreeMap::new()),
             front_yield_streak: Mutex::new(std::collections::BTreeMap::new()),
             spin_tracks: Mutex::new(std::collections::BTreeMap::new()),
             releaser_boost: std::sync::atomic::AtomicU64::new(0),
@@ -2998,6 +3010,8 @@ impl Scheduler {
                 && std::env::var_os("XENORA_PREEMPTIVE_WAITS")
                     .is_none_or(|value| value != "0"),
             host_parked: std::sync::Arc::new(Mutex::new(std::collections::BTreeSet::new())),
+            #[cfg(any(debug_assertions, test))]
+            wave_in_flight: Mutex::new(std::collections::BTreeSet::new()),
             host_parked_slices: std::sync::atomic::AtomicUsize::new(0),
             word_parked_slices: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             parallel_slices: std::sync::atomic::AtomicUsize::new(0),
@@ -3264,6 +3278,7 @@ impl Scheduler {
         // guest threads go back to the front of the ready queue before any
         // pump or wake pass looks at the blocked set.
         self.drain_host_parked_ready();
+        self.assert_thread_bookkeeping();
         // Thread notifications run on their own thread, but retain exclusive
         // scheduler turns until the module catalog can accept transitions.
         let notifying = engine
@@ -3570,7 +3585,7 @@ impl Scheduler {
         generation_before: u64,
         report: &mut ScheduleReport,
     ) -> Turn {
-        match stop {
+        let turn = match stop {
             Stop::Outcome(outcome) => {
                 self.clear_spin(id);
                 self.clear_blocked_since(id);
@@ -3578,6 +3593,7 @@ impl Scheduler {
                 Turn::Stop(outcome)
             }
             Stop::Ended => {
+                self.clear_attach_deferral(id);
                 self.clear_front_yield_streak(id);
                 self.clear_spin(id);
                 self.clear_blocked_since(id);
@@ -3681,7 +3697,9 @@ impl Scheduler {
                 }
                 Turn::Continue
             }
-        }
+        };
+        self.assert_thread_bookkeeping();
+        turn
     }
 
     /// Fold a slice whose host worker parked on its wait
@@ -3736,6 +3754,7 @@ impl Scheduler {
             };
         }
         self.note_wake_tried(id, generation_before);
+        self.assert_thread_bookkeeping();
     }
 
     /// Put guest threads whose parked host worker woke back on the ready
@@ -3793,6 +3812,61 @@ impl Scheduler {
             }
         }
     }
+
+    /// Unconditional debug/test bookkeeping assertion, run on the scheduler
+    /// thread after [`Self::drain_host_parked_ready`] and after every
+    /// `apply_stop`/settle fold: every Ready, non-suspended guest thread is in
+    /// the ready queue and has a CPU in the table or is host-parked. A wave
+    /// slice still in flight is exempt from both halves: `next_ready` took it
+    /// out of the queue while its worker holds the CPU, until the slice
+    /// settles. Panics naming every violating id
+    /// instead of leaving only a run state behind.
+    #[cfg(any(debug_assertions, test))]
+    fn assert_thread_bookkeeping(&self) {
+        let parked: Vec<u32> = self
+            .host_parked
+            .lock()
+            .expect("host parked")
+            .iter()
+            .copied()
+            .collect();
+        let in_flight: Vec<u32> = self
+            .wave_in_flight
+            .lock()
+            .expect("wave in flight")
+            .iter()
+            .copied()
+            .collect();
+        let table = self.state.threads.lock().expect("guest thread table");
+        let facts: Vec<(u32, bool, bool, bool)> = table
+            .threads
+            .iter()
+            .map(|(&id, thread)| {
+                (
+                    id,
+                    thread.run == RunState::Ready,
+                    thread.suspend != 0,
+                    thread.cpu.is_some(),
+                )
+            })
+            .collect();
+        let queued: Vec<u32> = table.queue.iter().copied().collect();
+        let (mut ready_not_queued, mut ready_no_cpu) =
+            park_postcondition_violations(&facts, &queued, &parked);
+        ready_not_queued.retain(|id| !in_flight.contains(id));
+        ready_no_cpu.retain(|id| !in_flight.contains(id));
+        assert!(
+            ready_not_queued.is_empty() && ready_no_cpu.is_empty(),
+            "thread bookkeeping invariant violated: ready_not_queued={ready_not_queued:?} \
+             ready_no_cpu_unparked={ready_no_cpu:?} queue={queued:?} \
+             host_parked={parked:?} in_flight={in_flight:?}"
+        );
+    }
+
+    /// Release builds pay nothing: the assertion and the state it reads are
+    /// compiled out.
+    #[cfg(not(any(debug_assertions, test)))]
+    fn assert_thread_bookkeeping(&self) {}
 
     /// Advance suspended V33/V36 graphics jobs at a turn boundary.
     ///
@@ -5785,21 +5859,22 @@ impl Scheduler {
         if !self.stall_breaker_enabled {
             return;
         }
-        // Post-first-draw gate: during startup/pipeline enumeration
-        // (including after the initial clear-only present where
-        // `presents=1, draws=0`), futex waiters are legitimately parked
-        // while their holder initializes; forcing tokens there churns
-        // CAS-fail/re-park cycles and can wedge init threads (observed
-        // live at bucket=50 with `presents=1, draws=0`). The graph-freeze
-        // waiters this breaker targets park only after real draws begin.
+        // Post-first-draw gate for fabricated tokens: during startup/pipeline
+        // enumeration (including after the initial clear-only present where
+        // `presents=1, draws=0`), futex waiters are legitimately parked while
+        // their holder initializes; forcing tokens there churns CAS-fail/
+        // re-park cycles and can wedge init threads (observed live at bucket=50
+        // with `presents=1, draws=0`). The graph-freeze waiters this breaker
+        // targets park only after real draws begin. The stack-classified Mach
+        // word wake below is not a fabricated token (it waits for the guest's
+        // own release store), so it may run before the first present; only the
+        // `force_semaphore_token_for_id` injection is gated.
         let (presents, _, draws, _any_recording) = {
             let graphics = self.state.graphics.lock().expect("guest graphics state");
             let (presents, _, draws) = graphics.milestone_counters();
             (presents, (), draws, graphics.any_command_list_recording())
         };
-        if presents == 0 || draws == 0 {
-            return;
-        }
+        let token_injection_allowed = presents != 0 && draws != 0;
         let parked: Vec<u32> = {
             let parked = self.blocked_since_turn.lock().expect("blocked-since turns");
             parked
@@ -5983,6 +6058,11 @@ impl Scheduler {
             if table.wait_stack_references_futex_manager_wait(memory, id)
                 && self.arm_word_wake(memory, id)
             {
+                continue;
+            }
+            // Fabricated-token injection stays behind the post-first-draw
+            // gate; the stack-classified recovery above already ran.
+            if !token_injection_allowed {
                 continue;
             }
             table.force_semaphore_token_for_id(&self.state, id);
@@ -7392,11 +7472,30 @@ impl Scheduler {
                 }
                 self.note_wake_dispatched(id, report.turns);
                 if futex_recheck && let Some(state) = recheck {
-                    // Hand the waiter its post-wait recheck through the
-                    // existing word-wake resume path: the wait reports
-                    // success without taking a semaphore token, and the
-                    // guest re-CASes. Bounded by `FUTEX_RECHECK_MAX`.
-                    self.state.note_word_woken(state.teb);
+                    // Hand the waiter its post-wait recheck. A word wake is
+                    // only a hint, and events.rs deliberately discards it for
+                    // a semaphore wait: the guest's wait wrapper unregisters
+                    // its futex slot on any return, so completing on the word
+                    // alone frees a slot the word still names (the recorded
+                    // livelock). For a single-object semaphore park, transfer
+                    // a real permit instead; the guest loop still re-CASes and
+                    // re-parks if its lock word is held. Ring-ticket and
+                    // mutex-acquire waiters proceed on wake without that
+                    // recheck, so they never receive a fabricated token and
+                    // keep the word-wake path. Bounded by `FUTEX_RECHECK_MAX`.
+                    let permit = {
+                        let table = self.state.threads.lock().expect("guest thread table");
+                        if table.wait_stack_references_ring_ticket(memory, id)
+                            || table.wait_stack_references_mutex_acquire(memory, id)
+                        {
+                            false
+                        } else {
+                            table.force_semaphore_token_for_id(&self.state, id)
+                        }
+                    };
+                    if !permit {
+                        self.state.note_word_woken(state.teb);
+                    }
                     let mut dispatched = state;
                     futex_recheck_dispatched(&mut dispatched, report.turns);
                     self.store_futex_recheck(id, sequence, dispatched);
@@ -7857,6 +7956,54 @@ impl Scheduler {
         )
     }
 
+    /// Count one more attach deferral for `id` and report whether it should
+    /// still wait: `true` while fewer than [`ATTACH_DEFERRAL_LIMIT`] retries
+    /// have been spent, `false` once the budget is gone (the caller then
+    /// overlaps the in-flight notification instead of faulting).
+    fn defer_attach(&self, id: u32) -> bool {
+        let mut deferrals = self.attach_deferrals.lock().expect("attach deferrals");
+        let spent = deferrals.entry(id).or_default();
+        if *spent >= ATTACH_DEFERRAL_LIMIT {
+            return false;
+        }
+        *spent += 1;
+        true
+    }
+
+    /// Drop `id`'s spent deferral count: its attach started, or it ended.
+    fn clear_attach_deferral(&self, id: u32) {
+        self.attach_deferrals
+            .lock()
+            .expect("attach deferrals")
+            .remove(&id);
+    }
+
+    /// Move the thread that owns the in-flight DLL notification to the front
+    /// of the ready queue when it is queued and runnable. The caller holds the
+    /// thread table. A deferring thread is never queued here, so this only
+    /// reorders the owner's existing entry and never duplicates it.
+    fn front_queue_notifying_owner(table: &mut crate::services::threads::ThreadTable) {
+        let Some(owner) = table
+            .threads
+            .iter()
+            .find(|(_, thread)| thread.notification.is_some())
+            .map(|(&id, _)| id)
+        else {
+            return;
+        };
+        if !table
+            .threads
+            .get(&owner)
+            .is_some_and(|thread| thread.suspend == 0)
+        {
+            return;
+        }
+        if let Some(position) = table.queue.iter().position(|&queued| queued == owner) {
+            table.queue.remove(position);
+            table.queue.push_front(owner);
+        }
+    }
+
     /// Take one guest thread's CPU out of the table for a slice and run the
     /// host-side pre-slice work: TLS attach notification, switch bookkeeping
     /// and the deferred Bink writeback drain. Fails closed with `Ended` when
@@ -7889,8 +8036,35 @@ impl Scheduler {
             eprintln!("[tls-attach] thread {id} notification skipped: catalog unavailable");
         }
         let started = if let (Some(cutoff), Some(modules)) = (attach_cutoff, modules) {
-            match begin_notification(modules, &mut cpu, memory, Some(cutoff), None) {
-                Ok(notification) => notification,
+            // A DLL notification already in flight owns the catalog. Retry
+            // this attach later for a bounded number of times so the owner
+            // can finish first, then overlap it: the owner may be blocked on
+            // work only this thread can run, so waiting forever would
+            // livelock and refusing would fault an innocent attach.
+            let begun = if modules.notifying() {
+                if self.defer_attach(id) {
+                    // The take is rolled back exactly like the refused-start
+                    // path below, but the thread is reported Preempted instead
+                    // of faulted: `apply_stop` requeues it once (it is not in
+                    // the queue here), and the notifying owner moves to the
+                    // front so its slice drains first.
+                    let mut table = self.state.threads.lock().expect("guest thread table");
+                    if let Some(thread) = table.threads.get_mut(&id) {
+                        thread.cpu.get_or_insert(cpu);
+                        thread.attach_cutoff.get_or_insert(cutoff);
+                    }
+                    Self::front_queue_notifying_owner(&mut table);
+                    return Err(Stop::Preempted { front: false });
+                }
+                modules.begin_thread_notification_overlapping(Some(cutoff))
+            } else {
+                modules.begin_thread_notification(Some(cutoff))
+            };
+            match begun.and_then(|calls| notification_from_calls(calls, &mut cpu, memory, None)) {
+                Ok(notification) => {
+                    self.clear_attach_deferral(id);
+                    notification
+                }
                 Err(reason) => {
                     // Roll the take back: nothing ran, so the CPU and the
                     // unconsumed attach cutoff still belong to the thread.
@@ -8682,6 +8856,11 @@ impl Scheduler {
                     word_parked: std::sync::Arc::clone(&self.word_parked_slices),
                 })
                 .collect();
+            #[cfg(any(debug_assertions, test))]
+            self.wave_in_flight
+                .lock()
+                .expect("wave in flight")
+                .extend(jobs.iter().map(|job| job.id));
             let skipped = pool.dispatch_with(jobs, |completion| match completion {
                 WaveCompletion::Done(done_slice) => {
                     let WaveDone {
@@ -8706,6 +8885,11 @@ impl Scheduler {
                                 generation_before,
                                 report,
                             );
+                            #[cfg(any(debug_assertions, test))]
+                            self.wave_in_flight
+                                .lock()
+                                .expect("wave in flight")
+                                .remove(&id);
                             if matches!(wave_turn, Turn::Continue) {
                                 wave_turn = stopped;
                             }
@@ -8725,6 +8909,11 @@ impl Scheduler {
                     // worker keeps its CPU and engine until the wait's
                     // release wakes it (`drain_host_parked_ready`).
                     self.apply_host_parked(id, result, generation_before, report);
+                    #[cfg(any(debug_assertions, test))]
+                    self.wave_in_flight
+                        .lock()
+                        .expect("wave in flight")
+                        .remove(&id);
                 }
                 WaveCompletion::Skipped(_) | WaveCompletion::Panicked(_) => {
                     unreachable!("the pool settles only started slices")
@@ -8746,6 +8935,11 @@ impl Scheduler {
                         thread.cpu = Some(job.cpu);
                         table.queue.push_front(job.id);
                     }
+                    #[cfg(any(debug_assertions, test))]
+                    self.wave_in_flight
+                        .lock()
+                        .expect("wave in flight")
+                        .remove(&job.id);
                 }
             }
         }
@@ -8778,6 +8972,11 @@ impl Scheduler {
                 generation_before,
                 report,
             );
+            #[cfg(any(debug_assertions, test))]
+            self.wave_in_flight
+                .lock()
+                .expect("wave in flight")
+                .remove(&id);
             if matches!(wave_turn, Turn::Continue) {
                 wave_turn = stopped;
             }
@@ -8786,6 +8985,7 @@ impl Scheduler {
                 .expect("thread engines")
                 .insert(id, engine);
         }
+        self.assert_thread_bookkeeping();
         Some(wave_turn)
     }
 }
@@ -8798,6 +8998,18 @@ fn begin_notification(
     exit: Option<u32>,
 ) -> Result<Option<ThreadNotification>, ExitReason> {
     let calls = modules.begin_thread_notification(attach_cutoff)?;
+    notification_from_calls(calls, cpu, memory, exit)
+}
+
+/// Build and enter the first callback of a notification from an already
+/// started sequence. Shared by the ordinary start and the scheduler's
+/// bounded overlapping start.
+fn notification_from_calls(
+    calls: std::collections::VecDeque<crate::module_runtime::InitializerCall>,
+    cpu: &mut CpuState,
+    memory: &mut GuestMemory,
+    exit: Option<u32>,
+) -> Result<Option<ThreadNotification>, ExitReason> {
     if calls.is_empty() {
         return Ok(None);
     }
@@ -8901,6 +9113,13 @@ fn wake_retry_due(last_tried: Option<u64>, generation: u64, forced: bool) -> boo
 /// `wake`). Matches the probe stagger so a satisfiable wait is still
 /// retried within the same bounded window.
 const WAKE_RETRY_MIN_TURNS: usize = WAKE_PROBE_STAGGER_TURNS;
+
+/// Retries an attach waits for the in-flight DLL notification to finish
+/// before it overlaps it (`begin_thread_notification_overlapping`). The
+/// owner may be blocked on work only the attaching thread can run, so the
+/// wait is bounded instead of indefinite: after this many deferrals the
+/// attach proceeds alongside the owner rather than faulting.
+const ATTACH_DEFERRAL_LIMIT: u32 = 32;
 
 /// Bounded spurious rechecks for futex-manager waiters
 /// (`XENORA_FUTEX_RECHECK=1`): one recheck per `FUTEX_RECHECK_MIN_TURNS`
@@ -9736,6 +9955,35 @@ fn bookkeeping_violations(
         }
     }
     (ready_not_queued, no_cpu_unparked)
+}
+
+/// Ids violating the park postcondition: every Ready, non-suspended thread is
+/// queued and has a CPU in the table or is host-parked. Returns
+/// `(ready_not_queued, ready_no_cpu_unparked)`.
+///
+/// Narrower than [`bookkeeping_violations`] on purpose: a Blocked thread may
+/// legitimately have its CPU with a wave worker while its completion is being
+/// settled, so only Ready threads are judged here.
+#[cfg(any(debug_assertions, test))]
+fn park_postcondition_violations(
+    threads: &[(u32, bool, bool, bool)],
+    queued: &[u32],
+    parked: &[u32],
+) -> (Vec<u32>, Vec<u32>) {
+    let mut ready_not_queued = Vec::new();
+    let mut ready_no_cpu_unparked = Vec::new();
+    for &(id, ready, suspended, cpu_present) in threads {
+        if !ready || suspended {
+            continue;
+        }
+        if !queued.contains(&id) {
+            ready_not_queued.push(id);
+        }
+        if !cpu_present && !parked.contains(&id) {
+            ready_no_cpu_unparked.push(id);
+        }
+    }
+    (ready_not_queued, ready_no_cpu_unparked)
 }
 
 /// One table view of the bookkeeping invariant: `(ready_not_queued,
@@ -13450,7 +13698,7 @@ mod shared_finish_tests {
 
 #[cfg(test)]
 mod take_thread_tests {
-    use super::{Outcome, Scheduler, Stop};
+    use super::{Scheduler, Stop};
     use crate::cpu::CpuState;
     use crate::imports::ImportRegistry;
     use crate::memory::GuestMemory;
@@ -13460,14 +13708,12 @@ mod take_thread_tests {
     use crate::services::{MockClock, ServicesState, register_standard_services};
     use std::sync::Arc;
 
-    /// A take that cannot start its DLL notification must not keep the CPU:
-    /// `take_thread` removed it from the thread table before
-    /// `begin_notification` refused the start, so the thread would be left
-    /// Ready with no CPU and no host park to restore it (the v94 shape).
-    /// The refused attach cutoff is unconsumed as well, so the attach runs
-    /// when the catalog can accept it.
+    /// A take that cannot start its DLL notification because another one is
+    /// in flight must not keep the CPU: it is deferred with the CPU and the
+    /// unconsumed attach cutoff back in the thread table, and `take_thread`
+    /// must not queue it (the `Preempted` stop is what requeues it once).
     #[test]
-    fn a_refused_notification_start_returns_the_cpu_and_cutoff() {
+    fn a_deferred_notification_start_returns_the_cpu_and_cutoff() {
         let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
         let mut registry = ImportRegistry::new();
         register_standard_services(&mut registry, Arc::clone(&state));
@@ -13509,21 +13755,229 @@ mod take_thread_tests {
             .unwrap()
             .attach_cutoff = Some(u64::MAX);
         let scheduler = Scheduler::new(Arc::clone(&state), 1);
+        // Model the pick: `next_ready` removes the thread before `take_thread`.
+        state.threads.lock().unwrap().queue.clear();
         let taken = scheduler.take_thread(&mut memory, Some(&registry), id);
         assert!(
-            matches!(taken, Err(Stop::Outcome(Outcome::Fault { .. }))),
-            "a refused notification start must report the ABI fault"
+            matches!(taken, Err(Stop::Preempted { front: false })),
+            "a notifying catalog must defer the attach, not fault it"
         );
         let table = state.threads.lock().unwrap();
         assert!(
             table.threads[&id].cpu.is_some(),
-            "a refused notification start took the thread's CPU out of the table"
+            "a deferred notification start took the thread's CPU out of the table"
         );
         assert_eq!(
             table.threads[&id].attach_cutoff,
             Some(u64::MAX),
             "a take that never started consumed the attach cutoff"
         );
+        assert!(
+            !table.queue.contains(&id),
+            "take_thread queued a deferred thread: apply_stop would queue it twice"
+        );
+    }
+}
+
+#[cfg(test)]
+mod thread_notification_tests {
+    use super::{ATTACH_DEFERRAL_LIMIT, Outcome, ScheduleReport, Scheduler, Stop, Turn};
+    use crate::cpu::{CpuState, Register};
+    use crate::import_table::ImportName;
+    use crate::imports::{ImportRegistry, Win64Args};
+    use crate::memory::{GuestMemory, MemoryPermissions};
+    use crate::services::modules::{
+        DetachInit, DynamicModuleRegistration, register_dynamic_module,
+    };
+    use crate::services::{MockClock, ServicesState, register_standard_services};
+    use std::sync::Arc;
+
+    /// Model a pick: `next_ready` removes exactly one queue entry before the
+    /// take, so a take that queued its thread again would be caught.
+    fn pick(state: &ServicesState, id: u32) {
+        let mut table = state.threads.lock().unwrap();
+        let position = table
+            .queue
+            .iter()
+            .position(|&queued| queued == id)
+            .expect("picked thread is queued");
+        table.queue.remove(position);
+        assert_eq!(
+            table.queue.iter().filter(|&&queued| queued == id).count(),
+            0,
+            "a pick left a duplicate queue entry"
+        );
+    }
+
+    fn queued_count(state: &ServicesState, id: u32) -> usize {
+        state
+            .threads
+            .lock()
+            .unwrap()
+            .queue
+            .iter()
+            .filter(|&&queued| queued == id)
+            .count()
+    }
+
+    /// Two threads with pending attach cutoffs while the first is still
+    /// notifying: each defers for a bounded number of takes, then starts its
+    /// attach alongside the owner instead of faulting. The deferred thread is
+    /// requeued exactly once per deferral (no duplicates), and both attaches
+    /// complete.
+    #[test]
+    fn two_attach_threads_complete_around_a_blocked_notifier() {
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let mut registry = ImportRegistry::new();
+        register_standard_services(&mut registry, Arc::clone(&state));
+        let modules = registry.module_catalog.get().expect("module catalog");
+        register_dynamic_module(
+            &registry,
+            DynamicModuleRegistration {
+                name: "notify.dll".into(),
+                base: 0x40_0000,
+                size: 0x1000,
+                exports: None,
+                detach: Some(DetachInit {
+                    tls_callbacks: Vec::new(),
+                    dll_main: 0x40_0100,
+                }),
+                batch_members: Vec::new(),
+            },
+        )
+        .unwrap();
+
+        let mut memory = GuestMemory::new();
+        // The attach notification writes its callback return address below
+        // RSP, so the main thread's stack must be mapped.
+        memory
+            .map_region(0x1000, 0x3000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        // `_Thrd_t` descriptor: thread handle then thread id.
+        memory
+            .map_region(0x5000, 0x1000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let main = CpuState::new(0x1000, 0x3000);
+        let main_id = state.attach_scheduler(&main, &memory).unwrap();
+
+        // Start a second guest thread through the ordinary CRT service so it
+        // carries the same pending attach cutoff a real worker gets.
+        const DESCRIPTOR: u64 = 0x5000;
+        let mut creator = main.clone();
+        creator.gs_base = 0x9000; // not a guest thread TEB
+        creator.set(Register::Rcx, DESCRIPTOR);
+        creator.set(Register::Rdx, 0x1000);
+        creator.set(Register::R8, 0);
+        let args = Win64Args::new(&creator);
+        let handler = registry
+            .resolve("msvcp140.dll", &ImportName::Name("_Thrd_create".into()))
+            .expect("_Thrd_create is a standard service")
+            .handler
+            .clone();
+        assert_eq!(
+            (handler)(&args, &mut creator, &mut memory).expect("_Thrd_create"),
+            0
+        );
+        let worker_id = memory.read_u32(DESCRIPTOR + 8).unwrap();
+        {
+            let mut table = state.threads.lock().unwrap();
+            table.threads.get_mut(&main_id).unwrap().attach_cutoff = Some(u64::MAX);
+        }
+        let scheduler = Scheduler::new(Arc::clone(&state), 1);
+
+        // Main starts its attach, then is rescheduled while the notification
+        // is still in flight: it is the notifying owner the worker waits on.
+        pick(&state, main_id);
+        let main_cpu = match scheduler.take_thread(&mut memory, Some(&registry), main_id) {
+            Ok(cpu) => cpu,
+            Err(_) => panic!("main attach starts with no notification in flight"),
+        };
+        assert!(modules.notifying());
+        {
+            let mut table = state.threads.lock().unwrap();
+            table.threads.get_mut(&main_id).unwrap().cpu = Some(main_cpu);
+            table.queue.push_back(main_id);
+        }
+
+        let mut takes = 0usize;
+        loop {
+            pick(&state, worker_id);
+            takes += 1;
+            match scheduler.take_thread(&mut memory, Some(&registry), worker_id) {
+                Ok(_) => break,
+                Err(Stop::Preempted { front: false }) => {
+                    assert!(
+                        takes <= ATTACH_DEFERRAL_LIMIT as usize,
+                        "the attach retried past its bound without overlapping"
+                    );
+                    {
+                        let table = state.threads.lock().unwrap();
+                        assert!(
+                            table.threads[&worker_id].cpu.is_some(),
+                            "a deferred take dropped the CPU"
+                        );
+                        assert!(
+                            table.threads[&worker_id].attach_cutoff.is_some(),
+                            "a deferred take consumed the attach cutoff"
+                        );
+                        assert!(
+                            !table.queue.contains(&worker_id),
+                            "take_thread queued the deferred thread: apply_stop would queue it twice"
+                        );
+                        assert_eq!(
+                            table.queue.front().copied(),
+                            Some(main_id),
+                            "the notifying owner was not front-queued"
+                        );
+                    }
+                    let mut report = ScheduleReport {
+                        outcome: Outcome::BudgetExhausted,
+                        instructions: 0,
+                        turns: 0,
+                        peak_threads: 0,
+                        main: main.clone(),
+                    };
+                    let turn = scheduler.apply_stop(
+                        worker_id,
+                        main_id,
+                        Stop::Preempted { front: false },
+                        100,
+                        0,
+                        None,
+                        0,
+                        &mut report,
+                    );
+                    assert!(matches!(turn, Turn::Continue));
+                    assert_eq!(
+                        queued_count(&state, worker_id),
+                        1,
+                        "a deferral left the thread queued more than once"
+                    );
+                }
+                Err(other) => panic!(
+                    "the attach faulted instead of deferring or overlapping: {}",
+                    match other {
+                        Stop::Outcome(Outcome::Fault { reason, .. }) => format!("{reason:?}"),
+                        _ => "non-fault stop".to_owned(),
+                    }
+                ),
+            }
+        }
+        assert_eq!(
+            takes,
+            ATTACH_DEFERRAL_LIMIT as usize + 1,
+            "the overlapping attach must start exactly when the budget is spent"
+        );
+        assert!(modules.notifying());
+        let table = state.threads.lock().unwrap();
+        assert!(
+            table.threads[&worker_id].notification.is_some(),
+            "the overlapping attach did not start"
+        );
+        let mut seen = std::collections::BTreeSet::new();
+        for &id in &table.queue {
+            assert!(seen.insert(id), "duplicate queue entry for thread {id}");
+        }
     }
 }
 
@@ -14488,7 +14942,7 @@ mod engagement_diagnostic_tests {
 #[cfg(test)]
 mod wave_take_hardening_tests {
     use super::{Outcome, Scheduler, SliceEngine, Stop, Turn};
-    use crate::cpu::{CpuState, ExitReason};
+    use crate::cpu::CpuState;
     use crate::imports::ImportRegistry;
     use crate::memory::{GuestMemory, MemoryPermissions};
     use crate::services::modules::{DetachInit, DynamicModuleRegistration};
@@ -14496,12 +14950,12 @@ mod wave_take_hardening_tests {
     use crate::services::{MockClock, ServicesState, register_standard_services};
     use std::sync::{Arc, Mutex};
 
-    /// A wave slice whose `take_thread` is refused by the module catalog (a
-    /// second DLL notification cannot start while one is in flight) must not
-    /// lose its CPU: it goes back on the ready queue and the next pick has to
-    /// be able to run it, not report `Ended` and strand it Ready/CPU-less.
+    /// A wave slice whose attach is deferred by the module catalog (another
+    /// DLL notification is in flight) must not lose its CPU: the take restores
+    /// it and `apply_stop` requeues the thread exactly once, so the next pick
+    /// can run it instead of reporting `Ended` and stranding it Ready/CPU-less.
     #[test]
-    fn a_refused_notification_keeps_the_threads_cpu_and_queue_slot() {
+    fn a_deferred_notification_keeps_the_threads_cpu_and_queue_slot() {
         let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
         let mut registry = ImportRegistry::new();
         register_standard_services(&mut registry, Arc::clone(&state));
@@ -14521,7 +14975,7 @@ mod wave_take_hardening_tests {
             },
         )
         .unwrap();
-        // Another slice is already notifying: a second begin is refused.
+        // Another slice is already notifying: the attach is deferred.
         assert_eq!(
             modules
                 .begin_thread_notification(Some(u64::MAX))
@@ -14533,40 +14987,49 @@ mod wave_take_hardening_tests {
         let mut memory = GuestMemory::new();
         let main = CpuState::new(0x1000, 0x2000);
         let main_id = state.attach_scheduler(&main, &memory).unwrap();
-        state
-            .threads
-            .lock()
-            .unwrap()
-            .threads
-            .get_mut(&main_id)
-            .unwrap()
-            .attach_cutoff = Some(u64::MAX);
+        {
+            let mut table = state.threads.lock().unwrap();
+            // Model the pick: `next_ready` removes the thread before the take.
+            table.queue.clear();
+            table.threads.get_mut(&main_id).unwrap().attach_cutoff = Some(u64::MAX);
+        }
         let scheduler = Scheduler::new(Arc::clone(&state), 1);
         let stop = scheduler
             .take_thread(&mut memory, Some(&registry), main_id)
-            .expect_err("the refused notification must fail the take");
-        assert!(matches!(
-            stop,
-            Stop::Outcome(Outcome::Fault {
-                reason: ExitReason::ServiceAbiViolation,
-                ..
-            })
-        ));
+            .expect_err("the deferred notification must not start the take");
+        assert!(matches!(stop, Stop::Preempted { front: false }));
+        {
+            let table = state.threads.lock().unwrap();
+            let thread = &table.threads[&main_id];
+            assert!(
+                thread.cpu.is_some(),
+                "the deferred take dropped the CPU: the thread would be stranded Ready/unqueued"
+            );
+            assert_eq!(
+                thread.attach_cutoff,
+                Some(u64::MAX),
+                "the unconsumed attach cutoff was lost"
+            );
+            assert_eq!(thread.run, RunState::Ready);
+            assert!(
+                !table.queue.contains(&main_id),
+                "take_thread queued the deferred thread: apply_stop would queue it twice"
+            );
+        }
+        let mut report = super::ScheduleReport {
+            outcome: Outcome::BudgetExhausted,
+            instructions: 0,
+            turns: 0,
+            peak_threads: 0,
+            main,
+        };
+        let turn = scheduler.apply_stop(main_id, main_id, stop, 100, 0, None, 0, &mut report);
+        assert!(matches!(turn, Turn::Continue));
         let table = state.threads.lock().unwrap();
-        let thread = &table.threads[&main_id];
-        assert!(
-            thread.cpu.is_some(),
-            "the refused take dropped the CPU: the thread would be stranded Ready/unqueued"
-        );
         assert_eq!(
-            thread.attach_cutoff,
-            Some(u64::MAX),
-            "the unconsumed attach cutoff was lost"
-        );
-        assert_eq!(thread.run, RunState::Ready);
-        assert!(
-            table.queue.contains(&main_id),
-            "a Ready thread is missing from the ready queue"
+            table.queue.iter().filter(|&&id| id == main_id).count(),
+            1,
+            "apply_stop must requeue the deferred thread exactly once"
         );
     }
 
@@ -14626,11 +15089,11 @@ mod wave_take_hardening_tests {
         );
     }
 
-    /// A refused DLL notification inside a real turn is reported as a fault,
-    /// and the thread is left queued (never Ready-but-unqueued) so the run
+    /// A deferred DLL notification inside a real turn is not a fault: the
+    /// thread keeps its CPU, `apply_stop` requeues it exactly once, and the run
     /// boundary sees a consistent table.
     #[test]
-    fn a_refused_notification_is_reported_and_the_thread_stays_queued() {
+    fn a_deferred_notification_is_not_a_fault_and_the_thread_stays_queued() {
         let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
         let mut registry = ImportRegistry::new();
         register_standard_services(&mut registry, Arc::clone(&state));
@@ -14684,22 +15147,17 @@ mod wave_take_hardening_tests {
         };
         let turn = scheduler.turn(&mut engine, &mut memory, main_id, 10_000, &mut report);
         assert!(
-            matches!(
-                turn,
-                Turn::Stop(Outcome::Fault {
-                    reason: ExitReason::ServiceAbiViolation,
-                    ..
-                })
-            ),
-            "the refused notification was not reported as a fault"
+            matches!(turn, Turn::Continue),
+            "a deferred notification must continue the turn, not fault it"
         );
         let table = state.threads.lock().unwrap();
         let thread = &table.threads[&main_id];
         assert_eq!(thread.run, RunState::Ready);
-        assert!(thread.cpu.is_some(), "the refused take dropped the CPU");
-        assert!(
-            table.queue.contains(&main_id),
-            "the faulted thread was left Ready and unqueued"
+        assert!(thread.cpu.is_some(), "the deferred take dropped the CPU");
+        assert_eq!(
+            table.queue.iter().filter(|&&id| id == main_id).count(),
+            1,
+            "the deferred thread must be queued exactly once"
         );
         let facts: Vec<(u32, bool, bool, bool)> = table
             .threads
@@ -14775,6 +15233,7 @@ mod host_slice_worker_tests {
 mod park_bookkeeping_tests {
     use super::{
         FutexRecheck, Outcome, ScheduleReport, Scheduler, Stop, Turn, park_blocked_bookkeeping,
+        park_postcondition_violations,
     };
     use crate::cpu::CpuState;
     use crate::memory::GuestMemory;
@@ -14789,6 +15248,9 @@ mod park_bookkeeping_tests {
         id: u32,
         run: RunState,
         queue: Vec<u32>,
+        cpu_present: bool,
+        suspended: bool,
+        host_parked: Vec<u32>,
         gate_generation: Option<u64>,
         gate_probe_mask: u32,
         gate_next_deadline: Option<u64>,
@@ -14840,12 +15302,22 @@ mod park_bookkeeping_tests {
                 3,
             );
         }
+        let host_parked: Vec<u32> = scheduler
+            .host_parked
+            .lock()
+            .unwrap()
+            .iter()
+            .copied()
+            .collect();
         let table = state.threads.lock().unwrap();
         let cache = scheduler.wake_gate_cache.lock().unwrap();
         ParkSnapshot {
             id,
             run: table.threads[&id].run,
             queue: table.queue.iter().copied().collect(),
+            cpu_present: table.threads[&id].cpu.is_some(),
+            suspended: table.threads[&id].suspend != 0,
+            host_parked,
             gate_generation: cache.generation,
             gate_probe_mask: cache.probe_mask,
             gate_next_deadline: cache.next_deadline,
@@ -14870,6 +15342,105 @@ mod park_bookkeeping_tests {
         assert_eq!(from_function.dispatch_turn.get(&from_function.id), Some(&7));
         assert_eq!(from_function.tried.get(&from_function.id), Some(&3));
         assert!(from_function.futex.contains_key(&(from_function.id, 1)));
+    }
+
+    /// Forced interleaving: put the one live thread into every table-state
+    /// combination (Blocked vs Ready, CPU present vs absent, queued vs not)
+    /// and fold a matching stop. A missing CPU is paired with a host park,
+    /// the only legitimate reason it is out of the table outside a wave. The
+    /// postcondition must hold afterwards: every Ready, non-suspended thread
+    /// is queued and has a CPU or is in host_parked.
+    #[test]
+    fn every_park_interleaving_keeps_ready_threads_queued_and_owned() {
+        for run in [RunState::Ready, RunState::Blocked(1)] {
+            for cpu_present in [false, true] {
+                for was_queued in [false, true] {
+                    let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+                    let memory = GuestMemory::new();
+                    let mut main = CpuState::new(0x1000, 0x2000);
+                    main.gs_base = 0x7000;
+                    let id = state.attach_scheduler(&main, &memory).unwrap();
+                    let mut scheduler = Scheduler::new(Arc::clone(&state), 1);
+                    scheduler.futex_recheck_enabled = true;
+                    {
+                        let mut table = state.threads.lock().unwrap();
+                        let thread = table.threads.get_mut(&id).unwrap();
+                        thread.run = run;
+                        if !cpu_present {
+                            thread.cpu = None;
+                        }
+                        table.queue.clear();
+                        if was_queued {
+                            table.queue.push_back(id);
+                        }
+                    }
+                    if !cpu_present {
+                        scheduler.host_parked.lock().unwrap().insert(id);
+                    }
+                    // Both stops leave the run state as it was: an outcome
+                    // requeues only if unqueued, and a park blocks.
+                    let stop = if run == RunState::Ready {
+                        Stop::Outcome(Outcome::BudgetExhausted)
+                    } else {
+                        Stop::Blocked
+                    };
+                    let mut report = ScheduleReport {
+                        outcome: Outcome::BudgetExhausted,
+                        instructions: 0,
+                        turns: 0,
+                        peak_threads: 0,
+                        main: main.clone(),
+                    };
+                    let _ = scheduler.apply_stop(id, id, stop, 100, 0, None, 0, &mut report);
+                    let parked: Vec<u32> = scheduler
+                        .host_parked
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .copied()
+                        .collect();
+                    let table = state.threads.lock().unwrap();
+                    let facts: Vec<(u32, bool, bool, bool)> = table
+                        .threads
+                        .iter()
+                        .map(|(&id, thread)| {
+                            (
+                                id,
+                                thread.run == RunState::Ready,
+                                thread.suspend != 0,
+                                thread.cpu.is_some(),
+                            )
+                        })
+                        .collect();
+                    let queued: Vec<u32> = table.queue.iter().copied().collect();
+                    assert_eq!(
+                        park_postcondition_violations(&facts, &queued, &parked),
+                        (Vec::new(), Vec::new()),
+                        "run={run:?} cpu_present={cpu_present} was_queued={was_queued} \
+                         queue={queued:?} host_parked={parked:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The postcondition is not vacuous: it names a Ready thread that left the
+    /// queue or lost its CPU without a host park, and ignores a suspended one.
+    #[test]
+    fn the_park_postcondition_flags_lost_ready_threads() {
+        // (id, ready, suspended, cpu_present)
+        let facts = [
+            (1, true, false, true),   // ready, queued, owned: fine
+            (2, true, false, true),   // ready but not queued: flagged
+            (3, true, false, false),  // ready, no CPU, not parked: flagged
+            (4, true, false, false),  // ready, no CPU, host-parked: fine
+            (5, true, true, false),   // suspended: not judged
+            (6, false, false, false), // blocked: not judged here
+        ];
+        assert_eq!(
+            park_postcondition_violations(&facts, &[1, 3, 4, 5], &[4]),
+            (vec![2], vec![3])
+        );
     }
 }
 

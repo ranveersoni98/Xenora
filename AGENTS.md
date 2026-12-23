@@ -88,3 +88,8 @@ Preserve the configured Git author and committer identity.
 ## Ownership
 
 Xbox and claims owns public console research. ISA owns the decoder and oracle fixtures. Compiler owns the parser, IR and MSL. Metal owns the native GPU backend. Testing owns the independent reference and fixture validation. Infrastructure owns shared Cargo configuration, policies and the CPU boundary. R1 independently audits claims and release evidence. R2 independently validates semantic expectations and mutation results.
+
+## Naming in committed material
+
+- Never mention the explicit name of any game, or of any sibling reference project, in committed material - code, comments, docs, commit messages or PR text. Use "the title", "the game", or describe the behaviour instead.
+- This includes short forms and abbreviations of a title, and project names used as provenance. If a name is genuinely needed for clarity, it belongs only in untracked local notes or under artifacts/.

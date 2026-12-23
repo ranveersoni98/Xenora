@@ -5,23 +5,26 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+/// One `TASK_VM_INFO` capture of this process. Every counter is `Option`:
+/// `None` means the running kernel or platform did not provide it, which is
+/// different from a genuine zero.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct HostMemorySnapshot {
-    pub(crate) resident_bytes: Option<u64>,
-    pub(crate) physical_footprint_bytes: Option<u64>,
-    pub(crate) compressed_bytes: Option<u64>,
-    pub(crate) anonymous_bytes: Option<u64>,
+pub struct HostMemorySnapshot {
+    pub resident_bytes: Option<u64>,
+    pub physical_footprint_bytes: Option<u64>,
+    pub compressed_bytes: Option<u64>,
+    pub anonymous_bytes: Option<u64>,
     /// `purgeable_volatile_resident` (REV0): resident purgeable-volatile
     /// bytes, droppable by the kernel under memory pressure.
-    pub(crate) purgeable_volatile_resident_bytes: Option<u64>,
+    pub purgeable_volatile_resident_bytes: Option<u64>,
     /// `ledger_phys_footprint_peak` (REV3, signed ledger accounting).
-    pub(crate) ledger_phys_footprint_peak_bytes: Option<u64>,
+    pub ledger_phys_footprint_peak_bytes: Option<u64>,
     /// `ledger_purgeable_nonvolatile` (REV3, signed ledger accounting).
-    pub(crate) ledger_purgeable_nonvolatile_bytes: Option<u64>,
+    pub ledger_purgeable_nonvolatile_bytes: Option<u64>,
     /// `ledger_purgeable_volatile` (REV3, signed ledger accounting).
-    pub(crate) ledger_purgeable_volatile_bytes: Option<u64>,
-    pub(crate) system_compressor_bytes: Option<u64>,
-    pub(crate) system_swap_used_bytes: Option<u64>,
+    pub ledger_purgeable_volatile_bytes: Option<u64>,
+    pub system_compressor_bytes: Option<u64>,
+    pub system_swap_used_bytes: Option<u64>,
 }
 
 /// Whether `[phase-footprint]` startup logging is enabled
@@ -70,7 +73,9 @@ pub fn log_phase_footprint_first_storage(storage_completed: u64) {
 }
 
 impl HostMemorySnapshot {
-    pub(crate) fn capture() -> Self {
+    /// Capture this process's native memory counters. Fields the running
+    /// kernel does not report stay `None`.
+    pub fn capture() -> Self {
         #[cfg(target_os = "macos")]
         {
             darwin::capture()

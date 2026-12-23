@@ -3,6 +3,15 @@
 //! Event, semaphore and mutex objects and waits. A wait that cannot
 //! resolve at once blocks the guest thread if a scheduler is attached, and is
 //! unsupported otherwise.
+//!
+//! A futex-word change is only a recheck hint, never a signal. For the
+//! futex-manager shape -- a single-object park on a slot semaphore -- the
+//! scheduler must transfer a real permit (a `ReleaseSemaphore` post) before the
+//! wait may complete. Completing it from the word alone would free a slot the
+//! futex word still names, because the guest's wait wrapper unregisters its
+//! slot as soon as the wait returns. A mutex wait is likewise completed only by
+//! a real ownership transfer. Event waits may use the hint, since the guest
+//! re-reads the latch and re-parks harmlessly.
 
 use super::threads::{Pending, PendingWait, ThreadTable, WaitProbe};
 use super::{
@@ -2370,6 +2379,17 @@ fn trace_wait_target(state: &Arc<ServicesState>, handle: u64, teb: u64, timeout:
     trace_handle_range("wait", handle, teb, &detail);
 }
 
+/// Whether a handle-range event with per-handle sequence `n` is printed.
+///
+/// Waits repeat by the thousand (a poll loop), so they are sampled. Inserts
+/// and releases are rare state changes and are exactly the events a
+/// handshake trace is read for: dropping a release because the same handle
+/// had already been waited on 12,000 times makes a completed C->D handshake
+/// look like "D was never posted". They are therefore never sampled out.
+fn handle_trace_sampled(kind: &str, n: u64) -> bool {
+    kind != "wait" || n <= 200 || n % 1000 == 0
+}
+
 fn trace_handle_range(kind: &str, handle: u64, teb: u64, detail: &str) {
     if !handle_trace_wanted(handle) {
         return;
@@ -2380,7 +2400,7 @@ fn trace_handle_range(kind: &str, handle: u64, teb: u64, detail: &str) {
         let mut counts = counts.lock().expect("handle trace counts");
         *counts.entry(handle).and_modify(|c| *c += 1).or_insert(1)
     };
-    if n <= 200 || n % 1000 == 0 {
+    if handle_trace_sampled(kind, n) {
         eprintln!("[handle-trace] {kind} handle={handle:#x} teb={teb:#x} n={n} {detail}");
     }
 }
@@ -3501,6 +3521,30 @@ mod tests {
         }
     }
 
+    /// A release or insert is a one-off state change and must always be
+    /// printed, however many waits the same handle accumulated first. The
+    /// C->D phase handshake in a long boot polls D thousands of times, so a
+    /// release sampled by the shared per-handle counter was invisible and the
+    /// completed handshake read as "D was never posted".
+    #[test]
+    fn handle_trace_keeps_every_release_and_insert_past_the_wait_sample() {
+        assert!(handle_trace_sampled("wait", 1));
+        assert!(handle_trace_sampled("wait", 200));
+        assert!(!handle_trace_sampled("wait", 201));
+        assert!(!handle_trace_sampled("wait", 12_001));
+        assert!(handle_trace_sampled("wait", 13_000));
+        for n in [1, 201, 1_001, 12_001, 999_999] {
+            assert!(
+                handle_trace_sampled("release", n),
+                "a release at sequence {n} was sampled out"
+            );
+            assert!(
+                handle_trace_sampled("insert", n),
+                "an insert at sequence {n} was sampled out"
+            );
+        }
+    }
+
     #[test]
     fn release_semaphore_fails_whole_beyond_the_maximum() {
         let (state, mut memory) = test_state();
@@ -4004,6 +4048,72 @@ mod tests {
         );
         assert_eq!(resume_wait(&state, waiter), Some(Ok(WAIT_OBJECT_0)));
         match &*slot_state.lock().unwrap() {
+            Waitable::Semaphore { count, .. } => assert_eq!(*count, 0),
+            _ => panic!("expected a semaphore"),
+        }
+    }
+
+    /// The boundary of the word-wake rule: a word change is a recheck hint
+    /// that may complete an event wait (the guest re-reads the latch and
+    /// re-parks harmlessly), but a semaphore wait is a counting permit and
+    /// completes only when a real post transfers one.
+    #[test]
+    fn word_wake_hint_completes_an_event_but_never_a_semaphore_permit() {
+        let (state, mut memory) = test_state();
+
+        let event = create_event_typed(&state, TEST_TEB, 0, 0, 0, 0).unwrap();
+        let event_state = waitable_arc(&state, event);
+        let event_waiter = TEST_TEB + 0x1000;
+        park_wait(&state, event_waiter, vec![Arc::clone(&event_state)], false);
+        assert!(matches!(
+            resume_wait(&state, event_waiter),
+            Some(Err(ExitReason::GuestBlocked))
+        ));
+        state.note_word_woken(event_waiter);
+        assert_eq!(
+            resume_wait(&state, event_waiter),
+            Some(Ok(WAIT_OBJECT_0)),
+            "an event wait may use the word wake as a recheck hint"
+        );
+
+        let semaphore =
+            create_semaphore_typed(&state, &memory, TEST_TEB, 0, 0, 1, 0, true).unwrap();
+        let semaphore_state = waitable_arc(&state, semaphore);
+        let semaphore_waiter = TEST_TEB + 0x2000;
+        park_wait(
+            &state,
+            semaphore_waiter,
+            vec![Arc::clone(&semaphore_state)],
+            false,
+        );
+        assert!(matches!(
+            resume_wait(&state, semaphore_waiter),
+            Some(Err(ExitReason::GuestBlocked))
+        ));
+        // The futex-manager shape: a word change with no permit behind it.
+        state.note_word_woken(semaphore_waiter);
+        assert!(
+            matches!(
+                resume_wait(&state, semaphore_waiter),
+                Some(Err(ExitReason::GuestBlocked))
+            ),
+            "a word wake must not stand in for a semaphore permit"
+        );
+        match &*semaphore_state.lock().unwrap() {
+            Waitable::Semaphore { count, .. } => assert_eq!(*count, 0),
+            _ => panic!("expected a semaphore"),
+        }
+        // A real post is the only thing that completes it, and the permit is
+        // consumed by the waiter.
+        assert_eq!(
+            release_semaphore_typed(&state, &mut memory, TEST_TEB, semaphore, 1, 0).unwrap(),
+            1
+        );
+        assert_eq!(
+            resume_wait(&state, semaphore_waiter),
+            Some(Ok(WAIT_OBJECT_0))
+        );
+        match &*semaphore_state.lock().unwrap() {
             Waitable::Semaphore { count, .. } => assert_eq!(*count, 0),
             _ => panic!("expected a semaphore"),
         }

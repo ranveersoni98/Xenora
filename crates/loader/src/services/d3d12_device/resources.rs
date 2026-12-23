@@ -197,7 +197,7 @@ fn phoenix_v79_placed_linear_0x100_gate() {
 #[test]
 fn phoenix_v79_placed_linear_0x100_wave38_witness() {
     // pe-wave38.log rejects of this class (lines 625408, 625430, 1150802)
-    // returned rax=0x887a0004 via the buffer fallthrough below. Pin that
+    // returned rax=0x887a0004 via buffer fallthrough below. Pin that
     // code's meaning: DXGI_ERROR_UNSUPPORTED is a FAILED(hr) result (severity
     // bit set), not S_FALSE success, and `out` is zeroed before it is returned.
     assert_eq!(UNSUPPORTED, 0x887a_0004);

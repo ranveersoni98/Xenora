@@ -1130,7 +1130,7 @@
       "counts_toward_personal_workload": false,
       "issue": 417,
       "pr": 1522,
-      "test_status": "The original startup image exercises XGameRuntime and XAsync via the existing service registry.",
+      "test_status": "The original startup image exercises XGameRuntime and XAsync via existing service registry.",
       "limitations": "One synthetic linked library; no multi-library reference counts, InitializeWithOptions or Xbox behavior. Only the documented synthetic startup surface is covered.",
       "assignment_side": "personal"
     },

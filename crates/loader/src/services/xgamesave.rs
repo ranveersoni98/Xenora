@@ -59,13 +59,13 @@ enum AsyncValue {
     Status(u64),
 }
 
-/// Default persistent save root: the title's Documents save folder
+/// Default persistent save root: `~/Documents/Xenora/ExampleGame/saves`
 /// when `HOME` is absolute, else `None` (caller falls back to a temp dir).
 fn documents_save_root(home: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
     let home = PathBuf::from(home?);
     home.is_absolute().then(|| {
         home.join("Documents")
-            .join("Example Publisher")
+            .join("Xenora")
             .join("ExampleGame")
             .join("saves")
     })
@@ -1309,7 +1309,7 @@ mod tests {
         assert_eq!(
             documents_save_root(Some(std::ffi::OsStr::new("/home/tester"))),
             Some(PathBuf::from(
-                "/home/tester/Documents/Example Publisher/ExampleGame/saves"
+                "/home/tester/Documents/Xenora/ExampleGame/saves"
             ))
         );
         assert_eq!(documents_save_root(None), None);
@@ -1325,7 +1325,7 @@ mod tests {
             documents_save_root(Some(std::ffi::OsStr::new("/home/tester")))
                 .and_then(|root| root.parent().map(|parent| parent.to_path_buf())),
             Some(PathBuf::from(
-                "/home/tester/Documents/Example Publisher/ExampleGame"
+                "/home/tester/Documents/Xenora/ExampleGame"
             ))
         );
     }

@@ -98,7 +98,7 @@ impl GraphicsContext {
     /// check instead of once per slot is the batching the reference
     /// host applies when it resolves a whole table's views under one
     /// lock acquisition (`views_for_records` / `CheckedTables` in
-    /// the Rust reference port) rather than per record. Sound here because the
+    /// The Rust reference port) rather than per record. Sound here because the
     /// check runs under `&self` with no callback or mutation between
     /// slots, so a handle live at its first slot is live at every
     /// later slot of the same call. Only positives are cached: a dead
@@ -171,7 +171,7 @@ impl GraphicsContext {
     /// resource that no longer exists (larp F16/#4810: staged views outliving
     /// their textures), or when a buffer-form view's span runs past its
     /// resource's proven capacity — the spanning-view shape behind the
-    /// the GDK reference #278/#254 page faults (a view crossing its backing's end
+    /// The GDK reference #278/#254 page faults (a view crossing its backing's end
     /// must fault here on the CPU, not as a GPU address fault downstream;
     /// cf. #258/#295 making spanning lazy sections resident before use).
     /// Empty and null slots pass; their contents are still

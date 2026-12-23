@@ -428,7 +428,7 @@ fn guest_qos_restore(previous: u32) -> u32 {
 /// RAII guard raising the calling host thread to USER_INITIATED for
 /// one guest startup and restoring its saved previous QoS on drop,
 /// on every return path of `run_startup_with`. Without this the
-/// thread running guest TLS/entry (and, via the cooperative
+/// thread running guest TLS/entry (and, via cooperative
 /// scheduler, every guest worker) stays at whatever class the
 /// spawner gave it — typically DEFAULT or UTILITY — and can be
 /// placed on efficiency cores under load. Background DS/pipeline

@@ -582,7 +582,7 @@ fn phoenix_storage_batch_signal_fence_after_copy_and_retains_until_drain() {
 
     // Batch 3: retention. The guest drops its own reference after
     // enqueueing the signal; the fence stays alive at 7 until the
-    // drain signals 9 (observed via the completion event), then the
+    // drain signals 9 (observed via completion event), then the
     // retained reference is dropped and the fence is destroyed.
     assert_eq!(
         invoke(

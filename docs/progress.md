@@ -1162,7 +1162,7 @@ decrement/increment CAS protocol on two simultaneous shared DBT slices,
 witnesses a two-waiter queue and requires the word to drain to zero
 (1 passed, 0 failed, 2520 filtered out).
 
-the Wine reference launcher reference for the same title: it reaches the account page,
+The Wine reference launcher reference for the same title: it reaches the account page,
 plays Bink, and shows the setup pages (verified by screenshots and
 its logs). Its bridge ABI must match its exe; a stale bridge makes
 the title abort in Game Init with an intentional null store.
@@ -1344,7 +1344,7 @@ progress.
 
 All Apple Silicon ports of the title under `~/Developer/clones-vi` were swept
 (the native Metal reference, the native reference port, larp, the city reference port, the GDK reference,
-the GDK reference-neonframes, native-victory-macos, the Rust reference port, the Metal reference port, vodka,
+gdk-neonframes-reference, native-victory-macos, the Rust reference port, the Metal reference port, vodka,
 the Wine reference launcher) for recursive descriptor traversal, descriptor caching, node
 re-entry, long-running graph bodies, worker-pool behaviour and the
 `platformcrc:`/`commoncrc:` path schemes. Evidence table:
@@ -1358,7 +1358,7 @@ re-entry, long-running graph bodies, worker-pool behaviour and the
 | native-victory-macos | Same platform doc, and the one directly transferable lesson: a recursive search to a fixed depth went exponential (9 s to minutes per program); replacing it with a greatest fixpoint plus memoized `(block, pred, succ)` reachability takes well under a second. | `docs/native-host.md:47`, `:84`, `:125`, `:546` |
 | the native reference port | Same platform doc; shader-side memoized OBDD checks with cycle-safe recursion capped at 32 phis. | `docs/native-host-platform.md:94`, `:132`, `:177`; `docs/native-host-shaders.md:1601`, `:1662-1663` |
 | the GDK reference | Placed-texture descriptor-cache sweep amortization only. | `docs/macos.md:113`; `README.md:294` |
-| the GDK reference-neonframes | Same descriptor-cache amortization. | `docs/macos.md:64`; `crates/gdk-gpu/src/descriptor/host.rs:1284` |
+| gdk-neonframes-reference | Same descriptor-cache amortization. | `docs/macos.md:64`; `crates/gdk-gpu/src/descriptor/host.rs:1284` |
 | larp | Hooks document the title's per-frame job graph (the settings node's condition at `vt+0x20`; the tick runs the graph) but not the resource graph. Troubleshooting documents RPF mount failures (exe must sit beside the archives) and truncated/zero-filled RPF files. | `crates/larp-game/src/hooks.rs:724`, `:1340`; `docs/troubleshooting-and-crashes.md:191-196` |
 | the city reference port | Same hooks and notes as larp. | `crates/larp-game/src/hooks.rs:724`, `:1348`; `docs/environment-variables.md:238` |
 | vodka | Same hooks; descriptor-cache poisoning fix (never cache fallbacks/refused views); "revisit only with matched clean runs" lesson. | `crates/larp-game/src/hooks.rs:718`, `:1232`; `CHANGELOG.md:131`; `docs/engineering/lessons.md:9` |
@@ -1373,7 +1373,7 @@ What transfers, and what does not:
 - The transferable pattern is the documented cost lesson: recursion over a
   shared/cyclic structure without memoization is exponential, and a visited
   or fixpoint set is the remedy (`native-victory-macos/docs/native-host.md:546`,
-  `the native reference port/docs/native-host-shaders.md:1601`). That matches the live
+  `native-reference/docs/native-host-shaders.md:1601`). That matches the live
   observation below - the same descriptor object is re-entered at
   increasing depth - and says the walk in the title is paying repeated work,
   not that Xenora hands it different bytes.

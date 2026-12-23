@@ -103,16 +103,16 @@ fn guest_drive_root_from_var(value: Option<std::ffi::OsString>) -> Option<std::p
     path.is_absolute().then_some(path)
 }
 
-/// Default persistent guest-drive root: the title's Documents save root
+/// Default persistent guest-drive root: `~/Documents/Xenora/ExampleGame/saves`
 /// when `HOME` is absolute, else `None`. Mirrors
 /// `documents_save_root` in `xgamesave.rs` exactly, so guest settings
 /// (`<root>/data/7952987A/settings.ini`) persist under the same `saves/`
-/// root as the XGameSave containers, inside the one title folder.
+/// root as the XGameSave containers, inside the one neutral game folder.
 fn documents_guest_drive_root(home: Option<&std::ffi::OsStr>) -> Option<std::path::PathBuf> {
     let home = std::path::PathBuf::from(home?);
     home.is_absolute().then(|| {
         home.join("Documents")
-            .join("Example Publisher")
+            .join("Xenora")
             .join("ExampleGame")
             .join("saves")
     })
@@ -879,7 +879,7 @@ mod guest_drive_persistence_tests {
     #[test]
     fn guest_drive_root_resolved_defaults_to_the_documents_title_dir() {
         let home = std::ffi::OsStr::new("/home/tester");
-        let documents = PathBuf::from("/home/tester/Documents/Example Publisher/ExampleGame/saves");
+        let documents = PathBuf::from("/home/tester/Documents/Xenora/ExampleGame/saves");
 
         assert_eq!(
             documents_guest_drive_root(Some(home)),
@@ -923,7 +923,7 @@ mod guest_drive_persistence_tests {
         // XGameSave containers under the same `saves/` root.
         assert_eq!(
             PathBuf::from(
-                "/home/tester/Documents/Example Publisher/ExampleGame/saves/data/7952987A/settings.ini"
+                "/home/tester/Documents/Xenora/ExampleGame/saves/data/7952987A/settings.ini"
             ),
             documents_guest_drive_root(Some(home))
                 .expect("absolute HOME")
@@ -951,7 +951,7 @@ mod guest_drive_persistence_tests {
         let _cleanup = Cleanup(home.clone());
         let root =
             documents_guest_drive_root(Some(home.as_os_str())).expect("absolute sandbox HOME");
-        assert_eq!(root, home.join("Documents/Example Publisher/ExampleGame/saves"));
+        assert_eq!(root, home.join("Documents/Xenora/ExampleGame/saves"));
         let key = "data\\7952987a\\settings.ini";
         let payload: &[u8] = b"brightness=0.7\naccepted=1\n";
         let host = root.join("data").join("7952987A").join("settings.ini");

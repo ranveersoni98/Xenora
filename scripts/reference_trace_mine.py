@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Mine a reference trace for synchronization evidence.
 
-Reads a the native reference port log (NATIVE_TRACE_HANDLES=1 and/or
+Reads a native reference port log (NATIVE_TRACE_HANDLES=1 and/or
 NATIVE_TRACE_RESUME=1) or a Wine server trace (WINEDEBUG=+server,...,
 see scripts/reference-trace.sh) and prints compact tables:
 
-BareMetal
+native
   * handle creations with their caller chain, semaphore initial/max,
   * wait/timeout/release records and the periodic semaphore ledger,
   * the handles waited most, and every handle waited but never released.
@@ -55,7 +55,7 @@ def detect_kind(lines):
     return "baremetal" if baremetal >= wine else "wine"
 
 
-# ---------------------------------------------------------------- BareMetal
+# ---------------------------------------------------------------- native
 
 BM_HANDLE = re.compile(r"handle (0x[0-9a-fA-F]+) \((\w+)\) made at image\+ \[([^\]]*)\]")
 BM_SEM = re.compile(r"semaphore (0x[0-9a-fA-F]+) initial (-?\d+) max (-?\d+)")
@@ -136,7 +136,7 @@ def mine_baremetal(path, lines, top):
     def released(o):
         return o["ledger_released"] if o["ledger_released"] is not None else o["releases"]
 
-    print(f"== BareMetal handle trace: {path} ==")
+    print(f"== native handle trace: {path} ==")
     print(
         f"objects: {len(objects)}  resume records: {len(resumes)}  "
         f"title thread exits: {thread_ends}"
@@ -390,7 +390,7 @@ def mine_wine(path, lines, top):
 # ---------------------------------------------------------------- main
 
 def main(argv):
-    parser = argparse.ArgumentParser(description="Mine a the native reference port or Wine reference trace.")
+    parser = argparse.ArgumentParser(description="Mine a native reference port or Wine reference trace.")
     parser.add_argument("log", help="log produced by scripts/reference-trace.sh")
     parser.add_argument("--kind", choices=("auto", "baremetal", "wine"), default="auto")
     parser.add_argument("--top", type=int, default=15, help="rows in ranked tables (default 15)")

@@ -12,7 +12,7 @@
 //!   shaders may read.
 //!
 //! Xbox register and root-constant assignments are not public. The ABI is
-//! therefore derived only from data the container states explicitly: the
+//! therefore derived only from data container states explicitly: the
 //! input-element declarations and the authored `FSSM` user-SGPR count. A
 //! shader that needs more than that is rejected by the shader compiler with a
 //! precise diagnostic instead of being given an invented assignment.

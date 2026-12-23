@@ -273,7 +273,7 @@ fn emit_translation_words(
 /// `MOVSXD` from memory), compares or tests, and NOPs: no store, call or
 /// arithmetic, so nothing the loop itself does can change its outcome
 /// between iterations. Only another agent writing the polled cell can end
-/// it — the shape the the native reference port lifter protects by promoting such reads
+/// it — the shape the native reference port lifter protects by promoting such reads
 /// to shared accesses so its C compiler cannot hoist them out of the loop.
 /// Xenora emits fixed ARM64 with no optimisation pass over the block, so
 /// a load cannot be hoisted here: every re-entry re-executes it. What a

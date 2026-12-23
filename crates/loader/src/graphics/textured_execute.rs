@@ -659,7 +659,7 @@ impl GraphicsContext {
     /// Read a single-level, single-layer tiled BC1/BC3/BC7 texture (the
     /// layout recorded in `swizzle_modes`) as tightly packed linear blocks
     /// of `texture_format`. The tiled bytes are read live (guest backing
-    /// when present, else the host shadow) and detiled — via the GPU
+    /// when present, else the host shadow) and detiled — via GPU
     /// upload path when it succeeds, otherwise via CPU
     /// `linearize_cpu_into` — into the same linear layout the
     /// uncompressed tiled branch returns for `Rgba8`. Detiling copies

@@ -46,8 +46,8 @@ pub(crate) const MAX_PRESENT_PLANES: usize = 8;
 /// across them. The entry cap alone left retained host memory
 /// proportional to frame size (256 frames of 4096x4096 RGBA8 would
 /// retain ~8 GiB of pixel clones) with no byte ceiling — the shape
-/// the Wine reference launcher's UMA work caps with a machine-scaled kept-level ceiling:
-/// sahib453/the Wine reference launcher PR #11 raised the 16 GB set's kept-mip ceiling from
+/// The Wine reference launcher's UMA work caps with a machine-scaled kept-level ceiling:
+/// The Wine reference launcher PR #11 raised the 16 GB set's kept-mip ceiling from
 /// its 128 MiB floor to 320 MiB (kept levels found 22-38% -> 53-71% at
 /// an unchanged 11.5 GiB peak), while issue #25 warns that the
 /// 16,384 MiB experiment there (about 3 GiB actually retained) must not
@@ -178,7 +178,7 @@ fn parse_present_bottom_first(value: Option<&str>) -> bool {
 
 /// The `XENORA_PRESENT_ORDER=bottom-first` switch, read once per process
 /// and cached like [`present_plane_env_override`]. Bottom-first is the
-/// the native reference port/the Metal reference port order: every plane is shown in title order with
+/// native-reference/the Metal reference port order: every plane is shown in title order with
 /// guest plane 0 as the opaque base, and a present whose plane 0 is
 /// missing is dropped rather than promoting a later plane. Explicit env
 /// use stays opt-in (see the rule order in
@@ -953,7 +953,7 @@ fn present_trace_sampled(sequence: u64) -> bool {
 /// size differs (nearest neighbour). By default overlay colours are
 /// straight alpha — weighted by the overlay's alpha at blend time
 /// (source alpha, destination one minus source alpha), matching
-/// the Metal reference port's native Metal present (`victory-metal/src/present.rs`,
+/// The Metal reference port's native Metal present (`victory-metal/src/present.rs`,
 /// `docs/macos.md` "Present planes": straight alpha is their stated
 /// guess for console plane compositing, with no placement or alpha
 /// mode decoded from the plane record): a transparent overlay leaves
@@ -2557,7 +2557,7 @@ impl GraphicsContext {
         // by construction. Defer the present instead of showing it: the
         // guest presents again next frame, and presenting now would
         // advance every plane's presented epoch and reset its draw count
-        // for a frame that never drew. the native reference port queues PresentX
+        // for a frame that never drew. The native reference port queues PresentX
         // behind the queue's held work for the same reason
         // (`native/title.rs` `present`: the action joins the held FIFO
         // and runs only once earlier work and fences release it), and
@@ -3218,7 +3218,7 @@ impl GraphicsContext {
             // Bottom-first with no admitted guest plane 0 (it was
             // unregistered at the service layer or rejected above):
             // drop the present rather than promoting a later plane to
-            // base, mirroring the native reference port/the Metal reference port. The guest re-presents
+            // base, mirroring native-reference/the Metal reference port. The guest re-presents
             // next frame; no epoch or draw count advances.
             if bottom_first
                 && present_log_once_new((queue.to_u64(), planes.len() as u64, "bottom-first"))
@@ -6501,7 +6501,7 @@ mod multiplane_present_tests {
             Some((0, "env-override"))
         );
         // Bottom-first: guest plane 0 is the base even over HDR10 and a
-        // larger drawn later plane (the the native reference port/the Metal reference port order), and
+        // larger drawn later plane (the native-reference/the Metal reference port order), and
         // with guest plane 0 absent there is no base at all — the
         // caller drops the present instead of promoting a later plane.
         assert_eq!(

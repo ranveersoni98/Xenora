@@ -235,7 +235,7 @@ impl StartupReport {
         )
     }
 
-    /// The same additive schema the CLI worker emits, built from milestones
+    /// The same additive schema CLI worker emits, built from milestones
     /// that this application session already recorded.
     pub fn compatibility_report_json(&self) -> String {
         let kinds: Vec<&'static str> = self.milestones.iter().map(Milestone::kind).collect();

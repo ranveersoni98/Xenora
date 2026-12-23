@@ -8159,7 +8159,7 @@ service kernel32.dll GetVolumePathNamesForVolumeNameA(name: ptr, out: ptr, capac
 service kernel32.dll GetDiskFreeSpaceA(root: ptr, sectors_out: ptr, bytes_out: ptr, free_out: ptr, total_out: ptr) -> u64
     handler get_disk_free_space_a
     status partial
-    fails 0 with ERROR_PATH_NOT_FOUND for a root that is not the volume, ERROR_INVALID_NAME for a malformed root and ERROR_NOACCESS for an unreadable root or invalid numeric output; unreadable stacked arguments stop the guest via the typed adapter
+    fails 0 with ERROR_PATH_NOT_FOUND for a root that is not the volume, ERROR_INVALID_NAME for a malformed root and ERROR_NOACCESS for an unreadable root or invalid numeric output; unreadable stacked arguments stop the guest via typed adapter
     ref fileapi.h GetDiskFreeSpaceA
     alias api-ms-win-core-file-l1-1-0.dll
     test runtime_file_types::legacy_disk_space_queries_use_the_explicit_root_and_check_all_outputs
@@ -8167,7 +8167,7 @@ service kernel32.dll GetDiskFreeSpaceA(root: ptr, sectors_out: ptr, bytes_out: p
 service kernel32.dll GetDiskFreeSpaceW(root: ptr, sectors_out: ptr, bytes_out: ptr, free_out: ptr, total_out: ptr) -> u64
     handler get_disk_free_space_w
     status partial
-    fails 0 with ERROR_PATH_NOT_FOUND for a root that is not the volume, ERROR_INVALID_NAME for a malformed root and ERROR_NOACCESS for an unreadable root or invalid numeric output; unreadable stacked arguments stop the guest via the typed adapter
+    fails 0 with ERROR_PATH_NOT_FOUND for a root that is not the volume, ERROR_INVALID_NAME for a malformed root and ERROR_NOACCESS for an unreadable root or invalid numeric output; unreadable stacked arguments stop the guest via typed adapter
     ref fileapi.h GetDiskFreeSpaceW
     alias api-ms-win-core-file-l1-1-0.dll
     test runtime_file_types::legacy_disk_space_queries_use_the_explicit_root_and_check_all_outputs

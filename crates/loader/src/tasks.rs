@@ -544,7 +544,7 @@ impl<T, E> Drop for TaskQueue<T, E> {
 // The guest paths live in `services/threads.rs::sleep_thread` — a timed
 // guest Sleep parks as `Pending::Sleep` with no yield on entry (a
 // yield-before-sleep once depressed the reference mixer's pacing), and
-// only `Sleep(0)` yields the guest turn via the scheduler switch flag;
+// only `Sleep(0)` yields the guest turn via scheduler switch flag;
 // neither calls host `sched_yield`. The test harnesses below poll
 // `dispatch_completion` (there is no blocking API) with a short sleep
 // instead of `yield_now`, keeping this file yield-free.

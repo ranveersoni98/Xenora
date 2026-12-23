@@ -662,7 +662,7 @@ pub fn render_scale_from_env() -> Option<f32> {
 ///   counts as present-bound only once the presenter closure has recorded
 ///   it (`present_bound`): either as the presented handle on the
 ///   single-handle present route, or — for multi-plane presents, which
-///   pass no single handle — via the consume-once pending frame produced
+///   pass no single handle — via consume-once pending frame produced
 ///   since the previous present whose extent matches the presented frame
 ///   (see `pending_frame_matches_present_extent`). First frames before any
 ///   present therefore stay unscaled. The pending-frame leg is weaker
@@ -1415,7 +1415,7 @@ impl BinaryArchiveSession {
                 }
                 let shader_validation = xenora_metal::archive::current_shader_validation();
                 home.join("Documents")
-                    .join("Example Publisher")
+                    .join("Xenora")
                     .join("ExampleGame")
                     .join("pso-cache")
                     .join(binary_archive_identity_dir(
@@ -3937,7 +3937,7 @@ fn sampled_texture_is_pinned(width: u32, height: u32) -> bool {
 /// Whether retaining a just-uploaded sampled texture is refused by
 /// the wired-memory guardrail: the device already reports allocated
 /// bytes at or above the governor *target* — the recommended working
-/// set minus the the Wine reference launcher headroom (`max(budget/16, 256 MiB)`, mirroring
+/// set minus the Wine reference launcher headroom (`max(budget/16, 256 MiB)`, mirroring
 /// `MetalDeviceMemory::target_bytes` in xenora-metal) — so retention
 /// stops before the hard recommendation, leaving headroom for the
 /// upload itself (already included in that reading). A zero

@@ -5,7 +5,7 @@ APIs through normal PE imports. They contain no external code, assets, runtime
 library or Windows SDK material. `resource-api.exe` has preferred base
 `0x150000000`; `resource-api.dll` has preferred base `0x150100000`. Both have a
 DIR64 relocation. The executable imports the DLL's `ResourceModuleBase`
-function, which returns the actual mapped DLL address via the PE linker's
+function, which returns the actual mapped DLL address via PE linker's
 `__ImageBase` symbol. The DLL has no initialization entry point.
 
 From the repository root, regenerate the checked-in binaries using

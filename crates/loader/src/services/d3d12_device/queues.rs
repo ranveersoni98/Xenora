@@ -186,7 +186,7 @@ fn phoenix_v36_2_barrier146(
     }
     if !legacy_global && scoped_candidate.is_none() {
         // Proper enhanced-barrier groups at 16-byte stride. Type 2 GLOBAL
-        // already admitted via the 32-byte shape also lands here and is
+        // already admitted via 32-byte shape also lands here and is
         // admitted with no array read. Everything is validated before the
         // command list is touched; recording below stays global UAV
         // ordering only (scoped=None), as before for buffer/global.

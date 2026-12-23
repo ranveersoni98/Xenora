@@ -95,7 +95,7 @@ impl NameStorage {
             // mappings. The memory methods do not register a thread or modify
             // scheduler state. Unlike a public VirtualAlloc, this mapping
             // cannot be released or reprotected through the guest APIs.
-            // Initialize it via the loader's checked permission-bypass writes,
+            // Initialize it via loader's checked permission-bypass writes,
             // then keep immutable names until this image actually retires.
             bytes.resize(bytes.len().next_multiple_of(8), 0);
             if bytes.len() > MAX_NAME_STORAGE - self.bytes {

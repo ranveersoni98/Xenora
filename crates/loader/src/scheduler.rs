@@ -368,7 +368,7 @@ pub struct Scheduler {
     // mutex: the credit is a hint only the scheduler thread produces and
     // consumes, and SeqCst keeps the mutex's ordering).
     releaser_boost: std::sync::atomic::AtomicU64,
-    // Last thread actually picked via the releaser tier. A releaser
+    // Last thread actually picked via releaser tier. A releaser
     // credit identical to this id is dropped at the next pick: without
     // the no-repeat rule, a thread that signals on most slices (cheap
     // wake-generation bumps during enumeration) re-earns the credit
@@ -385,7 +385,7 @@ pub struct Scheduler {
     last_releaser_pick: std::sync::atomic::AtomicU64,
     // Transitive-tier consecutive-pick streak and its env-gated cap
     // (`XENORA_TRANSITIVE_CAP`, 0 = unlimited/default). When capped,
-    // after N consecutive picks via the transitive tier the next pick
+    // after N consecutive picks via transitive tier the next pick
     // falls through to FIFO once and the streak resets — an experiment
     // for the startup shape where the transitive head is main and the
     // builder thread never gets a slice before main submits an empty
@@ -398,7 +398,7 @@ pub struct Scheduler {
     // `aging_k_from`): consecutive non-FIFO picks are counted in
     // `aging_streak`; once the streak reaches the cap, one pick is
     // forced to plain FIFO (boosted/front tiers suppressed for that
-    // pick and the streak resets via the FIFO tier). Bounds any
+    // pick and the streak resets via FIFO tier). Bounds any
     // Ready thread's wait regardless of tier re-minting — the
     // transitive cap alone cannot cover releaser/front-woken
     // alternation loops, and the transitive tier itself re-mints
@@ -544,7 +544,7 @@ pub struct Scheduler {
 struct PumpScratch {
     /// Fence-cell snapshot filled at the top of `pump_graphics`
     /// (before the graphics lock, preserving that lock ordering)
-    /// via the fill-buffer API in `fences.rs`: no intermediate
+    /// via fill-buffer API in `fences.rs`: no intermediate
     /// `Vec` is cloned per turn, and this buffer's capacity is
     /// retained across turns (`clear` + extend reuses the grown
     /// capacity in steady state). Zero semantic change.
@@ -4009,7 +4009,7 @@ impl Scheduler {
             .state
             .bink_open_calls
             .load(std::sync::atomic::Ordering::Relaxed);
-        // Copy-out snapshot, then drop the guard (the the Rust reference port
+        // Copy-out snapshot, then drop the guard (the Rust reference port
         // lock-free-check pattern: judge from an owned view, never
         // hold the lock across the work). `steps` is only consumed by
         // the final `table.cix_trace`, so holding the guard would keep
@@ -4131,7 +4131,7 @@ impl Scheduler {
                         .and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok())
                 });
                 let latch_watch = latch_watch_addr.and_then(|addr| memory.read_u32(addr).ok());
-                // Optional latch-counter watch via the guest global
+                // Optional latch-counter watch via guest global
                 // pointer (diagnostic): XENORA_LATCH_WATCH_GLOBAL holds
                 // the runtime address of a pointer cell whose target is
                 // the latch owner struct; the completion counter lives
@@ -6104,7 +6104,7 @@ impl Scheduler {
         }
     }
 
-    /// Last thread picked via the releaser tier (same encoding).
+    /// Last thread picked via releaser tier (same encoding).
     fn last_releaser_pick(&self) -> Option<u32> {
         match self
             .last_releaser_pick
@@ -6778,7 +6778,7 @@ impl Scheduler {
     /// `targets` selects whether each edge's diagnostic target
     /// string is built: the deadlock-cycle alarm prints them, the
     /// transitive-holder walk reads only owners, so the per-pick
-    /// scoped build (`transitive_edges`, via the shared
+    /// scoped build (`transitive_edges`, via shared
     /// `resolve_deadlock_edge`) passes `false` and skips the
     /// per-edge formatting allocation (owners, keys and cycle/head
     /// resolution never read `target`).
@@ -10268,7 +10268,7 @@ fn aging_streak_next(streak: u32, fifo: bool) -> u32 {
 
 /// The releaser credit honored at a pick: the one-turn credit only
 /// when no transitive head resolves and it does not name the thread
-/// picked via the releaser tier on the immediately preceding pick
+/// picked via releaser tier on the immediately preceding pick
 /// (`last_releaser_pick`, cleared by every non-releaser pick — see
 /// `last_releaser_after_pick`). Pure so the no-repeat/re-arm sequence
 /// is testable without a scheduler.
@@ -10285,7 +10285,7 @@ fn effective_releaser_credit(
 }
 
 /// Releaser-pick record after a successful pick: the picked id only
-/// when the pick came via the releaser tier, cleared on every other
+/// when the pick came via releaser tier, cleared on every other
 /// tier (front-woken, transitive, FIFO). Clearing on any non-releaser
 /// pick is the re-arm: without it a thread that won the releaser tier
 /// once can never win it again while the record survives, even after

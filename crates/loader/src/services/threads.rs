@@ -4511,7 +4511,7 @@ mod tests {
 
     #[test]
     fn detached_signal_still_advances_wake_epoch_without_switch_flag() {
-        // the Metal reference port parity (`host_posix/sync.rs:41-47`): the epoch bump in
+        // The Metal reference port parity (`host_posix/sync.rs:41-47`): the epoch bump in
         // `signalled()` is unconditional; only the wake syscall is gated
         // on waiters. Xenora's analogue gate was attachment: a signal
         // landing before the first attach, or between a budget-stop

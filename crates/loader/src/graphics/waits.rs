@@ -3,7 +3,7 @@
 // `GRAPHICS_WAIT_TRACE_MIN_MS` and held-signal enqueue/still-held
 // snapshots (sampled 1-in-128) are logged with queue/fence/value, so a
 // live run shows whether a CPU-held value wait stalls here the way
-// the native reference port #1085 stalls per command buffer (~0.7 s/CB). Logging
+// The native reference port #1085 stalls per command buffer (~0.7 s/CB). Logging
 // only: no wait, signal, or drain behaviour changes.
 const GRAPHICS_WAIT_TRACE_MIN_MS: u128 = 50;
 static GRAPHICS_WAIT_TRACE_ENABLED: OnceLock<bool> = OnceLock::new();
@@ -1042,7 +1042,7 @@ mod wait_promptness_tests {
 
     /// Native-fence context whose fake backend fails `Signal(5)` while
     /// `fail_five` is set and stores every other signal value as that
-    /// fence's completed value (per-fence, via the factory's initial
+    /// fence's completed value (per-fence, via factory's initial
     /// value). Other values (the gate's 3, a later signal's 7) succeed,
     /// so a test can prove a failed front signal blocks neither its own
     /// retry nor — in the forced drain — is overtaken by a later one.
@@ -1155,7 +1155,7 @@ mod wait_promptness_tests {
         assert!(g.queues[&queue].pending_signals.is_empty());
     }
 
-    /// Vodka#641 analogue
+    /// The Vulkan reference #641 analogue
     /// (`fence_wait_releases_the_following_signal_without_a_present`):
     /// a producer that advances `last_signal` without going through
     /// `fence_signal`/`queue_signal` — the residual state async

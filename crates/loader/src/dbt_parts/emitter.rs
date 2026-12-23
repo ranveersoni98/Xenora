@@ -85,7 +85,7 @@ impl Emitter<'_> {
             self.block_entry_watch(insn);
         }
         self.watch_pc(insn);
-        // CLWB fast path (an earlier emulator #899 patches CLWB to NOP on the first
+        // CLWB fast path (an earlier emulator patches CLWB to NOP on the first
         // VEH trap, cutting 2M+ traps to 4): the shared semantics only
         // reads one byte at the effective address, SeqCst-fences, and
         // discards it — a cache writeback moves no guest-visible state on

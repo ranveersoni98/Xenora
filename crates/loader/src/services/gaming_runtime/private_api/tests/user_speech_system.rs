@@ -76,7 +76,7 @@
         let handle = memory.read_u64(0x10090).unwrap();
         assert_ne!(handle, 0);
 
-        // Slot 14 XUserGetState(handle, &state): signed in (0), via the named
+        // Slot 14 XUserGetState(handle, &state): signed in (0), via named
         // export when one is registered, else the state-validated local slot.
         cpu.set(Register::Rcx, object);
         cpu.set(Register::Rdx, handle);

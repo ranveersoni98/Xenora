@@ -542,7 +542,7 @@ impl GraphicsContext {
     /// in `phoenix_v36_apply_command_at` enforce). Any root binding
     /// held without a bound root signature is incompatible. This is
     /// a structural lineage guard for the dispatch bound-check (the
-    /// an earlier emulator `bx_console_dispatch_bound` lesson: a wrong-kind
+    /// the console-dispatch-bound lesson: a wrong-kind
     /// view must never let a dispatch vanish silently); descriptor
     /// *contents* inside bound tables are not re-resolved here — the
     /// bind-time liveness check (`check_table_descriptors_live`)
@@ -1325,7 +1325,7 @@ mod dispatch_counted_drop_tests {
         assert_eq!(parse_concurrent_dispatch_threshold(Some("0")), 0);
         assert_eq!(
             DEFAULT_CONCURRENT_DISPATCH_THRESHOLD, 128,
-            "pinned default the the Wine reference launcher-shaped lookahead uses"
+            "pinned default the Wine reference launcher-shaped lookahead uses"
         );
     }
 

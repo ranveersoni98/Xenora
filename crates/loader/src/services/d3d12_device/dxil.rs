@@ -470,7 +470,7 @@ fn new_dxil_pipeline(
     m.write_u64(a.r9, ptr).map_err(ExitReason::MemoryFault)?;
     Ok(0)
 }
-/// Per-draw/per-list drop tracing is opt-in via the existing
+/// Per-draw/per-list drop tracing is opt-in via existing
 /// `XENORA_SLOT86_TRACE` flag, parsed once (cached) so hot paths pay one
 /// atomic load instead of an environment lookup per call. Counters always
 /// advance; a detailed line is emitted only for the first occurrence and

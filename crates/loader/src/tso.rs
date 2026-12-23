@@ -37,7 +37,7 @@
 //! keeps *later* accesses after it, so neither one orders the store/load
 //! pair; the full [`TsoWord::fence`] between them does. Publication is the
 //! second casualty: a waiter woken by a plain store to a flag may read the
-//! flag before the data the flag is supposed to publish unless the flag
+//! flag before the data flag is supposed to publish unless the flag
 //! store is a release store (and the waiter's read an acquire load).
 //! Finally, concurrent plain byte copies to the same word are a Rust data
 //! race and can tear or lose updates even when a per-region lock serializes

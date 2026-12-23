@@ -195,7 +195,7 @@ Fixed, with regression tests:
   `OpenProcessToken`/`DuplicateToken`/`SaferComputeTokenFromLevel`
   previously returned the shared `MACHINE_TOKEN` constant, which
   `CloseHandle` rejects and which makes duplicates alias the original.
-  They now mint distinct closable handles via the existing batch208
+  They now mint distinct closable handles via existing batch208
   registry; `DuplicateToken`'s second argument is the impersonation
   level (catalog corrected `access` → `level`) and is validated
   (≤3, `ERROR_BAD_IMPERSONATION_LEVEL` above an impersonation source).

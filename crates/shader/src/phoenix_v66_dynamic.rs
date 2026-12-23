@@ -67,7 +67,7 @@ pub enum PhoenixV66Step {
     },
     /// Dword at `byte_offset` of the buffer bound at entry SGPR `root`,
     /// loaded by the shader through the intact entry pair `(root, root+1)`.
-    /// Bound to `Uniform` at stage planning via the buffer's host slot.
+    /// Bound to `Uniform` at stage planning via buffer's host slot.
     Loaded {
         root: u8,
         byte_offset: u32,

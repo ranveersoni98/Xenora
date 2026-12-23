@@ -822,7 +822,7 @@ fn off_mode_scripted_snapshot(
 /// neutral snapshot and a zero button word then, which the caller
 /// discards), so a tap made while a pad was connected cannot leak onto
 /// slot 0 later when the pad unplugs; still-held keys keep publishing
-/// via the held set.
+/// via held set.
 fn auto_fallback_keyboard_state(
     shared: &SharedState,
     pad_present: bool,

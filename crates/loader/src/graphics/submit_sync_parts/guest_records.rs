@@ -24,7 +24,7 @@ impl GraphicsContext {
     /// model's per-slot key check at publish time.
     /// PHOENIX_V44_GUEST_RECORD_PARSE: parse a console constant-buffer
     /// descriptor record (32 bytes in a guest heap span) into a host CBV.
-    /// Layout (GDK reference, cross-checked in the the native reference port oracle's
+    /// Layout (GDK reference, cross-checked in the native reference port oracle's
     /// `guest_descriptor::buffer_words`): dword0 = address low, dword1 =
     /// address high (low 16 bits) | stride (16) << 16, dword2 = record
     /// count (16-byte units), dword3 = 0x0002_403C for constant buffers.

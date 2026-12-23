@@ -1310,8 +1310,8 @@ mod tests {
     fn sanitization_matches_the_documented_goldens() {
         for (identity, expected) in [
             ("Example Title", "Example-Title"),
-            ("Marvel's Spider-Man 2", "Marvel-s-Spider-Man-2"),
-            ("龍が如く 8", "龍が如く-8"),
+            ("Example's Game 2", "Example-s-Game-2"),
+            ("例のゲーム 8", "例のゲーム-8"),
             ("../../etc", "etc"),
             ("", "Unknown Game"),
             ("   ", "Unknown Game"),

@@ -1630,7 +1630,7 @@ impl NativeCompute {
     /// reopened copy of the file just written (see
     /// `replace_archive_after_save`), so no archive object is ever
     /// serialized twice; reported telemetry stays monotonic across the
-    /// replacement via the per-shard stats bases.
+    /// replacement via per-shard stats bases.
     pub fn save_binary_archive(&self, path: &std::path::Path) -> Result<Option<u64>, MetalError> {
         let mut guard = self
             .binary_archives

@@ -119,7 +119,7 @@ pub mod keycode {
 
 /// Which of the Wine reference launcher's keyboard tables a configuration reproduces.
 ///
-/// the Wine reference launcher (the reference port studied for the Xenora input layer) keeps three
+/// The Wine reference launcher (the reference port studied for the Xenora input layer) keeps three
 /// layouts: its legacy stand-in pad table, the pre-PR #21 launcher's fixed
 /// "Xbox" table, and the editable "Classic PC" profile read from
 /// `controls.ini`. [`KeyboardLayout::Pc`] is Xenora's default.
@@ -153,7 +153,7 @@ impl KeyboardLayout {
 
     /// Parses a layout name, ignoring surrounding whitespace and ASCII case.
     /// An empty or unknown name is the default, [`Self::Pc`], matching
-    /// the Wine reference launcher's `WINE_KEYMAP` spelling (its own default is its legacy
+    /// The Wine reference launcher's `WINE_KEYMAP` spelling (its own default is its legacy
     /// table, but Xenora standardizes on the comprehensive PC profile).
     #[must_use]
     pub fn parse(value: &str) -> Self {
@@ -242,7 +242,7 @@ const XBOX_BINDINGS: &[Binding] = &[
 /// Each entry is a `controls.ini` default mapped to the pad control the
 /// title's prompt for that action shows (the Wine reference launcher's `prompt_keys` table in
 /// `gameinput.rs`), plus the mode-specific keys that do not collide with a
-/// walking binding. the Wine reference launcher applies these through title state (driving,
+/// walking binding. The Wine reference launcher applies these through title state (driving,
 /// flying, map, weapon wheel); Xenora's translator has no title state, so
 /// the on-foot prompt meaning wins when one key means different things in
 /// different modes. The ambiguous keys are listed in
@@ -718,7 +718,7 @@ mod tests {
     }
 
     #[test]
-    fn pc_layout_follows_the_wine-reference_prompt_table() {
+    fn pc_layout_follows_the_reference_prompt_table() {
         // Pinned against the guest bit widths in `crate::pad::buttons`:
         // the PC profile maps controls.ini's defaults to the controls the
         // title prompts show. Tab is the weapon wheel (LB), Esc is the menu

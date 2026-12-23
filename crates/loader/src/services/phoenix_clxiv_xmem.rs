@@ -257,7 +257,7 @@ impl CallbackTask for Pending {
 }
 
 /// Title-hook dispatch installs by default, matching the reference
-/// clones (native-victory-macos, the GDK reference-neonframes), which dispatch
+/// clones (native-victory-macos, gdk-neonframes-reference), which dispatch
 /// through `__XMemAllocationHooks__` unconditionally and fall back to
 /// their default allocator when the table is absent. Existing run
 /// scripts set `XENORA_CLXIV_XMEM_HOOKS=1`; that value stays accepted.
@@ -883,7 +883,7 @@ mod tests {
             "{ptr:#x}"
         );
         // Freeing that fallback block through the installed dispatch
-        // releases it via the plain path and answers the void success.
+        // releases it via plain path and answers the void success.
         let free_args = Win64Args { rcx: ptr, ..args };
         assert!(matches!(
             registry

@@ -12,7 +12,7 @@ static DROPPED_COMPUTE_GROUPS: std::sync::atomic::AtomicU64 = std::sync::atomic:
 /// Guest dispatches dropped at *record* time because no pipeline was
 /// bound on the list (`cmd_dispatch_with_bound_pipeline`
 /// `Unbound` outcome; a bound pipeline is required before anything is
-/// recorded — the an earlier emulator `bx_console_dispatch_bound` lesson: an
+/// recorded — the console-dispatch-bound lesson: an
 /// unbound dispatch must never vanish without lineage). Counted
 /// separately from the execution drops above because these never
 /// reach execution: the guest call succeeds, nothing is recorded, and

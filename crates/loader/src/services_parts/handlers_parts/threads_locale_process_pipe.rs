@@ -57,7 +57,7 @@
     }
 
     /// _Thrd_sleep: park the calling thread for the requested duration.
-    /// Sleep semantics (audited against the the Wine reference launcher pacing lesson): a
+    /// Sleep semantics (audited against the Wine reference launcher pacing lesson): a
     /// timed duration parks in `sleep_thread` with no yield on entry —
     /// a yield before the timed wait depressed the reference mixer's
     /// pacing — and only a zero duration yields the guest turn there.

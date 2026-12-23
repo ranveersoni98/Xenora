@@ -3500,7 +3500,7 @@ where
             }
 
             // Depth-2 mailbox: drain the newest queued packet (if
-            // any) via the shared helper, folding guest-side
+            // any) via shared helper, folding guest-side
             // supersessions into dropped. Counting them keeps
             // presented + dropped == frames sent by the guest. The
             // older slack packet stays queued for the next iteration.

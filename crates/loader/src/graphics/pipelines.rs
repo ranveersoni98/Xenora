@@ -39,7 +39,7 @@ fn mrt_seed_take(size: usize) -> Vec<u8> {
 /// Bound first-time pipeline compilation process-wide, narrowly.
 ///
 /// History: this was a plain serial `Mutex` around every compiler
-/// callback. the Wine reference launcher PR #24 (sahib453/the Wine reference launcher) measured the parallel
+/// callback. The Wine reference launcher PR #24 (the Wine reference launcher) measured the parallel
 /// form of Metal shader conversion: handing ~3000 early pipelines to
 /// workers at once made the Metal Shader Converter return damaged
 /// libraries, with ~1150 pipelines refused (`Failed to materializeAll`,

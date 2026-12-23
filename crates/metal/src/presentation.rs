@@ -1560,7 +1560,7 @@ pub enum TemporalRoute {
     /// Conventional quad/blit scaling — today's behaviour for every
     /// packet that is not provably temporal-ready.
     Conventional,
-    /// Encode via the installed [`TemporalScalerStage`].
+    /// Encode via installed [`TemporalScalerStage`].
     Temporal,
 }
 
@@ -4760,7 +4760,7 @@ mod tests {
         assert_eq!(presenter.metalfx_mode(), MetalFxMode::Spatial);
         // 4x2 source, opaque gradient; the 2x spatial upscale (or the
         // logged bilinear fallback on unsupported hardware) must still
-        // land in the headless ring via the quad pass.
+        // land in the headless ring via quad pass.
         let mut pixels = vec![0u8; 4 * 2 * 4];
         for (index, px) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             px.copy_from_slice(&[(index * 32) as u8, 128, 255 - (index * 16) as u8, 255]);

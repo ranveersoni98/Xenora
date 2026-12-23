@@ -125,7 +125,7 @@ impl D3dFenceHandlers {
         matches!((self.add_ref)(&args, &mut cpu, memory), Ok(refs) if refs != 0)
     }
 
-    /// Signal via the fence's own Signal entry point (rcx=fence,
+    /// Signal via fence's own Signal entry point (rcx=fence,
     /// rdx=value). `Ok(0)` means completed; a nonzero HRESULT is the
     /// graphics layer's rejection (e.g. a decreasing value).
     fn signal(&self, fence: u64, value: u64, memory: &mut GuestMemory) -> Result<u64, ExitReason> {

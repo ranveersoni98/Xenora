@@ -3877,7 +3877,7 @@ fn lock_cmpxchg_spin_progresses_across_coalesced_slices() {
     assert!(cpu.get(Register::Rbp) & 0xFFFF_FFFF > 0);
 }
 
-/// the native reference port #1067 shape: a `SAR`/`SHL` by CL whose masked count is
+/// The native reference port #1067 shape: a `SAR`/`SHL` by CL whose masked count is
 /// zero must leave the destination and every flag exactly as the
 /// preceding `CMP` left them (Intel SDM: the count is masked first, and
 /// a zero masked count changes nothing). #1067 was a lifted-code bug

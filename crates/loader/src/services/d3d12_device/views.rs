@@ -1162,7 +1162,7 @@ fn cxliii_create_raw_srv_x(
                 Some(f) => Some(f),
                 None => {
                     // Placed MSAA textures carry upload=None in
-                    // ResourceInfo; resolve via the graphics registry.
+                    // ResourceInfo; resolve via graphics registry.
                     let dev_handle = o
                         .0
                         .get(&a.rcx)

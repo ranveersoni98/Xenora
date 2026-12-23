@@ -2237,7 +2237,7 @@ fn lift(
             // branch consumer later in the stage. The per-lane SSA model
             // executes every lane unconditionally, so an unconsumed EXEC
             // write is a no-op here; a later EXEC branch keeps the honest
-            // refusal via the branch's own unbound-EXEC errors.
+            // refusal via branch's own unbound-EXEC errors.
             Instruction::ScalarUnary {
                 op: xenora_decoder::ScalarUnaryOp::MovB32,
                 dst: 124,

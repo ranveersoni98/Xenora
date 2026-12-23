@@ -1002,7 +1002,7 @@ fn compile_graphics_with_stage_abi_and_enabled_color_targets_uncached(
     // perspective correction. One Metal stage-in field carries one
     // qualifier, so an attribute read both ways cannot stay a single
     // field. Split it instead (duplicate the attribute at the vertex
-    // stage with its original values, the the native reference port shape): the
+    // stage with its original values, the native reference port shape): the
     // original PARAM field stays center-perspective for the p1/p2
     // reads, and a `<index>_flat` copy at the spare locn8 carries the
     // identical float4 with Metal `flat` for the P0 reads. Metal flat

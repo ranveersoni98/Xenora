@@ -362,7 +362,7 @@ fn rejects_other_opcodes_and_noncanonical_operands() {
         (&[0x7e04_026b], "v_mov_b32_e32"), // VCC_HI is outside the source subset.
         (&[0x7d02_046b], "v_cmp_lt_i32_e32"), // VCC_HI source.
         (&[0x7d02_047e], "v_cmp_lt_i32_e32"), // EXEC_LO source.
-        // Inline 0.5 source (selector 240) now decodes via the float
+        // Inline 0.5 source (selector 240) now decodes via float
         // inline-constant selector mapping in vector_src0.
         (&[0x7d84_04f9, 0x0606_0601], "v_cmp_eq_u32_e32"), // SDWA.
         // The pinned gfx1030 XML lacks VOPC DPP and llvm-mc rejects this word.

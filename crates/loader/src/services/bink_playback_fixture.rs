@@ -1894,7 +1894,7 @@ fn native_open(
 /// real-image hit count from `module_store`, so one grep shows which
 /// path served the open. The real count stays 0 here by construction
 /// (this closure only runs on the fixture path); its value on the
-/// real path is observable only via the scheduler milestone line.
+/// real path is observable only via scheduler milestone line.
 fn bink_open_fixture_log_line(fixture_calls: u64, real_hits: u64) -> String {
     format!(
         "[bink-open] path=fixture bink_open_calls={fixture_calls} bink_real_open_hits={real_hits}"

@@ -25,7 +25,7 @@
 //! the prior address space and its metadata rather than merely unmapping the
 //! successful images. The single-image primitive is invoked without its own
 //! snapshot inside the batch: the batch snapshot (or a calling preparation's
-//! snapshot, via the without-snapshot entry points) is the one rollback
+//! snapshot, via without-snapshot entry points) is the one rollback
 //! authority, so peak host memory includes the live address space and one
 //! snapshot rather than one snapshot per attempted image. This is not the
 //! final memory-ownership or efficient reservation design.

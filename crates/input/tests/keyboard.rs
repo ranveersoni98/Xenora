@@ -75,7 +75,7 @@ fn starts_neutral() {
 }
 
 #[test]
-fn pc_defaults_follow_the_wine-reference_prompt_table() {
+fn pc_defaults_follow_the_reference_prompt_table() {
     // Every key is pressed alone and must produce exactly the prompt
     // control the Wine reference launcher's PC profile names for its action. The composite
     // controls (focus presses both sticks) are two bindings on one key.

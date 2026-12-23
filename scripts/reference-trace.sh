@@ -1,6 +1,6 @@
 #!/bin/bash
 # Reference-tracing kit: bounded, cleaned-up traces of the two reference
-# implementations (the native the native reference port port and the the Wine reference launcher/Wine launcher).
+# implementations (the native port and the Wine-based launcher).
 # See scripts/README-reference-trace.md.
 #
 #   scripts/reference-trace.sh baremetal [seconds]
@@ -15,18 +15,18 @@ set -uo pipefail
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 artifacts_dir="$repo_root/artifacts"
 
-baremetal_launcher="${NATIVE_LAUNCHER:-/Users/ranveersoni/Developer/clones-vi/the native reference port/tools/macos/run-native.sh}"
-wine-reference_dir="${WINE_DIR:-/Users/ranveersoni/Developer/clones-vi/the Wine reference launcher}"
-wine-reference_launcher="${WINE_LAUNCHER:-tools/macos/repro-native.sh}"
-wine-reference_exe="${WINE_GAME_EXE:-/Volumes/192.168.1.5/games/GuestPackage.Xbox.v1.0.2.1-RELEASE/game_scarlett_master.exe}"
+native_launcher="${NATIVE_LAUNCHER:-$HOME/Developer/reference/native-port/tools/macos/run-native.sh}"
+wine_dir="${WINE_DIR:-$HOME/Developer/reference/wine-launcher}"
+wine_launcher="${WINE_LAUNCHER:-tools/macos/repro-native.sh}"
+guest_exe="${GUEST_GAME_EXE:-$HOME/Developer/reference/game-package/game_scarlett_master.exe}"
 
 usage() {
     cat <<'EOF'
 Usage: reference-trace.sh [--dry-run] <baremetal|wine> [seconds]
 
-  baremetal [seconds]   Trace the native the native reference port port with handle and
+  baremetal [seconds]   Trace the native port with handle and
                         resume tracing on (default 120 seconds).
-  wine [seconds]        Trace the the Wine reference launcher/Wine launcher with server, module,
+  wine [seconds]        Trace the Wine-based launcher with server, module,
                         sync, thread, SEH and loaddll channels
                         (default 120 seconds).
 
@@ -40,7 +40,7 @@ The run is bounded by a hard timer, then every descendant is killed and the
 cleanup is verified with pgrep. Only one GPU job may run at a time.
 
 Overridable paths: NATIVE_LAUNCHER, WINE_DIR, WINE_LAUNCHER,
-WINE_GAME_EXE.
+GUEST_GAME_EXE.
 EOF
 }
 
@@ -76,19 +76,19 @@ hard_seconds=$seconds
 if [[ $mode == baremetal ]]; then
     # run-native.sh takes --seconds as a graceful stop; the hard timer is the
     # backstop for children it does not reap.
-    cmd=(/bin/bash "$baremetal_launcher" --seconds "$seconds")
+    cmd=(/bin/bash "$native_launcher" --seconds "$seconds")
     env_parts=(NATIVE_TRACE_HANDLES=1 NATIVE_TRACE_RESUME=1 NATIVE_LOG=info)
     workdir=$repo_root
     hard_seconds=$((seconds + 30))
 else
-    cmd=(/bin/bash "$wine-reference_launcher" "$wine-reference_exe")
+    cmd=(/bin/bash "$wine_launcher" "$guest_exe")
     env_parts=(
-        "WINE_GAME_EXE=$wine-reference_exe"
+        "GUEST_GAME_EXE=$guest_exe"
         'WINEDEBUG=+server,+module,+sync,+thread,+seh,+loaddll'
         WINE_LOG=info
         WINE_PREWARM=0
     )
-    workdir=$wine-reference_dir
+    workdir=$wine_dir
 fi
 
 ts=$(date +%Y%m%d-%H%M%S)
@@ -114,10 +114,10 @@ print_plan() {
 if (( dry_run )); then
     [[ -d "$workdir" ]] || printf '# note: %s does not exist\n' "$workdir"
     if [[ $mode == baremetal ]]; then
-        [[ -f "$baremetal_launcher" ]] || printf '# note: %s does not exist\n' "$baremetal_launcher"
+        [[ -f "$native_launcher" ]] || printf '# note: %s does not exist\n' "$native_launcher"
     else
-        [[ -f "$workdir/$wine-reference_launcher" ]] || printf '# note: %s does not exist\n' "$workdir/$wine-reference_launcher"
-        [[ -f "$wine-reference_exe" ]] || printf '# note: %s does not exist (set WINE_GAME_EXE)\n' "$wine-reference_exe"
+        [[ -f "$workdir/$wine_launcher" ]] || printf '# note: %s does not exist\n' "$workdir/$wine_launcher"
+        [[ -f "$guest_exe" ]] || printf '# note: %s does not exist (set GUEST_GAME_EXE)\n' "$guest_exe"
     fi
     print_plan
     exit 0
@@ -125,10 +125,10 @@ fi
 
 [[ -d "$workdir" ]] || { echo "reference-trace: no directory $workdir" >&2; exit 2; }
 if [[ $mode == baremetal ]]; then
-    [[ -f "$baremetal_launcher" ]] || { echo "reference-trace: no launcher $baremetal_launcher" >&2; exit 2; }
+    [[ -f "$native_launcher" ]] || { echo "reference-trace: no launcher $native_launcher" >&2; exit 2; }
 else
-    [[ -f "$workdir/$wine-reference_launcher" ]] || { echo "reference-trace: no launcher $workdir/$wine-reference_launcher" >&2; exit 2; }
-    [[ -f "$wine-reference_exe" ]] || { echo "reference-trace: no game executable $wine-reference_exe (set WINE_GAME_EXE)" >&2; exit 2; }
+    [[ -f "$workdir/$wine_launcher" ]] || { echo "reference-trace: no launcher $workdir/$wine_launcher" >&2; exit 2; }
+    [[ -f "$guest_exe" ]] || { echo "reference-trace: no game executable $guest_exe (set GUEST_GAME_EXE)" >&2; exit 2; }
 fi
 command -v python3 >/dev/null 2>&1 || { echo "reference-trace: python3 is needed to start the run in its own session" >&2; exit 2; }
 command -v pgrep >/dev/null 2>&1 || { echo "reference-trace: pgrep is needed to verify cleanup" >&2; exit 2; }

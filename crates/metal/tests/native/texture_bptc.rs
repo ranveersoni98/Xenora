@@ -548,7 +548,7 @@ fn upload_bytes(layers: &[Layer; 2]) -> Vec<u8> {
 fn reads_pitched_bc7_modes_across_mips_and_layers() {
     let format = BptcFormat::Bc7Unorm;
     // Rotation 1 swaps alpha and red; index selection 1 gives colour the
-    // 3-bit indices and alpha the 2-bit ones.
+    // 3-bit indices and alpha 2-bit ones.
     let rotated = bc7_mode4(
         1,
         1,
@@ -687,7 +687,7 @@ fn reads_pitched_bc7_modes_across_mips_and_layers() {
     );
     println!("observed reserved BC7 block on this device: {reserved:#010x}");
     // Mode 4 at layer 1 mip 1, rotation 1 and selection 1. Texel 0: colour
-    // uses the 3-bit index 2 (w = 18), (183, 72, 113); alpha the 2-bit index
+    // uses the 3-bit index 2 (w = 18), (183, 72, 113); alpha 2-bit index
     // 1 (w = 21), 171. Rotation 1 swaps alpha and red: (171, 72, 113, 183).
     assert_eq!(reads[1][1][0], 0xb771_48ab);
     println!(

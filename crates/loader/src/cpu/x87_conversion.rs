@@ -244,7 +244,7 @@ pub fn store_float(
                 return Ok(suppressed(UNDERFLOW));
             }
             // Round the original significand directly to the subnormal
-            // quantum, avoiding double rounding via the earlier normal result.
+            // quantum, avoiding double rounding via earlier normal result.
             if exponent < minimum_exponent {
                 let subnormal = round_right(
                     significand,

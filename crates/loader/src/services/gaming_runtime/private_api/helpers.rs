@@ -242,7 +242,7 @@ fn format_guid_bytes(guid: &[u8; 16]) -> String {
 
 /// Count one rejected `QueryApiImpl` probe and return its occurrence number
 /// when this occurrence earns a trace line (the first for the exact pair,
-/// then every 1024th, via the shared `init_rejection_sampled` predicate);
+/// then every 1024th, via shared `init_rejection_sampled` predicate);
 /// `None` when tracing is off or this repeat is sampled out.
 fn query_probe_occurrence(
     inner: &Arc<Mutex<Inner>>,

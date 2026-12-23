@@ -131,7 +131,7 @@ fn timeline_qos_disabled() -> bool {
 /// holds and submission collects lasting at least
 /// `WAIT_TRACE_MIN_MS` are logged with queue/value, so a live run
 /// shows whether a CPU-held value wait stalls here the way
-/// the native reference port #1085 stalls per command buffer (~0.7 s/CB). The
+/// The native reference port #1085 stalls per command buffer (~0.7 s/CB). The
 /// loader layer reads the same variable in `graphics/waits.rs`.
 const WAIT_TRACE_ENV_VAR: &str = "XENORA_WAIT_TRACE";
 const WAIT_TRACE_MIN_MS: u64 = 50;

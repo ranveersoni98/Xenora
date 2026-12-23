@@ -803,7 +803,7 @@ mod phoenix_iv_tests {
         create_xbox_device_object(&state, &objects, &mut memory, &DEVICE, 0x10100).unwrap();
         let device = memory.read_u64(0x10100).unwrap();
         memory.write_bytes(0x10040, &RTV_HEAP).unwrap();
-        // Two 4-slot RTV heaps via the standard 16-byte descriptor.
+        // Two 4-slot RTV heaps via standard 16-byte descriptor.
         let mut heap_desc = [0u8; 16];
         heap_desc[0..4].copy_from_slice(&2u32.to_le_bytes());
         heap_desc[4..8].copy_from_slice(&4u32.to_le_bytes());

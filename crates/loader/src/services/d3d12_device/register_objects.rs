@@ -3516,7 +3516,7 @@ pub(super) fn register_objects(
             cxx_vt[101] = trampoline(registry, "ListDriverHintX101");
         }
         // R4 slot 148 (AllocateUpload(size, align) -> guest ptr), newer
-        // only. Allocations are made inside GuestMemory via the heap
+        // only. Allocations are made inside GuestMemory via heap
         // allocation API, so the result is a real guest VA (never a host
         // pointer): each call gets its own aligned guest allocation whose
         // pointer stays stable. Per-(list, graphics handle) totals are
@@ -4512,7 +4512,7 @@ mod query_slot_tests {
             0xdead,
             "not-ready until retire"
         );
-        // Retire via the same transition the ListReset arms run.
+        // Retire via same transition the ListReset arms run.
         assert_eq!(recorder.lock().unwrap().on_list_reset(list), (1, 0));
         let ready = recorder
             .lock()

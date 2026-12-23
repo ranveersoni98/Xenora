@@ -3130,7 +3130,7 @@ fn apply_completed_periodic_save(inner: &ArchiveInner, state: &mut ArchiveState)
             // on disk is intact (failed saves discard their temp file),
             // so install a fresh empty object instead of retaining the
             // full serialized archive in RAM with no persistence path.
-            // Periodic saves stay disabled via the latch above, but
+            // Periodic saves stay disabled via latch above, but
             // harvesting must resume on the fresh object: fold+reset
             // the counters exactly like the success path, otherwise
             // the stale `recorded_functions` keeps `harvest_admission`

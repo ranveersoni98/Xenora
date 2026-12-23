@@ -12,10 +12,10 @@ build.
 ## Usage
 
 ```sh
-# Native the native reference port port, 120 seconds (the default):
+# Native port, 120 seconds (the default):
 scripts/reference-trace.sh baremetal 120
 
-# the Wine reference launcher launcher under Wine/CrossOver, 90 seconds:
+# Wine-based launcher under Wine/CrossOver, 90 seconds:
 scripts/reference-trace.sh wine 90
 
 # Print the exact working directory, environment and command, run nothing:
@@ -41,10 +41,10 @@ variables:
 
 | Variable | Default |
 | --- | --- |
-| `NATIVE_LAUNCHER` | `/Users/ranveersoni/Developer/clones-vi/the native reference port/tools/macos/run-native.sh` |
-| `WINE_DIR` | `/Users/ranveersoni/Developer/clones-vi/the Wine reference launcher` |
+| `NATIVE_LAUNCHER` | `~/Developer/reference/native-port/tools/macos/run-native.sh` |
+| `WINE_DIR` | `~/Developer/reference/wine-launcher` |
 | `WINE_LAUNCHER` | `tools/macos/repro-native.sh` (relative to `WINE_DIR`) |
-| `WINE_GAME_EXE` | `/Volumes/192.168.1.5/games/GuestPackage.Xbox.v1.0.2.1-RELEASE/game_scarlett_master.exe` |
+| `GUEST_GAME_EXE` | `$HOME/Developer/reference/game-package/game_scarlett_master.exe` |
 
 The `baremetal` mode needs the title's lift to already exist. If the launcher
 would have to lift the title (about 40 minutes), the trace timer ends the run
@@ -53,7 +53,7 @@ without the trace first.
 
 ## What each mode can and cannot see
 
-### `baremetal` (native the native reference port port)
+### `baremetal` (native port)
 
 Environment: `NATIVE_TRACE_HANDLES=1 NATIVE_TRACE_RESUME=1
 NATIVE_LOG=info`, then `run-native.sh --seconds N`.
@@ -79,10 +79,10 @@ Cannot see:
 - Anything from a run that never reached the title because of a lift or a
   startup failure.
 
-### `wine` (the Wine reference launcher launcher under Wine/CrossOver)
+### `wine` (Wine-based launcher under Wine/CrossOver)
 
 Environment: `WINEDEBUG=+server,+module,+sync,+thread,+seh,+loaddll
-WINE_LOG=info WINE_PREWARM=0`, plus `WINE_GAME_EXE`, then
+WINE_LOG=info WINE_PREWARM=0`, plus `GUEST_GAME_EXE`, then
 `tools/macos/repro-native.sh <exe>`.
 
 Can see:

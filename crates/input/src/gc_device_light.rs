@@ -197,7 +197,7 @@ pub enum Indicator {
     Off,
     /// The controller is assigned to a player slot, 0 to 3.
     ///
-    /// Higher values wrap around via the low two bits, matching the four
+    /// Higher values wrap around via low two bits, matching the four
     /// XInput slots Xenora publishes.
     Player(u8),
     /// The guest flagged the controller as faulty.

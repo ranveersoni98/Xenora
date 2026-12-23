@@ -370,7 +370,7 @@ pub struct GraphicsResource {
 /// either invalidate even when no counted store saw the write. The shape
 /// guess (one mip, one or two bytes a texel, no unordered-access view)
 /// is adapted from the native reference port's `textures::awaits_first_write`; the hot
-/// window and probe rotation follow its `hot_keys` notes and the the Metal reference port
+/// window and probe rotation follow its `hot_keys` notes and the Metal reference port
 /// movie-plane notes.
 pub(crate) const TEX_HASH_FRAME_BYTE_BUDGET: u64 = 64 << 20;
 /// Frames a mismatch is followed (its `doubt_until_frame` stays ahead)
@@ -5912,7 +5912,7 @@ impl Default for GraphicsContext {
 
 #[test]
 fn texture_level_arithmetic_saturates_past_the_chain() {
-    // A guest-supplied level is clamped to the texture's axes, as VODKA's
+    // A guest-supplied level is clamped to the texture's axes, as the Vulkan reference's
     // subresource ranges clamp each axis with `saturating_add(..).min(axis)`.
     assert_eq!(TextureFormat::level_extent(8, 4, 0), (8, 4));
     assert_eq!(TextureFormat::level_extent(8, 4, 3), (1, 1));

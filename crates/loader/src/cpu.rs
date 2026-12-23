@@ -2827,7 +2827,7 @@ impl<'a> Interpreter<'a> {
     /// two-operand included) with a register source/destination, plus
     /// NOP. Semantics are
     /// `x86_exec::execute`'s, mirrored arm for arm (same
-    /// `read_reg`/`write_reg`, same flag formulas via the `fast_*`
+    /// `read_reg`/`write_reg`, same flag formulas via `fast_*`
     /// helpers above, same next-RIP advance); the `fast_reg_op_tests`
     /// differential tests pin fast vs. `execute` on identical state.
     ///
@@ -3176,7 +3176,7 @@ impl<'a> Interpreter<'a> {
     /// handed to the next step's fetch: the same
     /// `MemoryFault(UnmappedAddress(0))` the fetch would produce, returned
     /// at the call site and sampled-logged by
-    /// [`observe_guest_null_dispatch`] (the the GDK reference #120 zeroed-vtable
+    /// [`observe_guest_null_dispatch`] (the GDK reference #120 zeroed-vtable
     /// call shape). RIP stays 0 and any pushed return address stays
     /// pushed, exactly as before this check.
     pub fn step(&mut self) -> Result<Option<ExitReason>, ExitReason> {

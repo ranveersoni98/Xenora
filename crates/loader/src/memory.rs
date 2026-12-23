@@ -610,16 +610,32 @@ fn phoenix_physical_fill(view: &PhoenixPhysicalSlice, offset: usize, len: usize,
 /// reader-writer lock, while the exclusive single-threaded path uses
 /// [`Self::get_mut`] and pays no lock at all.
 pub(crate) struct DenseRegion {
-    bytes: std::sync::RwLock<Vec<u8>>,
+    /// Shared so a zero-copy Metal wrapper can keep the allocation pinned
+    /// after this region (or its whole [`GuestMemory`]) is dropped. Only
+    /// explicit clones of the region deep-copy the bytes; the wrapper's
+    /// keeper is the sole other holder of this `Arc`.
+    bytes: Arc<std::sync::RwLock<Vec<u8>>>,
     /// Cached `bytes` length, so a lookup reads it without taking the lock.
     /// Only [`Self::resize`] changes it, under exclusive `&mut self`, so it
     /// always equals the vector's length while any `&self` reader runs.
     len: usize,
+    /// The page-aligned interior of `bytes`, wrapped as a shared
+    /// `MTLBuffer` once and reused by every later GPU read of this region.
+    /// Keeping it here ties its lifetime to the region; the wrapper's own
+    /// keeper keeps the bytes alive if the region is dropped first.
+    uma: Mutex<Option<DenseUmaView>>,
+}
+
+/// One cached no-copy Metal view of a dense region: `offset` is where the
+/// wrapped span starts inside the region's bytes.
+struct DenseUmaView {
+    buffer: xenora_metal::UmaSharedBuffer,
+    offset: usize,
 }
 
 impl Clone for DenseRegion {
     fn clone(&self) -> Self {
-        Self::new(self.bytes.read().unwrap_or_else(|e| e.into_inner()).clone())
+        Self::new(self.guard().clone())
     }
 }
 
@@ -627,12 +643,28 @@ impl DenseRegion {
     pub(crate) fn new(bytes: Vec<u8>) -> Self {
         Self {
             len: bytes.len(),
-            bytes: std::sync::RwLock::new(bytes),
+            bytes: Arc::new(std::sync::RwLock::new(bytes)),
+            uma: Mutex::new(None),
         }
     }
 
     fn guard(&self) -> std::sync::RwLockReadGuard<'_, Vec<u8>> {
         self.bytes.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Exclusive `Vec` access that never invalidates a live UMA wrapper.
+    /// When a wrapper's keeper holds a second `Arc` reference, the bytes
+    /// are copied into a fresh allocation first; the old allocation stays
+    /// untouched for the wrapper and this region moves to the copy.
+    fn exclusive_vec(&mut self) -> &mut Vec<u8> {
+        if Arc::strong_count(&self.bytes) > 1 {
+            let copy = self.guard().clone();
+            self.bytes = Arc::new(std::sync::RwLock::new(copy));
+        }
+        Arc::get_mut(&mut self.bytes)
+            .expect("sole strong reference after the split above")
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -646,7 +678,7 @@ impl DenseRegion {
         &mut self,
         new_len: usize,
     ) -> Result<(), std::collections::TryReserveError> {
-        let bytes = self.bytes.get_mut().unwrap_or_else(|e| e.into_inner());
+        let bytes = self.exclusive_vec();
         bytes.try_reserve_exact(new_len.saturating_sub(bytes.len()))?;
         bytes.resize(new_len, 0);
         self.len = bytes.len();
@@ -659,9 +691,10 @@ impl DenseRegion {
         self.guard().as_ptr()
     }
 
-    /// Exclusive access for the single-executor path: no lock is taken.
+    /// Exclusive access for the single-executor path: no lock is taken
+    /// unless a UMA wrapper still pins the current allocation.
     pub(crate) fn get_mut(&mut self) -> &mut Vec<u8> {
-        self.bytes.get_mut().unwrap_or_else(|e| e.into_inner())
+        self.exclusive_vec()
     }
 
     /// Run one exclusive window over the bytes through the region's own
@@ -703,7 +736,81 @@ impl DenseRegion {
     }
 
     pub(crate) fn into_bytes(self) -> Vec<u8> {
-        self.bytes.into_inner().unwrap_or_else(|e| e.into_inner())
+        match Arc::try_unwrap(self.bytes) {
+            Ok(bytes) => bytes.into_inner().unwrap_or_else(|e| e.into_inner()),
+            // A live UMA wrapper still pins the allocation: hand out a copy
+            // rather than freeing memory its `MTLBuffer` still references.
+            Err(shared) => shared
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+        }
+    }
+
+    /// The largest page-aligned interior of the bytes, aliased without a
+    /// copy, with its byte offset from the region start. Capped at Metal's
+    /// 64 MiB UMA limit. `None` when the region is too short to hold one
+    /// whole 16 KiB page inside its allocation.
+    ///
+    /// The returned region keeps the backing allocation alive through its
+    /// keeper, so it stays valid even after this `DenseRegion` is dropped.
+    pub(crate) fn shared_region(
+        &self,
+    ) -> Option<(xenora_metal::uma::SharedHostRegion, usize)> {
+        const PAGE: usize = xenora_metal::APPLE_VM_PAGE_SIZE;
+        let guard = self.guard();
+        let base = guard.as_ptr() as usize;
+        let len = guard.len();
+        drop(guard);
+        let start = base.checked_next_multiple_of(PAGE)?;
+        let end = base.checked_add(len)? & !(PAGE - 1);
+        let end = end.min(start.checked_add(xenora_metal::MAX_UMA_BUFFER_BYTES)?);
+        if start >= end {
+            return None;
+        }
+        let keeper = Arc::clone(&self.bytes);
+        // SAFETY: `start..end` lies inside the live allocation `len` bytes
+        // wide, is 16 KiB aligned and page-multiple, and `keeper` retains
+        // that allocation for at least as long as the returned region.
+        let region = unsafe {
+            xenora_metal::uma::SharedHostRegion::new(
+                std::ptr::NonNull::new(start as *mut u8)?,
+                end - start,
+                keeper,
+            )
+        }
+        .ok()?;
+        Some((region, start - base))
+    }
+
+    /// Wrap (once) and reuse the page-aligned interior of this region as a
+    /// shared `MTLBuffer`. `run` receives the buffer and the offset of the
+    /// requested span inside it, and returns `None` when the span does not
+    /// fit the wrapped window (the caller then falls back to copying).
+    ///
+    /// The wrapper stays cached here, so repeated GPU reads of the same
+    /// dense region reuse one `MTLBuffer` instead of re-wrapping or copying.
+    pub(crate) fn with_uma<R>(
+        &self,
+        compute: &xenora_metal::NativeCompute,
+        run: impl FnOnce(&xenora_metal::UmaSharedBuffer, usize) -> Option<R>,
+    ) -> Result<Option<R>, xenora_metal::MetalError> {
+        let mut slot = self.uma.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_none() {
+            let Some((region, offset)) = self.shared_region() else {
+                return Ok(None);
+            };
+            let buffer =
+                xenora_metal::UmaSharedBuffer::wrap_shared_region(compute.device(), region)?;
+            *slot = Some(DenseUmaView { buffer, offset });
+        }
+        let view = slot.as_ref().expect("cached UMA view");
+        Ok(run(&view.buffer, view.offset))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn keeper_strong_count(&self) -> usize {
+        Arc::strong_count(&self.bytes)
     }
 }
 

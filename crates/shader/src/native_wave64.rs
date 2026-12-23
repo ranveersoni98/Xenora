@@ -911,16 +911,24 @@ pub fn compile_alu_bound(
                 pointer_words[usize::from(dst)] = None;
                 continue;
             }
-            // PHOENIX_V70_READFIRSTLANE: true lane-0 read via the lane
-            // scratch exchange, for any source (uniform or varying).
+            // PHOENIX_V70_READFIRSTLANE: V_READFIRSTLANE_B32 reads the
+            // lowest EXEC-active lane (FindFirst1fromLSB(exec), lane 0 when
+            // EXEC is empty), not this lane's own 32-lane half. The Rust
+            // model (`Wave64::read_first_lane`) and the exchange helper
+            // (`x_readfirst64`) already implement that; this emitter used to
+            // read slot 0 unconditionally, which is wrong under divergence.
+            // Two exchanges: each lane publishes its EXEC bit, every lane
+            // finds the lowest set one, then the value exchange is indexed by
+            // that lane.
             Instruction::NativeReadFirstLane { dst, src } => {
                 if dst > 105 || pending[usize::from(dst)].is_some() {
                     return Err("readfirstlane operand or pending SGPR");
                 }
                 let value = source(src, &known, &scalar)?;
                 let name = format!("phoenix_v70_rfl_{lane_read_id}");
+                let first = format!("phoenix_v70_first_{lane_read_id}");
                 lane_read_id += 1;
-                writeln!(out,"phoenix_v16_lanes[lane]={value}; threadgroup_barrier(mem_flags::mem_threadgroup); uint {name}=phoenix_v16_lanes[0u]; threadgroup_barrier(mem_flags::mem_threadgroup);").unwrap();
+                writeln!(out,"phoenix_v16_lanes[lane]=phoenix_v16_exec?1u:0u; threadgroup_barrier(mem_flags::mem_threadgroup); uint {first}=64u; for(uint i=0u;i<64u;i++){{ if(phoenix_v16_lanes[i]!=0u){{ {first}=i; break; }} }} threadgroup_barrier(mem_flags::mem_threadgroup); phoenix_v16_lanes[lane]={value}; threadgroup_barrier(mem_flags::mem_threadgroup); {first}=({first}==64u)?0u:{first}; uint {name}=phoenix_v16_lanes[{first}]; threadgroup_barrier(mem_flags::mem_threadgroup);").unwrap();
                 scalar[usize::from(dst)] = Some(name);
                 pointer_words[usize::from(dst)] = None;
                 continue;
@@ -1456,6 +1464,37 @@ fn phoenix_v16_wave_read_and_exec() {
         Instruction::EndProgram,
     ];
     assert!(compile_alu(&bad, &abi).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn phoenix_v70_readfirstlane_uses_the_first_active_lane() {
+    let abi = AluAbi {
+        input_vgpr: 8,
+        lane_vgpr: None,
+        output_vgpr: 8,
+        scalar_words: vec![],
+    };
+    let ins = [
+        Instruction::NativeCmpxEqU32 { src: 8 },
+        Instruction::NativeReadFirstLane {
+            dst: 0,
+            src: VectorSource::Register(8),
+        },
+        Instruction::MoveB32 {
+            dst: 8,
+            src: VectorSource::Scalar(0),
+        },
+        Instruction::EndProgram,
+    ];
+    let msl = compile_alu(&ins, &abi).unwrap();
+    // The value exchange is indexed by the lowest EXEC-active lane, with
+    // lane 0 only for an empty mask; never by an unconditional slot 0.
+    assert!(msl.contains("phoenix_v70_first_0=64u"));
+    assert!(msl.contains("phoenix_v70_first_0=(phoenix_v70_first_0==64u)?0u:phoenix_v70_first_0"));
+    assert!(msl.contains("phoenix_v16_lanes[phoenix_v70_first_0]"));
+    assert!(!msl.contains("phoenix_v16_lanes[0u]"));
+    assert_eq!(msl.matches("threadgroup_barrier").count(), 4);
 }
 
 // PHOENIX_FIRST_LIGHT_V16

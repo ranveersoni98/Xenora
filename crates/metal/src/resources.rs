@@ -333,6 +333,38 @@ struct SendSync<T>(T);
 unsafe impl<T> Send for SendSync<T> {}
 unsafe impl<T> Sync for SendSync<T> {}
 
+/// Count of GPU submissions in flight against one arena's residency set.
+///
+/// `begin` runs under the arena lock immediately before a command buffer
+/// that uses the set is submitted; `end` runs after that command's
+/// completion wait (through [`InFlightGuard`]). This counts actual GPU
+/// work, unlike the live-handle accounting in `active_allocations`, so it
+/// alone decides whether the residency claim may be released or must be
+/// kept alive. Transitions saturate: a bookkeeping slip can under-count to
+/// zero but never wrap to `usize::MAX`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct InFlight(usize);
+
+impl InFlight {
+    /// No submission is outstanding: the residency claim may be released.
+    const fn idle(self) -> bool {
+        self.0 == 0
+    }
+
+    /// At least one submission is outstanding: the lease must be kept.
+    const fn busy(self) -> bool {
+        self.0 > 0
+    }
+
+    fn begin(&mut self) {
+        self.0 = self.0.saturating_add(1);
+    }
+
+    fn end(&mut self) {
+        self.0 = self.0.saturating_sub(1);
+    }
+}
+
 struct ArenaState {
     resident: bool,
     /// Instant of the last `requestResidency` on `residency_set`, for the
@@ -351,6 +383,12 @@ struct ArenaState {
     capacity: usize,
     used_bytes: usize,
     staging_count: usize,
+    /// GPU submissions in flight against `residency_set`: incremented
+    /// under this lock before a command buffer that uses the set is
+    /// submitted, decremented after its completion wait. Unlike
+    /// `active_allocations` (live handles), this counts actual GPU work,
+    /// so it alone decides whether the residency claim may be released.
+    in_flight: InFlight,
     identity: u64,
     next_id: u64,
     free_ranges: Vec<FreeRange>,
@@ -559,6 +597,34 @@ impl ArenaState {
     }
 }
 
+/// Keeps one GPU submission counted in [`ArenaState::in_flight`] until it
+/// is dropped, after the completion wait. Owning an `Arc` keeps the state
+/// alive even if every resource handle is released while the command
+/// buffer still references the residency set.
+struct InFlightGuard {
+    arena: Arc<Mutex<ArenaState>>,
+}
+
+impl InFlightGuard {
+    /// Record one submission as in flight. The caller holds the arena lock
+    /// (`state`) and passes the same arena, so the count and the residency
+    /// request that precedes submission are one critical section: an idle
+    /// sweep can never observe zero between the request and the submission.
+    fn begin(state: &mut ArenaState, arena: &Arc<Mutex<ArenaState>>) -> Self {
+        state.in_flight.begin();
+        Self {
+            arena: Arc::clone(arena),
+        }
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        let mut state = self.arena.lock().unwrap_or_else(PoisonError::into_inner);
+        state.in_flight.end();
+    }
+}
+
 impl Drop for ArenaState {
     fn drop(&mut self) {
         // Drain the creation queue before ending residency: an empty
@@ -592,8 +658,25 @@ impl Drop for ArenaState {
 
 static ARENAS: Mutex<Vec<std::sync::Weak<Mutex<ArenaState>>>> = Mutex::new(Vec::new());
 
+/// Whether an idle-arena sweep may end this arena's residency claim:
+/// resident with no GPU submission in flight. Cached live handles do not
+/// pin the claim; the next placement or use re-requests it. Pure, for
+/// unit tests.
+fn residency_may_end(resident: bool, in_flight: InFlight) -> bool {
+    resident && in_flight.idle()
+}
+
+/// Whether the detached-set keepalive should renew this arena's lease:
+/// resident with GPU work in flight. Idle sets are left to lapse; the next
+/// use re-requests. Pure, for unit tests.
+fn residency_should_renew(resident: bool, in_flight: InFlight) -> bool {
+    resident && in_flight.busy()
+}
+
 /// End idle residency claims without releasing the heap or changing its
-/// membership. The next placement requests residency under the same lock.
+/// membership. "Idle" means no GPU submission is in flight; live cached
+/// handles do not keep the claim. The next placement requests residency
+/// under the same lock.
 pub fn relieve_idle_heap_residency() {
     let arenas: Vec<_> = ARENAS
         .lock()
@@ -603,7 +686,7 @@ pub fn relieve_idle_heap_residency() {
         .collect();
     for arena in arenas {
         let mut state = arena.lock().unwrap_or_else(PoisonError::into_inner);
-        if state.resident && state.active_allocations() == 0 {
+        if residency_may_end(state.resident, state.in_flight) {
             autoreleasepool(|_| {
                 if let Some(command) = state.queue.0.commandBuffer() {
                     state.residency_set.0.endResidency();
@@ -683,13 +766,13 @@ fn keepalive_now_ms() -> u64 {
 /// allocates nothing; at most one caller per
 /// [`RESIDENCY_KEEPALIVE_INTERVAL_MS`] millisecond window sweeps.
 ///
-/// The sweep re-requests residency on every live, resident, allocated
-/// arena whose lease has aged past the cadence (per-arena timestamps
-/// are shared with the refresh-if-due use sites, so sites coalesce
-/// rather than double-request). There is no timer thread: refresh is
-/// lazy, coalesced onto presents/commits, and the next present after
-/// any stall renews every lease before its commit. Idle arenas
-/// (no live allocations) are skipped, matching
+/// The sweep re-requests residency on every resident arena with a GPU
+/// submission in flight whose lease has aged past the cadence (per-arena
+/// timestamps are shared with the refresh-if-due use sites, so sites
+/// coalesce rather than double-request). There is no timer thread: refresh
+/// is lazy, coalesced onto presents/commits, and the next present after
+/// any stall renews every lease before its commit. Idle arenas (nothing in
+/// flight) are skipped even when cached handles remain, matching
 /// `relieve_idle_heap_residency`'s policy of not pinning idle heaps;
 /// their next placement re-requests via `alloc_interval`.
 ///
@@ -717,7 +800,7 @@ pub(crate) fn refresh_detached_residency_keepalive() {
             continue;
         };
         let mut state = arena.lock().unwrap_or_else(PoisonError::into_inner);
-        if state.resident && state.active_allocations() > 0 {
+        if residency_should_renew(state.resident, state.in_flight) {
             state.request_residency_if_due(now);
         }
     }
@@ -779,6 +862,70 @@ mod residency_keepalive_tests {
         assert!(!try_claim_keepalive_sweep_at(&slot, 1_250));
         assert!(!try_claim_keepalive_sweep_at(&slot, 1_499));
         assert!(try_claim_keepalive_sweep_at(&slot, 1_500));
+    }
+}
+
+#[cfg(test)]
+mod in_flight_tests {
+    use super::*;
+
+    #[test]
+    fn begin_and_end_transition_table() {
+        // (before, is_begin, after): begin from any count stays busy; end
+        // from zero saturates instead of wrapping, and end from one
+        // returns to idle. Only zero is idle.
+        let cases = [
+            (0, true, 1),
+            (1, true, 2),
+            (usize::MAX, true, usize::MAX),
+            (0, false, 0),
+            (1, false, 0),
+            (2, false, 1),
+            (usize::MAX, false, usize::MAX - 1),
+        ];
+        for (before, is_begin, after) in cases {
+            let mut count = InFlight(before);
+            if is_begin {
+                count.begin();
+            } else {
+                count.end();
+            }
+            assert_eq!(count, InFlight(after), "before={before} begin={is_begin}");
+            assert_eq!(count.idle(), after == 0, "idle after {before}->{after}");
+            assert_eq!(count.busy(), after > 0, "busy after {before}->{after}");
+        }
+    }
+
+    #[test]
+    fn residency_decisions_follow_in_flight_not_live_handles() {
+        // Both decisions depend only on (resident, in_flight): a cached
+        // live handle is represented by in_flight == 0 and must not pin
+        // the claim, while any in-flight submission keeps the lease.
+        let cases = [
+            // resident, in_flight, may_end, should_renew
+            (false, 0, false, false),
+            (false, 1, false, false),
+            (true, 0, true, false),
+            (true, 1, false, true),
+            (true, 2, false, true),
+        ];
+        for (resident, count, may_end, should_renew) in cases {
+            let in_flight = InFlight(count);
+            assert_eq!(
+                residency_may_end(resident, in_flight),
+                may_end,
+                "may_end resident={resident} in_flight={count}"
+            );
+            assert_eq!(
+                residency_should_renew(resident, in_flight),
+                should_renew,
+                "renew resident={resident} in_flight={count}"
+            );
+            // A resident set is exactly one of releasable or renewable; a
+            // non-resident set is neither.
+            assert!(!(may_end && should_renew));
+            assert_eq!(may_end || should_renew, resident);
+        }
     }
 }
 
@@ -916,6 +1063,7 @@ impl HeapArena {
                 capacity: actual_capacity,
                 used_bytes: 0,
                 staging_count: 0,
+                in_flight: InFlight::default(),
                 identity,
                 next_id: 1,
                 free_ranges: vec![FreeRange {
@@ -1122,7 +1270,7 @@ impl HeapArena {
                 "resident compute input and output handles must not alias",
             ));
         }
-        let (in_buf, out_buf, residency_set) = {
+        let (in_buf, out_buf, residency_set, _in_flight) = {
             let mut state = self.lock();
             if !std::ptr::eq(Retained::as_ptr(&state.device.0), compute.device()) {
                 return Err(MetalError::new(
@@ -1135,7 +1283,11 @@ impl HeapArena {
             // Renew the detached lease if due, before the set is used
             // on the command buffer below (one comparison when fresh).
             state.request_residency_if_due(Instant::now());
-            (in_alloc, out_alloc, state.residency_set.clone())
+            // Count the submission before releasing the lock so an idle
+            // sweep cannot end residency between this request and the
+            // dispatch. The guard decrements after the completion wait.
+            let in_flight = InFlightGuard::begin(&mut state, &self.state);
+            (in_alloc, out_alloc, state.residency_set.clone(), in_flight)
         };
         compute.run_resident_words(
             source,
@@ -1347,6 +1499,9 @@ pub struct HeapTexture {
 pub(crate) struct ResidentSample<'a> {
     pub texture: &'a ProtocolObject<dyn MTLTexture>,
     pub residency: Retained<ProtocolObject<dyn MTLResidencySet>>,
+    /// Held until the caller's command buffer completed, so the arena's
+    /// residency claim cannot be released while the set is in use.
+    _in_flight: InFlightGuard,
 }
 
 impl HeapTexture {
@@ -1369,9 +1524,13 @@ impl HeapTexture {
         // sampling command buffer (one comparison when fresh). The
         // present-path sweep shares this timestamp, so the two coalesce.
         state.request_residency_if_due(Instant::now());
+        // The returned guard spans the caller's encoding, submission and
+        // completion wait; it drops when the sample does.
+        let in_flight = InFlightGuard::begin(&mut state, &self.arena);
         Ok(ResidentSample {
             texture: &texture.0,
             residency: state.residency_set.0.clone(),
+            _in_flight: in_flight,
         })
     }
 
@@ -1491,8 +1650,8 @@ impl HeapTexture {
                 "texture belongs to a different placement heap",
             ));
         }
-        let residency = {
-            let state = arena.lock();
+        let (residency, _in_flight) = {
+            let mut state = arena.lock();
             if state.storage != MTLStorageMode::Shared {
                 return Err(MetalError::new(
                     "buffer storage",
@@ -1505,7 +1664,11 @@ impl HeapTexture {
                     "command queue and texture must use the same device",
                 ));
             }
-            state.residency_set.clone()
+            // Count the readback before the staging interval is placed and
+            // the blit is submitted, so an idle sweep cannot end residency
+            // underneath it; the guard decrements after the completion wait.
+            let in_flight = InFlightGuard::begin(&mut state, &arena.state);
+            (state.residency_set.clone(), in_flight)
         };
         let row_bytes = width
             .checked_mul(4)

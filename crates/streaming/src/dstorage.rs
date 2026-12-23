@@ -767,6 +767,15 @@ impl DecodedCache {
             }
         }
     }
+
+    /// Release every cached payload but keep in-progress `flights`, so a
+    /// waiter still resolves and an allocation retry can reclaim the cache's
+    /// memory. Payloads already handed out as `Arc` copies stay valid.
+    fn release_all(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+        self.bytes = 0;
+    }
 }
 
 /// Outcome of starting a cacheable request.
@@ -857,6 +866,16 @@ impl SharedDecodeCache {
         let mut cache = self.lock();
         cache.set_budget(budget);
         self.budget.store(cache.budget, Ordering::Relaxed);
+    }
+
+    /// Drop the cache's payload ownership under allocation pressure. The
+    /// budget is unchanged and flights stay registered, so the cache refills
+    /// normally and identical concurrent requests still share a decode.
+    fn release_all(&self) {
+        if !self.enabled() {
+            return;
+        }
+        self.lock().release_all();
     }
 
     fn begin(&self, key: &DecodedKey) -> CacheLookup<'_> {
@@ -1510,11 +1529,33 @@ impl StorageFactory {
                 CacheLookup::Lead(guard) => leader = Some(guard),
             }
         }
-        let decoded = Self::decode_request(request);
+        let decoded = Self::decode_with_cache_retry(decode_cache, cache_key.is_some(), || {
+            Self::decode_request(request)
+        });
         if let Some(mut guard) = leader {
             decode_cache.complete(&mut guard, &decoded);
         }
         decoded
+    }
+
+    /// Decode with at most one retry after releasing the decode cache.
+    ///
+    /// Only an allocation failure is retried: the cache may hold reclaimable
+    /// decoded payloads, so dropping them can let the retry succeed. A codec,
+    /// size or range error is deterministic and would fail again. A request
+    /// that is not cacheable, or a disabled cache, can reclaim nothing.
+    fn decode_with_cache_retry(
+        decode_cache: &SharedDecodeCache,
+        cacheable: bool,
+        mut decode: impl FnMut() -> Result<Vec<u8>, StorageFailure>,
+    ) -> Result<Vec<u8>, StorageFailure> {
+        match decode() {
+            Err(StorageFailure::Allocation) if cacheable && decode_cache.enabled() => {
+                decode_cache.release_all();
+                decode()
+            }
+            result => result,
+        }
     }
 
     /// Decode one request without touching the cache. A compressed memory
@@ -1891,6 +1932,59 @@ mod tests {
         run_inline(&mut factory, queue, zlib_request(&first_source)).unwrap();
         let stats = factory.decode_cache_stats();
         assert_eq!((stats.hits, stats.misses), (0, 3));
+    }
+
+    #[test]
+    fn allocation_failure_releases_the_decode_cache_and_retries_once() {
+        let cache = SharedDecodeCache::new(DEFAULT_DECODE_CACHE_BYTES);
+        let source: Arc<[u8]> = Arc::from(ZLIB_SOURCE);
+        let key = decode_cache_key(&zlib_request(&source)).unwrap();
+        {
+            let mut held = cache.lock();
+            held.insert(&key, Arc::new(zlib_payload()));
+            assert!(held.bytes > 0);
+        }
+        let mut attempts = 0;
+        let decoded = StorageFactory::decode_with_cache_retry(&cache, true, || {
+            attempts += 1;
+            if attempts == 1 {
+                // The retry is only useful because the cache held bytes.
+                assert!(cache.stats().bytes > 0);
+                Err(StorageFailure::Allocation)
+            } else {
+                assert_eq!(cache.stats().bytes, 0);
+                Ok(vec![7])
+            }
+        })
+        .unwrap();
+        assert_eq!(decoded, vec![7]);
+        assert_eq!(attempts, 2);
+    }
+
+    #[test]
+    fn allocation_retry_is_skipped_without_a_cacheable_request_or_cache() {
+        for (cache_budget, cacheable) in [(0, true), (DEFAULT_DECODE_CACHE_BYTES, false)] {
+            let cache = SharedDecodeCache::new(cache_budget);
+            let mut attempts = 0;
+            let result = StorageFactory::decode_with_cache_retry(&cache, cacheable, || {
+                attempts += 1;
+                Err(StorageFailure::Allocation)
+            });
+            assert_eq!(result, Err(StorageFailure::Allocation));
+            assert_eq!(attempts, 1);
+        }
+    }
+
+    #[test]
+    fn a_second_allocation_failure_is_reported_after_one_retry() {
+        let cache = SharedDecodeCache::new(DEFAULT_DECODE_CACHE_BYTES);
+        let mut attempts = 0;
+        let result = StorageFactory::decode_with_cache_retry(&cache, true, || {
+            attempts += 1;
+            Err(StorageFailure::Allocation)
+        });
+        assert_eq!(result, Err(StorageFailure::Allocation));
+        assert_eq!(attempts, 2);
     }
 
     #[test]

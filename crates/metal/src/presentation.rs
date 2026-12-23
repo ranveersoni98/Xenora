@@ -240,8 +240,15 @@ impl PresentationResolution {
 }
 
 /// True when `width:height` equals 16:9 exactly.
+///
+/// Tested by divisibility rather than `width * 9 == height * 16`: 16 and 9
+/// are coprime, so a 16:9 extent is exactly `width = 16k`, `height = 9k`
+/// for one integer `k`. The product form overflows (`usize`) for large
+/// extents, which panics in a debug build; callers may pass unvalidated
+/// values (the CLI parses `--width`/`--height` as `usize` and calls this
+/// before its `1..=4096` range check).
 pub const fn is_16_by_9(width: usize, height: usize) -> bool {
-    width > 0 && height > 0 && width * 9 == height * 16
+    width > 0 && height > 0 && width % 16 == 0 && height % 9 == 0 && width / 16 == height / 9
 }
 
 /// Compute a centered letterboxed/pillarboxed rectangle `(x, y, width, height)`
@@ -4277,6 +4284,29 @@ mod tests {
         assert_eq!(retina_drawable_extent(960.0, 540.0, 2.0), (1920, 1080));
         assert_eq!(retina_drawable_extent(1280.0, 720.0, 2.0), (2560, 1440));
         assert_eq!(retina_drawable_extent(2560.0, 1440.0, 2.0), (4096, 2304));
+    }
+
+    #[test]
+    fn sixteen_by_nine_test_agrees_with_the_ratio_and_never_overflows() {
+        // Independent oracle over small extents: the exact rational test,
+        // computed in u128 so the oracle itself cannot overflow.
+        for width in 0usize..=512 {
+            for height in 0usize..=512 {
+                let expected = width > 0
+                    && height > 0
+                    && (width as u128) * 9 == (height as u128) * 16;
+                assert_eq!(
+                    is_16_by_9(width, height),
+                    expected,
+                    "is_16_by_9({width}, {height})"
+                );
+            }
+        }
+        // Values whose product overflows usize: the old form panicked in a
+        // debug build (and could wrap into a false positive in release).
+        assert!(!is_16_by_9(usize::MAX, 1));
+        assert!(!is_16_by_9(usize::MAX, usize::MAX));
+        assert!(!is_16_by_9(usize::MAX / 16, 1));
     }
 
     #[test]

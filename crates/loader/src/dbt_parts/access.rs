@@ -176,6 +176,13 @@ impl SharedPermit {
             }
         }
         state.in_block += 1;
+        // Every counted block belongs to a live shared slice. A block that
+        // outlived its permit would let the gate grant an exclusive window
+        // while translated code still runs.
+        debug_assert!(
+            state.in_block <= state.shared,
+            "a shared block ran without its slice's live permit"
+        );
         BlockPermit { _private: () }
     }
 }
@@ -265,6 +272,13 @@ impl ExclusiveWindow {
                 .unwrap_or_else(|e| e.into_inner())
                 .0;
         }
+        // Postcondition of the wait above: the window is granted only once
+        // no translated block runs. A block still running would make the
+        // exclusive `&mut GuestMemory` alias it with no quiescence.
+        debug_assert_eq!(
+            state.in_block, 0,
+            "exclusive window granted while translated code ran"
+        );
         state.exclusive_waiters -= 1;
         state.exclusive = true;
         drop(state);
@@ -508,6 +522,69 @@ mod access_tests {
             );
             std::thread::yield_now();
         }
+    }
+
+    /// Two free bodies (shared slices executing translated code) run at the
+    /// same time, and neither holds an exclusive window while it runs.
+    ///
+    /// Each body takes a shared permit and a block permit, then keeps its
+    /// block until both bodies have entered one and the test releases them.
+    /// If blocks were serialized by a global rendezvous, or an exclusive
+    /// window were in the way, the second body would park at `enter_block`
+    /// and the first would never see it enter, so the bounded receive fails.
+    /// While both blocks are held an exclusive window must be refused:
+    /// granting one would hand out `&mut GuestMemory` beside running
+    /// translated code.
+    #[test]
+    fn two_free_bodies_run_concurrently_without_an_exclusive_window() {
+        let memory = GuestMemory::new();
+        let (entered_tx, entered_rx) = mpsc::channel::<&'static str>();
+        let released = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+
+        std::thread::scope(|scope| {
+            for name in ["first", "second"] {
+                let entered_tx = entered_tx.clone();
+                let released = Arc::clone(&released);
+                let memory = &memory;
+                scope.spawn(move || {
+                    let access = GuestAccess::shared(memory);
+                    let _block = access
+                        .enter_block()
+                        .expect("a shared handle has a block permit");
+                    // Independent observation: the exclusive depth is
+                    // thread-local and only a thread that took a window sets
+                    // it, so zero here means this body holds no window.
+                    debug_assert_eq!(
+                        EXCLUSIVE_DEPTH.with(std::cell::Cell::get),
+                        0,
+                        "{name} free body held an exclusive window"
+                    );
+                    entered_tx.send(name).unwrap();
+                    let (lock, condvar) = &*released;
+                    let mut done = lock.lock().unwrap();
+                    let deadline = Instant::now() + Duration::from_secs(10);
+                    while !*done {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        assert!(!remaining.is_zero(), "{name} free body was never released");
+                        done = condvar.wait_timeout(done, remaining).unwrap().0;
+                    }
+                });
+            }
+            // Both bodies must be inside a block at once: each keeps its
+            // block until released, so two entries prove overlap.
+            for _ in 0..2 {
+                entered_rx
+                    .recv_timeout(Duration::from_secs(20))
+                    .expect("a free body never ran beside its peer");
+            }
+            assert!(
+                ExclusiveWindow::enter().is_none(),
+                "an exclusive window was granted while two free bodies ran"
+            );
+            let (lock, condvar) = &*released;
+            *lock.lock().unwrap() = true;
+            condvar.notify_all();
+        });
     }
 
     /// Bounded concurrency stress: readers cycle shared permits (each a live

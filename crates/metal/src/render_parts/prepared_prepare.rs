@@ -160,68 +160,79 @@ fn prepared_key_bytes(key: &PreparedPipelineKey) -> usize {
     key.msl.len() + key.entries[0].len() + key.entries[1].len()
 }
 
-/// Recency order for the prepared-pipeline cache, bounded like it.
+/// Recency stamps for the prepared-pipeline cache, bounded like it.
 ///
 /// The cache map itself is declared in `NativeCompute`
-/// (`compute.rs`: `render_pipelines`), so the order cannot live beside it
-/// in this file; this side table holds it instead, least recently prepared
-/// at the front (the eviction victim) and most recent at the back. It is a
-/// hint only: eviction validates every candidate against the live cache and
-/// falls back to an arbitrary entry when nothing tracked is live, so stale
-/// entries (evicted elsewhere, or inserted before tracking) can never make
-/// eviction drop a key that is not cached, and correctness never depends on
-/// it. Lock order is cache mutex then this one; nothing locks this first.
-static PREPARED_PIPELINE_RECENCY: std::sync::Mutex<PreparedPipelineRecency> =
-    std::sync::Mutex::new(PreparedPipelineRecency::new());
+/// (`compute.rs`: `render_pipelines`), so the recency cannot live beside it
+/// in this file; this side table holds it instead. Each touch records a
+/// monotonically increasing stamp for its key, and eviction picks the
+/// smallest stamp that is still cached. It is a hint only: eviction
+/// validates every candidate against the live cache and falls back to an
+/// arbitrary entry when nothing tracked is live, so stale entries (evicted
+/// elsewhere, or inserted before tracking) can never make eviction drop a
+/// key that is not cached, and correctness never depends on it. Lock order
+/// is cache mutex then this one; nothing locks this first.
+///
+/// A stamp map rather than an ordered queue keeps `touch` O(1): the
+/// previous `VecDeque` scan compared every tracked key (including the whole
+/// MSL source through `PreparedPipelineKey`'s derived equality) on every
+/// cache hit, up to `MAX_CACHED_PREPARED_PIPELINES` times per lookup. The
+/// linear cost now stays on the rare eviction path.
+static PREPARED_PIPELINE_RECENCY: std::sync::LazyLock<std::sync::Mutex<PreparedPipelineRecency>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(PreparedPipelineRecency::new()));
 
 struct PreparedPipelineRecency {
-    order: std::collections::VecDeque<PreparedPipelineKey>,
+    next_stamp: u64,
+    latest: std::collections::HashMap<PreparedPipelineKey, u64>,
 }
 
 impl PreparedPipelineRecency {
-    const fn new() -> Self {
+    fn new() -> Self {
         Self {
-            order: std::collections::VecDeque::new(),
+            next_stamp: 0,
+            latest: std::collections::HashMap::new(),
         }
     }
 
     /// Records a prepare (fast-path hit, leader re-check hit, or insertion)
-    /// of `key` as the most recently used entry.
+    /// of `key` as the most recently used entry. O(1): a stamp is updated in
+    /// place on a hit, and a new key is cloned once.
     fn touch(&mut self, key: &PreparedPipelineKey) {
-        if let Some(at) = self.order.iter().position(|held| held == key) {
-            self.order.remove(at);
-        }
-        self.order.push_back(key.clone());
-        while self.order.len() > MAX_CACHED_PREPARED_PIPELINES {
-            self.order.pop_front();
+        self.next_stamp = self.next_stamp.wrapping_add(1);
+        match self.latest.get_mut(key) {
+            Some(stamp) => *stamp = self.next_stamp,
+            None => {
+                self.latest.insert(key.clone(), self.next_stamp);
+            }
         }
     }
 
     /// Removes and returns the least recently used key that is still in
     /// `cache`, pruning tracked keys that are no longer cached. `None` when
-    /// the order tracks nothing live (the caller then evicts arbitrarily).
+    /// the table tracks nothing live (the caller then evicts arbitrarily).
     fn victim<V>(
         &mut self,
         cache: &std::collections::HashMap<PreparedPipelineKey, V>,
     ) -> Option<PreparedPipelineKey> {
-        while let Some(candidate) = self.order.front() {
-            if cache.contains_key(candidate) {
-                break;
-            }
-            self.order.pop_front();
+        self.latest.retain(|key, _| cache.contains_key(key));
+        let victim = self
+            .latest
+            .iter()
+            .min_by_key(|(_, stamp)| **stamp)
+            .map(|(key, _)| key.clone());
+        if let Some(key) = &victim {
+            self.latest.remove(key);
         }
-        self.order.pop_front()
+        victim
     }
 
-    /// Drops `key` from the order after it left the cache.
+    /// Drops `key` from the table after it left the cache.
     fn forget(&mut self, key: &PreparedPipelineKey) {
-        if let Some(at) = self.order.iter().position(|held| held == key) {
-            self.order.remove(at);
-        }
+        self.latest.remove(key);
     }
 
     fn clear(&mut self) {
-        self.order.clear();
+        self.latest.clear();
     }
 }
 
@@ -1478,7 +1489,7 @@ mod prepared_cache_lru_tests {
         let key = test_key("a");
         recency.touch(&key);
         recency.touch(&key);
-        assert_eq!(recency.order.len(), 1);
+        assert_eq!(recency.latest.len(), 1);
         let cache = HashMap::from([(key.clone(), ())]);
         assert_eq!(recency.victim(&cache), Some(key));
         assert_eq!(recency.victim(&cache), None);

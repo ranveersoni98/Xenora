@@ -20,12 +20,13 @@
 //! generation-counted [`HostParker`] and [`WaitPark`] remain the fallback
 //! for waits that have no guest word to wait on.
 //!
-//! `XENORA_HOST_FREE_THREADS=1` (default off) is the first step of phase 2:
-//! [`HostExecutor`] then starts every body on its own host thread without
-//! taking the token, so two guest bodies run at the same time and
-//! synchronize only through the guest's own words (waited on with the Mach
-//! ULW primitives above). The token stays the default because guest memory
-//! windows and HLE state are not yet per-thread.
+//! [`HostExecutor`] starts every body on its own host thread without taking
+//! the token by default, matching the native reference thread model: two
+//! guest bodies run at the same time and synchronize only through the
+//! guest's own words (waited on with the Mach ULW primitives above).
+//! `XENORA_HOST_FREE_THREADS=0` restores the token-serialized executor for
+//! A/B comparison; it stays the honest fallback while guest memory windows
+//! and HLE state are not yet per-thread.
 //!
 //! # Free-thread wake audit
 //!
@@ -57,18 +58,19 @@
 //! already sees the wake when the waiter enqueues
 //! (`wake_between_the_recheck_and_the_enqueue_is_not_delayed`).
 //!
-//! # Why the token is still the default
+//! # What the token-free default still needs
 //!
-//! Free mode is not a switch flip. Beyond the wake paths above it needs:
-//! per-host-thread guest state (CPU registers, TEB, last error) so no two
-//! bodies share a "current thread"; exclusive guest-memory windows that
-//! quiesce the other bodies instead of assuming the token holder is the only
-//! writer; an HLE reentrancy audit for callbacks into guest code taken under
-//! service locks; parked slices counted out of the wave width; and an
-//! explanation of the v94 wedge recorded in `docs/progress.md`, because a
+//! Free mode is the default because the native reference runs real
+//! preemptive threads, but it is not a switch flip. Beyond the wake paths
+//! above it needs: per-host-thread guest state (CPU registers, TEB, last
+//! error) so no two bodies share a "current thread"; exclusive guest-memory
+//! windows that quiesce the other bodies instead of assuming the token holder
+//! is the only writer; an HLE reentrancy audit for callbacks into guest code
+//! taken under service locks; parked slices counted out of the wave width; and
+//! an explanation of the v94 wedge recorded in `docs/progress.md`, because a
 //! scheduler lost wake that is only a stall under the token would become a
-//! data race with free threads. The token stays the default until those are
-//! closed.
+//! data race with free threads. `XENORA_HOST_FREE_THREADS=0` keeps the
+//! token-serialized executor available for A/B runs until those are closed.
 
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
@@ -380,7 +382,15 @@ impl WordWatch {
             // aligned 4-byte guest word for the waiter's whole wait.
             let word =
                 crate::tso::TsoU32::from_atomic(unsafe { &*(entry.host as *const AtomicU32) });
-            if entry.waiters > 1 || entry.expected != Some(word.load_acquire()) {
+            let value = word.load_acquire();
+            if entry.waiters > 1 || entry.expected != Some(value) {
+                // The guest wrote this word with a plain copy, so a waiter's
+                // acquire load has no release store to synchronize with.
+                // Republish the value the guest left with x86's release
+                // ordering before the wake: a waiter that reads it acquire
+                // then observes everything stored before it, including the
+                // bytes behind the published value.
+                let _published = word.store_release(value);
                 wake_entry(entry);
             }
         }
@@ -725,15 +735,15 @@ impl ExecutionToken {
     }
 }
 
-/// Parses the `XENORA_HOST_FREE_THREADS` value: only `1` enables the
-/// free-running executor; unset and every other value keep the token.
+/// Parses the `XENORA_HOST_FREE_THREADS` value: free threads are the
+/// default, and only `0` selects the token-serialized executor.
 fn parse_free_threads(value: Option<&str>) -> bool {
-    value == Some("1")
+    value != Some("0")
 }
 
-/// `XENORA_HOST_FREE_THREADS=1`, latched once: whether [`HostExecutor`]
-/// drops the execution token for guest bodies. Default off, so phase 1 keeps
-/// one token and existing behavior is unchanged.
+/// `XENORA_HOST_FREE_THREADS`, latched once: whether [`HostExecutor`] drops
+/// the execution token for guest bodies. On by default (`=0` keeps the
+/// token), matching the native reference thread model.
 pub(crate) fn free_threads_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
@@ -741,23 +751,25 @@ pub(crate) fn free_threads_enabled() -> bool {
     })
 }
 
-/// Runs guest-thread bodies on host threads under one [`ExecutionToken`].
+/// Runs guest-thread bodies on host threads, free-running by default.
 ///
-/// The token keeps guest execution single-threaded, so guest memory and
-/// HLE state stay sequential; the host threads exist so a body that
-/// blocks can release the token (see [`TokenGuard::relinquish`]) and let
-/// another body run, which is exactly the preemption the guest's lock
-/// protocols assume. Bodies run one at a time and in spawn order of
-/// acquisition; the executor adds no scheduling of its own.
+/// In free mode (the default) every body runs immediately on its own host
+/// thread and [`TokenGuard`] is inert, so the guest's own synchronization
+/// words are the only thing that orders the bodies - the native reference
+/// thread model.
 ///
-/// With `XENORA_HOST_FREE_THREADS=1` the executor drops the token instead
-/// (see [`free_threads_enabled`]): every body runs immediately on its own
-/// host thread and [`TokenGuard`] becomes a no-op, so the guest's own
-/// synchronization words are the only thing that orders the bodies.
+/// With `XENORA_HOST_FREE_THREADS=0` the executor keeps one
+/// [`ExecutionToken`] instead (see [`free_threads_enabled`]). The token then
+/// keeps guest execution single-threaded, so guest memory and HLE state stay
+/// sequential; the host threads exist so a body that blocks can release the
+/// token (see [`TokenGuard::relinquish`]) and let another body run, which is
+/// exactly the preemption the guest's lock protocols assume. Bodies run one
+/// at a time and in spawn order of acquisition; the executor adds no
+/// scheduling of its own.
 #[derive(Clone)]
 pub(crate) struct HostExecutor {
     token: std::sync::Arc<ExecutionToken>,
-    /// `XENORA_HOST_FREE_THREADS=1`: spawn bodies without the token.
+    /// `XENORA_HOST_FREE_THREADS=0` is false: keep the token.
     free: bool,
 }
 
@@ -773,6 +785,13 @@ impl HostExecutor {
         Self::with_free(true)
     }
 
+    /// A token-serialized executor, for tests of the `=0` path that must not
+    /// depend on the process-wide latched environment.
+    #[cfg(test)]
+    fn new_token() -> Self {
+        Self::with_free(false)
+    }
+
     fn with_free(free: bool) -> Self {
         Self {
             token: std::sync::Arc::new(ExecutionToken::new()),
@@ -780,11 +799,11 @@ impl HostExecutor {
         }
     }
 
-    /// Run `body` on a new host thread. `body` is called with the token
-    /// held and a guard that releases it on return; it may
+    /// Run `body` on a new host thread. In token mode `body` is called with
+    /// the token held and a guard that releases it on return; it may
     /// [`TokenGuard::relinquish`] before a blocking wait and reacquire
-    /// afterwards. In free-thread mode the guard is inert and the body runs
-    /// at once.
+    /// afterwards. In free-thread mode (the default) the guard is inert and
+    /// the body runs at once.
     pub(crate) fn spawn<F, R>(&self, body: F) -> std::thread::JoinHandle<R>
     where
         F: FnOnce(&mut TokenGuard<'_>) -> R + Send + 'static,
@@ -941,13 +960,21 @@ impl HostParker {
     }
 }
 
-/// Process-wide park for blocked guest waits ("preemptive waits",
-/// `XENORA_PREEMPTIVE_WAITS=1`).
+/// Process-wide park for blocked guest waits ("preemptive waits", chosen by
+/// the scheduler; `XENORA_PREEMPTIVE_WAITS=1` is only the A/B switch for that
+/// choice, never a switch for the wake path itself).
 ///
 /// A host slice that has parked a guest wait blocks here until a wake site
 /// advances the generation. A waiter snapshots the generation *before*
 /// probing guest state, so a wake landing between that probe and the park is
 /// observed instead of lost.
+///
+/// Kernel-object waits do not park here: a thread blocked on a waitable
+/// sleeps on that object's own condition, which the signal path notifies
+/// while it holds the object lock (`services::events::park_on_object_wait`),
+/// so a release reaches it directly instead of a turn loop draining this
+/// park. This park remains for the other wait shapes, and a parked slice's
+/// 1 s backstop is only a safety net for a signal path that does not notify.
 ///
 /// The notifier bumps the generation *while holding the same mutex* the
 /// waiter holds across its generation check and its wait. That serialization
@@ -963,8 +990,19 @@ impl HostParker {
 /// still parked on the old generation (see the Rust atomics ordering
 /// documentation, <https://doc.rust-lang.org/std/sync/atomic/enum.Ordering.html>,
 /// and the C++ memory model it follows).
+///
+/// The `waiters` counter below is not a wake decision and does not revive
+/// that fast path: [`Self::notify`] takes the mutex and bumps the generation
+/// unconditionally, and only then reads the counter to skip the condvar
+/// signal when nobody is parked. A waiter that registers after that read
+/// still sees the bumped generation when it takes the mutex, and a waiter
+/// that registered first was counted under the mutex before it waited, so
+/// the signal is never skipped for it.
 pub(crate) struct WaitPark {
     generation: AtomicU64,
+    /// Waiters parked on this park, maintained under `changed`. Only gates
+    /// the condvar signal (see the type docs), never the generation bump.
+    waiters: AtomicUsize,
     changed: Mutex<()>,
     condvar: Condvar,
 }
@@ -973,6 +1011,7 @@ impl Default for WaitPark {
     fn default() -> Self {
         Self {
             generation: AtomicU64::new(0),
+            waiters: AtomicUsize::new(0),
             changed: Mutex::new(()),
             condvar: Condvar::new(),
         }
@@ -988,9 +1027,13 @@ impl WaitPark {
     /// unconditional (a wake before the waiter registers must still be
     /// visible to it) and happens under the park mutex, so it cannot slip
     /// between a waiter's generation check and its wait: see [`WaitPark`].
+    /// Only the signal is skipped when no waiter is parked.
     pub(crate) fn notify(&self) {
         let _guard = self.changed.lock().expect("wait park");
         self.generation.fetch_add(1, Ordering::Release);
+        if self.waiters.load(Ordering::Relaxed) == 0 {
+            return;
+        }
         self.condvar.notify_all();
     }
 
@@ -999,6 +1042,7 @@ impl WaitPark {
     /// the call is observed at once (generation already differs).
     pub(crate) fn park(&self, expected: u64, timeout: Duration) -> u64 {
         let mut guard = self.changed.lock().expect("wait park");
+        self.waiters.fetch_add(1, Ordering::Relaxed);
         let mut current = self.generation.load(Ordering::Acquire);
         while current == expected {
             let (next, result) = self
@@ -1015,6 +1059,7 @@ impl WaitPark {
             }
             current = self.generation.load(Ordering::Acquire);
         }
+        self.waiters.fetch_sub(1, Ordering::Relaxed);
         current
     }
 }
@@ -1023,12 +1068,15 @@ impl WaitPark {
 /// does not have to know which waiter it completed.
 static WAIT_PARK: WaitPark = WaitPark {
     generation: AtomicU64::new(0),
+    waiters: AtomicUsize::new(0),
     changed: Mutex::new(()),
     condvar: Condvar::new(),
 };
 
-/// `XENORA_PREEMPTIVE_WAITS=1`, latched once: the wake sites check it on every
-/// signal, so the environment is never read again after the first call.
+/// `XENORA_PREEMPTIVE_WAITS=1`, latched once: the scheduler reads it when it
+/// decides whether a slice parks preemptively, so the environment is never
+/// read again after the first call. It does not gate the wake path (see
+/// [`notify_wait_park`]).
 pub(crate) fn preemptive_waits_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
@@ -1040,10 +1088,14 @@ pub(crate) fn wait_park_generation() -> u64 {
     WAIT_PARK.generation()
 }
 
+/// Release every waiter parked on [`WAIT_PARK`]. Unconditional: whether a
+/// signal is needed is decided by the parked-waiter count inside
+/// [`WaitPark::notify`], not by the `XENORA_PREEMPTIVE_WAITS` switch, which
+/// only selects whether the scheduler parks a slice preemptively (see
+/// [`preemptive_waits_enabled`]). A release that arrives before a waiter
+/// parks is still remembered in the generation.
 pub(crate) fn notify_wait_park() {
-    if preemptive_waits_enabled() {
-        WAIT_PARK.notify();
-    }
+    WAIT_PARK.notify();
 }
 
 pub(crate) fn park_wait(expected: u64, timeout: Option<Duration>) -> u64 {
@@ -1206,6 +1258,109 @@ mod tests {
                 !(a == 0 && b == 0),
                 "both loads read 0: note_guest_store did not fence StoreLoad"
             );
+        }
+    }
+
+    /// Store-buffering litmus through the real store path: each thread stores
+    /// its own word, reports the store to [`note_guest_store`] while a waiter
+    /// is registered on the process-wide registry (so the StoreLoad fence
+    /// runs), then loads the other thread's word with an acquire load. x86
+    /// forbids both loads reading 0. The relaxed control is the same loop with
+    /// the ordering removed - a relaxed store and no helper call - and must
+    /// reorder at least once, otherwise the first assertion proves nothing.
+    #[test]
+    fn note_guest_store_prevents_store_buffering_that_a_relaxed_store_allows() {
+        fn reorders(ordered: bool, guest: u64, iterations: usize) -> usize {
+            let mut observed = 0usize;
+            for _ in 0..iterations {
+                let x = Arc::new(crate::tso::TsoU32::new(0));
+                let y = Arc::new(crate::tso::TsoU32::new(0));
+                let (x1, y1) = (Arc::clone(&x), Arc::clone(&y));
+                let first = std::thread::spawn(move || {
+                    if ordered {
+                        let _token = x1.store_release(1);
+                        note_guest_store(guest, 4);
+                    } else {
+                        let _token = x1.store_relaxed(1);
+                    }
+                    y1.load_acquire()
+                });
+                let (x2, y2) = (Arc::clone(&x), Arc::clone(&y));
+                let second = std::thread::spawn(move || {
+                    if ordered {
+                        let _token = y2.store_release(1);
+                        note_guest_store(guest, 4);
+                    } else {
+                        let _token = y2.store_relaxed(1);
+                    }
+                    x2.load_acquire()
+                });
+                let (a, b) = (first.join().unwrap(), second.join().unwrap());
+                if a == 0 && b == 0 {
+                    observed += 1;
+                }
+            }
+            observed
+        }
+
+        let watch = WordWatch::global().expect("the word registry is always on");
+        let watched = AtomicU32::new(0);
+        let guest = 0x7000_6000u64;
+        let guard = watch.watch(guest, watched.as_ptr() as usize, 0);
+        assert_eq!(
+            reorders(true, guest, 2_000),
+            0,
+            "both loads read 0: note_guest_store did not fence StoreLoad"
+        );
+        drop(guard);
+        assert!(
+            reorders(false, guest, 50_000) > 0,
+            "the relaxed control never reordered: the litmus proves nothing"
+        );
+    }
+
+    /// Publication litmus through the real store path: the writer leaves the
+    /// data as a plain store, copies the flag with a plain store, then reports
+    /// the store to [`note_guest_store`]. A waiter parked on the flag through
+    /// [`park_on_word`] is woken only after the helper republished the flag
+    /// with a release store, so its acquire reads must see the data. This
+    /// exercises the end-to-end publication path; it does not isolate the
+    /// word's release store from the wake epoch's own release edge.
+    #[test]
+    fn note_guest_store_publishes_before_waking_a_parked_waiter() {
+        const DATA: u64 = 0x0123_4567_89ab_cdef;
+        let watch = WordWatch::global().expect("the word registry is always on");
+        let guest = 0x7000_7000u64;
+        for _ in 0..200 {
+            let flag = Arc::new(AtomicU32::new(0));
+            let data = Arc::new(crate::tso::TsoWord::new(0));
+            let host = flag.as_ptr() as usize;
+            let waiter = std::thread::spawn(move || {
+                park_on_word(watch, guest, host, 0, Some(Duration::from_secs(5)))
+            });
+            // Wait until the waiter is registered, so the writer cannot race
+            // the park: the helper only publishes while an entry exists.
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !watch.entries.lock().unwrap().contains_key(&guest) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the waiter never registered"
+                );
+                std::thread::yield_now();
+            }
+            let (writer_data, writer_flag) = (Arc::clone(&data), Arc::clone(&flag));
+            let writer = std::thread::spawn(move || {
+                writer_data.store_relaxed(DATA);
+                writer_flag.store(1, Ordering::Relaxed);
+                note_guest_store(guest, 4);
+            });
+            assert!(waiter.join().unwrap(), "the parked waiter was not woken");
+            assert_eq!(
+                data.load_acquire(),
+                DATA,
+                "the flag was visible before the data it publishes"
+            );
+            writer.join().unwrap();
         }
     }
 
@@ -1464,7 +1619,7 @@ mod tests {
 
     #[test]
     fn executor_serializes_bodies() {
-        let executor = HostExecutor::new();
+        let executor = HostExecutor::new_token();
         let inside = Arc::new(AtomicU64::new(0));
         let peak = Arc::new(AtomicU64::new(0));
         let mut handles = Vec::new();
@@ -1488,7 +1643,7 @@ mod tests {
 
     #[test]
     fn relinquished_token_lets_another_body_run() {
-        let executor = HostExecutor::new();
+        let executor = HostExecutor::new_token();
         let log = Arc::new(Mutex::new(Vec::<&'static str>::new()));
         let gate = Arc::new((Mutex::new(false), Condvar::new()));
         let a = {
@@ -1540,14 +1695,13 @@ mod tests {
         );
     }
 
-    /// The env switch is off unless it is exactly `1`, so the default keeps
-    /// the token.
+    /// Free threads are the default; only `0` restores the token.
     #[test]
-    fn free_threads_switch_only_accepts_one() {
-        assert!(!parse_free_threads(None));
-        assert!(!parse_free_threads(Some("0")));
-        assert!(!parse_free_threads(Some("true")));
+    fn free_threads_default_on_and_zero_keeps_the_token() {
+        assert!(parse_free_threads(None));
         assert!(parse_free_threads(Some("1")));
+        assert!(parse_free_threads(Some("true")));
+        assert!(!parse_free_threads(Some("0")));
     }
 
     /// Two bodies run at the same time without the token and hand a word
@@ -1712,6 +1866,30 @@ mod tests {
             .recv_timeout(Duration::from_secs(5))
             .expect("notify after the park lock is released");
         notifier.join().unwrap();
+    }
+
+    /// The wake path depends on parked waiters, not on the env switch that
+    /// only decides whether the scheduler parks preemptively: with
+    /// `XENORA_PREEMPTIVE_WAITS` unset, a waiter parked in the process-wide
+    /// [`WAIT_PARK`] must still be released by [`notify_wait_park`]. While
+    /// that switch gated the notify, this slept to its backstop and returned
+    /// the unchanged generation.
+    #[test]
+    fn notify_wait_park_wakes_a_parked_waiter_without_the_env_switch() {
+        let seen = wait_park_generation();
+        let (parked_tx, parked_rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            parked_tx.send(()).unwrap();
+            park_wait(seen, Some(Duration::from_millis(300)))
+        });
+        parked_rx.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        notify_wait_park();
+        let woke = waiter.join().unwrap();
+        assert_ne!(
+            woke, seen,
+            "notify_wait_park did not release the parked waiter"
+        );
     }
 
     /// A store inside a watched 4-byte word but starting after its first

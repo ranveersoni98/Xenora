@@ -1,5 +1,49 @@
 #[cfg(test)]
 mod tests {
+    /// CPU proof for the dense-region UMA view: it aliases the region's own
+    /// host bytes (no copy), and its keeper keeps those bytes alive after
+    /// the whole `GuestMemory` is dropped.
+    #[test]
+    fn dense_region_uma_alias_shares_host_bytes_and_pins_backing() {
+        use crate::memory::{GuestMemory, MemoryPermissions, RegionData};
+
+        let page = xenora_metal::APPLE_VM_PAGE_SIZE;
+        let len = page * 4;
+        let pattern: Vec<u8> = (0..len).map(|index| (index * 7 + 3) as u8).collect();
+        let (view, offset, base) = {
+            let mut memory = GuestMemory::new();
+            memory
+                .map_region_with_data(0x4000, len, MemoryPermissions::READ_WRITE, &pattern)
+                .unwrap();
+            let (_, region) = memory.first_ending_after(0x4000).unwrap();
+            let RegionData::Dense(bytes) = &region.data else {
+                panic!("mapped region is dense");
+            };
+            let base = bytes.as_ptr();
+            // No wrapper yet: the region is the sole owner of its bytes.
+            assert_eq!(bytes.keeper_strong_count(), 1);
+            let (view, offset) = bytes.shared_region().expect("page-aligned interior");
+            // The keeper is a second owner until the view drops.
+            assert_eq!(bytes.keeper_strong_count(), 2);
+            assert_eq!(view.as_bytes().as_ptr(), base.wrapping_add(offset));
+            assert_eq!(
+                view.as_bytes(),
+                &pattern[offset..offset + view.len()],
+                "wrapper must expose the region's exact bytes"
+            );
+            (view, offset, base)
+        };
+        // `memory` is gone, so the region's own handle is dropped; only the
+        // UMA keeper remains and the bytes are still readable and unchanged.
+        assert_eq!(
+            view.as_bytes(),
+            &pattern[offset..offset + view.len()],
+            "keeper must pin the bytes after the region is dropped"
+        );
+        assert!(!base.is_null());
+        drop(view);
+    }
+
     #[test]
     fn occupied_intervals_coalesce_committed_regions_inside_reservations() {
         use crate::memory::MemoryPermissions;

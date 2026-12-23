@@ -115,6 +115,9 @@ mod synch;
 pub(crate) use synch::{
     init_once_owner, section_owner_is_free, section_owner_thread, srw_can_acquire,
 };
+// Object waits block on their waitable's own condition (see the function's
+// docs); the scheduler's park path calls this through the services facade.
+pub(crate) use events::park_on_object_wait;
 pub mod sysinfo;
 mod task_fixture;
 mod texture_layout_fixture;

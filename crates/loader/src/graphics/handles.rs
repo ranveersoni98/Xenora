@@ -410,8 +410,16 @@ pub(crate) fn tex_hash_first_write_enabled() -> bool {
     tex_hash_first_write_probe_limit() != 0
 }
 
-/// One resource's sampled-read check cadence and first-write tracking.
+/// Registry key for one sampled texture level: (context identity,
+/// handle, mip level). The level is part of the key so a read of one
+/// level can never compare its hash against another level's stored one.
+type SampledHashKey = (usize, u64, u32);
+
+/// One resource level's sampled-read check cadence and first-write
+/// tracking.
 pub(crate) struct SampledHashCheckState {
+    /// Mip level this state tracks (also part of the registry key).
+    pub level: u32,
     /// Hash of the level bytes at the last completed check (`None`
     /// before the first completed check).
     pub last_hash: Option<(u64, u64)>,
@@ -456,8 +464,9 @@ pub(crate) struct SampledHashCheckState {
 }
 
 impl SampledHashCheckState {
-    fn new(frame: u64) -> Self {
+    fn new(frame: u64, level: u32) -> Self {
         Self {
+            level,
             last_hash: None,
             last_epoch: None,
             last_check_frame: frame,
@@ -515,8 +524,8 @@ struct FirstWriteProbeBudget {
     context: usize,
     frame: u64,
     limit: Option<u64>,
-    cursor: Option<(usize, u64)>,
-    admitted: Vec<(usize, u64)>,
+    cursor: Option<SampledHashKey>,
+    admitted: Vec<SampledHashKey>,
 }
 
 impl FirstWriteProbeBudget {
@@ -540,7 +549,7 @@ impl FirstWriteProbeBudget {
         &mut self,
         frame: u64,
         context: usize,
-        states: &BTreeMap<(usize, u64), SampledHashCheckState>,
+        states: &BTreeMap<SampledHashKey, SampledHashCheckState>,
         eligible: impl Fn(u64) -> bool,
     ) {
         if self.frame == frame && self.context == context {
@@ -556,8 +565,8 @@ impl FirstWriteProbeBudget {
         if limit == 0 {
             return;
         }
-        let keys: Vec<(usize, u64)> = states
-            .range((context, 0)..=(context, u64::MAX))
+        let keys: Vec<SampledHashKey> = states
+            .range((context, 0, 0)..=(context, u64::MAX, u32::MAX))
             .map(|(&key, _)| key)
             .collect();
         if keys.is_empty() {
@@ -585,8 +594,8 @@ impl FirstWriteProbeBudget {
 
     fn wants(
         &self,
-        key: (usize, u64),
-        states: &BTreeMap<(usize, u64), SampledHashCheckState>,
+        key: SampledHashKey,
+        states: &BTreeMap<SampledHashKey, SampledHashCheckState>,
     ) -> bool {
         self.admitted.contains(&key)
             && states
@@ -629,7 +638,7 @@ impl UavWatch {
 }
 
 struct TexHashRegistry {
-    states: BTreeMap<(usize, u64), SampledHashCheckState>,
+    states: BTreeMap<SampledHashKey, SampledHashCheckState>,
     budget_frame: u64,
     budget_spent: u64,
     first_write: FirstWriteProbeBudget,
@@ -637,7 +646,7 @@ struct TexHashRegistry {
 }
 
 impl TexHashRegistry {
-    fn wants_check(&self, key: (usize, u64), frame: u64, epoch: u64) -> bool {
+    fn wants_check(&self, key: SampledHashKey, frame: u64, epoch: u64) -> bool {
         !self
             .states
             .get(&key)
@@ -649,7 +658,7 @@ impl TexHashRegistry {
     /// configured limit), then admits each key at most once per frame.
     fn wants_first_write_probe(
         &mut self,
-        key: (usize, u64),
+        key: SampledHashKey,
         frame: u64,
         eligible: impl Fn(u64) -> bool,
     ) -> bool {
@@ -691,7 +700,7 @@ impl TexHashRegistry {
     #[allow(clippy::too_many_arguments)]
     fn record(
         &mut self,
-        key: (usize, u64),
+        key: SampledHashKey,
         frame: u64,
         len: u64,
         hash: (u64, u64),
@@ -713,7 +722,7 @@ impl TexHashRegistry {
         let state = self
             .states
             .entry(key)
-            .or_insert_with(|| SampledHashCheckState::new(frame));
+            .or_insert_with(|| SampledHashCheckState::new(frame, key.2));
         state.last_check_frame = frame;
         if uav {
             state.uav_seen = true;
@@ -829,9 +838,9 @@ impl Drop for GraphicsContext {
             let mut registry = TEX_HASH_REGISTRY
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let keys: Vec<(usize, u64)> = registry
+            let keys: Vec<SampledHashKey> = registry
                 .states
-                .range((context, 0)..=(context, u64::MAX))
+                .range((context, 0, 0)..=(context, u64::MAX, u32::MAX))
                 .map(|(&key, _)| key)
                 .collect();
             for key in keys {
@@ -981,9 +990,164 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// One entry of the counted-store table shared by overlapping wave slices.
+///
+/// A parallel slice cannot hold `&mut GuestMemory`, so it cannot install the
+/// thread-local [`CpuWriteScope`] that [`GraphicsContext::with_guest_write_epochs`]
+/// uses on the exclusive path. Its stores still run on the shared memory
+/// handle, so they are counted here instead: the same effective-backing
+/// ranges as the exclusive scope, with atomic per-range counters any slice may
+/// advance without a lock. The wave join
+/// ([`GraphicsContext::fold_parallel_cpu_stores`]) drains the counters into
+/// the resources' `guest_write_epoch`, so the epoch advances when the wave
+/// joins instead of the stores being dropped.
+struct ParallelWriteRange {
+    base: u64,
+    end: u64,
+    prefix_end: u64,
+    handle: GraphicsHandle,
+    heap: Option<u32>,
+    mapped: bool,
+    stores: std::sync::atomic::AtomicU64,
+}
+
+struct ParallelWriteTable {
+    ranges: Vec<ParallelWriteRange>,
+}
+
+/// Latest counted-store table published by an exclusive slice. Parallel
+/// slices read it through the thread-local cache below.
+static PARALLEL_WRITE_TABLE: Mutex<Option<Arc<ParallelWriteTable>>> = Mutex::new(None);
+
+/// Bumped whenever [`PARALLEL_WRITE_TABLE`] is replaced, so a slice's cached
+/// table is refreshed instead of counting into an abandoned one.
+static PARALLEL_WRITE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+thread_local! {
+    /// `(epoch, table)` cached per slice thread: the epoch check is one
+    /// atomic load per store, and the mutex is taken only on a refresh.
+    static PARALLEL_WRITES: std::cell::RefCell<Option<(u64, Option<Arc<ParallelWriteTable>>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The shared counted-store table for this slice thread, refreshing the
+/// thread-local cache when a newer table was published.
+fn parallel_write_table() -> Option<Arc<ParallelWriteTable>> {
+    let epoch = PARALLEL_WRITE_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+    PARALLEL_WRITES.with_borrow_mut(|slot| {
+        if let Some((cached, table)) = slot
+            && *cached == epoch
+        {
+            return table.as_ref().map(Arc::clone);
+        }
+        let table = PARALLEL_WRITE_TABLE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .map(Arc::clone);
+        *slot = Some((epoch, table.clone()));
+        table
+    })
+}
+
+/// Count one store from a parallel wave slice against the shared table.
+/// The overlap walk mirrors [`note_cpu_store`]'s exclusive-scope path: the
+/// prefix maxima reject gaps between disjoint spans, and only ranges the
+/// store actually overlaps are advanced.
+fn note_parallel_cpu_store(address: u64, len: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let Some(table) = parallel_write_table() else {
+        return;
+    };
+    let ranges = &table.ranges;
+    let Some(last) = ranges.last() else {
+        return;
+    };
+    if address >= last.prefix_end {
+        return;
+    }
+    let Some(end) = address.checked_add(len) else {
+        return;
+    };
+    if end <= ranges[0].base {
+        return;
+    }
+    let stop = ranges.partition_point(|range| range.base < end);
+    for range in ranges[..stop].iter().rev() {
+        if range.prefix_end <= address {
+            break;
+        }
+        if address < range.end {
+            range.stores.fetch_add(1, Relaxed);
+        }
+    }
+}
+
+/// Publish an exclusive slice's range snapshot for parallel slices to count
+/// into, replacing the previous table. The caller holds the graphics lock and
+/// has already folded the old counters, so no count is lost.
+fn publish_parallel_write_table(ranges: &[CpuWriteRange]) {
+    let table = ParallelWriteTable {
+        ranges: ranges
+            .iter()
+            .map(|range| ParallelWriteRange {
+                base: range.base,
+                end: range.end,
+                prefix_end: range.prefix_end,
+                handle: range.handle,
+                heap: range.heap,
+                mapped: range.mapped,
+                stores: std::sync::atomic::AtomicU64::new(0),
+            })
+            .collect(),
+    };
+    *PARALLEL_WRITE_TABLE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::new(table));
+    PARALLEL_WRITE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+
+/// Publish `stores` counted by parallel slices against one table entry. The
+/// checks mirror [`PublishCpuWrites`]: heap identity is `(id, base, span)`,
+/// bound ranges re-check the bound address, mapped ranges re-prove the
+/// whole-resource mapping, and the shadow length must still match.
+fn publish_parallel_range(graphics: &mut GraphicsContext, range: &ParallelWriteRange, stores: u64) {
+    if let Some(heap_id) = range.heap {
+        if let Some(heap) = graphics.descriptor_heaps.get_mut(&heap_id)
+            && heap.cpu_base == Some(range.base)
+            && heap.slots.len() as u64 * u64::from(DESCRIPTOR_HANDLE_INCREMENT)
+                == range.end - range.base
+        {
+            heap.guest_write_epoch = heap.guest_write_epoch.saturating_add(stores);
+        }
+        return;
+    }
+    let publishes = if range.mapped {
+        graphics.proven_mapped_guest_backing(range.handle) == Some(range.base)
+    } else {
+        graphics
+            .resources
+            .get(&range.handle)
+            .is_some_and(|resource| resource.guest_backing_addr == Some(range.base))
+    };
+    if publishes
+        && let Some(resource) = graphics.resources.get_mut(&range.handle)
+        && resource.shadow_len == range.end - range.base
+    {
+        resource.guest_write_epoch = resource.guest_write_epoch.saturating_add(stores);
+    }
+}
+
 #[inline]
 pub(crate) fn note_cpu_store(memory: &GuestMemory, address: u64, len: usize) {
     if len == 0 {
+        return;
+    }
+    // Parallel wave slices run without the exclusive counted-store scope
+    // (they share one `&GuestMemory` view), so their stores count into the
+    // shared table instead and are folded into epochs at the wave join.
+    if CPU_WRITES.with_borrow(Option::is_none) {
+        note_parallel_cpu_store(address, len as u64);
         return;
     }
     CPU_WRITES.with_borrow_mut(|slot| {
@@ -1071,12 +1235,13 @@ impl Drop for PublishCpuWrites<'_> {
     }
 }
 
-/// Cache key identifying one guest-backed sampled texture's current
-/// contents generation; see
+/// Cache key identifying one guest-backed sampled texture level's
+/// current contents generation; see
 /// [`GraphicsContext::sampled_texture_freshness_key`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SampledTextureFreshnessKey {
     pub handle: GraphicsHandle,
+    pub level: u32,
     pub guest_write_epoch: u64,
     pub guest_backing_addr: u64,
 }
@@ -1099,11 +1264,39 @@ impl GraphicsContext {
         self.range_table_version
     }
 
+    /// Drain the counters parallel wave slices accumulated (see
+    /// [`ParallelWriteTable`]) into their resources' `guest_write_epoch`.
+    /// This is the wave-join fold: it takes only `&mut self`, so the
+    /// scheduler's join can call it once the wave is quiescent, and every
+    /// exclusive slice entry also folds any remainder. The publication
+    /// checks are the same ones [`PublishCpuWrites`] applies, so a resource
+    /// re-based or destroyed since the table was published is not bumped.
+    pub(crate) fn fold_parallel_cpu_stores(&mut self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let table = PARALLEL_WRITE_TABLE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .map(Arc::clone);
+        let Some(table) = table else {
+            return;
+        };
+        for range in &table.ranges {
+            let stores = range.stores.swap(0, Relaxed);
+            if stores == 0 {
+                continue;
+            }
+            publish_parallel_range(self, range, stores);
+        }
+    }
+
     pub fn with_guest_write_epochs<T>(
         graphics: &Mutex<Self>,
         memory: &mut GuestMemory,
         run: impl FnOnce(&mut GuestMemory) -> T,
     ) -> T {
+        // A nested scope must not replace the outer scope's shared table.
+        let nested = CPU_WRITES.with_borrow(Option::is_some);
         // The sorted table is rebuilt only when its version (or the
         // resource/heap counts) changed since the cached build;
         // otherwise the cached table is cloned (entries carry
@@ -1117,6 +1310,10 @@ impl GraphicsContext {
             // slice become epochs here, at the one &mut graphics point on the
             // guest execution path (the read path holds &self).
             graphics.publish_observed_guest_writes();
+            // Stores counted by parallel wave slices since the last fold join
+            // here: the atomics are drained into the resources' epochs before
+            // the table below is (re)published.
+            graphics.fold_parallel_cpu_stores();
             let key = (
                 graphics.range_table_version,
                 graphics.resources.len(),
@@ -1194,6 +1391,9 @@ impl GraphicsContext {
                     range.prefix_end = max_end;
                 }
                 graphics.range_table_cache = Some((key.0, key.1, key.2, ranges.clone()));
+                if !nested {
+                    publish_parallel_write_table(&ranges);
+                }
                 ranges
             }
         };
@@ -1297,9 +1497,9 @@ impl GraphicsContext {
             let mut registry = TEX_HASH_REGISTRY
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let keys: Vec<(usize, u64)> = registry
+            let keys: Vec<SampledHashKey> = registry
                 .states
-                .range((context, 0)..=(context, u64::MAX))
+                .range((context, 0, 0)..=(context, u64::MAX, u32::MAX))
                 .map(|(&key, _)| key)
                 .collect();
             let mut published = 0u64;
@@ -1329,8 +1529,8 @@ impl GraphicsContext {
             .ok();
     }
 
-    /// Freshness key for a CPU-written (guest-backed) sampled texture:
-    /// `(handle, guest_write_epoch, effective_backing)`. A guest-wave
+    /// Freshness key for one level of a CPU-written (guest-backed) sampled
+    /// texture: `(handle, level, guest_write_epoch, effective_backing)`. A guest-wave
     /// rewrite of the plane (Bink writeback stores counted by
     /// `with_guest_write_epochs`, or an explicit `note_guest_write`
     /// span) bumps the epoch, so a cache entry keyed on this value is
@@ -1345,6 +1545,7 @@ impl GraphicsContext {
     pub fn sampled_texture_freshness_key(
         &self,
         handle: GraphicsHandle,
+        level: u32,
     ) -> Option<SampledTextureFreshnessKey> {
         let resource = self.resources.get(&handle)?;
         let observed = if tex_hash_first_write_enabled() {
@@ -1352,13 +1553,14 @@ impl GraphicsContext {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .states
-                .get(&(self.sampled_registry_context(), handle.to_u64()))
+                .get(&(self.sampled_registry_context(), handle.to_u64(), level))
                 .map_or(0, |state| state.observed_writes)
         } else {
             0
         };
         Some(SampledTextureFreshnessKey {
             handle,
+            level,
             guest_write_epoch: resource.guest_write_epoch.saturating_add(observed),
             guest_backing_addr: self.effective_guest_backing_addr(handle)?,
         })
@@ -1417,6 +1619,36 @@ fn guest_write_epoch_cpu_stores_publish_once_per_overlap() {
 }
 
 #[test]
+fn parallel_wave_cpu_stores_advance_epoch_at_join() {
+    use crate::memory::MemoryPermissions;
+    let mut memory = GuestMemory::new();
+    memory
+        .map_region(0x11000, 4096, MemoryPermissions::READ_WRITE)
+        .unwrap();
+    let mut g = GraphicsContext::new();
+    let device = g.create_device().unwrap();
+    let plane = g
+        .create_committed_texture2d(device, 2, 2, 28, ResourceStates::COMMON, Some(0x11000))
+        .unwrap();
+    let graphics = Mutex::new(g);
+    // An exclusive slice publishes the shared counted-store table...
+    GraphicsContext::with_guest_write_epochs(&graphics, &mut memory, |_| {});
+    // ...then two guest threads of one parallel wave store into the same
+    // guest-backed sampled texture with no thread-local scope installed.
+    std::thread::scope(|scope| {
+        for _ in 0..2 {
+            let mut slice = memory.clone();
+            scope.spawn(move || {
+                slice.write_bytes(0x11000, &[0x5A; 16]).unwrap();
+            });
+        }
+    });
+    // Wave join: fold the per-range counters into the resource epoch.
+    graphics.lock().unwrap().fold_parallel_cpu_stores();
+    assert_eq!(graphics.lock().unwrap().guest_write_epoch(plane), Some(2));
+}
+
+#[test]
 fn mapped_plane_epoch_bumps_on_cpu_stores_and_writeback_spans() {
     use crate::memory::MemoryPermissions;
     let mut memory = GuestMemory::new();
@@ -1436,9 +1668,9 @@ fn mapped_plane_epoch_bumps_on_cpu_stores_and_writeback_spans() {
     g.reserve_gpu_address(device, 0x11000, 16).unwrap();
     g.map_gpu_address(device, 0x11000, 16, plane, 0).unwrap();
     assert_eq!(g.effective_guest_backing_addr(plane), Some(0x11000));
-    let key_before = g.sampled_texture_freshness_key(plane).unwrap();
+    let key_before = g.sampled_texture_freshness_key(plane, 0).unwrap();
     assert_eq!(key_before.guest_write_epoch, 0);
-    assert_eq!(g.sampled_texture_freshness_key(unbacked), None);
+    assert_eq!(g.sampled_texture_freshness_key(unbacked, 0), None);
     let graphics = Mutex::new(g);
     // Guest CPU stores (the Bink writeback shape) inside a scheduler
     // slice bump the mapped plane's epoch on publish.
@@ -1450,9 +1682,9 @@ fn mapped_plane_epoch_bumps_on_cpu_stores_and_writeback_spans() {
     {
         let g = graphics.lock().unwrap();
         assert_eq!(g.guest_write_epoch(plane), Some(1));
-        assert_ne!(g.sampled_texture_freshness_key(plane), Some(key_before));
+        assert_ne!(g.sampled_texture_freshness_key(plane, 0), Some(key_before));
         assert_eq!(
-            g.sampled_texture_freshness_key(plane)
+            g.sampled_texture_freshness_key(plane, 0)
                 .unwrap()
                 .guest_write_epoch,
             1
@@ -2008,23 +2240,23 @@ fn first_write_budget_rotates_and_resumes() {
     budget.limit = Some(2);
     let mut states = BTreeMap::new();
     for id in 1..=3u64 {
-        states.insert((7usize, id), SampledHashCheckState::new(0));
+        states.insert((7usize, id, 0), SampledHashCheckState::new(0, 0));
     }
     budget.begin(0, 7, &states, |_| true);
-    assert_eq!(budget.admitted, vec![(7, 1), (7, 2)]);
-    assert!(budget.wants((7, 1), &states));
-    assert!(!budget.wants((7, 3), &states));
+    assert_eq!(budget.admitted, vec![(7, 1, 0), (7, 2, 0)]);
+    assert!(budget.wants((7, 1, 0), &states));
+    assert!(!budget.wants((7, 3, 0), &states));
     for id in 1..=2u64 {
-        states.get_mut(&(7, id)).unwrap().last_probe_frame = 0;
+        states.get_mut(&(7, id, 0)).unwrap().last_probe_frame = 0;
     }
     // The next frame resumes after the last admitted key and wraps.
     budget.begin(1, 7, &states, |_| true);
-    assert_eq!(budget.admitted, vec![(7, 3), (7, 1)]);
+    assert_eq!(budget.admitted, vec![(7, 3, 0), (7, 1, 0)]);
     budget.begin(2, 7, &states, |_| true);
-    assert_eq!(budget.admitted, vec![(7, 2), (7, 3)]);
+    assert_eq!(budget.admitted, vec![(7, 2, 0), (7, 3, 0)]);
     // An ineligible key is skipped, not admitted.
     budget.begin(3, 7, &states, |handle| handle != 2);
-    assert_eq!(budget.admitted, vec![(7, 1), (7, 3)]);
+    assert_eq!(budget.admitted, vec![(7, 1, 0), (7, 3, 0)]);
     // A zero limit admits nothing.
     budget.limit = Some(0);
     budget.begin(4, 7, &states, |_| true);
@@ -2033,7 +2265,7 @@ fn first_write_budget_rotates_and_resumes() {
 
 #[test]
 fn hot_window_follows_observed_writes() {
-    let mut state = SampledHashCheckState::new(0);
+    let mut state = SampledHashCheckState::new(0, 0);
     // Never written: hot however long it lives.
     assert!(state.hot(0));
     assert!(state.hot(TEX_HASH_HOT_FRAMES * 10));
@@ -2055,7 +2287,7 @@ fn first_write_tracking_counts_blank_sight_and_changes() {
         first_write: FirstWriteProbeBudget::new(),
         uav_watch: UavWatch::new(),
     };
-    let key = (11usize, 0x1_0000_0001u64);
+    let key = (11usize, 0x1_0000_0001u64, 0);
     let blank = (1u64, 2u64);
     let first = (3u64, 4u64);
     let second = (5u64, 6u64);
@@ -2165,7 +2397,7 @@ fn observed_sampled_writes_publish_into_epoch_at_slice_entry() {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .states
-            .get(&(context, plane.to_u64()))
+            .get(&(context, plane.to_u64(), 0))
             .map_or(0, |state| state.observed_writes)
     };
     let epoch = |graphics: &Mutex<GraphicsContext>| {
@@ -2187,7 +2419,7 @@ fn observed_sampled_writes_publish_into_epoch_at_slice_entry() {
         graphics
             .lock()
             .unwrap()
-            .sampled_texture_freshness_key(plane)
+            .sampled_texture_freshness_key(plane, 0)
             .unwrap()
             .guest_write_epoch,
         1
@@ -4346,6 +4578,19 @@ pub struct TextureView<'a> {
     pub height: u32,
     /// The single level: tightly packed rows of texels or BC1 blocks.
     pub bytes: &'a [u8],
+    /// Levels remaining in the source resource from
+    /// [`TextureView::mip_level`] (at least one; an upper bound on the
+    /// SRV's own level count, which the descriptor does not carry).
+    /// The backend can declare this count on the uploaded texture so a
+    /// sampler's LOD selects a coarser level instead of clamping every
+    /// LOD above zero to the view's first level.
+    pub mip_levels: u32,
+    /// Guest mip level `bytes` was read from (zero for the base level).
+    /// Together with [`TextureView::mip_levels`] this identifies one
+    /// subresource of the source texture: a sampled-texture cache keys its
+    /// entries on it so two levels of the same resource never evict or hit
+    /// each other.
+    pub mip_level: u32,
     /// Content hash `(hash_lo, hash_hi)` of `bytes` as computed by the
     /// loader's sampled-read staging (`GraphicsContext`'s
     /// `sampled_texture_content_hash`, byte-identical to the runner's

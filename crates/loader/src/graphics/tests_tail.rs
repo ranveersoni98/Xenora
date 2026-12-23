@@ -88,6 +88,8 @@ mod tests {
             width: w,
             height,
             bytes: &linear,
+            mip_levels: 1,
+            mip_level: 0,
             content_hash: None,
         })
         .unwrap();
@@ -703,6 +705,8 @@ mod tests {
                 width: 4,
                 height: 1,
                 bytes: &RAMP,
+                mip_levels: 1,
+                mip_level: 0,
                 content_hash: None,
             },
             sampler,
@@ -2605,6 +2609,8 @@ fn stencil_plane_srv_decodes_stencil_into_green_channel() {
             width: 2,
             height: 2,
             bytes: &bytes,
+            mip_levels: 1,
+            mip_level: 0,
             content_hash: None,
         }),
         Ok(vec![

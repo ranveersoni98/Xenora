@@ -27,11 +27,15 @@
 //!
 //! * It does not model VCC/EXEC, LDS, DPP, derivatives, discard or texture
 //!   sampling. Those forms are rejected with a precise diagnostic.
-//! * It does not decode the two non-address words of a buffer descriptor. Only
-//!   the base address provenance is used: word 0 is the low address word and
-//!   the low 16 bits of word 1 are the high address word, matching the
-//!   publicly documented GFX10 buffer-descriptor layout. The other bits and
-//!   words stay opaque guest data.
+//! * It decodes the base address and the `NUM_RECORDS` extent of a buffer
+//!   descriptor. Word 0 is the low address word, the low 16 bits of word 1 are
+//!   the high address word and word 2 is `NUM_RECORDS`, matching the publicly
+//!   documented GFX10 buffer-descriptor layout. Loads are bounded by that
+//!   extent as well as by the root resource: components outside the descriptor
+//!   read as zero, like the hardware, while a read past the bound root packet
+//!   itself faults. The unit of `NUM_RECORDS` follows the guide's stride and
+//!   swizzle rule ([`descriptor_byte_extent`]). Every other descriptor bit
+//!   stays opaque guest data.
 //! * It does not claim an Xbox ABI. The host binds the root resource the
 //!   descriptor addresses and supplies the real extent; the emitted bounds
 //!   checks use that extent. Nothing is truncated to a fixed window.
@@ -860,27 +864,38 @@ static inline uint phoenix_vread(thread uint* v, thread bool* valid, uint r, thr
     if (r >= 256u || !valid[r]) { fault=true; return 0u; }
     return v[r];
 }
-static inline void phoenix_descriptor(device const uint* root, thread uint* s, thread bool* valid, uint r, thread bool& fault) {
-    if (r > 102u || !valid[r] || !valid[r+1u] || !valid[r+2u] || !valid[r+3u]) { fault=true; return; }
-    if (s[r] != root[2] || (s[r+1u] & 0xffffu) != (root[3] & 0xffffu)) fault=true;
+static inline bool phoenix_v36_in_range(uint extent, uint offset, uint bytes) {
+    return offset <= extent && extent - offset >= bytes;
 }
-static inline uint phoenix_v36_root_word(device const uint* root, uint offset, thread bool& fault) {
-    uint extent = root[0];
-    if ((offset & 3u) != 0u || offset > extent || extent - offset < 4u) { fault = true; return 0u; }
+// The descriptor's NUM_RECORDS field bounds the bytes the guest may read. The
+// unit is bytes when the stride is zero or swizzle is off, otherwise stride
+// units (docs/shaders/rdna2-preparation.md); this mirrors descriptor_byte_extent.
+static inline uint phoenix_descriptor(device const uint* root, thread uint* s, thread bool* valid, uint r, thread bool& fault) {
+    if (r > 102u || !valid[r] || !valid[r+1u] || !valid[r+2u] || !valid[r+3u]) { fault=true; return 0u; }
+    if (s[r] != root[2] || (s[r+1u] & 0xffffu) != (root[3] & 0xffffu)) fault=true;
+    uint stride = (s[r+1u] >> 16) & 0xffffu;
+    ulong extent = ulong(s[r+2u]);
+    if (stride != 0u && (s[r+1u] >> 31) != 0u) { extent *= ulong(stride); }
+    return extent > 0xfffffffful ? 0xffffffffu : uint(extent);
+}
+static inline uint phoenix_v36_root_word(device const uint* root, uint extent, uint offset, thread bool& fault) {
+    uint root_extent = root[0];
+    if ((offset & 3u) != 0u || offset > root_extent || root_extent - offset < 4u) { fault = true; return 0u; }
+    if (!phoenix_v36_in_range(extent, offset, 4u)) { return 0u; }
     return root[4u + (offset >> 2u)];
 }
 
-static inline uint4 phoenix_v36_root_dwords(device const uint* root, uint offset, uint count, thread bool& fault) {
-    uint extent = root[0];
-    if ((offset & 3u) != 0u || count == 0u || count > 4u || offset > extent || extent - offset < count * 4u) {
+static inline uint4 phoenix_v36_root_dwords(device const uint* root, uint extent, uint offset, uint count, thread bool& fault) {
+    uint root_extent = root[0];
+    if ((offset & 3u) != 0u || count == 0u || count > 4u || offset > root_extent || root_extent - offset < count * 4u) {
         fault = true; return uint4(0u);
     }
     uint first = 4u + (offset >> 2u);
     uint4 result = uint4(0u);
-    result.x = root[first];
-    if (count > 1u) { result.y = root[first + 1u]; }
-    if (count > 2u) { result.z = root[first + 2u]; }
-    if (count > 3u) { result.w = root[first + 3u]; }
+    if (phoenix_v36_in_range(extent, offset, 4u)) { result.x = root[first]; }
+    if (count > 1u && phoenix_v36_in_range(extent, offset, 8u)) { result.y = root[first + 1u]; }
+    if (count > 2u && phoenix_v36_in_range(extent, offset, 12u)) { result.z = root[first + 2u]; }
+    if (count > 3u && phoenix_v36_in_range(extent, offset, 16u)) { result.w = root[first + 3u]; }
     return result;
 }
 
@@ -970,7 +985,7 @@ fn emit_vertex(nodes: &[DecodedInstruction]) -> Result<String, String> {
             } => {
                 let _ = writeln!(
                     body,
-                    "phoenix_descriptor(root,s,svalid,{resource}u,fault); s[{dst}]=phoenix_v36_root_word(root, {offset}u, fault); svalid[{dst}]=true;"
+                    "{{ uint extent=phoenix_descriptor(root,s,svalid,{resource}u,fault); s[{dst}]=phoenix_v36_root_word(root, extent, {offset}u, fault); svalid[{dst}]=true; }}"
                 );
             }
             Instruction::MoveB32 { dst, src } => {
@@ -1012,7 +1027,7 @@ fn emit_vertex(nodes: &[DecodedInstruction]) -> Result<String, String> {
             } => {
                 let _ = writeln!(
                     body,
-                    "{{ phoenix_descriptor(root,s,svalid,{resource}u,fault); uint4 t=phoenix_v36_root_dwords(root, phoenix_vread(v,vvalid,{address}u,fault), 3u, fault); v[{dst}]=t.x; vvalid[{dst}]=true; v[{d1}]=t.y; vvalid[{d1}]=true; v[{d2}]=t.z; vvalid[{d2}]=true; }}",
+                    "{{ uint extent=phoenix_descriptor(root,s,svalid,{resource}u,fault); uint4 t=phoenix_v36_root_dwords(root, extent, phoenix_vread(v,vvalid,{address}u,fault), 3u, fault); v[{dst}]=t.x; vvalid[{dst}]=true; v[{d1}]=t.y; vvalid[{d1}]=true; v[{d2}]=t.z; vvalid[{d2}]=true; }}",
                     d1 = usize::from(dst) + 1,
                     d2 = usize::from(dst) + 2
                 );
@@ -1024,7 +1039,7 @@ fn emit_vertex(nodes: &[DecodedInstruction]) -> Result<String, String> {
             } => {
                 let _ = writeln!(
                     body,
-                    "{{ phoenix_descriptor(root,s,svalid,{resource}u,fault); uint4 t=phoenix_v36_root_dwords(root, phoenix_vread(v,vvalid,{address}u,fault), 4u, fault); v[{dst}]=t.x; vvalid[{dst}]=true; v[{d1}]=t.y; vvalid[{d1}]=true; v[{d2}]=t.z; vvalid[{d2}]=true; v[{d3}]=t.w; vvalid[{d3}]=true; }}",
+                    "{{ uint extent=phoenix_descriptor(root,s,svalid,{resource}u,fault); uint4 t=phoenix_v36_root_dwords(root, extent, phoenix_vread(v,vvalid,{address}u,fault), 4u, fault); v[{dst}]=t.x; vvalid[{dst}]=true; v[{d1}]=t.y; vvalid[{d1}]=true; v[{d2}]=t.z; vvalid[{d2}]=true; v[{d3}]=t.w; vvalid[{d3}]=true; }}",
                     d1 = usize::from(dst) + 1,
                     d2 = usize::from(dst) + 2,
                     d3 = usize::from(dst) + 3
@@ -1507,6 +1522,40 @@ pub fn validate_extents_with_address(
     Ok(())
 }
 
+/// Byte extent a buffer descriptor's `NUM_RECORDS` field bounds its loads to.
+///
+/// The guide makes the unit of `NUM_RECORDS` depend on the stride and swizzle
+/// state: bytes when the stride is zero or swizzle is disabled, otherwise
+/// stride units (docs/shaders/rdna2-preparation.md). The generated Metal
+/// helper `phoenix_descriptor` computes the same expression at run time.
+fn descriptor_byte_extent(words: [u32; 4]) -> u64 {
+    let stride = u64::from((words[1] >> 16) & 0xffff);
+    let extent = u64::from(words[2]);
+    if stride != 0 && words[1] >> 31 != 0 {
+        extent.saturating_mul(stride)
+    } else {
+        extent
+    }
+}
+
+/// Whether `bytes` beginning at `offset` lie inside the descriptor extent.
+fn descriptor_in_range(extent: u64, offset: u64, bytes: u64) -> bool {
+    offset <= extent && extent - offset >= bytes
+}
+
+/// The descriptor extent named by a descriptor quad in the SGPR bank, or
+/// `None` when any of its four words is not derivable.
+fn descriptor_extent_from_sgprs(s: &[Option<u32>], resource: u8) -> Option<u64> {
+    let base = usize::from(resource);
+    let words = [
+        (*s.get(base)?)?,
+        (*s.get(base + 1)?)?,
+        (*s.get(base + 2)?)?,
+        (*s.get(base + 3)?)?,
+    ];
+    Some(descriptor_byte_extent(words))
+}
+
 /// Evaluate the admitted uniform scalar program against the root bytes and
 /// snapshot the SGPR bank when each dynamic buffer load executes.
 fn scalar_snapshots(
@@ -1515,6 +1564,15 @@ fn scalar_snapshots(
     initial: Option<(&Descriptor, u64)>,
 ) -> Result<Vec<(usize, Vec<Option<u32>>)>, String> {
     let nodes = decode(vertex)?;
+    scalar_snapshots_decoded(&nodes, root, initial)
+}
+
+/// [`scalar_snapshots`] over an already decoded stream.
+fn scalar_snapshots_decoded(
+    nodes: &[DecodedInstruction],
+    root: &[u8],
+    initial: Option<(&Descriptor, u64)>,
+) -> Result<Vec<(usize, Vec<Option<u32>>)>, String> {
     // `None` means the value is not derivable from the bound root resource.
     // That is expected for the descriptor address words, which the host
     // resolves from the root binding instead of from shader arithmetic.
@@ -1575,25 +1633,32 @@ fn scalar_snapshots(
             Instruction::ScalarBufferLoad {
                 dst,
                 offset,
+                resource,
                 soffset: None,
                 dwords: 1,
-                ..
             } => {
                 let at = usize::try_from(offset).map_err(|_| "scalar offset")?;
                 let bytes = root
                     .get(at..at.checked_add(4).ok_or("scalar offset")?)
                     .ok_or("scalar read exceeds the bound root resource")?;
-                s[usize::from(dst)] = Some(u32::from_le_bytes(
-                    bytes.try_into().map_err(|_| "scalar read")?,
-                ));
+                // Mirror the generated Metal bound: a component outside the
+                // descriptor's NUM_RECORDS extent reads as zero. An extent the
+                // host cannot derive keeps the root-only bound.
+                let in_range = descriptor_extent_from_sgprs(&s, resource)
+                    .is_none_or(|extent| descriptor_in_range(extent, at as u64, 4));
+                s[usize::from(dst)] = Some(if in_range {
+                    u32::from_le_bytes(bytes.try_into().map_err(|_| "scalar read")?)
+                } else {
+                    0
+                });
             }
             Instruction::Branch { target } => {
-                pc = index_of(&nodes, target)?;
+                pc = index_of(nodes, target)?;
                 continue;
             }
             Instruction::BranchSccNonzero { target } => {
                 pc = match scc {
-                    Some(true) => index_of(&nodes, target)?,
+                    Some(true) => index_of(nodes, target)?,
                     Some(false) => pc + 1,
                     None => return Err("scalar branch condition is not derivable".into()),
                 };
@@ -1602,7 +1667,7 @@ fn scalar_snapshots(
             Instruction::BranchSccZero { target } => {
                 pc = match scc {
                     Some(true) => pc + 1,
-                    Some(false) => index_of(&nodes, target)?,
+                    Some(false) => index_of(nodes, target)?,
                     None => return Err("scalar branch condition is not derivable".into()),
                 };
                 continue;
@@ -2110,6 +2175,155 @@ mod tests {
     fn truncated_program_is_rejected() {
         let pixel = bytes(OBSERVED_PIXEL_WORDS);
         assert!(compile(&[], &pixel, &Abi::new(0)).is_err());
+    }
+
+    fn node_stream(program: Vec<Instruction>) -> Vec<DecodedInstruction> {
+        program
+            .into_iter()
+            .enumerate()
+            .map(|(index, instruction)| DecodedInstruction {
+                offset: index * 4,
+                byte_len: 4,
+                instruction,
+            })
+            .collect()
+    }
+
+    /// A vertex stream that loads a scalar through descriptor quad 0 and then
+    /// performs one dynamic dwordx3 load, so the scalar bank is snapshotted.
+    fn descriptor_load_stream(scalar_offset: u32, num_records: u32) -> Vec<DecodedInstruction> {
+        use ScalarSource::{Immediate as I, Register as S};
+        use VectorSource::{Register as V, Scalar as G};
+        node_stream(vec![
+            Instruction::ScalarUnary {
+                op: ScalarUnaryOp::MovB32,
+                dst: 0,
+                src: S(8),
+            },
+            Instruction::ScalarUnary {
+                op: ScalarUnaryOp::MovB32,
+                dst: 1,
+                src: S(9),
+            },
+            Instruction::ScalarUnary {
+                op: ScalarUnaryOp::MovB32,
+                dst: 2,
+                src: I(num_records),
+            },
+            Instruction::ScalarUnary {
+                op: ScalarUnaryOp::MovB32,
+                dst: 3,
+                src: I(0),
+            },
+            Instruction::ScalarUnary {
+                op: ScalarUnaryOp::MovB32,
+                dst: 5,
+                src: I(1),
+            },
+            Instruction::ScalarBufferLoad {
+                dst: 6,
+                resource: 0,
+                offset: scalar_offset,
+                soffset: None,
+                dwords: 1,
+            },
+            Instruction::VectorBinaryMixedVop3 {
+                op: VectorBinaryVop3Op::MulLoU32,
+                dst: 10,
+                src0: G(5),
+                src1: V(0),
+            },
+            Instruction::VectorAlu {
+                op: VectorAluOp::AddNcU32,
+                dst: 10,
+                src0: G(6),
+                src1: 10,
+            },
+            Instruction::NativeBufferLoad3 {
+                dst: 11,
+                address: 10,
+                resource: 0,
+            },
+            Instruction::EndProgram,
+        ])
+    }
+
+    /// The bound resource bytes (no packet header; the host validator reads
+    /// the resource directly, the generated Metal packet prepends the header).
+    fn descriptor_root() -> Vec<u8> {
+        let mut root = vec![0u8; 64];
+        root[0..4].copy_from_slice(&0xdead_beefu32.to_le_bytes());
+        root[4..8].copy_from_slice(&0x0bad_f00du32.to_le_bytes());
+        root
+    }
+
+    fn descriptor_quad() -> Descriptor {
+        Descriptor {
+            sgpr: 0,
+            low: 8,
+            high: 9,
+            smem: vec![0, 4],
+            dynamic: true,
+        }
+    }
+
+    fn scalar_word_at(stream: &[DecodedInstruction], word: u8) -> Option<u32> {
+        let root = descriptor_root();
+        let descriptor = descriptor_quad();
+        let snapshots =
+            scalar_snapshots_decoded(stream, &root, Some((&descriptor, 0x1234_5678))).unwrap();
+        let (_, state) = snapshots
+            .iter()
+            .find(|(offset, _)| *offset == 32)
+            .expect("dynamic load executes");
+        state[usize::from(word)]
+    }
+
+    #[test]
+    fn zero_descriptor_extent_zero_fills_buffer_loads() {
+        // NUM_RECORDS (descriptor word 2) is zero, so every component is out
+        // of range even though the root stream holds data at that offset.
+        assert_eq!(scalar_word_at(&descriptor_load_stream(0, 0), 6), Some(0));
+    }
+
+    #[test]
+    fn descriptor_extent_bounds_loads_at_the_last_component() {
+        // Extent 4 bytes admits the first dword only: offset 0 reads the
+        // root word, offset 4 is zero-filled.
+        assert_eq!(
+            scalar_word_at(&descriptor_load_stream(0, 4), 6),
+            Some(0xdead_beef)
+        );
+        assert_eq!(scalar_word_at(&descriptor_load_stream(4, 4), 6), Some(0));
+        assert_eq!(
+            scalar_word_at(&descriptor_load_stream(4, 8), 6),
+            Some(0x0bad_f00d)
+        );
+    }
+
+    #[test]
+    fn generated_loads_use_the_descriptor_extent() {
+        let vertex = bytes(OBSERVED_VERTEX_WORDS);
+        let pixel = bytes(OBSERVED_PIXEL_WORDS);
+        let compiled = compile(&vertex, &pixel, &Abi::new(0)).unwrap();
+        for line in [
+            "static inline bool phoenix_v36_in_range(uint extent, uint offset, uint bytes) {",
+            "if (stride != 0u && (s[r+1u] >> 31) != 0u) { extent *= ulong(stride); }",
+            "if (!phoenix_v36_in_range(extent, offset, 4u)) { return 0u; }",
+            "if (phoenix_v36_in_range(extent, offset, 4u)) { result.x = root[first]; }",
+            "if (count > 1u && phoenix_v36_in_range(extent, offset, 8u)) { result.y = root[first + 1u]; }",
+            "if (count > 2u && phoenix_v36_in_range(extent, offset, 12u)) { result.z = root[first + 2u]; }",
+            "if (count > 3u && phoenix_v36_in_range(extent, offset, 16u)) { result.w = root[first + 3u]; }",
+            "uint extent=phoenix_descriptor(root,s,svalid,0u,fault);",
+            "phoenix_v36_root_word(root, extent, 0u, fault)",
+            "phoenix_v36_root_dwords(root, extent, phoenix_vread(v,vvalid,",
+        ] {
+            assert!(
+                compiled.msl.contains(line),
+                "missing {line} in {}",
+                compiled.msl
+            );
+        }
     }
 }
 

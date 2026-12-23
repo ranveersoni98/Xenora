@@ -701,6 +701,16 @@ impl GraphicsContext {
             );
             return Ok(());
         }
+        if stride > EXECUTE_INDIRECT_MAX_STRIDE {
+            Self::note_execute_indirect_dropped(
+                list,
+                "stride-exceeds-limit",
+                &format!(
+                    "kind={kind} stride={stride} limit={EXECUTE_INDIRECT_MAX_STRIDE}; nothing expanded"
+                ),
+            );
+            return Ok(());
+        }
         // Fenced readback: live guest memory for guest-backed buffers
         // (effective backing), else the shadow prior commands wrote.
         let memory = ctx.memory_access.read();
@@ -775,6 +785,30 @@ impl GraphicsContext {
                 *slot = u32::from_le_bytes(chunk.try_into().expect("4-byte chunk"));
             }
             records.push(words);
+        }
+        // Per-record count caps, checked before any expansion applies:
+        // a garbage record must be a loud counted drop, never a dispatch
+        // or draw with counts that overflow later size arithmetic. The
+        // caps are the native encoder's own (shared through xenora-metal),
+        // so indirect work cannot exceed what a direct encode admits.
+        for (index, words) in records.iter().enumerate() {
+            let counts = match kind {
+                0 => ([1, 1, 1], words[1], words[0], 0),
+                1 => ([1, 1, 1], words[1], 0, words[0]),
+                _ => ([words[0], words[1], words[2]], 0, 0, 0),
+            };
+            if let Err(error) = xenora_metal::NativeCompute::validate_dispatch_counts(
+                counts.0, counts.1, counts.2, counts.3,
+            ) {
+                Self::note_execute_indirect_dropped(
+                    list,
+                    "record-counts-exceed-limit",
+                    &format!(
+                        "record={index} kind={kind} words={words:?} error={error:?}; nothing expanded"
+                    ),
+                );
+                return Ok(());
+            }
         }
         // Dispatch-arg materialization (fence argument above): every
         // record is already read, so snapshot kind-2/105 group counts
@@ -1889,5 +1923,45 @@ mod execute_indirect_tests {
         let cmd = fx.indirect([16, 0, 0], 1, None, 0, Some(other));
         assert!(fx.apply(&mut st, cmd));
         assert_eq!(st.draw_count, 0);
+    }
+
+    #[test]
+    fn indirect_garbage_stride_and_counts_are_counted_drops() {
+        let _counter_guard = COUNTER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut fx = fixture();
+        let mut st = fx.state();
+        let expanded0 = GraphicsContext::execute_indirect_expanded_count();
+        let dropped0 = GraphicsContext::execute_indirect_dropped_count();
+
+        // A stride near u32::MAX would allocate ~4 GiB for one record read.
+        fx.write_words(ARG, &[3, 1, 0, 0]);
+        let cmd = fx.indirect([u32::MAX & !3, 0, 0], 1, None, 0, Some(fx.pipeline));
+        assert!(fx.apply(&mut st, cmd));
+        assert_eq!(st.draw_count, 0);
+        assert_eq!(
+            GraphicsContext::execute_indirect_expanded_count(),
+            expanded0
+        );
+        assert_eq!(
+            GraphicsContext::execute_indirect_dropped_count(),
+            dropped0 + 1
+        );
+
+        // [1 << 24, 1, 1] groups exceed the threadgroup cap: the whole call
+        // is a counted drop before any record expands.
+        fx.write_words(ARG, &[1 << 24, 1, 1]);
+        let cmd = fx.indirect([12, 2, 0], 1, None, 0, Some(fx.pipeline));
+        assert!(fx.apply(&mut st, cmd));
+        assert_eq!(st.draw_count, 0);
+        assert_eq!(
+            GraphicsContext::execute_indirect_expanded_count(),
+            expanded0
+        );
+        assert_eq!(
+            GraphicsContext::execute_indirect_dropped_count(),
+            dropped0 + 2
+        );
     }
 }

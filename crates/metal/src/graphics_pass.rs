@@ -24,8 +24,8 @@ use objc2_metal::{
 };
 
 use super::{
-    DepthState, MetalError, NativeCompute, compile_options, complete_command, find_function,
-    validate_source,
+    DepthState, MetalError, NativeCompute, checked_threadgroups, compile_options, complete_command,
+    find_function, validate_source,
 };
 
 /// Maximum width of one bounded graphics pass.
@@ -388,6 +388,8 @@ impl NativeCompute {
                     MetalError::new("newBufferWithLength", "depth output allocation failed")
                 })?;
             let threads = pixels.min(4096);
+            let width = threads.min(64);
+            Self::validate_dispatch_counts(checked_threadgroups(threads, width)?, 0, 0, 0)?;
             let domain_bytes = [pixels as u32, threads as u32]
                 .into_iter()
                 .flat_map(u32::to_ne_bytes)
@@ -414,7 +416,6 @@ impl NativeCompute {
                 encoder.setBuffer_offset_atIndex(Some(&output), 0, 1);
                 encoder.setBuffer_offset_atIndex(Some(&domain_buffer), 0, 2);
             }
-            let width = threads.min(64);
             encoder.dispatchThreads_threadsPerThreadgroup(super::size(threads), super::size(width));
             encoder.endEncoding();
             complete_command(&command)?;

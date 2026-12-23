@@ -478,7 +478,8 @@ fn vop3_int2_vgpr(
     first: u32,
     second: u32,
 ) -> Result<Instruction, DecodeErrorKind> {
-    let (src0, src1) = vop3_vgpr2_sources(op.assembly_name(), first, second)?;
+    let float_op = matches!(op.lowering(), VectorLowering::Binary(b) if b.is_float() || b.is_f16());
+    let (src0, src1) = vop3_vgpr2_sources(op.assembly_name(), float_op, first, second)?;
     Ok(Instruction::VectorBinaryVop3 {
         op,
         dst: first as u8,

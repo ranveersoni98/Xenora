@@ -97,6 +97,37 @@ impl Drop for PageAlignedBacking {
     }
 }
 
+/// Receives the span a completed GPU command touched in a wrapped host region.
+///
+/// A guest-memory owner installs one on a [`SharedHostRegion`] with
+/// [`SharedHostRegion::with_completion_hook`] so GPU writes reach the same
+/// bookkeeping as CPU stores. The loader's hook forwards the span to the
+/// existing guest-write notification (`GraphicsContext::note_guest_write`, or
+/// the counted CPU-write scope for spans already bound there) and to a sparse
+/// reservation's write-watch `mark_written` once that metadata is integrated
+/// with `GuestMemory`.
+///
+/// The hook runs on the submitting thread after the command buffer reaches a
+/// terminal status, including an error status: a failed command may still have
+/// written part of the span, and dirty tracking must not miss those bytes. It
+/// must be fast and must not retain a pointer into the region.
+pub trait CompletionHook: Send + Sync {
+    /// Report that a completed command touched `span`, relative to the
+    /// wrapped region's start. The span is a conservative bound: a read-only
+    /// access is reported as touched, which over-approximates dirtiness but
+    /// never misses a write.
+    fn gpu_span_completed(&self, span: Range<usize>);
+}
+
+impl<F> CompletionHook for F
+where
+    F: Fn(Range<usize>) + Send + Sync,
+{
+    fn gpu_span_completed(&self, span: Range<usize>) {
+        self(span);
+    }
+}
+
 /// Zero-copy view of a caller-owned host region, for example one dense guest
 /// physical pool. The region is neither copied nor owned: `keeper` is retained
 /// until the last clone (one per wrapping `MTLBuffer`) is dropped, so the guest
@@ -104,11 +135,14 @@ impl Drop for PageAlignedBacking {
 ///
 /// The keeper is a plain `Any` payload: this module never inspects it, it only
 /// keeps it alive. A guest-memory owner passes its pool handle, and a test can
-/// pass a drop-counting probe.
+/// pass a drop-counting probe. A guest-memory owner also attaches a
+/// [`CompletionHook`], shared by every clone, which is notified with the
+/// touched span after a command using the wrapping buffer completes.
 pub struct SharedHostRegion {
     ptr: NonNull<u8>,
     len: usize,
     keeper: Arc<dyn Any + Send + Sync>,
+    completion_hook: Option<Arc<dyn CompletionHook>>,
 }
 
 // SAFETY: the keeper is `Send + Sync` and the region is only mutated through
@@ -148,7 +182,42 @@ impl SharedHostRegion {
             ptr,
             len,
             keeper: Arc::new(keeper),
+            completion_hook: None,
         })
+    }
+
+    /// Attach the guest-write completion hook. Every clone shares it, exactly
+    /// like the keeper, so a hook installed before wrapping is still notified
+    /// when the last in-flight wrapper completes.
+    pub fn with_completion_hook(mut self, hook: Arc<dyn CompletionHook>) -> Self {
+        self.completion_hook = Some(hook);
+        self
+    }
+
+    /// Report that a GPU command touching `span` (relative to the region
+    /// start) has completed, forwarding it to the completion hook if one is
+    /// installed.
+    ///
+    /// The span is bounds-checked against the wrapped length and an empty span
+    /// is ignored. Without a hook this is a no-op: a caller-owned region that
+    /// is not guest memory has nothing to mark.
+    pub fn note_gpu_completion(&self, span: Range<usize>) -> Result<(), MetalError> {
+        if span.start > span.end || span.end > self.len {
+            return Err(MetalError::new(
+                "SharedHostRegion::note_gpu_completion",
+                format!(
+                    "completed span {}..{} outside wrapped length {}",
+                    span.start, span.end, self.len
+                ),
+            ));
+        }
+        if span.is_empty() {
+            return Ok(());
+        }
+        if let Some(hook) = &self.completion_hook {
+            hook.gpu_span_completed(span);
+        }
+        Ok(())
     }
 
     /// Byte length of the wrapped region.
@@ -187,6 +256,7 @@ impl Clone for SharedHostRegion {
             ptr: self.ptr,
             len: self.len,
             keeper: Arc::clone(&self.keeper),
+            completion_hook: self.completion_hook.as_ref().map(Arc::clone),
         }
     }
 }
@@ -482,6 +552,20 @@ impl UmaSharedBuffer {
         })
     }
 
+    /// Report that a GPU command touching `span` of this buffer has
+    /// completed. For a buffer wrapping a caller-owned region the span is
+    /// forwarded to that region's [`CompletionHook`], which is how GPU writes
+    /// into guest memory reach the guest-write notification and reservation
+    /// write-watch. Owned (non-guest) buffers have no observer: they return
+    /// `Ok(())` after the same bounds check.
+    pub fn note_gpu_completion(&self, span: Range<usize>) -> Result<(), MetalError> {
+        let span = checked_logical_range(self.logical_bytes, span)?;
+        match &self._backing {
+            BufferBacking::Shared(region) => region.note_gpu_completion(span),
+            BufferBacking::Owned(_) => Ok(()),
+        }
+    }
+
     pub(crate) fn metal_buffer(&self) -> &ProtocolObject<dyn MTLBuffer> {
         &self.buffer
     }
@@ -508,12 +592,14 @@ fn checked_logical_range(
 #[cfg(test)]
 mod tests {
     use super::{
-        APPLE_VM_PAGE_SIZE, MAX_UMA_BUFFER_BYTES, SharedHostRegion, checked_logical_range,
+        APPLE_VM_PAGE_SIZE, CompletionHook, MAX_UMA_BUFFER_BYTES, SharedHostRegion,
+        checked_logical_range,
     };
     use std::alloc::{Layout, alloc_zeroed, dealloc};
+    use std::ops::Range;
     use std::ptr::NonNull;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
 
     /// Keeper probe: counts how many times the retained payload was dropped.
     struct KeeperProbe(Arc<AtomicUsize>);
@@ -566,6 +652,49 @@ mod tests {
         assert_eq!(drops.load(Ordering::SeqCst), 1);
 
         // The region never owned the allocation: the test still frees it.
+        // SAFETY: allocated above with the same layout, and no region remains.
+        unsafe { dealloc(raw, layout) };
+    }
+
+    #[test]
+    fn completion_hook_receives_the_bounded_touched_span_through_clones() {
+        let len = APPLE_VM_PAGE_SIZE;
+        let layout = Layout::from_size_align(len, APPLE_VM_PAGE_SIZE).unwrap();
+        // SAFETY: nonzero size with a power-of-two alignment.
+        let raw = unsafe { alloc_zeroed(layout) };
+        let ptr = NonNull::new(raw).expect("page-aligned host allocation");
+
+        let seen: Arc<Mutex<Vec<Range<usize>>>> = Arc::new(Mutex::new(Vec::new()));
+        let hook: Arc<dyn CompletionHook> = {
+            let seen = Arc::clone(&seen);
+            Arc::new(move |span: Range<usize>| seen.lock().unwrap().push(span))
+        };
+        // SAFETY: the allocation outlives the region, is 16 KiB aligned, and is
+        // not mutated while the region is shared.
+        let region =
+            unsafe { SharedHostRegion::new(ptr, len, ()).unwrap() }.with_completion_hook(hook);
+        // A clone models a second in-flight command wrapper: it shares the hook.
+        let alias = region.clone();
+
+        region.note_gpu_completion(32..96).unwrap();
+        alias.note_gpu_completion(0..4).unwrap();
+        // Empty spans touch nothing and are not reported.
+        region.note_gpu_completion(64..64).unwrap();
+        // Reversed and past-the-end spans are rejected before the hook runs.
+        assert!(region.note_gpu_completion(8..4).is_err());
+        assert!(region.note_gpu_completion(0..len + 1).is_err());
+        assert_eq!(*seen.lock().unwrap(), vec![32..96, 0..4]);
+
+        // No hook: the same bounds checks apply, but there is nothing to mark.
+        // SAFETY: as above; the allocation is still live.
+        let plain = unsafe { SharedHostRegion::new(ptr, len, ()).unwrap() };
+        plain.note_gpu_completion(0..len).unwrap();
+        assert!(plain.note_gpu_completion(0..len + 1).is_err());
+        assert_eq!(*seen.lock().unwrap(), vec![32..96, 0..4]);
+
+        drop(plain);
+        drop(alias);
+        drop(region);
         // SAFETY: allocated above with the same layout, and no region remains.
         unsafe { dealloc(raw, layout) };
     }

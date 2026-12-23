@@ -471,11 +471,18 @@ pub struct Scheduler {
     parallel_slices: std::sync::atomic::AtomicUsize,
     /// Latched `XENORA_THREADS=concurrent` for this scheduler.
     concurrent: bool,
-    /// Latched `XENORA_PREEMPTIVE_WAITS=1` (concurrent executor only): a
+    /// Latched preemptive host waits (concurrent executor only; on by
+    /// default, `XENORA_PREEMPTIVE_WAITS=0` is the A/B kill switch): a
     /// blocked wave slice whose wait is an object or guest lock parks its
     /// host worker on the wait's real primitive (`host_threads::WaitPark`)
     /// instead of returning to the scheduler for a turn-based retry. An
-    /// addressable guest word parks unconditionally, without this switch.
+    /// addressable guest word parks on its own watched word.
+    ///
+    /// Known risk: a parked waiter can sit in an owner cycle (each holder
+    /// waits on the next), which no dispatch can release; the
+    /// `HOST_PARK_BACKSTOP` (1 s) and the owner-chain rescue are safety nets
+    /// that re-probe and name such a chain, not the mechanism. The mechanism
+    /// is the release path's generation bump or word watch.
     preemptive_waits: bool,
     /// Guest threads whose CPU and engine are held by a parked wave worker
     /// (object/guest-lock parks under `preemptive_waits`, addressable-word
@@ -1347,39 +1354,35 @@ fn parallel_pairs_enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var_os("XENORA_CONCURRENT_PAIR").is_none_or(|v| v != "0"))
 }
 
-/// Upper bound on slices in one parallel wave, so a mistyped environment
-/// value cannot spawn an unbounded number of host threads per turn.
-const MAX_PARALLEL_SLICES: usize = 32;
+/// Stack each wave worker reserves: one OS thread with Rust's default 2 MiB
+/// stack (lazily committed on macOS).
+const WAVE_WORKER_STACK_BYTES: usize = 2 * 1024 * 1024;
 
-/// Upper bound on live wave workers, which is not the per-turn wave width
-/// above. Runnable demand grows the pool and a parked worker keeps its own
-/// thread, so the worst case is one worker per running guest thread plus one
-/// per parked guest thread. The guest caps threads at
-/// [`crate::services::threads::MAX_THREADS`] (128), so twice that bounds both
-/// sets. Each worker is one OS thread with Rust's default 2 MiB stack
-/// reservation (lazily committed on macOS), so this is at most 512 MiB of
-/// reserved address space - a budget, not resident memory.
-const MAX_WAVE_WORKERS: usize = 2 * crate::services::threads::MAX_THREADS;
+/// Documented address-space budget for wave worker stacks: 512 MiB of
+/// reserved (not resident) address space. This is the only bound on how many
+/// slices one turn may dispatch besides the guest's own thread cap
+/// ([`crate::services::threads::MAX_THREADS`], 128) and the per-turn
+/// instruction budget. It leaves room for every guest thread runnable at once
+/// plus a parked worker for every blocked one.
+const WAVE_WORKER_STACK_BUDGET: usize = 512 * 1024 * 1024;
 
-/// Most guest slices one scheduler turn may run at once: every core the host
-/// offers, capped by [`MAX_PARALLEL_SLICES`]. `XENORA_CONCURRENT_SLICES` still
-/// overrides the width for A/B measurement, and
-/// `XENORA_CONCURRENT_PAIR=0` collapses it to one (the cooperative
-/// dispatch). Same known wedge risk as [`parallel_pairs_enabled`], which
-/// documents the reproduced failure; width above one is now the default.
+/// Live wave workers allowed by the stack budget above. There is no separate
+/// pool cap: runnable demand grows the pool up to this memory budget.
+const MAX_WAVE_WORKERS: usize = WAVE_WORKER_STACK_BUDGET / WAVE_WORKER_STACK_BYTES;
+
+/// Most guest slices one scheduler turn may run at once. There is no wave
+/// width cap and no host-core cap: each runnable guest thread is one slice,
+/// bounded only by the worker memory budget ([`MAX_WAVE_WORKERS`]) and the
+/// turn's instruction budget. `XENORA_CONCURRENT_PAIR=0` still collapses it
+/// to one (the cooperative dispatch). Same known wedge risk as
+/// [`parallel_pairs_enabled`], which documents the reproduced failure.
 fn parallel_width() -> usize {
     static WIDTH: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *WIDTH.get_or_init(|| {
         if !parallel_pairs_enabled() {
             return 1;
         }
-        let host = std::thread::available_parallelism().map_or(1, |n| n.get());
-        let requested = std::env::var("XENORA_CONCURRENT_SLICES")
-            .ok()
-            .and_then(|value| value.trim().parse::<usize>().ok());
-        requested
-            .unwrap_or(host)
-            .clamp(1, host.min(MAX_PARALLEL_SLICES))
+        MAX_WAVE_WORKERS
     })
 }
 
@@ -1764,11 +1767,12 @@ impl<T> TokenBound<T> {
 /// reconstruction exclusive, the same invariant [`TokenBound`] documents.
 ///
 /// The worker loop is a [`crate::host_threads::HostExecutor`] body. By
-/// default that means the execution token: the loop holds it for each slice
-/// and gives it up while it waits for the next job, so guest slices still run
-/// one at a time. With `XENORA_HOST_FREE_THREADS=1` the executor's guard is
-/// inert (see `host_threads`), so the body runs without ever acquiring the
-/// token; the guest's own synchronization words then order the slices.
+/// default the executor is token-free: the guard is inert (see
+/// `host_threads`), so the body runs without ever acquiring the token and the
+/// guest's own synchronization words order the slices - the native reference
+/// thread model. With `XENORA_HOST_FREE_THREADS=0` the loop instead holds the
+/// execution token for each slice and gives it up while it waits for the next
+/// job, so guest slices still run one at a time.
 struct HostSliceWorker {
     /// Runs the worker loop as a host-executor body (token or token-free).
     executor: crate::host_threads::HostExecutor,
@@ -2236,8 +2240,8 @@ impl SlicePool {
     /// count against the wave width: the caller asks for as many runnable
     /// slices as it wants to dispatch, and parked slices do not shrink that.
     /// Growth is by runnable demand only, bounded by [`MAX_WAVE_WORKERS`]
-    /// (the documented host-thread budget); the per-turn wave width
-    /// [`MAX_PARALLEL_SLICES`] does not cap the pool.
+    /// (the documented stack-address-space budget); no wave-width constant
+    /// caps the pool.
     fn ensure_free(&mut self, count: usize) {
         let count = count.min(MAX_WAVE_WORKERS);
         loop {
@@ -2271,8 +2275,8 @@ impl SlicePool {
             return Vec::new();
         }
         // A parked worker is waiting, not runnable: it must not count against
-        // the wave width. Grow the pool for this wave's slices first (bounded
-        // by `MAX_PARALLEL_SLICES`), then check the width below. The parked
+        // the wave. Grow the pool for this wave's slices first (bounded only
+        // by the stack budget), then check for free workers below. The parked
         // thread itself stays in `host_parked` and is drained back by the
         // scheduler when its wait wakes.
         self.ensure_free(jobs.len());
@@ -2943,10 +2947,13 @@ impl Scheduler {
             wave_pool: Mutex::new(SlicePool::default()),
             thread_engines: Mutex::new(std::collections::BTreeMap::new()),
             concurrent,
-            // Opt-in, concurrent executor only: the park path needs the wave
-            // pool (a blocked slice's worker stays parked while other
-            // workers run). Default off keeps the cooperative retry model.
-            preemptive_waits: concurrent && crate::host_threads::preemptive_waits_enabled(),
+            // Concurrent executor only (the park path needs the wave pool:
+            // a blocked slice's worker stays parked while other workers
+            // run). On by default; `XENORA_PREEMPTIVE_WAITS=0` restores the
+            // cooperative retry model for A/B.
+            preemptive_waits: concurrent
+                && std::env::var_os("XENORA_PREEMPTIVE_WAITS")
+                    .is_none_or(|value| value != "0"),
             host_parked: Mutex::new(std::collections::BTreeSet::new()),
             host_parked_slices: std::sync::atomic::AtomicUsize::new(0),
             word_parked_slices: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -3540,40 +3547,18 @@ impl Scheduler {
             Stop::Blocked => {
                 self.clear_front_yield_streak(id);
                 self.clear_spin(id);
-                self.note_blocked_since(id, report.turns);
-                self.note_wake_dispatched(id, report.turns);
-                let mut parked = None;
-                let next_deadline = {
-                    let mut table = self.state.threads.lock().expect("guest thread table");
-                    let sequence = table.ticket();
-                    if let Some(thread) = table.threads.get_mut(&id) {
-                        thread.run = RunState::Blocked(sequence);
-                        parked = Some((sequence, thread.teb));
-                    }
-                    table.next_deadline()
-                };
-                // Seed the bounded futex-manager recheck for this park
-                // episode (opt-in). After the table lock drops: the
-                // recheck map stays a leaf lock.
-                if let (true, Some((sequence, teb))) = (self.futex_recheck_enabled, parked) {
-                    self.note_futex_park(id, sequence, teb, report.turns);
-                }
-                // Wake-gate cache: record the new waiter (and fold in
-                // the earliest deadline now pending) so the gate's
-                // probe/deadline legs see this park without a full
-                // `blocked` rebuild. The table lock is already dropped
-                // here, keeping the cache a leaf lock.
-                {
-                    let mut cache = self.wake_gate_cache.lock().expect("wake gate cache");
-                    cache.probe_mask |= 1u32 << (id % WAKE_PROBE_STAGGER_TURNS as u32);
-                    cache.next_deadline = match (cache.next_deadline, next_deadline) {
-                        (Some(current), Some(new)) => Some(current.min(new)),
-                        (current, new) => current.or(new),
-                    };
-                }
-                // Preserve the generation observed before evaluation.
-                // Notifications arriving during the slice require a retry.
-                self.note_wake_tried(id, generation_before);
+                park_blocked_bookkeeping(
+                    &self.state,
+                    &self.wake_gate_cache,
+                    &self.wake_last_dispatch_turn,
+                    &self.wake_last_tried,
+                    &self.blocked_since_turn,
+                    &self.futex_rechecks,
+                    self.futex_recheck_enabled,
+                    id,
+                    report.turns,
+                    generation_before,
+                );
                 Turn::Continue
             }
             Stop::Preempted { front } => {
@@ -8382,8 +8367,10 @@ impl Scheduler {
     /// Run a wave of ready guest threads' slices at once (concurrent executor).
     ///
     /// The first thread is the one `turn` picked; the rest are the following
-    /// ready picks, capped by [`parallel_width`] (`XENORA_CONCURRENT_SLICES`,
-    /// default two, bounded by the host's cores). The main guest thread is a
+    /// ready picks, with no wave width or host-core cap: every runnable guest
+    /// thread joins the wave, bounded only by the worker stack budget and the
+    /// turn's instruction budget (`XENORA_CONCURRENT_PAIR=0` still selects the
+    /// cooperative one-slice dispatch). The main guest thread is a
     /// slice like any other: it is taken from the same queue, runs on a
     /// sibling engine over the shared arenas and caches, and is folded back
     /// through the same accounting, so a spinner cannot hold the wave while
@@ -9297,7 +9284,15 @@ pub(crate) fn park_blocked_slice_with_backstop(
                     return;
                 }
             }
-            None => generation = crate::host_threads::park_wait(generation, Some(backstop)),
+            None => {
+                // An object wait blocks on the object's own condition, which
+                // the signal path notifies under the object lock, so a release
+                // reaches this worker without a scheduler turn. Other wait
+                // shapes keep the process-wide park.
+                if !crate::services::park_on_object_wait(state, id, shutdown, backstop) {
+                    generation = crate::host_threads::park_wait(generation, Some(backstop));
+                }
+            }
         }
         // Owner rescue, once per backstop: the slice itself parked owning a
         // guest lock, or it waits behind a lock owner the existing probes can
@@ -9659,6 +9654,83 @@ fn bookkeeping_violations(
         }
     }
     (ready_not_queued, no_cpu_unparked)
+}
+
+/// Parking bookkeeping for a slice that stopped `GuestBlocked`: mint the
+/// thread's blocked sequence, seed the bounded futex recheck, fold the new
+/// waiter and earliest deadline into the wake-gate cache, and record the
+/// dispatch/retry turns.
+///
+/// A free function over `&ServicesState` and the scheduler's leaf locks, so a
+/// host body that does not hold `&Scheduler` (and must not require `Sync`) can
+/// run it. `Scheduler::apply_stop`'s Blocked arm is the other caller; the two
+/// must stay byte-for-byte equivalent, pinned by
+/// `park_bookkeeping_tests::matches_the_apply_stop_path`.
+#[allow(clippy::too_many_arguments)]
+fn park_blocked_bookkeeping(
+    state: &ServicesState,
+    wake_gate_cache: &Mutex<WakeGateCache>,
+    wake_last_dispatch_turn: &Mutex<std::collections::BTreeMap<u32, usize>>,
+    wake_last_tried: &Mutex<std::collections::BTreeMap<u32, u64>>,
+    blocked_since_turn: &Mutex<std::collections::BTreeMap<u32, usize>>,
+    futex_rechecks: &Mutex<std::collections::BTreeMap<(u32, u64), FutexRecheck>>,
+    futex_recheck_enabled: bool,
+    id: u32,
+    turns: usize,
+    generation_before: u64,
+) {
+    blocked_since_turn
+        .lock()
+        .expect("blocked-since turns")
+        .entry(id)
+        .or_insert(turns);
+    wake_last_dispatch_turn
+        .lock()
+        .expect("wake dispatch turns")
+        .insert(id, turns);
+    let mut parked = None;
+    let next_deadline = {
+        let mut table = state.threads.lock().expect("guest thread table");
+        let sequence = table.ticket();
+        if let Some(thread) = table.threads.get_mut(&id) {
+            thread.run = RunState::Blocked(sequence);
+            parked = Some((sequence, thread.teb));
+        }
+        table.next_deadline()
+    };
+    // Seed the bounded futex-manager recheck for this park episode
+    // (opt-in). After the table lock drops: the recheck map stays a leaf
+    // lock.
+    if let (true, Some((sequence, teb))) = (futex_recheck_enabled, parked) {
+        futex_rechecks
+            .lock()
+            .expect("futex rechecks")
+            .entry((id, sequence))
+            .or_insert(FutexRecheck {
+                teb,
+                futex: None,
+                last_turn: turns,
+                forced: 0,
+            });
+    }
+    // Wake-gate cache: record the new waiter (and fold in the earliest
+    // deadline now pending) so the gate's probe/deadline legs see this park
+    // without a full `blocked` rebuild. The table lock is already dropped
+    // here, keeping the cache a leaf lock.
+    {
+        let mut cache = wake_gate_cache.lock().expect("wake gate cache");
+        cache.probe_mask |= 1u32 << (id % WAKE_PROBE_STAGGER_TURNS as u32);
+        cache.next_deadline = match (cache.next_deadline, next_deadline) {
+            (Some(current), Some(new)) => Some(current.min(new)),
+            (current, new) => current.or(new),
+        };
+    }
+    // Preserve the generation observed before evaluation. Notifications
+    // arriving during the slice require a retry.
+    wake_last_tried
+        .lock()
+        .expect("wake generations")
+        .insert(id, generation_before);
 }
 
 /// Engagement diagnostic: whether the account-picker callback is registered
@@ -13329,8 +13401,8 @@ mod wave_pool_tests {
 
     /// A parked slice is waiting, not runnable: its worker must not shrink
     /// the number of runnable slices the wave can start. The pool grows one
-    /// worker for the parked slot (bounded by `MAX_PARALLEL_SLICES`), so two
-    /// jobs still run with one worker parked.
+    /// worker for the parked slot, so two jobs still run with one worker
+    /// parked.
     #[test]
     fn a_parked_slice_does_not_shrink_the_wave_width() {
         let mut memory = GuestMemory::new();
@@ -13353,32 +13425,34 @@ mod wave_pool_tests {
         );
     }
 
-    /// The pool is bounded by runnable demand and the host-thread budget, not
-    /// by the per-turn wave width: with every worker of the old 32 cap parked,
-    /// surplus runnable jobs still start instead of being handed back.
+    /// The pool is bounded by runnable demand and the stack budget, not by a
+    /// per-turn wave width: with 32 workers parked (the old wave cap),
+    /// 100 runnable jobs still start instead of being handed back.
     #[test]
-    fn parked_workers_past_the_wave_cap_do_not_starve_runnable_jobs() {
+    fn parked_workers_past_the_old_wave_cap_do_not_starve_runnable_jobs() {
         let mut memory = GuestMemory::new();
         memory
             .map_region(0x1000, 0x1000, MemoryPermissions::READ_WRITE_EXECUTE)
             .unwrap();
         memory.write_bytes(0x1000, &[0xF4]).unwrap(); // hlt
         let mut pool = SlicePool::default();
-        let cap = super::MAX_PARALLEL_SLICES;
-        pool.ensure(cap);
+        // The old per-turn cap, now only a parked-worker count.
+        let parked = 32;
+        pool.ensure(parked);
         for worker in &pool.workers {
             worker
                 .parked
                 .store(true, std::sync::atomic::Ordering::SeqCst);
         }
-        let jobs: Vec<WaveJob> = (0..cap as u32 + 8)
+        let runnable = 100;
+        let jobs: Vec<WaveJob> = (0..runnable as u32)
             .map(|id| job(&memory, id, 0x1000, 1))
             .collect();
         let done = completed(pool.dispatch(jobs));
-        assert_eq!(done.len(), cap + 8, "runnable jobs were handed back");
+        assert_eq!(done.len(), runnable, "runnable jobs were handed back");
         assert_eq!(
             pool.worker_count(),
-            cap + (cap + 8),
+            parked + runnable,
             "the pool did not grow by runnable demand over the parked workers"
         );
     }
@@ -13776,24 +13850,28 @@ mod host_executor_tests {
     }
 
     /// Runs the probe in a fresh process with `XENORA_HOST_FREE_THREADS` set
-    /// or removed. A child is required because the switch is latched once per
-    /// process; the parent never mutates its own environment.
-    fn probe_in_child(free: bool) -> usize {
+    /// to `free` (or removed for `None`). A child is required because the
+    /// switch is latched once per process; the parent never mutates its own
+    /// environment.
+    fn probe_in_child(free: Option<&str>) -> usize {
         let mut command = std::process::Command::new(std::env::current_exe().unwrap());
         command
             .args(["--exact", TEST, "--nocapture"])
             .env(CHILD, "1");
-        if free {
-            command.env(FREE, "1");
-        } else {
-            command.env_remove(FREE);
+        match free {
+            Some(value) => {
+                command.env(FREE, value);
+            }
+            None => {
+                command.env_remove(FREE);
+            }
         }
         let output = command.output().unwrap();
         let stdout = String::from_utf8(output.stdout).unwrap();
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
             output.status.success(),
-            "probe child (free={free}) failed:\n{stdout}\n{stderr}"
+            "probe child (free={free:?}) failed:\n{stdout}\n{stderr}"
         );
         stdout
             .lines()
@@ -13802,9 +13880,10 @@ mod host_executor_tests {
             .unwrap_or_else(|| panic!("probe child printed no peak:\n{stdout}\n{stderr}"))
     }
 
-    /// The host path routes slice bodies through `HostExecutor`: with the
-    /// switch off the token still serializes two slices, and with it on both
-    /// run at once without ever acquiring it.
+    /// The host path routes slice bodies through `HostExecutor`: free
+    /// threads are the default (two slices run at once without ever
+    /// acquiring the token), and `XENORA_HOST_FREE_THREADS=0` restores the
+    /// token so they serialize. `=1` still selects free explicitly.
     #[test]
     fn free_switch_controls_slice_overlap() {
         if std::env::var_os(CHILD).is_some() {
@@ -13812,14 +13891,19 @@ mod host_executor_tests {
             return;
         }
         assert_eq!(
-            probe_in_child(false),
-            1,
-            "without the switch two guest slices ran at once: the token no longer serializes them"
+            probe_in_child(None),
+            2,
+            "without the switch two guest slices never ran at once: free threads are not the default"
         );
         assert_eq!(
-            probe_in_child(true),
+            probe_in_child(Some("0")),
+            1,
+            "with XENORA_HOST_FREE_THREADS=0 two guest slices ran at once: the token no longer serializes them"
+        );
+        assert_eq!(
+            probe_in_child(Some("1")),
             2,
-            "with the switch on two guest slices never ran at once: the free executor is not wired in"
+            "with XENORA_HOST_FREE_THREADS=1 two guest slices never ran at once: the free executor is not wired in"
         );
     }
 }
@@ -14345,5 +14429,107 @@ mod host_slice_worker_tests {
             cpu.rip, 0x1002,
             "the CPU the worker owned was not returned to the caller"
         );
+    }
+}
+
+#[cfg(test)]
+mod park_bookkeeping_tests {
+    use super::{
+        FutexRecheck, Outcome, ScheduleReport, Scheduler, Stop, Turn, park_blocked_bookkeeping,
+    };
+    use crate::cpu::CpuState;
+    use crate::memory::GuestMemory;
+    use crate::services::threads::RunState;
+    use crate::services::{MockClock, ServicesState};
+    use std::sync::Arc;
+
+    /// Everything the Blocked-arm bookkeeping may touch, so the two callers
+    /// can be compared exactly.
+    #[derive(Debug, PartialEq)]
+    struct ParkSnapshot {
+        id: u32,
+        run: RunState,
+        queue: Vec<u32>,
+        gate_generation: Option<u64>,
+        gate_probe_mask: u32,
+        gate_next_deadline: Option<u64>,
+        dispatch_turn: std::collections::BTreeMap<u32, usize>,
+        tried: std::collections::BTreeMap<u32, u64>,
+        blocked_since: std::collections::BTreeMap<u32, usize>,
+        futex: std::collections::BTreeMap<(u32, u64), FutexRecheck>,
+    }
+
+    /// Run one park through `apply_stop` or through the extracted function on
+    /// an identical fresh scheduler, then snapshot all touched state.
+    fn park_once(via_apply_stop: bool) -> ParkSnapshot {
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let memory = GuestMemory::new();
+        let mut main = CpuState::new(0x1000, 0x2000);
+        main.gs_base = 0x7000;
+        let id = state.attach_scheduler(&main, &memory).unwrap();
+        // A representative parked wait with a finite deadline.
+        state
+            .threads
+            .lock()
+            .unwrap()
+            .park_address_for_test(id, 0x40_0000, Some(1_000));
+        let mut scheduler = Scheduler::new(Arc::clone(&state), 1);
+        scheduler.futex_recheck_enabled = true;
+        // An earlier cached deadline must be kept as the minimum.
+        scheduler.wake_gate_cache.lock().unwrap().next_deadline = Some(500);
+        let mut report = ScheduleReport {
+            outcome: Outcome::BudgetExhausted,
+            instructions: 0,
+            turns: 7,
+            peak_threads: 0,
+            main: main.clone(),
+        };
+        if via_apply_stop {
+            let turn = scheduler.apply_stop(id, id, Stop::Blocked, 0, 0, None, 3, &mut report);
+            assert!(matches!(turn, Turn::Continue));
+        } else {
+            park_blocked_bookkeeping(
+                &state,
+                &scheduler.wake_gate_cache,
+                &scheduler.wake_last_dispatch_turn,
+                &scheduler.wake_last_tried,
+                &scheduler.blocked_since_turn,
+                &scheduler.futex_rechecks,
+                scheduler.futex_recheck_enabled,
+                id,
+                report.turns,
+                3,
+            );
+        }
+        let table = state.threads.lock().unwrap();
+        let cache = scheduler.wake_gate_cache.lock().unwrap();
+        ParkSnapshot {
+            id,
+            run: table.threads[&id].run,
+            queue: table.queue.iter().copied().collect(),
+            gate_generation: cache.generation,
+            gate_probe_mask: cache.probe_mask,
+            gate_next_deadline: cache.next_deadline,
+            dispatch_turn: scheduler.wake_last_dispatch_turn.lock().unwrap().clone(),
+            tried: scheduler.wake_last_tried.lock().unwrap().clone(),
+            blocked_since: scheduler.blocked_since_turn.lock().unwrap().clone(),
+            futex: scheduler.futex_rechecks.lock().unwrap().clone(),
+        }
+    }
+
+    /// The extracted function must produce exactly the table, queue, gate and
+    /// wake-counter state of today's `apply_stop` Blocked arm.
+    #[test]
+    fn matches_the_apply_stop_path() {
+        let from_apply_stop = park_once(true);
+        let from_function = park_once(false);
+        assert_eq!(from_apply_stop, from_function);
+        // The state is representative, not trivially empty.
+        assert!(matches!(from_function.run, RunState::Blocked(1)));
+        assert_eq!(from_function.queue, vec![from_function.id]);
+        assert_eq!(from_function.gate_next_deadline, Some(500));
+        assert_eq!(from_function.dispatch_turn.get(&from_function.id), Some(&7));
+        assert_eq!(from_function.tried.get(&from_function.id), Some(&3));
+        assert!(from_function.futex.contains_key(&(from_function.id, 1)));
     }
 }

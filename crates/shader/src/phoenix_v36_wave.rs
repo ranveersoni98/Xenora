@@ -44,7 +44,7 @@
 //! | --- | --- | --- |
 //! | Ballot to VCC/EXEC (vector compares, `cmpx`) | `emit_ballot`: 64-lane publish, both mask halves assembled | exact |
 //! | `v_readlane_b32` (`NativeReadLane`, lane 0..63 immediate) | 64-lane scratch publish + barrier | exact; faults on an uninitialized source lane |
-//! | `v_readfirstlane_b32`, VGPR source | scratch publish, lane 0 read | exact |
+//! | `v_readfirstlane_b32`, VGPR source | scratch publish, lowest EXEC-active lane read (lane 0 when EXEC is empty) | exact |
 //! | `v_readfirstlane_b32`, SGPR/immediate source | uniform write (SGPRs are wave-uniform here) | exact |
 //! | `ds_swizzle_b32` bit/quad patterns (0x0000..0xbfff) | 64-lane scratch publish; source stays in the destination's 32-lane half per the ISA pattern algebra; inactive source reads zero, active-uninitialized faults | exact |
 //! | `ds_swizzle_b32` rotate/bit-reverse patterns (0xc000..) | refused at compile time | gated: precise dropped-with-reason diagnostic |
@@ -602,6 +602,36 @@ mod tests {
         assert!(msl.contains("s[126]&=initial_lo"));
         assert!(msl.contains("scratch[lane]=(active && pass)?1u:0u"));
         assert!(msl.contains("phoenix_v36_wave"));
+    }
+
+    #[test]
+    fn phoenix_v36_readfirstlane_reads_the_lowest_exec_active_lane() {
+        let abi = Abi::register(64, 0, 0);
+        let nodes = [
+            d(
+                0,
+                Instruction::MoveB32 {
+                    dst: 8,
+                    src: VectorSource::Immediate(0x11223344),
+                },
+            ),
+            d(
+                4,
+                Instruction::NativeReadFirstLane {
+                    dst: 0,
+                    src: VectorSource::Register(8),
+                },
+            ),
+            d(8, Instruction::EndProgram),
+        ];
+        let msl = compile_decoded(&nodes, &abi).unwrap();
+        // V_READFIRSTLANE_B32 is FindFirst1fromLSB(exec): the published EXEC
+        // bits pick the lane, not this thread's lane and not slot 0.
+        assert!(msl.contains("scratch[lane]=active?1u:0u"));
+        assert!(msl.contains("uint first=64u; for(uint i=0u;i<64u;i++)"));
+        assert!(msl.contains("first=(first==64u)?0u:first"));
+        assert!(msl.contains("if(scratch_valid[first]==0u) fault=true; uint value=scratch[first]"));
+        assert!(!msl.contains("if(scratch_valid[0u]==0u) fault=true; uint value=scratch[0u]"));
     }
 
     #[test]

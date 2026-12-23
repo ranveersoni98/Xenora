@@ -1085,6 +1085,52 @@ impl GuestMemory {
         Some((host.cast_mut(), guest_base, region_end))
     }
 
+    /// Wrap the single dense region containing `[address, address + size)`
+    /// as a shared `MTLBuffer` once (cached in the region) and run `read`
+    /// with it, passing the offset of `address` inside the buffer. Returns
+    /// `Ok(None)` when the span is not wholly inside one dense region, when
+    /// the region has no page-aligned interior, or when the requested span
+    /// does not fit the wrapped window; `read` is then never called and the
+    /// caller copies as before. A Metal failure is returned so the caller
+    /// can decide whether to fall back.
+    ///
+    /// The buffer is reused by every later call for the same region, and
+    /// its keeper keeps the guest bytes alive until the last wrapper drops,
+    /// so a command may outlive the region or the `GuestMemory` itself.
+    pub(crate) fn with_dense_uma<R>(
+        &self,
+        address: u64,
+        size: u64,
+        compute: &xenora_metal::NativeCompute,
+        read: impl FnOnce(&xenora_metal::UmaSharedBuffer, usize) -> R,
+    ) -> Result<Option<R>, xenora_metal::MetalError> {
+        let Some(end) = address.checked_add(size) else {
+            return Ok(None);
+        };
+        if size == 0 {
+            return Ok(None);
+        }
+        let Some((_, region)) = self.first_ending_after(address) else {
+            return Ok(None);
+        };
+        let region_end = region.base + region.data.len() as u64;
+        if region.guard || address < region.base || end > region_end {
+            return Ok(None);
+        }
+        let RegionData::Dense(bytes) = &region.data else {
+            return Ok(None);
+        };
+        let offset = (address - region.base) as usize;
+        let Ok(size) = usize::try_from(size) else {
+            return Ok(None);
+        };
+        bytes.with_uma(compute, |buffer, wrapped_at| {
+            let start = offset.checked_sub(wrapped_at)?;
+            let end = start.checked_add(size)?;
+            (end <= buffer.logical_bytes()).then(|| read(buffer, start))
+        })
+    }
+
     /// A stable host address for the 4-byte guest word at `address`, for
     /// cross-thread synchronization (Mach ULW waits, TSO stores) while the
     /// word is reserved. `None` unless the word is aligned and lies in one

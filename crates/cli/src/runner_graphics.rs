@@ -2389,10 +2389,12 @@ fn install_metal_backend(
                     let sampler = abi_gpu
                         .cached_sampler(sampler_desc)
                         .map_err(backend_error)?;
-                    let key = sampled_texture_key_with_hash(
+                    let key = sampled_texture_key_for_level(
                         tex.format,
                         tex.width,
                         tex.height,
+                        tex.mip_levels,
+                        tex.mip_level,
                         tex.bytes,
                         tex.sampled_content_hash(),
                     )
@@ -3673,15 +3675,20 @@ struct SampledTextureKey {
     hash_hi: u64,
     width: u32,
     height: u32,
+    /// Levels in the source view from `mip_level`, and the guest level these
+    /// bytes were read from. Part of the key so two levels of one resource
+    /// never share (or evict) each other's entry: eviction is per mip.
+    mip_levels: u32,
+    mip_level: u32,
     /// Codes the source formats the RGBA8 renderers accept.
     format_code: u8,
 }
 
 /// The part of a key that stays fixed when a guest rewrites the same
-/// plane in place between submits: extent and source format. The
-/// runner receives no resource identity (`TextureView` is only
-/// format, extent and the current bytes), so this shape is the
-/// finest "same texture, new frame" identity a submit can be
+/// plane in place between submits: extent, source format and the mip
+/// subresource. The runner receives no resource identity (`TextureView`
+/// is only format, extent, mip metadata and the current bytes), so this
+/// shape is the finest "same texture, new frame" identity a submit can be
 /// compared against; the exact-content key above still makes the
 /// pick itself, so conflating two same-shape textures here can only
 /// move the diagnostic counter, never reuse wrong bytes.
@@ -3689,6 +3696,8 @@ struct SampledTextureKey {
 struct SampledTextureShape {
     width: u32,
     height: u32,
+    mip_levels: u32,
+    mip_level: u32,
     format_code: u8,
 }
 
@@ -3697,6 +3706,8 @@ impl SampledTextureShape {
         Self {
             width: key.width,
             height: key.height,
+            mip_levels: key.mip_levels,
+            mip_level: key.mip_level,
             format_code: key.format_code,
         }
     }
@@ -3868,6 +3879,21 @@ fn sampled_texture_key_with_hash(
     source_bytes: &[u8],
     known_hash: Option<(u64, u64)>,
 ) -> Option<SampledTextureKey> {
+    sampled_texture_key_for_level(format, width, height, 1, 0, source_bytes, known_hash)
+}
+
+/// As [`sampled_texture_key_with_hash`], with the source view's mip metadata
+/// (see [`SampledTextureKey::mip_levels`]) so each guest level keys its own
+/// cache entry.
+fn sampled_texture_key_for_level(
+    format: TextureFormat,
+    width: u32,
+    height: u32,
+    mip_levels: u32,
+    mip_level: u32,
+    source_bytes: &[u8],
+    known_hash: Option<(u64, u64)>,
+) -> Option<SampledTextureKey> {
     let format_code = match format {
         TextureFormat::Rgba8Unorm => 0,
         TextureFormat::R8Unorm => 1,
@@ -3887,6 +3913,8 @@ fn sampled_texture_key_with_hash(
         hash_hi,
         width,
         height,
+        mip_levels,
+        mip_level,
         format_code,
     })
 }
@@ -4413,10 +4441,12 @@ fn render_sampled(
             {
                 return Err(GraphicsError::InvalidDescriptor);
             }
-            let key = sampled_texture_key_with_hash(
+            let key = sampled_texture_key_for_level(
                 draw.texture.format,
                 draw.texture.width,
                 draw.texture.height,
+                draw.texture.mip_levels,
+                draw.texture.mip_level,
                 draw.texture.bytes,
                 draw.texture.sampled_content_hash(),
             )
@@ -5261,12 +5291,39 @@ fn sampled_texture_key_matches_only_identical_content() {
 
 #[cfg(test)]
 #[test]
+fn sampled_texture_key_separates_mip_levels() {
+    // Same bytes, same extent, same format: only the mip metadata differs.
+    // Each guest level must key its own entry, or a coarse level could hit
+    // (and later evict) the fine level's texture.
+    let bytes = [9u8, 8, 7, 255];
+    let level0 =
+        sampled_texture_key_for_level(TextureFormat::Rgba8Unorm, 1, 1, 2, 0, &bytes, None).unwrap();
+    let level1 =
+        sampled_texture_key_for_level(TextureFormat::Rgba8Unorm, 1, 1, 2, 1, &bytes, None).unwrap();
+    assert_ne!(level0, level1);
+    // The remaining-level count is part of the identity too: a one-level
+    // view of the same level is a different subresource shape.
+    let single =
+        sampled_texture_key_for_level(TextureFormat::Rgba8Unorm, 1, 1, 1, 0, &bytes, None).unwrap();
+    assert_ne!(level0, single);
+    // Repeating the same metadata is stable, so a redraw of the same
+    // level reuses its entry.
+    assert_eq!(
+        level1,
+        sampled_texture_key_for_level(TextureFormat::Rgba8Unorm, 1, 1, 2, 1, &bytes, None).unwrap()
+    );
+}
+
+#[cfg(test)]
+#[test]
 fn sampled_texture_eviction_hysteresis_pins_and_protects() {
     let key = |ordinal: u64, width: u32, height: u32| SampledTextureKey {
         hash_lo: ordinal,
         hash_hi: 0,
         width,
         height,
+        mip_levels: 1,
+        mip_level: 0,
         format_code: 0,
     };
     let candidate = |ordinal: u64, width: u32, height: u32, bytes: usize, evictable: bool| {
@@ -5358,6 +5415,8 @@ fn sampled_texture_wired_memory_guard_refuses_retention_over_recommendation() {
         hash_hi: 0,
         width: 512,
         height: 512,
+        mip_levels: 1,
+        mip_level: 0,
         format_code: 0,
     };
     let candidate = |ordinal: u64, bytes: usize, evictable: bool| SampledTextureCandidate {
@@ -5868,6 +5927,8 @@ mod sampler_tests {
                         width: if vertical { 1 } else { 4 },
                         height: if vertical { 4 } else { 1 },
                         bytes: &rgba,
+                        mip_levels: 1,
+                        mip_level: 0,
                         content_hash: None,
                     },
                     sampler: guest_sampler,
@@ -5923,6 +5984,8 @@ mod sampler_tests {
                             width: if vertical { 1 } else { 4 },
                             height: if vertical { 4 } else { 1 },
                             bytes: &rgba,
+                            mip_levels: 1,
+                            mip_level: 0,
                             content_hash: None,
                         },
                         sampler: guest_sampler,

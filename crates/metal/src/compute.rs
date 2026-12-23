@@ -1105,6 +1105,7 @@ impl NativeCompute {
                     "device or pipeline would require too many threadgroups",
                 ));
             }
+            Self::validate_dispatch_counts(checked_threadgroups(word_count, width)?, 0, 0, 0)?;
             // Unretained references: this synchronous path waits for
             // completion (complete_command below) while the borrowed UMA
             // buffers and the local pipeline are all still alive, so the
@@ -1128,7 +1129,18 @@ impl NativeCompute {
             }
             encoder.dispatchThreads_threadsPerThreadgroup(size(word_count), size(width));
             encoder.endEncoding();
-            complete_command(&command)?;
+            let completion = complete_command(&command);
+            // The command is terminal here. Report the dispatched span to the
+            // guest-write completion hooks before propagating a failed status:
+            // a failed command may still have written part of the span, and
+            // dirty tracking must not miss those bytes. Both bound buffers are
+            // reported because the shader, not this host API, decides which one
+            // it writes; a read-only span is conservatively over-approximated.
+            let input_notified = input.note_gpu_completion(0..required_bytes);
+            let output_notified = output.note_gpu_completion(0..required_bytes);
+            completion?;
+            input_notified?;
+            output_notified?;
             Ok(crate::uma::UmaRunTiming {
                 library_seconds,
                 pipeline_seconds,
@@ -2147,6 +2159,12 @@ impl NativeCompute {
                 return Err(fail("duplicate binding or extent mismatch"));
             }
         }
+        let mut threadgroups = [0_u32; 3];
+        for (checked, axis) in threadgroups.iter_mut().zip(groups) {
+            *checked =
+                u32::try_from(axis).map_err(|_| fail("dispatch axis does not fit in 32 bits"))?;
+        }
+        Self::validate_dispatch_counts(threadgroups, 0, 0, 0)?;
         autoreleasepool(|_| {
             let mut buffers = Vec::with_capacity(inputs.len());
             for &(slot, data) in inputs {

@@ -466,6 +466,7 @@ impl NativeCompute {
                 "device or pipeline would require too many groups",
             ));
         }
+        Self::validate_dispatch_counts(checked_threadgroups(input.len(), width)?, 0, 0, 0)?;
 
         let flat = matches!(input, ComputeInput::FlatWords(_));
         let output_word_count = input.len() * if flat { 4 } else { 1 };
@@ -1316,6 +1317,12 @@ impl NativeCompute {
             .min(MAX_THREADS_PER_GROUP)
             .min(width_limit)
             .max(1);
+        Self::validate_dispatch_counts(
+            checked_threadgroups(word_count, group_width)?,
+            0,
+            0,
+            0,
+        )?;
 
         autoreleasepool(|_| {
             // Unretained references: the borrowed input/output buffers and

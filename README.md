@@ -37,16 +37,17 @@ Xenora is an independent, open-source compatibility research project built prima
 
 | Subsystem | Current support |
 | :--- | :--- |
-| Guest CPU | Bounded x86-64 execution and partial ARM64 recompilation |
+| Guest CPU | Bounded x86-64 execution and partial ARM64 recompilation on shared per-thread DBT engines |
 | PE loader | Synthetic PE execution and static inspection |
-| Runtime | Partial imports, memory, threading and system services |
-| Audio | [Guest XAudio2 and WASAPI PCM rendering, with opt-in CoreAudio](docs/runtime/xaudio2.md) |
+| Runtime | Partial imports, memory, threading and system services; 1:1 host-thread scheduling by default with a cooperative fallback, object-condition waits and attach deferral |
+| Concurrency | Per-guest-thread host threads over shared code arenas, a parallel wave dispatcher, preemptive object waits and Mach ULW word parking |
+| Audio | [Guest XAudio2 and WASAPI PCM rendering, with opt-in CoreAudio](docs/runtime/xaudio2.md); XMA2 metadata only |
 | GPU | Partial RDNA 2 → Metal shader translation |
-| Graphics | Offscreen rendering, blending, depth and indexed draws |
-| Textures | Block-compressed texture upload, readback and partial decoding |
-| Supporting libraries | Durable local save containers, deterministic import generation, deterministic media clocks, package VFS |
-| Diagnostics | `xenora doctor` host/Metal/device report with text, JSON and Markdown modes |
-| Integration | Persistent synthetic applications and native macOS app |
+| Graphics | Offscreen rendering, blending, depth and indexed draws; multiplane present and Metal HUD |
+| Textures | Block-compressed texture upload, readback and partial decoding; typed SRV formats are admitted, not all executable |
+| Supporting libraries | Durable local save containers, deterministic import generation, deterministic media clocks, package VFS and host-memory telemetry |
+| Diagnostics | `xenora doctor` host/Metal/device report with text, JSON and Markdown modes, plus scheduler, wait-manager, job-graph, pool, file-path and ttdb tracing |
+| Integration | Persistent synthetic applications and the native macOS SwiftUI app |
 
 The next major goals are broader CPU and GPU coverage, authentic Xbox startup compatibility and reproducible application execution. See the [changelog](CHANGELOG.md) for ongoing development.
 

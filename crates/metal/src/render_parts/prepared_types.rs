@@ -262,6 +262,11 @@ pub(crate) fn prepared_key_hash(key: &PreparedPipelineKey) -> u64 {
 pub struct PreparedRenderPipeline {
     pipeline: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     pub(crate) key_hash: u64,
+    /// Recency stamp of the last cache hit, re-check hit or insertion (see
+    /// `prepared_prepare.rs`). It lives with the cached value so refreshing it
+    /// on a hit is one relaxed atomic store rather than a second locked
+    /// hash-map update; eviction scans the live cache for the smallest stamp.
+    last_used: std::sync::atomic::AtomicU64,
     pub color_formats: Vec<PreparedRenderTargetFormat>,
     pub depth_format: PreparedDepthFormat,
     pub sample_count: u32,
@@ -280,6 +285,18 @@ impl PreparedRenderPipeline {
     #[must_use]
     pub const fn key_hash(&self) -> u64 {
         self.key_hash
+    }
+
+    /// Recency stamp of the last hit or insertion; 0 while never cached.
+    pub(crate) fn last_used_stamp(&self) -> u64 {
+        self.last_used
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Records a cache hit, re-check hit or insertion at clock value `stamp`.
+    pub(crate) fn touch_last_used(&self, stamp: u64) {
+        self.last_used
+            .store(stamp, std::sync::atomic::Ordering::Relaxed);
     }
 }
 

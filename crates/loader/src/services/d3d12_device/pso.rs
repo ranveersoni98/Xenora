@@ -3434,6 +3434,35 @@ struct Slot86PrewarmJob {
     used_rank: Option<usize>,
 }
 
+/// Per-worker scratch for the prewarm loop. One belongs to each worker OS
+/// thread for its lifetime, so a worker owns the compile-descriptor key of
+/// the job it is running instead of allocating (and re-deriving) a fresh
+/// copy per job. `present` distinguishes "no key" from an empty key, which
+/// the dedup maps would otherwise conflate.
+#[derive(Default)]
+struct Slot86PrewarmScratch {
+    dedup_key_buffer: Vec<u8>,
+    present: bool,
+}
+
+impl Slot86PrewarmScratch {
+    /// Copies `key` into the worker's buffer, reusing its capacity.
+    fn set_dedup_key(&mut self, key: Option<&Vec<u8>>) {
+        self.dedup_key_buffer.clear();
+        match key {
+            Some(key) => {
+                self.dedup_key_buffer.extend_from_slice(key);
+                self.present = true;
+            }
+            None => self.present = false,
+        }
+    }
+
+    fn dedup_key(&self) -> Option<&[u8]> {
+        self.present.then(|| self.dedup_key_buffer.as_slice())
+    }
+}
+
 struct Slot86PrewarmInner {
     /// Creation-only prewarm jobs, FIFO.
     queue: VecDeque<Slot86PrewarmJob>,
@@ -3856,6 +3885,10 @@ fn slot86_prewarm_try_enqueue(
 /// (`screen_only == true`, popping only the screen lane on its own
 /// condvar) share this loop and the job completion below.
 fn slot86_prewarm_worker_loop(screen_only: bool) {
+    // Owned by this worker for its lifetime: the compile-descriptor key of
+    // the job it is running survives an unwind, so the panic path below can
+    // release the pool claim without re-deriving it from the snapshot.
+    let mut scratch = Slot86PrewarmScratch::default();
     loop {
         let (job, priority_lane) = {
             let mut inner = SLOT86_PREWARM_INNER
@@ -3901,12 +3934,14 @@ fn slot86_prewarm_worker_loop(screen_only: bool) {
         // (Backend panics are already caught inside the job; this
         // guards only the completion bookkeeping.)
         let key = job.key;
-        let dedup_key = slot86_snapshot_dedup_key(&job.snapshot).cloned();
-        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| slot86_prewarm_run_job(job)))
-            .is_err()
+        scratch.set_dedup_key(slot86_snapshot_dedup_key(&job.snapshot));
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            slot86_prewarm_run_job(job, &mut scratch)
+        }))
+        .is_err()
         {
             slot86_note_retry_failure(key, Instant::now());
-            if let Some(dedup_key) = &dedup_key {
+            if let Some(dedup_key) = scratch.dedup_key() {
                 let mut inner = SLOT86_PREWARM_INNER
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
@@ -3929,7 +3964,7 @@ fn slot86_prewarm_worker_loop(screen_only: bool) {
     }
 }
 
-fn slot86_prewarm_run_job(job: Slot86PrewarmJob) {
+fn slot86_prewarm_run_job(job: Slot86PrewarmJob, scratch: &mut Slot86PrewarmScratch) {
     // A panicking backend must not shrink the pool or strand the
     // claim: record it as an ordinary compilation failure below.
     let compiled = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -3941,11 +3976,10 @@ fn slot86_prewarm_run_job(job: Slot86PrewarmJob) {
     let failed = compiled.is_err();
     let mut parked_now = false;
     let mut orphaned = None;
-    // Cross-handle terminal memo (SLOT86_TERMINAL_MEMO): resolve the
-    // dedup key before the registry lock so a deterministic refusal can
-    // be recorded under it after the lock drops (memoized in the
-    // snapshot, so this is a clone, not a re-derivation).
-    let dedup_key_early = slot86_snapshot_dedup_key(&job.snapshot).cloned();
+    // Cross-handle terminal memo (SLOT86_TERMINAL_MEMO): the worker's own
+    // scratch already holds the dedup key (copied once when the job was
+    // popped), so a deterministic refusal can be recorded under it after
+    // the registry lock drops without re-deriving or cloning it here.
     let mut memo_record: Option<(Vec<u8>, String)> = None;
     if let Ok(mut retries) = SLOT86_DEFERRED_RETRIES.lock() {
         let matched = retries.get_mut(&job.key).is_some_and(|entry| {
@@ -3983,9 +4017,9 @@ fn slot86_prewarm_run_job(job: Slot86PrewarmJob) {
                 entry.terminal_refusal = slot86_terminal_refusal_for(error, entry.attempts);
                 if let (Some(reason), Some(key)) = (
                     slot86_terminal_memo_reason_for(error, entry.attempts),
-                    &dedup_key_early,
+                    scratch.dedup_key(),
                 ) {
-                    memo_record = Some((key.clone(), reason));
+                    memo_record = Some((key.to_vec(), reason));
                 }
             }
         } else if let Ok(handle) = compiled {
@@ -4018,7 +4052,7 @@ fn slot86_prewarm_run_job(job: Slot86PrewarmJob) {
             job.key.1
         );
     }
-    if let Some(dedup_key) = slot86_snapshot_dedup_key(&job.snapshot) {
+    if let Some(dedup_key) = scratch.dedup_key() {
         let mut inner = SLOT86_PREWARM_INNER
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -4029,7 +4063,7 @@ fn slot86_prewarm_run_job(job: Slot86PrewarmJob) {
             {
                 inner.succeeded_cache_keys.pop_first();
             }
-            inner.succeeded_cache_keys.insert(dedup_key.clone(), ());
+            inner.succeeded_cache_keys.insert(dedup_key.to_vec(), ());
         }
     }
     slot86_live_milestone();
@@ -8281,14 +8315,19 @@ mod pso_tests {
                     let now = active_probe.fetch_add(1, Ordering::SeqCst) + 1;
                     peak_probe.fetch_max(now, Ordering::SeqCst);
                     std::thread::sleep(Duration::from_millis(20));
-                    active_probe.fetch_sub(1, Ordering::SeqCst);
+                    // Count the whole backend invocation: the former code
+                    // decremented before the compile below, so the measured
+                    // peak covered only the sleep, not the work it stands in
+                    // for.
                     let compiled = xenora_shader::compile_graphics_with_abi(
                         Architecture::Gfx1030,
                         vs,
                         ps,
                         abi,
-                    )
-                    .map_err(|error| GraphicsError::BackendError(error.to_string()))?;
+                    );
+                    active_probe.fetch_sub(1, Ordering::SeqCst);
+                    let compiled =
+                        compiled.map_err(|error| GraphicsError::BackendError(error.to_string()))?;
                     Ok(CompiledRdna2Pipeline {
                         uses_textures: false,
                         msl: compiled.msl.into(),
@@ -8299,13 +8338,26 @@ mod pso_tests {
                 |_| Err(GraphicsError::Unsupported("test renderer")),
             );
         let start = Arc::new(std::sync::Barrier::new(8));
+        // Per-worker state: one slot per OS thread, so a worker that lost its
+        // own counter (or ran twice in another's slot) is visible, and each
+        // thread's id proves the workers are real OS threads, not turns.
+        let worker_calls: Arc<Vec<std::sync::atomic::AtomicUsize>> = Arc::new(
+            (0..8)
+                .map(|_| std::sync::atomic::AtomicUsize::new(0))
+                .collect(),
+        );
+        let thread_ids = Arc::new(Mutex::new(Vec::new()));
         let threads: Vec<_> = (0..8)
-            .map(|_| {
+            .map(|index| {
                 let graphics = Arc::clone(&state.graphics);
                 let snapshot = Arc::clone(&snapshot);
                 let start = Arc::clone(&start);
+                let worker_calls = Arc::clone(&worker_calls);
+                let thread_ids = Arc::clone(&thread_ids);
                 std::thread::spawn(move || {
+                    thread_ids.lock().unwrap().push(std::thread::current().id());
                     start.wait();
+                    worker_calls[index].fetch_add(1, Ordering::SeqCst);
                     let _ = slot86_compile_with_graphics(&graphics, &snapshot);
                 })
             })
@@ -8318,6 +8370,15 @@ mod pso_tests {
         println!("prewarm-compile-concurrency: threads=8 calls={calls} peak={peak}");
         assert_eq!(calls, 8, "every spawned compile reached the backend");
         assert!(
+            worker_calls
+                .iter()
+                .all(|slot| slot.load(Ordering::SeqCst) == 1),
+            "each OS worker owns its own compile slot"
+        );
+        let ids = thread_ids.lock().unwrap();
+        let distinct: std::collections::HashSet<_> = ids.iter().collect();
+        assert_eq!(distinct.len(), 8, "eight distinct OS threads compiled");
+        assert!(
             peak > 1,
             "compiles must overlap once the context lock is released: peak={peak}"
         );
@@ -8325,6 +8386,40 @@ mod pso_tests {
             peak <= 6,
             "the bounded PSO compile semaphore caps overlap: peak={peak}"
         );
+    }
+
+    #[test]
+    fn pso_prewarm_scratch_reuses_one_dedup_key_buffer() {
+        let mut scratch = Slot86PrewarmScratch::default();
+        assert_eq!(scratch.dedup_key(), None);
+        let key = vec![0x5a; 32];
+        scratch.set_dedup_key(Some(&key));
+        assert_eq!(scratch.dedup_key(), Some(key.as_slice()));
+        let pointer = scratch.dedup_key_buffer.as_ptr();
+        let capacity = scratch.dedup_key_buffer.capacity();
+        for _ in 0..64 {
+            scratch.set_dedup_key(Some(&key));
+            assert_eq!(
+                scratch.dedup_key_buffer.as_ptr(),
+                pointer,
+                "the worker's buffer is reused, not reallocated per job"
+            );
+        }
+        assert_eq!(scratch.dedup_key_buffer.capacity(), capacity);
+        scratch.set_dedup_key(None);
+        assert_eq!(scratch.dedup_key(), None);
+        assert!(
+            scratch.dedup_key_buffer.is_empty(),
+            "cleared for the next job"
+        );
+        assert_eq!(scratch.dedup_key_buffer.capacity(), capacity);
+        // A larger key may grow the buffer once; a later smaller key keeps it.
+        let larger = vec![0xa5; capacity * 2 + 1];
+        scratch.set_dedup_key(Some(&larger));
+        let grown = scratch.dedup_key_buffer.capacity();
+        assert!(grown >= larger.len());
+        scratch.set_dedup_key(Some(&key));
+        assert_eq!(scratch.dedup_key_buffer.capacity(), grown);
     }
 
     #[test]

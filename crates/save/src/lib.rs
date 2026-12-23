@@ -48,6 +48,22 @@ const NAMESPACE_LOCK_FILE: &str = ".xenora-save.lock";
 #[cfg(unix)]
 static TRANSFER_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(test)]
+thread_local! {
+    /// Counts durability barriers on the current thread so unit tests can
+    /// prove that an unchanged save performs no fsync. Release builds do not
+    /// compile this seam.
+    static FSYNC_COUNT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn record_fsync() {
+    FSYNC_COUNT.with(|count| count.set(count.get() + 1));
+}
+
+#[cfg(not(test))]
+fn record_fsync() {}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SaveError {
     InvalidContainerName,
@@ -552,6 +568,9 @@ fn publish_new_snapshot(destination: &Path, bytes: &[u8]) -> Result<()> {
             Err(error) => return Err(io_error(error)),
         };
         let outcome = file.write_all(bytes).and_then(|()| file.sync_all());
+        if outcome.is_ok() {
+            record_fsync();
+        }
         drop(file);
         let outcome = outcome.and_then(|()| fs::hard_link(&temporary, destination));
         let _ = fs::remove_file(&temporary);
@@ -562,7 +581,9 @@ fn publish_new_snapshot(destination: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 fn sync_directory(directory: &Path) -> io::Result<()> {
-    File::open(directory)?.sync_all()
+    File::open(directory)?.sync_all()?;
+    record_fsync();
+    Ok(())
 }
 
 fn sync_publication_directory(directory: &Path) -> Result<()> {
@@ -637,6 +658,9 @@ fn stage_snapshot(path: &Path, bytes: &[u8]) -> Result<()> {
     options.mode(0o600);
     let mut file = options.open(path).map_err(io_error)?;
     let outcome = file.write_all(bytes).and_then(|()| file.sync_all());
+    if outcome.is_ok() {
+        record_fsync();
+    }
     drop(file);
     if outcome.is_err() {
         let _ = fs::remove_file(path);
@@ -714,6 +738,24 @@ fn snapshot_bytes_match(path: &Path, snapshot: &[u8]) -> Result<bool> {
         }
     }
     Ok(true)
+}
+
+/// Whether a submitted update would leave the visible snapshot unchanged.
+/// Generation is deliberately excluded: a save with identical blobs, display
+/// name and payloads has nothing to make durable, so it must not pay for an
+/// fsync or rotate history.
+fn snapshot_content_unchanged(
+    view: &SnapshotView<'_>,
+    merged: &BTreeMap<Cow<'_, str>, BlobSource<'_>>,
+    display_name: &str,
+) -> bool {
+    view.display_name == display_name
+        && view.blobs.len() == merged.len()
+        && merged.iter().all(|(name, source)| {
+            view.blobs
+                .get(name.as_ref())
+                .is_some_and(|existing| *existing == source.bytes())
+        })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1498,6 +1540,16 @@ impl SaveUpdate {
             (None, Some(view)) => view.display_name,
             (None, None) => name.as_str(),
         };
+        // An unchanged update has nothing to make durable, cannot change quota
+        // usage or the container count, and needs no history rotation, so it
+        // returns before the namespace scan that a real write needs for its
+        // quota and container-limit checks. Quota health stays observable
+        // through `SaveProvider::quota`.
+        if let Some(view) = &view
+            && snapshot_content_unchanged(view, &merged, display_name)
+        {
+            return Ok(());
+        }
         let generation = view
             .as_ref()
             .map_or(1, |view| view.generation.saturating_add(1));
@@ -1614,5 +1666,54 @@ mod namespace_lock_tests {
                 "child lock probe was not executed: {output:?}"
             );
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod commit_durability_tests {
+    use super::*;
+
+    fn temp_root(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "xenora-save-{tag}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
+    #[test]
+    fn unchanged_submit_skips_fsync_while_changed_submit_still_syncs() {
+        let root = temp_root("fsync");
+        let provider = SaveProvider::open(&root, DEFAULT_QUOTA_BYTES).unwrap();
+        let container = provider.create_container("slot").unwrap();
+        let mut update = container.create_update().unwrap();
+        update.write_blob("progress", b"chapter-2").unwrap();
+        update.submit().unwrap();
+        let committed_generation = container.info().unwrap().generation;
+
+        // The seam counts durability barriers on this test thread.
+        let before_unchanged = FSYNC_COUNT.with(|count| count.get());
+        container.create_update().unwrap().submit().unwrap();
+        let after_unchanged = FSYNC_COUNT.with(|count| count.get());
+        assert_eq!(
+            after_unchanged, before_unchanged,
+            "an unchanged save must not fsync"
+        );
+        assert_eq!(container.info().unwrap().generation, committed_generation);
+        assert_eq!(container.read_blob("progress").unwrap(), b"chapter-2");
+
+        let mut changed = container.create_update().unwrap();
+        changed.write_blob("progress", b"chapter-3").unwrap();
+        changed.submit().unwrap();
+        let after_changed = FSYNC_COUNT.with(|count| count.get());
+        assert!(
+            after_changed > after_unchanged,
+            "a changed save must still fsync: {after_unchanged} -> {after_changed}"
+        );
+        assert_eq!(container.read_blob("progress").unwrap(), b"chapter-3");
+        fs::remove_dir_all(&root).unwrap();
     }
 }

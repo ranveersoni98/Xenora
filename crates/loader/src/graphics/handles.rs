@@ -2887,7 +2887,12 @@ impl TextureFormat {
     }
 
     /// Width and height of mip `level` of a `width` × `height` texture.
+    /// A level past the 32-bit shift domain saturates to the 1×1 level
+    /// instead of overflowing the shift.
     pub const fn level_extent(width: u32, height: u32, level: u32) -> (u32, u32) {
+        if level >= u32::BITS {
+            return (1, 1);
+        }
         let width = width >> level;
         let height = height >> level;
         (
@@ -2898,8 +2903,11 @@ impl TextureFormat {
 
     /// Offset of mip `level` in a tightly packed chain of a `width` ×
     /// `height` texture, which is also the size of the levels before it.
+    /// Levels past the chain end (where every level is 1×1) all share the
+    /// chain's total size, so the offset never runs past the allocation.
     pub fn level_offset(self, width: u32, height: u32, level: u32) -> usize {
-        (0..level)
+        let chain = u32::BITS - width.max(height).max(1).leading_zeros();
+        (0..level.min(chain))
             .map(|before| {
                 let (width, height) = Self::level_extent(width, height, before);
                 self.level_size(width, height)
@@ -5900,4 +5908,31 @@ impl Default for GraphicsContext {
     fn default() -> Self {
         Self::new()
     }
+}
+
+#[test]
+fn texture_level_arithmetic_saturates_past_the_chain() {
+    // A guest-supplied level is clamped to the texture's axes, as VODKA's
+    // subresource ranges clamp each axis with `saturating_add(..).min(axis)`.
+    assert_eq!(TextureFormat::level_extent(8, 4, 0), (8, 4));
+    assert_eq!(TextureFormat::level_extent(8, 4, 3), (1, 1));
+    assert_eq!(TextureFormat::level_extent(8, 4, 32), (1, 1));
+    assert_eq!(TextureFormat::level_extent(8, 4, u32::MAX), (1, 1));
+
+    let format = TextureFormat::Rgba8Unorm;
+    // 8x4 has four levels: 8x4, 4x2, 2x1 and 1x1.
+    let chain = u32::BITS - 8u32.max(4).leading_zeros();
+    assert_eq!(chain, 4);
+    let whole: usize = (0..chain)
+        .map(|level| {
+            let (width, height) = TextureFormat::level_extent(8, 4, level);
+            format.level_size(width, height)
+        })
+        .sum();
+    assert_eq!(format.level_offset(8, 4, 0), 0);
+    assert_eq!(format.level_offset(8, 4, chain), whole);
+    // Past the chain there is no further level: the offset stays at the
+    // chain's end instead of adding one 1x1 level per extra level.
+    assert_eq!(format.level_offset(8, 4, chain + 1), whole);
+    assert_eq!(format.level_offset(8, 4, u32::MAX), whole);
 }

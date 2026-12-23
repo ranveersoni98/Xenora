@@ -1,0 +1,14 @@
+[workspace]
+
+[package]
+name = "mq-turns-per-thread"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+xenora-loader = { path = "../../../crates/loader" }
+
+[profile.release]
+opt-level = 3
+debug = false

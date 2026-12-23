@@ -2,7 +2,8 @@
 
 //! The versioned text form of a controller profile.
 //!
-//! The format is line oriented UTF-8 text. A file holds one profile:
+//! The format is line oriented UTF-8 text, and a leading byte-order mark is
+//! ignored. A file holds one profile:
 //!
 //! ```text
 //! # A comment. Blank lines and comments are ignored everywhere.
@@ -159,6 +160,9 @@ pub(crate) fn to_text(profile: &Profile) -> String {
 
 /// Reads a profile from text.
 pub(crate) fn from_text(text: &str) -> Result<Profile, ConfigError> {
+    // A byte-order mark is an encoding marker, not part of the first line:
+    // editors on Windows write one when saving UTF-8 text.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     if text.len() > MAX_BYTES {
         return Err(ConfigError::new("the profile text is longer than 16 KiB"));
     }

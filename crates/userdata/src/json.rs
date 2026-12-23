@@ -3,9 +3,11 @@
 //! Bounded, strict JSON reader and deterministic writer.
 //!
 //! The reader accepts the RFC 8259 grammar only: no comments, no trailing
-//! commas, no `NaN`/`Infinity`, UTF-8 input only. Every document is read under
-//! explicit byte, depth, value-count and string-size limits so a malformed or
-//! hostile file cannot make the process allocate without bound.
+//! commas, no `NaN`/`Infinity`, UTF-8 input only. One leading UTF-8 byte order
+//! mark is skipped, as RFC 8259 section 8.1 permits, because editors on other
+//! systems write one ahead of an otherwise valid document. Every document is
+//! read under explicit byte, depth, value-count and string-size limits so a
+//! malformed or hostile file cannot make the process allocate without bound.
 //!
 //! The writer emits objects with sorted keys, two-space indentation, `\n` line
 //! endings, ASCII escapes for control characters and a trailing newline, so two
@@ -212,10 +214,19 @@ pub fn parse(input: &str, max_bytes: usize, duplicate_keys: DuplicateKeys) -> Re
             },
         ));
     }
+    // Skip one leading byte order mark but keep every later offset measured
+    // from the start of the original input: the mark is a valid UTF-8 scalar
+    // (three bytes) and RFC 8259 section 8.1 lets a reader ignore it. A mark
+    // anywhere else, or inside a string, stays an ordinary character.
+    let position = if input.starts_with('\u{feff}') {
+        '\u{feff}'.len_utf8()
+    } else {
+        0
+    };
     let mut parser = Parser {
         input,
         bytes: input.as_bytes(),
-        position: 0,
+        position,
         depth: 0,
         values: 0,
         duplicate_keys,
@@ -675,6 +686,32 @@ mod tests {
                 ("b", Value::from_i64(1)),
             ])
         );
+    }
+
+    #[test]
+    fn skips_one_leading_bom_and_keeps_offsets_absolute() {
+        // A document written by a Windows editor with a UTF-8 BOM parses to
+        // the same value as the document without it.
+        assert_eq!(
+            parse_ok("\u{feff}{\"a\":[1,true]}"),
+            parse_ok("{\"a\":[1,true]}")
+        );
+        // Errors after the mark report the offset in the original input, not
+        // in the text left after skipping it.
+        let error = parse_strict("\u{feff}x", MAX_CONFIG_BYTES).unwrap_err();
+        assert_eq!(error.offset, 3);
+        assert_eq!(error.kind, ErrorKind::UnexpectedByte(b'x'));
+        // A mark on its own leaves no value.
+        assert!(matches!(
+            parse_strict("\u{feff}", MAX_CONFIG_BYTES).unwrap_err().kind,
+            ErrorKind::UnexpectedEnd
+        ));
+        // Only a leading mark is skipped: after whitespace it is an ordinary
+        // character, and inside a string it is ordinary text.
+        assert!(parse_strict(" \u{feff}{}", MAX_CONFIG_BYTES).is_err());
+        assert_eq!(parse_ok("\"\u{feff}\""), Value::string("\u{feff}"));
+        // Two leading marks: the second is not skipped either.
+        assert!(parse_strict("\u{feff}\u{feff}{}", MAX_CONFIG_BYTES).is_err());
     }
 
     #[test]

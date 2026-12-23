@@ -607,17 +607,23 @@ impl KeyboardTranslator {
             while bits != 0 {
                 let key = (word_index * 64 + bits.trailing_zeros() as usize) as u16;
                 bits &= bits - 1;
-                let factor = self.ramp_factor(now_ms, self.pressed_at[key as usize]);
+                // Only stick directions read the ramp factor, so it is
+                // computed at most once per held key and never for a key
+                // that drives only buttons or triggers. Without a ramp it
+                // is the constant 1.0 and `pressed_at` is not read at all.
+                let mut factor = None;
                 for binding in self.bindings_of(key).iter().flatten() {
                     match binding.target {
                         Target::Button(bit) => state.buttons |= bit,
                         Target::LeftTrigger => state.left_trigger = u8::MAX,
                         Target::RightTrigger => state.right_trigger = u8::MAX,
                         Target::LeftStick(direction) => {
+                            let factor = *factor.get_or_insert_with(|| self.ramp(now_ms, key));
                             let index = direction_index(direction);
                             left[index] = left[index].max(factor);
                         }
                         Target::RightStick(direction) => {
+                            let factor = *factor.get_or_insert_with(|| self.ramp(now_ms, key));
                             let index = direction_index(direction);
                             right[index] = right[index].max(factor);
                         }
@@ -626,13 +632,26 @@ impl KeyboardTranslator {
             }
         }
 
-        let (left_x, left_y) = stick_vector(&left, self.config.stick_magnitude);
-        let (right_x, right_y) = stick_vector(&right, self.config.stick_magnitude);
-        state.left_x = left_x;
-        state.left_y = left_y;
-        state.right_x = right_x;
-        state.right_y = right_y;
+        // All-zero factors give exactly (0, 0) on both sticks, so a
+        // button-only snapshot skips the axis shaping entirely.
+        if left != [0.0; 4] || right != [0.0; 4] {
+            let (left_x, left_y) = stick_vector(&left, self.config.stick_magnitude);
+            let (right_x, right_y) = stick_vector(&right, self.config.stick_magnitude);
+            state.left_x = left_x;
+            state.left_y = left_y;
+            state.right_x = right_x;
+            state.right_y = right_y;
+        }
         state
+    }
+
+    /// The ramp share of one held key, with the no-ramp case folded in.
+    fn ramp(&self, now_ms: u64, key: u16) -> f64 {
+        if self.config.ramp_ms == 0 {
+            1.0
+        } else {
+            self.ramp_factor(now_ms, self.pressed_at[key as usize])
+        }
     }
 
     /// The share of a full deflection a key has reached at the given time.
@@ -824,6 +843,137 @@ mod tests {
             assert!(translator.key_up(index * 2, 2));
         }
         assert!(!translator.is_active());
+    }
+
+    /// The held-key walk before the optimization, kept as the oracle the
+    /// equivalence tests compare the current walk with.
+    fn state_reference(translator: &KeyboardTranslator, now_ms: u64) -> crate::pad::PadState {
+        use super::{direction_index, stick_vector};
+        let mut state = crate::pad::PadState::default();
+        let mut left = [0.0_f64; 4];
+        let mut right = [0.0_f64; 4];
+        for (word_index, mut bits) in translator.held.iter().copied().enumerate() {
+            while bits != 0 {
+                let key = (word_index * 64 + bits.trailing_zeros() as usize) as u16;
+                bits &= bits - 1;
+                let factor = translator.ramp_factor(now_ms, translator.pressed_at[key as usize]);
+                for binding in translator.bindings_of(key).iter().flatten() {
+                    match binding.target {
+                        Target::Button(bit) => state.buttons |= bit,
+                        Target::LeftTrigger => state.left_trigger = u8::MAX,
+                        Target::RightTrigger => state.right_trigger = u8::MAX,
+                        Target::LeftStick(direction) => {
+                            let index = direction_index(direction);
+                            left[index] = left[index].max(factor);
+                        }
+                        Target::RightStick(direction) => {
+                            let index = direction_index(direction);
+                            right[index] = right[index].max(factor);
+                        }
+                    }
+                }
+            }
+        }
+        let (left_x, left_y) = stick_vector(&left, translator.config.stick_magnitude);
+        let (right_x, right_y) = stick_vector(&right, translator.config.stick_magnitude);
+        state.left_x = left_x;
+        state.left_y = left_y;
+        state.right_x = right_x;
+        state.right_y = right_y;
+        state
+    }
+
+    /// Compares the optimized walk with the reference walk at one time.
+    fn assert_same_walk(translator: &KeyboardTranslator, now_ms: u64, context: &str) {
+        assert_eq!(
+            translator.state(now_ms),
+            state_reference(translator, now_ms),
+            "{context} at {now_ms} ms"
+        );
+    }
+
+    #[test]
+    fn optimized_walk_matches_the_reference_walk() {
+        use super::KeyboardLayout;
+        let times = [0_u64, 1, 50, 100, 1000];
+        for layout in [
+            KeyboardLayout::Pc,
+            KeyboardLayout::Xbox,
+            KeyboardLayout::Legacy,
+        ] {
+            for ramp_ms in [0_u32, 100] {
+                for magnitude in [1.0, 0.5] {
+                    let config = KeyboardConfig {
+                        ramp_ms,
+                        stick_magnitude: magnitude,
+                        ..KeyboardConfig::for_layout(layout)
+                    };
+                    let context =
+                        format!("layout {layout:?}, ramp {ramp_ms}, magnitude {magnitude}");
+                    let mut unique: Vec<u16> =
+                        config.bindings.iter().map(|binding| binding.key).collect();
+                    unique.sort_unstable();
+                    unique.dedup();
+                    // Every bound key alone, pressed at its own time so a
+                    // ramp gives each key a different factor.
+                    for (index, &key) in unique.iter().enumerate() {
+                        let mut translator = KeyboardTranslator::new(config.clone());
+                        assert!(translator.key_down(key, index as u64 % 7));
+                        for now in times {
+                            assert_same_walk(&translator, now, &context);
+                        }
+                    }
+                    // Every pair of bound keys, the second pressed later.
+                    for (index, &first) in unique.iter().enumerate() {
+                        for &second in &unique[index + 1..] {
+                            let mut translator = KeyboardTranslator::new(config.clone());
+                            assert!(translator.key_down(first, 0));
+                            assert!(translator.key_down(second, 30));
+                            for now in times {
+                                assert_same_walk(&translator, now, &context);
+                            }
+                        }
+                    }
+                    // Every bound key at once, with releases in reverse.
+                    let mut translator = KeyboardTranslator::new(config.clone());
+                    for (index, &key) in unique.iter().enumerate() {
+                        assert!(translator.key_down(key, index as u64 * 3));
+                    }
+                    for now in times {
+                        assert_same_walk(&translator, now, &context);
+                    }
+                    for &key in unique.iter().rev() {
+                        assert!(translator.key_up(key, 500));
+                        assert_same_walk(&translator, 500, &context);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn optimized_walk_matches_the_reference_walk_over_a_random_event_script() {
+        let mut translator = KeyboardTranslator::new(KeyboardConfig {
+            ramp_ms: 100,
+            ..KeyboardConfig::default()
+        });
+        let mut seed = 0x1234_5678_9ABC_DEF0_u64;
+        let mut next = move || {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            seed >> 33
+        };
+        for step in 0..5_000 {
+            let key = (next() % 0x80) as u16;
+            let now = step as u64 * 3;
+            if next() % 2 == 0 {
+                translator.key_down(key, now);
+            } else {
+                translator.key_up(key, now);
+            }
+            assert_same_walk(&translator, now, &format!("script step {step}"));
+        }
     }
 
     #[test]

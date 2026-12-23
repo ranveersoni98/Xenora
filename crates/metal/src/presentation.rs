@@ -791,6 +791,32 @@ fn queue_residency_refresh_due(layer_managed: bool, last_refresh: Instant, now: 
     layer_managed && residency_refresh_due(last_refresh, now)
 }
 
+/// Renew the adopted residency set's claim when the keepalive cadence is
+/// due, returning whether a `requestResidency` was made.
+///
+/// The clock and the request are lazy (`FnOnce`) on purpose: with no
+/// adopted set (always headless, and layer mode below macOS 26) the
+/// present path must do nothing at all here, not even read the clock.
+/// Only a due keepalive advances `last_refresh`, so a not-due present
+/// leaves the cadence window intact.
+fn refresh_queue_residency_keepalive(
+    active: bool,
+    last_refresh: &mut Instant,
+    now: impl FnOnce() -> Instant,
+    request: impl FnOnce(),
+) -> bool {
+    if !active {
+        return false;
+    }
+    let now = now();
+    if !queue_residency_refresh_due(active, *last_refresh, now) {
+        return false;
+    }
+    request();
+    *last_refresh = now;
+    true
+}
+
 /// The residency set a presenter renews for its lifetime (see the
 /// `queue_residency_set` field on [`MetalPresenter`]). Never attached
 /// to a command queue: the claim is renewed periodically instead.
@@ -823,6 +849,14 @@ impl QueueResidencySet {
 
     fn is_active(&self) -> bool {
         self.retained().is_some()
+    }
+
+    /// Renew the claim on the adopted set, if any. A no-op with no set, so
+    /// the present path never re-matches the enum itself.
+    fn request_residency(&self) {
+        if let Self::LayerManaged(set) = self {
+            set.requestResidency();
+        }
     }
 }
 
@@ -3807,21 +3841,15 @@ impl PresentFrame<'_> {
             // contents touched. No timer thread: the next present
             // after any stall renews every lease before its commit.
             refresh_detached_residency_keepalive();
-            let layer_keepalive_now = Instant::now();
-            let layer_managed = matches!(
-                &self.presenter.queue_residency_set,
-                QueueResidencySet::LayerManaged(_)
+            // Lazy clock and request: with no adopted set the helper
+            // returns before either runs, so a headless present pays
+            // neither a clock read nor an enum re-match per frame.
+            refresh_queue_residency_keepalive(
+                self.presenter.queue_residency_set.is_active(),
+                &mut self.presenter.queue_residency_last_refresh,
+                Instant::now,
+                || self.presenter.queue_residency_set.request_residency(),
             );
-            if queue_residency_refresh_due(
-                layer_managed,
-                self.presenter.queue_residency_last_refresh,
-                layer_keepalive_now,
-            ) {
-                if let QueueResidencySet::LayerManaged(set) = &self.presenter.queue_residency_set {
-                    set.requestResidency();
-                }
-                self.presenter.queue_residency_last_refresh = layer_keepalive_now;
-            }
             self.command.commit();
             if self.intermediate_encoded {
                 if let Some(effect) = &mut self.presenter.interpolator {
@@ -5237,6 +5265,58 @@ mod tests {
         if let Some(earlier) = last.checked_sub(Duration::from_millis(1)) {
             assert!(!queue_residency_refresh_due(true, last, earlier));
         }
+    }
+
+    #[test]
+    fn queue_residency_keepalive_reads_no_clock_without_a_set() {
+        // The present path's improvement: with no adopted set the
+        // helper must return before consulting the clock or the set.
+        // Both are panic closures, so any work at all fails the test.
+        let last = Instant::now();
+        let mut stamp = last;
+        let refreshed = refresh_queue_residency_keepalive(
+            false,
+            &mut stamp,
+            || panic!("clock must not be read when no residency set is adopted"),
+            || panic!("requestResidency must not run when no residency set is adopted"),
+        );
+        assert!(!refreshed);
+        assert_eq!(stamp, last);
+    }
+
+    #[test]
+    fn queue_residency_keepalive_requests_at_cadence_and_stamps_only_on_request() {
+        let last = Instant::now();
+        let mut stamp = last;
+        let mut requests = 0u32;
+        // One millisecond short of the cadence: no request, no stamp.
+        assert!(!refresh_queue_residency_keepalive(
+            true,
+            &mut stamp,
+            || last + Duration::from_millis(249),
+            || requests += 1,
+        ));
+        assert_eq!(requests, 0);
+        assert_eq!(stamp, last);
+        // Due: exactly one request, and the stamp advances to `now`.
+        let now = last + Duration::from_millis(250);
+        assert!(refresh_queue_residency_keepalive(
+            true,
+            &mut stamp,
+            || now,
+            || requests += 1,
+        ));
+        assert_eq!(requests, 1);
+        assert_eq!(stamp, now);
+        // A backwards clock is never due and never re-stamps.
+        assert!(!refresh_queue_residency_keepalive(
+            true,
+            &mut stamp,
+            || last,
+            || requests += 1,
+        ));
+        assert_eq!(requests, 1);
+        assert_eq!(stamp, now);
     }
 
     #[test]

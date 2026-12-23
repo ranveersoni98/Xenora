@@ -302,6 +302,26 @@ fn signpost_emit(signpost_type: u8, signpost_id: u64, name: &'static CStr) {
     }
 }
 
+/// Latch every lazily initialized value the render callback can touch (the
+/// measurement gate, the mach timebase and the signpost log) on the control
+/// thread before the real-time callback runs. `OnceLock` initialization takes
+/// an internal lock, and the gate's first evaluation reads the process
+/// environment (guarded by the environment lock) and may allocate; doing that
+/// here keeps Core Audio's real-time thread on plain atomic loads instead.
+/// When measurement is off only the gate is latched, which is the one load the
+/// callback always performs.
+fn warm_render_path() {
+    if !audio_trace_enabled() {
+        return;
+    }
+    let _ = mach_now_ns();
+    let log = signpost_log();
+    if !log.is_null() {
+        // SAFETY: `log` is the process-lifetime handle from `signpost_log`.
+        let _ = unsafe { os_signpost_enabled(log) };
+    }
+}
+
 /// One `os_signpost` interval around the render callback. `id == 0`
 /// (`OS_SIGNPOST_ID_NULL`) is the inactive interval: with measurement off,
 /// `begin` returns after the latched-gate load without any FFI call, and
@@ -720,6 +740,10 @@ impl NativeDevice {
 
     fn start(&mut self) -> Result<(), AudioError> {
         if !self.running {
+            // Pay every one-time latch (gate, timebase, signpost log) here,
+            // on this control thread, so the first real-time callback cannot
+            // take a lock or allocate. See `warm_render_path`.
+            warm_render_path();
             // SAFETY: a successfully initialized output unit is owned by self.
             status("AudioOutputUnitStart", unsafe {
                 AudioOutputUnitStart(self.unit)
@@ -1175,5 +1199,99 @@ mod tests {
         assert_eq!(result, PARAM_ERROR);
         assert_eq!(left, [9.0]);
         assert_eq!(right, [9.0]);
+    }
+}
+
+// The real-time callback must not allocate. Allocations are counted per
+// thread because tests of one binary run in parallel; the thread-local counter
+// is const-initialized, so recording an allocation cannot allocate. This
+// mirrors the mixer regression guard in
+// `crates/xaudio2/tests/mixer_regression.rs` and the readback guard in
+// `crates/metal/src/frame.rs`.
+#[cfg(test)]
+mod render_allocation_tests {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+    use std::ffi::c_void;
+    use std::mem::MaybeUninit;
+    use std::ptr;
+
+    use super::*;
+
+    struct CountingAllocator;
+
+    thread_local! {
+        static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    fn record() {
+        let _ = ALLOCATIONS.try_with(|count| count.set(count.get() + 1));
+    }
+
+    // SAFETY: every method forwards its arguments unchanged to the system
+    // allocator and adds only a per-thread counter update that allocates
+    // nothing, so recording cannot recurse.
+    unsafe impl GlobalAlloc for CountingAllocator {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            record();
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            record();
+            unsafe { System.alloc_zeroed(layout) }
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            record();
+            unsafe { System.realloc(ptr, layout, new_size) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            unsafe { System.dealloc(ptr, layout) }
+        }
+    }
+
+    #[global_allocator]
+    static GLOBAL: CountingAllocator = CountingAllocator;
+
+    fn counted(work: impl FnOnce()) -> usize {
+        ALLOCATIONS.with(|count| count.set(0));
+        work();
+        ALLOCATIONS.with(Cell::get)
+    }
+
+    /// After `warm_render_path` every lazy latch the callback consults is
+    /// already initialized, so a thousand fed callbacks (the producer and
+    /// consumer both run inside the counted region) must perform exactly zero
+    /// heap allocations. The ring is fed one frame per callback, so neither
+    /// the underrun counter nor the opt-in xrun logging path runs.
+    #[test]
+    fn warmed_render_callback_allocates_nothing() {
+        warm_render_path();
+        let (mut producer, mut consumer) = AudioRing::new(2).unwrap().split();
+        let context = ptr::from_mut(&mut consumer).cast::<c_void>();
+        let mut data = [MaybeUninit::<f32>::uninit(); 2];
+        let mut buffers = AudioBufferList {
+            count: 1,
+            first: AudioBuffer {
+                channels: 2,
+                bytes: 8,
+                data: data.as_mut_ptr().cast(),
+            },
+        };
+        let allocations = counted(|| {
+            for _ in 0..1_000 {
+                assert_eq!(producer.push_interleaved(&[0.25, -0.5]), Ok(1));
+                // SAFETY: valid synchronous callback inputs; the buffer holds
+                // one writable interleaved stereo frame.
+                assert_eq!(
+                    unsafe { render(context, ptr::null_mut(), ptr::null(), 0, 1, &mut buffers) },
+                    0
+                );
+            }
+        });
+        assert_eq!(allocations, 0, "the render callback must not allocate");
+        assert_eq!(producer.diagnostics().underrun_events, 0);
     }
 }

@@ -23,6 +23,8 @@ fn main() -> ExitCode {
         Some("doctor") => doctor::command(std::env::args_os().skip(2)),
         Some("profiles") => profiles::command(std::env::args_os().skip(2)),
         Some("saves") => saves::command(std::env::args_os().skip(2)),
+        Some("game") => xenora::user_config::game_command(std::env::args_os().skip(2)),
+        Some("config") => xenora::user_config::config_command(std::env::args_os().skip(2)),
         Some("info") => {
             println!(
                 "Xenora {} ({})",
@@ -136,7 +138,7 @@ fn main() -> ExitCode {
         }
         _ => {
             eprintln!(
-                "usage: xenora <info|doctor|profiles|saves|demo|inspect|present|probe|run|imports|shaders>"
+                "usage: xenora <info|doctor|profiles|saves|game|config|demo|inspect|present|probe|run|imports|shaders>"
             );
             ExitCode::from(2)
         }

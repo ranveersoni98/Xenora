@@ -166,7 +166,7 @@ fn run_guest(memory: &GuestMemory, entry: u64, limit: usize) {
     let mut engine = DbtEngine::new(1 << 20).unwrap();
     let mut cpu = CpuState::new(entry, SHARED_DATA + DATA_LEN as u64 - 0x100);
     for _ in 0..64 {
-        let result = engine.run_slice(&mut cpu, GuestAccess::shared(memory), limit);
+        let result = engine.run_slice(&mut cpu, GuestAccess::shared(memory).expect("shared access"), limit);
         if result.exit_reason == ExitReason::Halt {
             return;
         }
@@ -222,7 +222,7 @@ fn shared_slices_run_locked_rmw_atomically() {
                 let mut cpu = CpuState::new(SHARED_CODE, SHARED_DATA + DATA_LEN as u64 - 0x100);
                 for _ in 0..64 {
                     let result =
-                        engine.run_slice(&mut cpu, GuestAccess::shared(memory), SLICE_LIMIT);
+                        engine.run_slice(&mut cpu, GuestAccess::shared(memory).expect("shared access"), SLICE_LIMIT);
                     if result.exit_reason == ExitReason::Halt {
                         return;
                     }
@@ -275,7 +275,7 @@ fn shared_slice_dispatches_a_host_service() {
             .map_err(ExitReason::MemoryFault)
     });
     let mut cpu = CpuState::new(SHARED_CODE, SHARED_DATA + DATA_LEN as u64 - 0x100);
-    let result = engine.run_slice(&mut cpu, GuestAccess::shared(&memory), SLICE_LIMIT);
+    let result = engine.run_slice(&mut cpu, GuestAccess::shared(&memory).expect("shared access"), SLICE_LIMIT);
     assert_eq!(result.exit_reason, ExitReason::Halt);
     assert_eq!(memory.read_u64(SHARED_DATA + 8).unwrap(), 0x1234);
 }
@@ -310,7 +310,7 @@ fn shared_slice_keeps_a_memory_indirect_dispatch_target() {
 
     let mut engine = DbtEngine::new(1 << 20).unwrap();
     let mut cpu = CpuState::new(SHARED_CODE, SHARED_DATA + DATA_LEN as u64 - 0x100);
-    let result = engine.run_slice(&mut cpu, GuestAccess::shared(&memory), SLICE_LIMIT);
+    let result = engine.run_slice(&mut cpu, GuestAccess::shared(&memory).expect("shared access"), SLICE_LIMIT);
     assert_eq!(result.exit_reason, ExitReason::Halt);
     // Halt advances RIP past the `hlt` at +0x10; reaching it at all proves
     // the dispatch took the target word instead of falling into `int3`.
@@ -431,9 +431,9 @@ fn sequential_slices_never_observe_each_other() {
     let mut first_cpu = CpuState::new(SHARED_CODE, stack);
     let mut second_cpu = CpuState::new(second_entry, stack);
     for _ in 0..4 {
-        let _ = first_engine.run_slice(&mut first_cpu, GuestAccess::shared(&memory), CONTROL_SLICE);
+        let _ = first_engine.run_slice(&mut first_cpu, GuestAccess::shared(&memory).expect("shared access"), CONTROL_SLICE);
         let _ =
-            second_engine.run_slice(&mut second_cpu, GuestAccess::shared(&memory), CONTROL_SLICE);
+            second_engine.run_slice(&mut second_cpu, GuestAccess::shared(&memory).expect("shared access"), CONTROL_SLICE);
         if word(&memory, 0x10) != 0 || word(&memory, 0x14) != 0 {
             break;
         }

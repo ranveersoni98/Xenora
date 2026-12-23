@@ -24,11 +24,14 @@ pub(crate) enum GuestAccess<'a> {
 ///
 /// A shared slice enters blocks through [`SharedPermit::enter_block`] and
 /// leaves them at every block boundary. An exclusive window waits until no
-/// other slice is inside a block, and new blocks wait while one is queued or
-/// held, so an exclusive `&mut GuestMemory` never runs beside a block that
-/// could touch the region table or the bytes under it. Blocks are bounded
-/// (a slice's headroom), so the wait is bounded, and the cooperative default
-/// never takes any of these locks.
+/// other slice is inside a block and every other live permit is blocked in
+/// the gate (parked at a block entry or waiting for a window), and new blocks
+/// wait while one is queued or held, so an exclusive `&mut GuestMemory` never
+/// runs beside a block that could touch the region table or the bytes under
+/// it. Bodies run continuously now (one host thread per guest thread), so a
+/// block need not be short and a permit lives for the body, not one slice;
+/// the window's wait is bounded by its timeout, not by a slice's headroom.
+/// The cooperative default never takes any of these locks.
 struct ExecutorGate {
     state: std::sync::Mutex<GateState>,
     quiesced: std::sync::Condvar,
@@ -37,56 +40,102 @@ struct ExecutorGate {
 
 #[derive(Default)]
 struct GateState {
-    /// Shared slices alive (each holds one permit).
-    shared: usize,
-    /// Live shared permits per owning thread. A permit keeps its thread's
-    /// `&GuestMemory` alive for the whole slice, inside a block or not, so the
-    /// gate uses this to tell the requesting thread's own references from
-    /// another thread's: only another thread's *active* permit blocks a
-    /// window, and permits on the window's own thread never do.
-    shared_owners: Vec<(std::thread::ThreadId, usize)>,
+    /// Live shared permits per owning thread, with that thread's parked and
+    /// window-waiting counts. A permit keeps its thread's `&GuestMemory`
+    /// alive for the whole body, inside a block or not, so the gate uses this
+    /// to tell the requesting thread's own references from another thread's:
+    /// only another thread's permits matter, and permits on the window's own
+    /// thread never do.
+    owners: Vec<OwnerState>,
     /// Shared slices currently executing translated code.
     in_block: usize,
-    /// Shared slices parked at a block entry because a window is queued or
-    /// held. A parked slice is not touching guest memory: it has left its
-    /// last block and is waiting to enter the next one.
-    parked: usize,
     /// An exclusive window is held.
     exclusive: bool,
-    /// Exclusive windows queued (blocks are held back for them).
-    exclusive_waiters: usize,
+    /// Exclusive windows queued, oldest first. A non-empty queue is the
+    /// gate's explicit fairness rule: block entries and new shared slices
+    /// give way until every queued window is granted or has given up.
+    window_waiters: std::collections::VecDeque<std::thread::ThreadId>,
+}
+
+/// One thread's live presence in the gate, so accounting is per thread rather
+/// than a global count that cannot tell a blocked permit from a running one.
+struct OwnerState {
+    thread: std::thread::ThreadId,
+    /// Live shared permits owned by the thread.
+    permits: usize,
+    /// Permits parked at a block entry: the thread left translated code and
+    /// waits for its next block, so those permits cannot touch memory.
+    parked: usize,
+    /// Window requests the thread has queued. A thread waiting for a window
+    /// cannot run code either, so all its permits count as blocked.
+    waiting: usize,
 }
 
 impl GateState {
+    /// This thread's entry, created on first use.
+    fn owner_mut(&mut self, owner: std::thread::ThreadId) -> &mut OwnerState {
+        if let Some(index) = self.owners.iter().position(|o| o.thread == owner) {
+            return &mut self.owners[index];
+        }
+        self.owners.push(OwnerState {
+            thread: owner,
+            permits: 0,
+            parked: 0,
+            waiting: 0,
+        });
+        self.owners.last_mut().expect("just pushed")
+    }
+
+    /// Drop the entry once the thread has no presence left.
+    fn release_owner_if_idle(&mut self, owner: std::thread::ThreadId) {
+        if let Some(index) = self.owners.iter().position(|o| o.thread == owner) {
+            let entry = &self.owners[index];
+            if entry.permits == 0 && entry.parked == 0 && entry.waiting == 0 {
+                self.owners.swap_remove(index);
+            }
+        }
+    }
+
     /// Live shared permits owned by `owner`.
-    fn shared_owned_by(&self, owner: std::thread::ThreadId) -> usize {
-        self.shared_owners
+    fn permits_owned_by(&self, owner: std::thread::ThreadId) -> usize {
+        self.owners
             .iter()
-            .find(|(thread, _)| *thread == owner)
-            .map_or(0, |&(_, count)| count)
+            .find(|o| o.thread == owner)
+            .map_or(0, |o| o.permits)
     }
 
-    fn add_shared_owner(&mut self, owner: std::thread::ThreadId) {
-        match self
-            .shared_owners
-            .iter_mut()
-            .find(|(thread, _)| *thread == owner)
-        {
-            Some((_, count)) => *count += 1,
-            None => self.shared_owners.push((owner, 1)),
-        }
+    /// Live shared permits held by threads other than `owner`.
+    fn permits_excluding(&self, owner: std::thread::ThreadId) -> usize {
+        self.owners
+            .iter()
+            .filter(|o| o.thread != owner)
+            .map(|o| o.permits)
+            .sum()
     }
 
-    fn remove_shared_owner(&mut self, owner: std::thread::ThreadId) {
-        let index = self
-            .shared_owners
+    /// Permits on other threads that are provably blocked in the gate: parked
+    /// at a block entry, or held by a thread that is itself waiting for a
+    /// window (it cannot run code until that wait ends). A body that is merely
+    /// cycling through blocks is never counted here: it is blocked only while
+    /// it is actually parked or waiting.
+    fn blocked_permits_excluding(&self, owner: std::thread::ThreadId) -> usize {
+        self.owners
             .iter()
-            .position(|(thread, _)| *thread == owner)
-            .expect("a shared permit is dropped by its owning thread's registration");
-        self.shared_owners[index].1 -= 1;
-        if self.shared_owners[index].1 == 0 {
-            self.shared_owners.swap_remove(index);
-        }
+            .filter(|o| o.thread != owner)
+            .map(|o| if o.waiting > 0 { o.permits } else { o.parked })
+            .sum()
+    }
+
+    /// Total live shared permits (the `in_block` invariant).
+    fn total_permits(&self) -> usize {
+        self.owners.iter().map(|o| o.permits).sum()
+    }
+
+    /// Fairness rule: while any window is queued, a block boundary must hand
+    /// the gate to it rather than start another block. This is the queue
+    /// itself, not a side effect of some other counter.
+    fn window_has_priority(&self) -> bool {
+        !self.window_waiters.is_empty()
     }
 }
 
@@ -94,12 +143,10 @@ impl ExecutorGate {
     const fn new() -> Self {
         Self {
             state: std::sync::Mutex::new(GateState {
-                shared: 0,
-                shared_owners: Vec::new(),
+                owners: Vec::new(),
                 in_block: 0,
-                parked: 0,
                 exclusive: false,
-                exclusive_waiters: 0,
+                window_waiters: std::collections::VecDeque::new(),
             }),
             quiesced: std::sync::Condvar::new(),
             resumed: std::sync::Condvar::new(),
@@ -116,6 +163,20 @@ static EXECUTOR_GATE: ExecutorGate = ExecutorGate::new();
 /// How long a shared slice waits for quiescence before it retries the
 /// instruction on a later slice ([`ExclusiveWindow::enter`]).
 const EXCLUSIVE_WINDOW_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// How long any body waits on the gate before giving up. Every wait related
+/// to an exclusive window (admission, block entry, and resuming after a window
+/// gave up) is bounded by this, so a stuck window holder cannot stall a body
+/// forever: it gets [`GateWait::Retry`] and leaves the slice to be retried.
+const GATE_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The named give-up outcome of a bounded gate wait: a window held the gate
+/// past [`GATE_WAIT_TIMEOUT`]. The caller must leave without running
+/// translated code or touching guest memory, and let the slice be retried.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum GateWait {
+    Retry,
+}
 
 thread_local! {
     /// Depth of exclusive windows held by this thread (a service may re-enter
@@ -139,40 +200,64 @@ impl SharedPermit {
     /// [`Self::enter_block`]. A nested slice on the window's own thread
     /// bypasses the wait, as in `enter_block`, so re-entered guest code
     /// cannot deadlock on its own window.
-    fn enter() -> Self {
+    ///
+    /// The wait is bounded by [`GATE_WAIT_TIMEOUT`]: a window that never
+    /// releases yields [`GateWait::Retry`] instead of hanging the body.
+    fn enter() -> Result<Self, GateWait> {
         let owner = std::thread::current().id();
         let mut state = EXECUTOR_GATE.lock();
         if EXCLUSIVE_DEPTH.with(std::cell::Cell::get) == 0 {
-            while state.exclusive || state.exclusive_waiters > 0 {
+            let deadline = std::time::Instant::now() + GATE_WAIT_TIMEOUT;
+            while state.exclusive || state.window_has_priority() {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err(GateWait::Retry);
+                }
                 state = EXECUTOR_GATE
                     .resumed
-                    .wait(state)
-                    .unwrap_or_else(|e| e.into_inner());
+                    .wait_timeout(state, remaining)
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
             }
         }
-        state.shared += 1;
-        state.add_shared_owner(owner);
-        Self { owner }
+        state.owner_mut(owner).permits += 1;
+        Ok(Self { owner })
     }
 
     /// Mark the start of one native block call. Waits while an exclusive
     /// window is queued or held by another thread (writer priority keeps the
     /// exclusive requester from starving), then joins the in-block count.
-    pub(crate) fn enter_block(&self) -> BlockPermit {
+    ///
+    /// The wait is bounded by [`GATE_WAIT_TIMEOUT`]: if a window is still held
+    /// when it expires, this returns [`GateWait::Retry`] with the parked
+    /// credit withdrawn, and the caller must not run the block.
+    pub(crate) fn enter_block(&self) -> Result<BlockPermit, GateWait> {
         let mut state = EXECUTOR_GATE.lock();
         if EXCLUSIVE_DEPTH.with(std::cell::Cell::get) == 0 {
-            while state.exclusive || state.exclusive_waiters > 0 {
-                // Publish that this slice is idle before sleeping: a queued
-                // window may proceed once every other slice is either here
-                // or itself waiting for a window. Wake it so it re-evaluates
-                // now instead of sleeping until its bounded timeout.
-                state.parked += 1;
+            let deadline = std::time::Instant::now() + GATE_WAIT_TIMEOUT;
+            while state.exclusive || state.window_has_priority() {
+                // Publish that this slice has left translated code before
+                // sleeping, so a queued window re-evaluates at once instead
+                // of sleeping to its timeout. A body runs continuously now,
+                // so this parked slice is still a live permit; it counts as
+                // quiescent only because it cannot run translated code until
+                // the window is released. The parked count is per thread, so
+                // a body looping through blocks is credited only while it is
+                // actually parked here, never while it runs.
+                state.owner_mut(self.owner).parked += 1;
                 EXECUTOR_GATE.quiesced.notify_all();
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    state.owner_mut(self.owner).parked -= 1;
+                    EXECUTOR_GATE.quiesced.notify_all();
+                    return Err(GateWait::Retry);
+                }
                 state = EXECUTOR_GATE
                     .resumed
-                    .wait(state)
-                    .unwrap_or_else(|e| e.into_inner());
-                state.parked -= 1;
+                    .wait_timeout(state, remaining)
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+                state.owner_mut(self.owner).parked -= 1;
             }
         }
         state.in_block += 1;
@@ -180,22 +265,22 @@ impl SharedPermit {
         // outlived its permit would let the gate grant an exclusive window
         // while translated code still runs.
         debug_assert!(
-            state.in_block <= state.shared,
+            state.in_block <= state.total_permits(),
             "a shared block ran without its slice's live permit"
         );
-        BlockPermit { _private: () }
+        Ok(BlockPermit { counted: true })
     }
 }
 
 impl Drop for SharedPermit {
     fn drop(&mut self) {
         let mut state = EXECUTOR_GATE.lock();
-        state.shared -= 1;
-        state.remove_shared_owner(self.owner);
+        state.owner_mut(self.owner).permits -= 1;
+        state.release_owner_if_idle(self.owner);
         // A queued window waits for other threads' permits to become idle or
         // disappear, so wake it on every drop while one is queued, not only
         // at zero.
-        if state.shared == 0 || state.exclusive_waiters > 0 {
+        if state.total_permits() == 0 || state.window_has_priority() {
             EXECUTOR_GATE.quiesced.notify_all();
         }
     }
@@ -203,11 +288,17 @@ impl Drop for SharedPermit {
 
 /// One block's presence in the gate; dropping it is the block boundary.
 pub(crate) struct BlockPermit {
-    _private: (),
+    /// Whether this permit joined the in-block count. The exclusive handle
+    /// has no gate, so it hands out an uncounted permit to keep the block
+    /// entry outcome uniform.
+    counted: bool,
 }
 
 impl Drop for BlockPermit {
     fn drop(&mut self) {
+        if !self.counted {
+            return;
+        }
         let mut state = EXECUTOR_GATE.lock();
         state.in_block -= 1;
         if state.in_block == 0 {
@@ -232,12 +323,16 @@ impl ExclusiveWindow {
     /// Quiescence means no block is running *and* every shared permit on
     /// another thread is idle: its slice is parked at a block entry (it left
     /// translated code and waits for its next block) or is itself waiting for
-    /// a window. A permit outside a block can still be running dispatcher
-    /// reads (block lookup, decode, compile) through its `&GuestMemory`, so
-    /// reaching a block boundary alone is not quiescence; waiting for it to
-    /// park is. Permits owned by the requesting thread do not count: a shared
-    /// slice that needs a service callout must not wait on itself, and the
-    /// window is reentrant for it.
+    /// a window. A body runs continuously now - it holds its permit from
+    /// creation until it exits and only parks when the gate makes it - so a
+    /// permit that is neither parked nor a waiter is still live and blocks
+    /// the window: the window waits for it to park or exit, or times out. A
+    /// permit outside a block can also be running dispatcher reads (block
+    /// lookup, decode, compile) through its `&GuestMemory`, so reaching a
+    /// block boundary alone is not quiescence; being parked is. Permits
+    /// owned by the requesting thread do not count: a shared slice that needs
+    /// a service callout must not wait on itself, and the window is reentrant
+    /// for it.
     fn enter() -> Option<Self> {
         let depth = EXCLUSIVE_DEPTH.with(std::cell::Cell::get);
         if depth > 0 {
@@ -246,22 +341,51 @@ impl ExclusiveWindow {
         }
         let owner = std::thread::current().id();
         let mut state = EXECUTOR_GATE.lock();
-        state.exclusive_waiters += 1;
-        // An earlier waiter may now be able to proceed: it counts this one as
-        // idle. Re-evaluate it instead of letting it sleep to its timeout.
+        state.owner_mut(owner).waiting += 1;
+        state.window_waiters.push_back(owner);
+        // An earlier waiter may now be able to proceed: this thread's permits
+        // count as blocked while it waits. Re-evaluate it instead of letting
+        // it sleep to its timeout.
         EXECUTOR_GATE.quiesced.notify_all();
         let deadline = std::time::Instant::now() + EXCLUSIVE_WINDOW_TIMEOUT;
         while state.exclusive
             || state.in_block > 0
-            || state.shared
-                > state.shared_owned_by(owner)
-                    + state.parked
-                    + state.exclusive_waiters.saturating_sub(1)
+            // A continuously running body is a live permit: it counts here
+            // only once it is provably blocked in the gate (parked at a block
+            // entry, or waiting for a window itself), never because a block
+            // boundary was assumed. Both counts are per owning thread, so a
+            // body that is cycling blocks in a loop is never over-credited.
+            || state.permits_excluding(owner) != state.blocked_permits_excluding(owner)
         {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             if remaining.is_zero() {
-                state.exclusive_waiters -= 1;
-                if state.exclusive_waiters == 0 {
+                // Give up: withdraw this request from both accounts.
+                state.owner_mut(owner).waiting -= 1;
+                state.window_waiters.retain(|waiter| *waiter != owner);
+                state.release_owner_if_idle(owner);
+                // Another queued window may have been granted while this one
+                // waited. Its holder was allowed to proceed because this
+                // thread counted as blocked, so this thread must stay blocked
+                // until that window is released instead of resuming code
+                // beside it. That wait is bounded too: on a second expiry the
+                // named `None` outcome is returned and every caller leaves the
+                // slice without touching guest memory.
+                let resume_deadline = std::time::Instant::now() + GATE_WAIT_TIMEOUT;
+                while state.exclusive {
+                    let remaining =
+                        resume_deadline.saturating_duration_since(std::time::Instant::now());
+                    if remaining.is_zero() {
+                        return None;
+                    }
+                    state = EXECUTOR_GATE
+                        .resumed
+                        .wait_timeout(state, remaining)
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0;
+                }
+                if state.window_has_priority() {
+                    EXECUTOR_GATE.quiesced.notify_all();
+                } else {
                     EXECUTOR_GATE.resumed.notify_all();
                 }
                 return None;
@@ -279,7 +403,9 @@ impl ExclusiveWindow {
             state.in_block, 0,
             "exclusive window granted while translated code ran"
         );
-        state.exclusive_waiters -= 1;
+        state.owner_mut(owner).waiting -= 1;
+        state.window_waiters.retain(|waiter| *waiter != owner);
+        state.release_owner_if_idle(owner);
         state.exclusive = true;
         drop(state);
         EXCLUSIVE_DEPTH.with(|d| d.set(1));
@@ -302,13 +428,15 @@ impl Drop for ExclusiveWindow {
 }
 
 impl<'a> GuestAccess<'a> {
-    /// A shared handle over `memory` for one guest thread.
-    pub(crate) fn shared(memory: &'a GuestMemory) -> Self {
-        Self::Shared {
+    /// A shared handle over `memory` for one guest thread. Returns
+    /// [`GateWait::Retry`] when a window keeps the gate past the bound.
+    pub(crate) fn shared(memory: &'a GuestMemory) -> Result<Self, GateWait> {
+        let permit = SharedPermit::enter()?;
+        Ok(Self::Shared {
             memory,
             shared: SharedMemory::new(memory),
-            _permit: SharedPermit::enter(),
-        }
+            _permit: permit,
+        })
     }
 
     /// The read-only view in both modes (the exclusive arm reborrows).
@@ -413,12 +541,13 @@ impl<'a> GuestAccess<'a> {
         }
     }
 
-    /// Enter one native block call, or nothing for the exclusive handle
-    /// (the default path has no gate).
-    pub(crate) fn enter_block(&self) -> Option<BlockPermit> {
+    /// Enter one native block call. The exclusive handle has no gate and gets
+    /// an uncounted permit; a shared handle returns [`GateWait::Retry`] when a
+    /// window keeps the gate past the bound.
+    pub(crate) fn enter_block(&self) -> Result<BlockPermit, GateWait> {
         match self {
-            Self::Exclusive(_) => None,
-            Self::Shared { _permit, .. } => Some(_permit.enter_block()),
+            Self::Exclusive(_) => Ok(BlockPermit { counted: false }),
+            Self::Shared { _permit, .. } => _permit.enter_block(),
         }
     }
 }
@@ -430,6 +559,14 @@ mod access_tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
+
+    /// The gate is process-global, so these tests take turns: a bounded wait
+    /// in one test must not expire because a peer test holds a window.
+    static TEST_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+    }
 
     /// The gate is process-global and other tests use it too, so wait for a
     /// window the test owns instead of assuming an idle gate.
@@ -449,10 +586,11 @@ mod access_tests {
     /// its blocks.
     #[test]
     fn shared_access_waits_for_an_exclusive_window() {
+        let _serial = serial();
         let window = exclusive_window();
         let (tx, rx) = mpsc::channel();
         let waiter = std::thread::spawn(move || {
-            let _permit = SharedPermit::enter();
+            let _permit = SharedPermit::enter().expect("shared access");
             let _ = tx.send(());
         });
         assert!(
@@ -471,8 +609,9 @@ mod access_tests {
     /// slice returns).
     #[test]
     fn shared_access_on_the_window_thread_does_not_wait_for_itself() {
+        let _serial = serial();
         let window = exclusive_window();
-        let _permit = SharedPermit::enter();
+        let _permit = SharedPermit::enter().expect("shared access");
         drop(window);
     }
 
@@ -481,10 +620,11 @@ mod access_tests {
     /// entered while it exists. The window's bounded wait then gives up.
     #[test]
     fn exclusive_window_waits_for_another_threads_shared_access() {
+        let _serial = serial();
         let (held_tx, held_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel::<()>();
         let reader = std::thread::spawn(move || {
-            let _permit = SharedPermit::enter();
+            let _permit = SharedPermit::enter().expect("shared access");
             held_tx.send(()).unwrap();
             let _ = release_rx.recv_timeout(Duration::from_secs(20));
         });
@@ -507,9 +647,10 @@ mod access_tests {
     /// single attempt is uncontended.
     #[test]
     fn exclusive_window_ignores_its_own_threads_shared_access() {
+        let _serial = serial();
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
-            let permit = SharedPermit::enter();
+            let permit = SharedPermit::enter().expect("shared access");
             if let Some(window) = ExclusiveWindow::enter() {
                 drop(window);
                 drop(permit);
@@ -537,6 +678,7 @@ mod access_tests {
     /// translated code.
     #[test]
     fn two_free_bodies_run_concurrently_without_an_exclusive_window() {
+        let _serial = serial();
         let memory = GuestMemory::new();
         let (entered_tx, entered_rx) = mpsc::channel::<&'static str>();
         let released = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
@@ -547,7 +689,7 @@ mod access_tests {
                 let released = Arc::clone(&released);
                 let memory = &memory;
                 scope.spawn(move || {
-                    let access = GuestAccess::shared(memory);
+                    let access = GuestAccess::shared(memory).expect("shared access");
                     let _block = access
                         .enter_block()
                         .expect("a shared handle has a block permit");
@@ -587,6 +729,237 @@ mod access_tests {
         });
     }
 
+    /// One body runs continuously: it takes a shared permit and stays inside
+    /// a block until the test releases it, never returning to a scheduler. A
+    /// window request must be refused (its bounded wait gives up) for as long
+    /// as the body runs, because granting it would hand out `&mut
+    /// GuestMemory` beside translated code. Once the body ends a window can
+    /// be taken.
+    #[test]
+    fn exclusive_window_is_refused_until_a_long_running_body_ends() {
+        let _serial = serial();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (end_tx, end_rx) = mpsc::channel::<()>();
+        let body = std::thread::spawn(move || {
+            let permit = SharedPermit::enter().expect("shared access");
+            let block = permit.enter_block().expect("block permit");
+            started_tx.send(()).unwrap();
+            let _ = end_rx.recv_timeout(Duration::from_secs(20));
+            drop(block);
+        });
+        started_rx
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the body never entered its block");
+        assert!(
+            ExclusiveWindow::enter().is_none(),
+            "an exclusive window was granted while a continuously running body held a block"
+        );
+        end_tx.send(()).unwrap();
+        body.join().unwrap();
+        // Once the body has exited, a window can be taken.
+        drop(exclusive_window());
+    }
+
+    /// Fairness under a looping body: once a window is queued, the next block
+    /// boundary hands the gate to it. The body loops through blocks and is
+    /// released one block at a time; after the request is queued at most the
+    /// block already in flight may complete before the body parks and the
+    /// window is granted. Repeated rounds show the queued window always wins
+    /// over a body that keeps re-entering blocks.
+    #[test]
+    fn queued_window_is_granted_at_the_next_block_boundary_while_a_body_loops() {
+        let _serial = serial();
+        const ROUNDS: usize = 3;
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let stop = Arc::new(AtomicBool::new(false));
+        let completed = Arc::new(AtomicUsize::new(0));
+
+        let body = {
+            let stop = Arc::clone(&stop);
+            let completed = Arc::clone(&completed);
+            std::thread::spawn(move || {
+                let permit = SharedPermit::enter().expect("shared access");
+                while !stop.load(Ordering::Acquire) {
+                    let block = permit.enter_block().expect("block permit");
+                    if entered_tx.send(()).is_err() {
+                        break;
+                    }
+                    let _ = release_rx.recv_timeout(Duration::from_secs(20));
+                    drop(block);
+                    completed.fetch_add(1, Ordering::SeqCst);
+                    if done_tx.send(()).is_err() {
+                        break;
+                    }
+                }
+            })
+        };
+
+        let deadline = Instant::now() + Duration::from_secs(20);
+        for round in 0..ROUNDS {
+            let mut before;
+            let window = loop {
+                entered_rx
+                    .recv_timeout(Duration::from_secs(20))
+                    .expect("the looping body never entered a block");
+                // The body holds this block until released, so the completion
+                // count is stable while the window request is queued.
+                before = completed.load(Ordering::Acquire);
+                let (window_tx, window_rx) = mpsc::channel();
+                let requester = std::thread::spawn(move || {
+                    window_tx.send(ExclusiveWindow::enter()).unwrap();
+                });
+                let requester_id = requester.thread().id();
+                // Synchronize on this request entering the queue (not on the
+                // gate's own answer); the assertion below uses the body's
+                // completion counter.
+                loop {
+                    let queued = EXECUTOR_GATE
+                        .lock()
+                        .window_waiters
+                        .iter()
+                        .any(|waiter| *waiter == requester_id);
+                    if queued {
+                        break;
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "round {round}: the window request was never queued"
+                    );
+                    std::thread::yield_now();
+                }
+                release_tx.send(()).unwrap();
+                done_rx
+                    .recv_timeout(Duration::from_secs(20))
+                    .expect("the looping body never left its block");
+                let result = window_rx
+                    .recv_timeout(Duration::from_secs(20))
+                    .expect("round {round}: the window request never finished");
+                requester.join().unwrap();
+                match result {
+                    Some(window) => break window,
+                    None => {
+                        // Another test's long-running body may have held the
+                        // gate past this request's timeout; retry once the
+                        // looping body is back inside a block.
+                        assert!(
+                            Instant::now() < deadline,
+                            "round {round}: no queued window was ever granted"
+                        );
+                    }
+                }
+            };
+            let after = completed.load(Ordering::Acquire);
+            assert!(
+                after - before <= 1,
+                "round {round}: the queued window waited for {} block entries, expected at most the one in flight",
+                after - before
+            );
+            drop(window);
+        }
+
+        stop.store(true, Ordering::Release);
+        release_tx.send(()).ok();
+        body.join().unwrap();
+    }
+
+    /// A window holder that does not release must not hang a body at
+    /// admission: `SharedPermit::enter` gives up with `GateWait::Retry`
+    /// within the bound instead of waiting forever.
+    #[test]
+    fn a_held_window_bounds_shared_admission() {
+        let _serial = serial();
+        let window = exclusive_window();
+        let (outcome_tx, outcome_rx) = mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let started = Instant::now();
+            let outcome = SharedPermit::enter();
+            outcome_tx
+                .send((outcome.is_err(), started.elapsed()))
+                .unwrap();
+        });
+        let (retried, elapsed) = outcome_rx
+            .recv_timeout(Duration::from_secs(20))
+            .expect("admission never returned while a window was held");
+        drop(window);
+        waiter.join().unwrap();
+        assert!(
+            retried,
+            "shared admission waited unbounded while a window was held"
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "shared admission waited {elapsed:?} for the gate"
+        );
+    }
+
+    /// A window holder that does not release must not hang a body at a block
+    /// boundary either: a body that is already parked gives up with
+    /// `GateWait::Retry` within the bound instead of waiting forever.
+    #[test]
+    fn a_held_window_bounds_block_entry() {
+        let _serial = serial();
+        let (in_block_tx, in_block_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let (outcome_tx, outcome_rx) = mpsc::channel();
+
+        let body = std::thread::spawn(move || {
+            let permit = SharedPermit::enter().expect("shared access before the window");
+            let block = permit.enter_block().expect("first block");
+            in_block_tx.send(()).unwrap();
+            let _ = release_rx.recv_timeout(Duration::from_secs(20));
+            drop(block);
+            let started = Instant::now();
+            let outcome = permit.enter_block();
+            outcome_tx
+                .send((outcome.is_err(), started.elapsed()))
+                .unwrap();
+            // Keep the permit alive until the window is released.
+            let _ = release_rx.recv_timeout(Duration::from_secs(20));
+        });
+
+        in_block_rx
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the body never entered its first block");
+        let (window_tx, window_rx) = mpsc::channel();
+        let (release_window_tx, release_window_rx) = mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let window = ExclusiveWindow::enter();
+            window_tx.send(window.is_some()).unwrap();
+            let _ = release_window_rx.recv_timeout(Duration::from_secs(20));
+            drop(window);
+        });
+
+        // Let the body leave its block: its next entry parks for the queued
+        // window, which is then granted.
+        release_tx.send(()).unwrap();
+        assert!(
+            window_rx
+                .recv_timeout(Duration::from_secs(20))
+                .expect("the window request never returned"),
+            "the queued window was not granted"
+        );
+
+        let (retried, elapsed) = outcome_rx
+            .recv_timeout(Duration::from_secs(20))
+            .expect("block entry never returned while a window was held");
+        release_window_tx.send(()).unwrap();
+        holder.join().unwrap();
+        release_tx.send(()).unwrap();
+        body.join().unwrap();
+
+        assert!(
+            retried,
+            "block entry waited unbounded while a window was held"
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "block entry waited {elapsed:?} for the gate"
+        );
+    }
+
     /// Bounded concurrency stress: readers cycle shared permits (each a live
     /// `&GuestMemory`) while one writer repeatedly takes exclusive windows.
     /// Whenever a window is entered, no reader may be active and no second
@@ -594,6 +967,7 @@ mod access_tests {
     /// stop on its own.
     #[test]
     fn bounded_concurrent_windows_never_alias_shared_access() {
+        let _serial = serial();
         const READERS: usize = 3;
         const WINDOWS: usize = 3;
 
@@ -608,7 +982,7 @@ mod access_tests {
             let stop = Arc::clone(&stop);
             readers.push(std::thread::spawn(move || {
                 while !stop.load(Ordering::Acquire) {
-                    let _permit = SharedPermit::enter();
+                    let _permit = SharedPermit::enter().expect("shared access");
                     readers_active.fetch_add(1, Ordering::SeqCst);
                     std::thread::yield_now();
                     readers_active.fetch_sub(1, Ordering::SeqCst);
@@ -625,7 +999,7 @@ mod access_tests {
                 let deadline = Instant::now() + Duration::from_secs(20);
                 let mut failure = None;
                 while windows_taken.load(Ordering::Acquire) < WINDOWS {
-                    let permit = SharedPermit::enter();
+                    let permit = SharedPermit::enter().expect("shared access");
                     let Some(window) = ExclusiveWindow::enter() else {
                         drop(permit);
                         if Instant::now() >= deadline {

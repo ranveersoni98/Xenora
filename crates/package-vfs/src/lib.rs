@@ -101,10 +101,25 @@ struct MountInner {
 /// so one listing per directory is valid for the life of the table.
 const MAX_CACHED_DIRECTORIES: usize = 1024;
 
-/// One directory's case-folded name index, built once from a single read.
-struct DirectoryListing {
-    entries: Vec<(String, OsString)>,
+/// One host directory entry: its exact name and the kind recorded by the read.
+#[derive(Clone, Debug)]
+struct ListedEntry {
+    name: OsString,
+    file_type: fs::FileType,
 }
+
+/// One directory's case-folded name index, built once from a single read.
+///
+/// A value of `None` means two or more host entries fold to the same name, so
+/// looking that name up is ambiguous. Other names in the directory stay usable.
+struct DirectoryListing {
+    entries: HashMap<String, Option<ListedEntry>>,
+}
+
+#[cfg(test)]
+static DIRECTORY_WALKS: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
+static SYMLINK_METADATA_CALLS: AtomicUsize = AtomicUsize::new(0);
 
 struct VfsInner {
     mounts: Vec<MountInner>,
@@ -226,34 +241,41 @@ fn folded(text: &str) -> String {
 }
 
 fn list_directory(directory: &Path) -> Result<DirectoryListing> {
+    #[cfg(test)]
+    DIRECTORY_WALKS.fetch_add(1, Ordering::SeqCst);
     let entries = fs::read_dir(directory).map_err(io_error)?;
-    let mut listed = Vec::new();
+    let mut listed: HashMap<String, Option<ListedEntry>> = HashMap::new();
     for entry in entries {
         let entry = entry.map_err(io_error)?;
         let name = entry.file_name();
         let Some(text) = name.to_str() else {
             continue;
         };
-        listed.push((folded(text), name));
+        let file_type = entry.file_type().map_err(io_error)?;
+        listed
+            .entry(folded(text))
+            .and_modify(|slot| *slot = None)
+            .or_insert(Some(ListedEntry { name, file_type }));
     }
     Ok(DirectoryListing { entries: listed })
 }
 
-fn find_entry(listing: &DirectoryListing, folded_wanted: &str) -> Result<Option<OsString>> {
-    let mut found: Option<&OsString> = None;
-    for (folded_name, name) in &listing.entries {
-        if folded_name == folded_wanted {
-            if found.is_some() {
-                return Err(VfsError::InvalidPath);
-            }
-            found = Some(name);
-        }
+fn find_entry(listing: &DirectoryListing, folded_wanted: &str) -> Result<Option<ListedEntry>> {
+    match listing.entries.get(folded_wanted) {
+        Some(Some(entry)) => Ok(Some(entry.clone())),
+        Some(None) => Err(VfsError::InvalidPath),
+        None => Ok(None),
     }
-    Ok(found.cloned())
+}
+
+fn symlink_metadata(path: &Path) -> io::Result<fs::Metadata> {
+    #[cfg(test)]
+    SYMLINK_METADATA_CALLS.fetch_add(1, Ordering::SeqCst);
+    fs::symlink_metadata(path)
 }
 
 fn reject_symlink(path: &Path) -> Result<()> {
-    match fs::symlink_metadata(path) {
+    match symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_symlink() => Err(VfsError::InvalidPath),
         Ok(_) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -346,7 +368,7 @@ impl PackageVfs {
         Ok(listing)
     }
 
-    fn lookup_component(&self, directory: &Path, wanted: &str) -> Result<OsString> {
+    fn lookup_component(&self, directory: &Path, wanted: &str) -> Result<ListedEntry> {
         let folded_wanted = folded(wanted);
         if let Some(listing) = self.cached_listing(directory)? {
             if let Some(name) = find_entry(&listing, &folded_wanted)? {
@@ -369,23 +391,31 @@ impl PackageVfs {
         let mut walked = components(relative).peekable();
         let mut metadata = None;
         while let Some(component) = walked.next() {
-            let name = self.lookup_component(&current, component)?;
-            current.push(name);
-            let found = fs::symlink_metadata(&current).map_err(io_error)?;
-            if found.file_type().is_symlink() {
-                return Err(VfsError::InvalidPath);
+            let entry = self.lookup_component(&current, component)?;
+            current.push(entry.name);
+            if walked.peek().is_some() {
+                // The listing already recorded this entry's kind, so the walk
+                // rejects symlinks and non-directories without another stat.
+                if entry.file_type.is_symlink() {
+                    return Err(VfsError::InvalidPath);
+                }
+                if !entry.file_type.is_dir() {
+                    return Err(VfsError::NotFound);
+                }
+            } else {
+                let found = symlink_metadata(&current).map_err(io_error)?;
+                if found.file_type().is_symlink() {
+                    return Err(VfsError::InvalidPath);
+                }
+                metadata = Some(found);
             }
-            if walked.peek().is_some() && !found.is_dir() {
-                return Err(VfsError::NotFound);
-            }
-            metadata = Some(found);
         }
         if !current.starts_with(&mount.root) {
             return Err(VfsError::InvalidPath);
         }
         let metadata = match metadata {
             Some(metadata) => metadata,
-            None => fs::symlink_metadata(&current).map_err(io_error)?,
+            None => symlink_metadata(&current).map_err(io_error)?,
         };
         Ok((current, metadata))
     }
@@ -474,5 +504,155 @@ impl PackageFile {
 impl Drop for PackageFile {
     fn drop(&mut self) {
         self.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    static NEXT_TEMP: AtomicUsize = AtomicUsize::new(0);
+
+    struct TempRoot(PathBuf);
+
+    impl TempRoot {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "xenora-package-vfs-unit-{}-{}",
+                std::process::id(),
+                NEXT_TEMP.fetch_add(1, Ordering::SeqCst)
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempRoot {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn walks() -> usize {
+        DIRECTORY_WALKS.load(Ordering::SeqCst)
+    }
+
+    fn reset_walks() {
+        DIRECTORY_WALKS.store(0, Ordering::SeqCst);
+    }
+
+    fn metadata_calls() -> usize {
+        SYMLINK_METADATA_CALLS.load(Ordering::SeqCst)
+    }
+
+    fn reset_metadata_calls() {
+        SYMLINK_METADATA_CALLS.store(0, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn cached_listings_are_map_lookups_and_clear_with_the_package_generation() {
+        let temp = TempRoot::new();
+        let root = temp.0.join("game");
+        fs::create_dir_all(root.join("Assets/Deep")).unwrap();
+        fs::write(root.join("Assets/Deep/Config.bin"), b"config").unwrap();
+        let canonical = root.canonicalize().unwrap();
+
+        let vfs = PackageVfs::new(vec![PackageMount {
+            drive: 'D',
+            root: root.clone(),
+        }])
+        .unwrap();
+        let mount = vfs.mount('D').unwrap();
+
+        reset_walks();
+        reset_metadata_calls();
+        let (cold, cold_metadata) = vfs.resolve(mount, r"Assets\Deep\Config.bin").unwrap();
+        assert_eq!(walks(), 3, "root, Assets and Deep are each read once");
+        assert_eq!(
+            metadata_calls(),
+            2,
+            "only the mount root and the final target are stat'd"
+        );
+        assert_eq!(cold, canonical.join("Assets/Deep/Config.bin"));
+        assert!(cold_metadata.is_file());
+
+        reset_walks();
+        reset_metadata_calls();
+        let (warm, _) = vfs.resolve(mount, r"assets\DEEP\config.BIN").unwrap();
+        assert_eq!(walks(), 0, "a repeated open performs no directory walks");
+        assert_eq!(metadata_calls(), 2, "a warm open stats the same two paths");
+        assert_eq!(warm, cold);
+
+        let next = PackageVfs::new(vec![PackageMount { drive: 'D', root }]).unwrap();
+        let next_mount = next.mount('D').unwrap();
+        reset_walks();
+        reset_metadata_calls();
+        let (next_path, _) = next.resolve(next_mount, r"Assets\Deep\Config.bin").unwrap();
+        assert_eq!(
+            walks(),
+            3,
+            "a new package generation starts with no listings"
+        );
+        assert_eq!(
+            metadata_calls(),
+            2,
+            "a cold generation stats the same two paths"
+        );
+        assert_eq!(next_path, cold);
+
+        let dir_type = fs::metadata(&canonical).unwrap().file_type();
+        let mut entries = HashMap::new();
+        entries.insert("dup.txt".to_owned(), None);
+        entries.insert(
+            "ok.txt".to_owned(),
+            Some(ListedEntry {
+                name: OsString::from("OK.txt"),
+                file_type: dir_type,
+            }),
+        );
+        let listing = DirectoryListing { entries };
+        assert_eq!(
+            find_entry(&listing, "dup.txt").unwrap_err(),
+            VfsError::InvalidPath
+        );
+        assert_eq!(
+            find_entry(&listing, "ok.txt")
+                .unwrap()
+                .map(|entry| entry.name),
+            Some(OsString::from("OK.txt"))
+        );
+        assert!(find_entry(&listing, "absent").unwrap().is_none());
+
+        for path in [r"D:\Assets\..\Deep\Config.bin", r"D:\Assets\.\Config.bin"] {
+            let first = vfs.open_file(path).err().unwrap();
+            let second = vfs.open_file(path).err().unwrap();
+            assert_eq!(first, VfsError::InvalidPath, "{path}");
+            assert_eq!(second, first, "{path}");
+        }
+
+        for path in [r"D:\Assets\Deep\Config.bin\child", r"D:\Assets\missing.bin"] {
+            let first = vfs.open_file(path).err().unwrap();
+            let second = vfs.open_file(path).err().unwrap();
+            assert_eq!(first, VfsError::NotFound, "{path}");
+            assert_eq!(second, first, "{path}");
+        }
+
+        #[cfg(unix)]
+        {
+            let outside = temp.0.join("outside");
+            fs::create_dir_all(&outside).unwrap();
+            fs::write(outside.join("secret.txt"), b"secret").unwrap();
+            std::os::unix::fs::symlink(outside.join("secret.txt"), temp.0.join("game/link.txt"))
+                .unwrap();
+            std::os::unix::fs::symlink(&outside, temp.0.join("game/linkdir")).unwrap();
+
+            for path in [r"D:\link.txt", r"D:\linkdir\secret.txt"] {
+                let first = vfs.open_file(path).err().unwrap();
+                let second = vfs.open_file(path).err().unwrap();
+                assert_eq!(first, VfsError::InvalidPath, "{path}");
+                assert_eq!(second, first, "{path}");
+            }
+        }
     }
 }

@@ -4,11 +4,14 @@
 //! it over the target, then `fsync` the directory.
 //!
 //! A reader that takes no lock always sees either the previous complete file or
-//! the new complete file, never a partial one.
+//! the new complete file, never a partial one. When the target already holds
+//! exactly the requested bytes, the temporary write, `fsync` and rename are
+//! skipped: nothing changes, so the guarantee holds trivially and unchanged
+//! documents cost no disk writes.
 
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -17,6 +20,13 @@ use std::time::{Duration, SystemTime};
 use crate::paths::O_NOFOLLOW;
 
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+static SKIPPED_WRITES: AtomicU64 = AtomicU64::new(0);
+
+/// How many writes this process has skipped because the target already held
+/// the requested bytes.
+pub fn skipped_writes() -> u64 {
+    SKIPPED_WRITES.load(Ordering::Relaxed)
+}
 
 /// A leftover temporary sibling must be at least this old before cleanup may
 /// remove it, so a concurrent writer's in-flight file is never deleted.
@@ -24,16 +34,49 @@ pub const STALE_TEMPORARY_AGE: Duration = Duration::from_secs(300);
 
 /// Replace `path` with `bytes`, creating it with mode 0600 if absent.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    write_atomic_with(path, bytes, 0o600, |_| Ok(()))
+    write_atomic_with(path, bytes, 0o600, |_| Ok(())).map(|_| ())
+}
+
+/// `true` when `path` already holds exactly `bytes`.
+///
+/// The read is bounded by the incoming document: one byte past it is enough to
+/// prove the file differs, so an oversized file is never read whole. Any error
+/// (missing file, symlink, permissions) means "not current" and falls through
+/// to the normal write, which reports the real error.
+fn already_current(path: &Path, bytes: &[u8]) -> bool {
+    let Ok(file) = crate::paths::open_private_read(path) else {
+        return false;
+    };
+    let Ok(metadata) = file.metadata() else {
+        return false;
+    };
+    if metadata.len() != u64::try_from(bytes.len()).unwrap_or(u64::MAX) {
+        return false;
+    }
+    let limit = u64::try_from(bytes.len())
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    let mut existing = Vec::with_capacity(bytes.len());
+    if file.take(limit).read_to_end(&mut existing).is_err() {
+        return false;
+    }
+    existing == bytes
 }
 
 /// [`write_atomic`] with an injection point before the rename, for tests.
+///
+/// Returns whether the target was replaced; `false` means the content was
+/// already current and the write was skipped.
 fn write_atomic_with(
     path: &Path,
     bytes: &[u8],
     mode: u32,
     before_rename: impl FnOnce(&Path) -> io::Result<()>,
-) -> io::Result<()> {
+) -> io::Result<bool> {
+    if already_current(path, bytes) {
+        SKIPPED_WRITES.fetch_add(1, Ordering::Relaxed);
+        return Ok(false);
+    }
     let parent = parent_directory(path);
     let name = path
         .file_name()
@@ -51,7 +94,7 @@ fn write_atomic_with(
     if result.is_err() {
         let _ = fs::remove_file(&temporary);
     }
-    result
+    result.map(|()| true)
 }
 
 /// The directory to create the temporary in and `fsync` after the rename.
@@ -163,6 +206,46 @@ mod tests {
                 .to_string_lossy()
                 .ends_with(".tmp")
         }));
+        fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn unchanged_content_skips_the_write() {
+        use std::os::unix::fs::MetadataExt;
+
+        let directory = std::env::temp_dir().canonicalize().unwrap().join(format!(
+            "xenora-userdata-atomic-skip-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("achievements.json");
+
+        // An absent file is a real write.
+        let first = write_atomic_with(&path, b"{\"a\":1}", 0o600, |_| Ok(())).unwrap();
+        let inode = fs::metadata(&path).unwrap().ino();
+
+        // The same content again: skipped, so no rename happened (same inode)
+        // and no temporary is left behind.
+        let before = skipped_writes();
+        let second = write_atomic_with(&path, b"{\"a\":1}", 0o600, |_| Ok(())).unwrap();
+        assert_eq!([first, second].iter().filter(|wrote| **wrote).count(), 1);
+        assert!(skipped_writes() > before);
+        assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
+        assert!(fs::read_dir(&directory).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".tmp")
+        }));
+
+        // Different content is written even when the length matches, the file
+        // is a prefix of the new bytes, or the new document is longer.
+        for changed in [&b"{\"a\":2}"[..], &b"{\"a\":1"[..], &b"{\"a\":1} "[..]] {
+            assert!(write_atomic_with(&path, changed, 0o600, |_| Ok(())).unwrap());
+            assert_eq!(fs::read(&path).unwrap(), changed);
+        }
         fs::remove_dir_all(&directory).unwrap();
     }
 

@@ -22,6 +22,7 @@ xenora-import-gen = { path = "../import-gen" }
 xenora-input = { path = "../input" }
 xenora-media = { path = "../media" }
 xenora-texture = { path = "../texture" }
+xenora-userdata = { path = "../userdata" }
 sha2 = "0.10"
 
 [target.'cfg(all(target_arch = "aarch64", target_os = "macos"))'.dependencies]

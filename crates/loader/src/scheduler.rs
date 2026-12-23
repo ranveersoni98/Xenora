@@ -472,9 +472,12 @@ pub struct Scheduler {
     /// Latched `XENORA_THREADS=concurrent` for this scheduler.
     concurrent: bool,
     /// Latched preemptive host waits (concurrent executor only; on by
-    /// default, `XENORA_PREEMPTIVE_WAITS=0` is the A/B kill switch): a
-    /// blocked wave slice whose wait is an object or guest lock parks its
-    /// host worker on the wait's real primitive (`host_threads::WaitPark`)
+    /// default, `XENORA_PREEMPTIVE_WAITS=0` is the A/B kill switch for
+    /// guest-lock waits). A blocked wave slice whose wait is a kernel object
+    /// always parks its host worker on the object's own condition
+    /// (`services::events::park_on_object_wait`), never on the process-wide
+    /// `host_threads::WaitPark`, so a signal reaches it without a scheduler
+    /// turn. Under this switch a guest-lock wait parks on `WaitPark` too
     /// instead of returning to the scheduler for a turn-based retry. An
     /// addressable guest word parks on its own watched word.
     ///
@@ -488,7 +491,11 @@ pub struct Scheduler {
     /// (object/guest-lock parks under `preemptive_waits`, addressable-word
     /// parks always). The wake pass must not retry them: their CPU is not in
     /// the thread table, so `take_thread` would report Ended.
-    host_parked: Mutex<std::collections::BTreeSet<u32>>,
+    ///
+    /// Shared (`Arc`) with the trace-only [`BookkeepingWatchdog`], which
+    /// samples it while the turn loop is wedged and cannot reach the
+    /// between-turns snapshot.
+    host_parked: std::sync::Arc<Mutex<std::collections::BTreeSet<u32>>>,
     /// Slices that parked a host worker (diagnostic).
     host_parked_slices: std::sync::atomic::AtomicUsize,
     /// Address-wait slices that parked on their own guest word (diagnostic;
@@ -1903,8 +1910,9 @@ struct WaveJob {
     shutdown: Arc<std::sync::atomic::AtomicBool>,
     /// Completion channel for slices that parked and later woke.
     ready: std::sync::mpsc::Sender<ParkedReady>,
-    /// `XENORA_PREEMPTIVE_WAITS=1`: park a blocked slice's host worker
-    /// instead of returning it to the scheduler for a retry.
+    /// `XENORA_PREEMPTIVE_WAITS`: park a blocked slice's host worker for a
+    /// guest-lock wait instead of returning it to the scheduler for a retry.
+    /// A kernel-object wait parks regardless of this switch.
     preemptive: bool,
     /// Address waits that parked on their own guest word (diagnostic).
     word_parked: std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -1915,6 +1923,31 @@ struct ParkedReady {
     id: u32,
     cpu: CpuState,
     engine: DbtEngine,
+}
+
+/// Hands a parked slice's CPU and engine back to the scheduler exactly once,
+/// including on unwind. The worker has already reported the `Parked`
+/// completion when this guard is armed, so without it a panic inside
+/// `park_blocked_slice` would drop the CPU and engine and leave the thread in
+/// `host_parked` forever (the wake pass skips it and `idle` parks instead of
+/// diagnosing).
+struct ParkedHandback {
+    ready: std::sync::mpsc::Sender<ParkedReady>,
+    id: u32,
+    cpu: Option<CpuState>,
+    engine: Option<DbtEngine>,
+}
+
+impl Drop for ParkedHandback {
+    fn drop(&mut self) {
+        if let (Some(cpu), Some(engine)) = (self.cpu.take(), self.engine.take()) {
+            let _ = self.ready.send(ParkedReady {
+                id: self.id,
+                cpu,
+                engine,
+            });
+        }
+    }
 }
 
 /// One completed guest slice, returned with its engine and CPU so the
@@ -1995,11 +2028,14 @@ impl SliceWorker {
                         // [`SlicePool`]); the erased reference never outlives
                         // the job.
                         let memory = unsafe { &*(job.memory as *const GuestMemory) };
-                        let result = engine.run_slice(
-                            &mut cpu,
-                            crate::dbt::GuestAccess::shared(memory),
-                            job.limit,
-                        );
+                        let result = match crate::dbt::GuestAccess::shared(memory) {
+                            Ok(access) => engine.run_slice(&mut cpu, access, job.limit),
+                            Err(_retry) => ExecutionResult {
+                                instructions_executed: 0,
+                                final_state: cpu.clone(),
+                                exit_reason: ExitReason::GuestYield,
+                            },
+                        };
                         if result.exit_reason == ExitReason::GuestBlocked {
                             // Everything the parked slice needs is resolved
                             // while the memory reference is still valid: the
@@ -2022,14 +2058,22 @@ impl SliceWorker {
                                     .get(&job.id)
                                     .is_some_and(|thread| thread.notification.is_some());
                                 let host_parkable = table.wait_is_host_parkable(job.id);
-                                let word =
-                                    if notification_pending || (job.preemptive && host_parkable) {
-                                        None
-                                    } else {
-                                        address_park_word(memory, &table, job.id)
-                                    };
+                                // A kernel-object wait always takes the
+                                // release-driven park, whatever the A/B
+                                // switch says: its wake is the signal path on
+                                // the object condition (or the slot
+                                // semaphore's post), never a scheduler retry.
+                                let object_wait = table.wait_is_object(job.id);
+                                let release_driven =
+                                    host_parkable && (object_wait || job.preemptive);
+                                let word = if notification_pending || release_driven {
+                                    None
+                                } else {
+                                    address_park_word(memory, &table, job.id)
+                                };
                                 blocked_slice_park(
                                     job.preemptive,
+                                    object_wait,
                                     host_parkable,
                                     word,
                                     notification_pending,
@@ -2077,18 +2121,17 @@ impl SliceWorker {
                                 worker_parked.store(false, std::sync::atomic::Ordering::SeqCst);
                                 // Wake (or shutdown): give the CPU and engine
                                 // back. The scheduler may have ended the thread
-                                // meanwhile; it drops them then.
-                                if job
-                                    .ready
-                                    .send(ParkedReady {
-                                        id: job.id,
-                                        cpu,
-                                        engine,
-                                    })
-                                    .is_err()
-                                {
-                                    return false;
-                                }
+                                // meanwhile; it drops them then. The hand-back
+                                // is a Drop guard so a panic inside the park
+                                // (already reported as Parked above) still
+                                // returns them instead of stranding the
+                                // thread in `host_parked` forever.
+                                drop(ParkedHandback {
+                                    ready: job.ready,
+                                    id: job.id,
+                                    cpu: Some(cpu),
+                                    engine: Some(engine),
+                                });
                                 // The scheduler may be parked in `idle` (no
                                 // ready guest thread) when the backstop timeout
                                 // wakes this worker without a release-side bump:
@@ -2954,7 +2997,7 @@ impl Scheduler {
             preemptive_waits: concurrent
                 && std::env::var_os("XENORA_PREEMPTIVE_WAITS")
                     .is_none_or(|value| value != "0"),
-            host_parked: Mutex::new(std::collections::BTreeSet::new()),
+            host_parked: std::sync::Arc::new(Mutex::new(std::collections::BTreeSet::new())),
             host_parked_slices: std::sync::atomic::AtomicUsize::new(0),
             word_parked_slices: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             parallel_slices: std::sync::atomic::AtomicUsize::new(0),
@@ -3138,6 +3181,13 @@ impl Scheduler {
                 self.quantum, self.cix_coalesce
             );
         }
+        // Trace-only bookkeeping sampler independent of the turn loop (see
+        // `BookkeepingWatchdog`): a wedge inside a dispatched wave never
+        // returns a turn, so the between-turns snapshot cannot report the
+        // invariant that explains the freeze.
+        let _bookkeeping_watchdog = self.cix_trace.then(|| {
+            BookkeepingWatchdog::start(Arc::clone(&self.state), Arc::clone(&self.host_parked))
+        });
         while report.instructions < budget {
             // Watchdog sampling is gated twice over: the per-turn
             // `Instant` below is only taken when a heartbeat VA was
@@ -3524,6 +3574,7 @@ impl Scheduler {
             Stop::Outcome(outcome) => {
                 self.clear_spin(id);
                 self.clear_blocked_since(id);
+                self.requeue_if_unqueued(id);
                 Turn::Stop(outcome)
             }
             Stop::Ended => {
@@ -3531,6 +3582,7 @@ impl Scheduler {
                 self.clear_spin(id);
                 self.clear_blocked_since(id);
                 self.clear_cix_steps(id);
+                self.requeue_if_unqueued(id);
                 // Waiters on this thread's object can now complete.
                 self.bump_wake_generation();
                 Turn::Continue
@@ -3983,19 +4035,6 @@ impl Scheduler {
         // so name the threads instead of leaving only their run state.
         // Diagnostic only, like the rest of this snapshot.
         {
-            let facts: Vec<(u32, bool, bool, bool)> = table
-                .threads
-                .iter()
-                .map(|(&id, thread)| {
-                    (
-                        id,
-                        thread.run == RunState::Ready,
-                        thread.suspend != 0,
-                        thread.cpu.is_some(),
-                    )
-                })
-                .collect();
-            let queued: Vec<u32> = table.queue.iter().copied().collect();
             let parked_ids: Vec<u32> = self
                 .host_parked
                 .lock()
@@ -4003,8 +4042,8 @@ impl Scheduler {
                 .iter()
                 .copied()
                 .collect();
-            let (ready_not_queued, no_cpu_unparked) =
-                bookkeeping_violations(&facts, &queued, &parked_ids);
+            let (ready_not_queued, no_cpu_unparked, queued) =
+                bookkeeping_violations_at(&table, &parked_ids);
             // Only a live snapshot: on the stop snapshot the thread that
             // produced the terminal outcome (Halted/Fault) is legitimately
             // left Ready and out of the queue because nothing runs again.
@@ -5458,6 +5497,20 @@ impl Scheduler {
     fn requeue(&self, id: u32) {
         let mut table = self.state.threads.lock().expect("guest thread table");
         table.queue.push_front(id);
+    }
+
+    /// Put a live, runnable thread back on the ready queue if it is not
+    /// already there. No stop path may leave a `Ready` thread unpickable: the
+    /// queue is the only place `next_ready` looks, and a host-parked thread is
+    /// `Blocked` (its CPU is with a worker), so the `Ready` check is enough.
+    fn requeue_if_unqueued(&self, id: u32) {
+        let mut table = self.state.threads.lock().expect("guest thread table");
+        if let Some(thread) = table.threads.get_mut(&id)
+            && thread.run == RunState::Ready
+            && !table.queue.contains(&id)
+        {
+            table.queue.push_back(id);
+        }
     }
 
     /// Whether any queued thread can run, without removing it. Mirrors the
@@ -7698,8 +7751,12 @@ impl Scheduler {
         report: &mut ScheduleReport,
         retry: bool,
     ) -> Stop {
-        let Ok(mut cpu) = self.take_thread(memory, engine.imports(), id) else {
-            return Stop::Ended;
+        // Preserve the reason: a refused DLL notification is a fault that the
+        // caller must report, not a silent "thread ended" (which would leave
+        // the thread Ready, CPU restored, and out of every queue).
+        let mut cpu = match self.take_thread(memory, engine.imports(), id) {
+            Ok(cpu) => cpu,
+            Err(stop) => return stop,
         };
         // Diagnostic only (`XENORA_GUEST_RIP_HIST=1`): attribute the busy core
         // to guest RIPs instead of host scheduler frames, with RDI beside each
@@ -7759,7 +7816,27 @@ impl Scheduler {
             crate::graphics::GraphicsContext::with_guest_write_epochs(
                 &self.state.graphics,
                 memory,
-                |memory| engine.run_slice(&mut cpu, memory, limit),
+                |memory| {
+                    // The scheduler's own slice goes through the same
+                    // shared/quiescence gate as a wave body when the engine
+                    // can: a scoped direct body may then run a translated
+                    // block only while this slice is not inside one, and this
+                    // slice's service callouts still take the exclusive
+                    // window. The interpreter has no shared handle (it needs
+                    // `&mut`), so it keeps the exclusive path.
+                    if let SliceEngine::Dbt(dbt) = engine {
+                        match crate::dbt::GuestAccess::shared(memory) {
+                            Ok(access) => dbt.run_slice(&mut cpu, access, limit),
+                            Err(_retry) => ExecutionResult {
+                                instructions_executed: 0,
+                                final_state: cpu.clone(),
+                                exit_reason: ExitReason::GuestYield,
+                            },
+                        }
+                    } else {
+                        engine.run_slice(&mut cpu, memory, limit)
+                    }
+                },
             )
         };
         if let Some(thread_engine) = thread_engine.take() {
@@ -9106,14 +9183,18 @@ pub(crate) struct WordPark {
 /// What one blocked slice hands to a host park, if anything:
 /// `(host_parkable, word)`.
 ///
-/// Object waits park only under the opt-in preemptive switch; an
-/// addressable guest word parks whenever it resolves, whatever the switch
-/// or the thread mode (the word watch is the Mach ULW wait). A pending DLL
-/// notification forbids both: the slice must return to the scheduler so the
-/// notification can finish (see the wave worker). Pure so the decision is
-/// testable without running guest code; the wave worker is the only caller.
+/// A kernel-object wait (`object_wait`) always parks on the object's own
+/// condition: the signal path notifies it, so it never returns to the
+/// scheduler for a retry. The `preemptive` switch still selects the park for
+/// the other host-parkable shapes (guest locks). An addressable guest word
+/// parks whenever it resolves, whatever the switch or the thread mode (the
+/// word watch is the Mach ULW wait). A pending DLL notification forbids
+/// every park: the slice must return to the scheduler so the notification
+/// can finish (see the wave worker). Pure so the decision is testable
+/// without running guest code; the wave worker is the only caller.
 fn blocked_slice_park<W>(
     preemptive: bool,
+    object_wait: bool,
     host_parkable: bool,
     word: Option<W>,
     notification_pending: bool,
@@ -9121,7 +9202,7 @@ fn blocked_slice_park<W>(
     if notification_pending {
         return (false, None);
     }
-    if preemptive && host_parkable {
+    if host_parkable && (object_wait || preemptive) {
         return (true, None);
     }
     (false, word)
@@ -9637,7 +9718,8 @@ fn blocked_exceeds_boost(parked_turn: usize, turns: usize) -> bool {
 ///   is held by that worker until `drain_host_parked_ready` restores it.
 ///
 /// `threads` is `(id, ready, suspended, cpu_present)`. Pure so the rule is
-/// testable without a live scheduler; the CIX snapshot is the only caller.
+/// testable without a live scheduler; the CIX snapshot and the
+/// [`BookkeepingWatchdog`] are its callers.
 fn bookkeeping_violations(
     threads: &[(u32, bool, bool, bool)],
     queued: &[u32],
@@ -9654,6 +9736,154 @@ fn bookkeeping_violations(
         }
     }
     (ready_not_queued, no_cpu_unparked)
+}
+
+/// One table view of the bookkeeping invariant: `(ready_not_queued,
+/// no_cpu_unparked, queued)` from an already-locked thread table and the
+/// host-parked ids. The CIX snapshot and the [`BookkeepingWatchdog`] both go
+/// through it so the two paths can never disagree about the rule.
+fn bookkeeping_violations_at(
+    table: &crate::services::threads::ThreadTable,
+    parked: &[u32],
+) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
+    let facts: Vec<(u32, bool, bool, bool)> = table
+        .threads
+        .iter()
+        .map(|(&id, thread)| {
+            (
+                id,
+                thread.run == RunState::Ready,
+                thread.suspend != 0,
+                thread.cpu.is_some(),
+            )
+        })
+        .collect();
+    let queued: Vec<u32> = table.queue.iter().copied().collect();
+    let (ready_not_queued, no_cpu_unparked) = bookkeeping_violations(&facts, &queued, parked);
+    (ready_not_queued, no_cpu_unparked, queued)
+}
+
+/// Independent bookkeeping sampler for a CIX-traced run.
+///
+/// The between-turns snapshot in [`Scheduler::cix_snapshot`] can only report
+/// the invariant while the scheduler returns from a turn. A wedge inside a
+/// dispatched wave (the scheduler parked in `SlicePool::dispatch_with` on a
+/// completion that never arrives) stops the turn loop for good, so that
+/// snapshot never runs and the freeze leaves no `[xenora-invariant]` line
+/// behind. This host thread reads the same thread table and the host-parked
+/// set on its own cadence instead, so the bookkeeping shape is still named
+/// during such a wedge.
+///
+/// Started only when `XENORA_CIX_SCHED_TRACE` is set (`cix_trace`), and
+/// diagnostic only: both locks are taken with `try_lock`, nothing is mutated,
+/// and a locked table is reported (once, after it stays locked) rather than
+/// waited on.
+///
+/// A single violating sample is not evidence of anything: while a wave is in
+/// flight, its started slices legitimately have no CPU in the table and are
+/// not host-parked yet, and they rotate as slices settle. The line is
+/// therefore only printed once the violation holds for
+/// [`Self::STREAK_SAMPLES`] consecutive samples (a wave that keeps leaving
+/// threads in that shape for seconds, i.e. the livelock/wedge), and then
+/// every ten samples, naming the current set.
+struct BookkeepingWatchdog {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl BookkeepingWatchdog {
+    /// Cadence between samples.
+    const INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
+    /// Consecutive violating samples before the first line (5 s): a healthy
+    /// in-flight wave lasts microseconds, so only a sustained violation is
+    /// the wedge shape.
+    const STREAK_SAMPLES: u32 = 10;
+    /// Consecutive samples with the table locked before that is reported.
+    const LOCKED_SAMPLES: u32 = 6;
+
+    fn start(
+        state: Arc<ServicesState>,
+        host_parked: Arc<Mutex<std::collections::BTreeSet<u32>>>,
+    ) -> Self {
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+        let handle = std::thread::Builder::new()
+            .name("xenora-bookkeeping".into())
+            .spawn(move || {
+                let mut locked_samples = 0u32;
+                let mut locked_reported = false;
+                let mut streak = 0u32;
+                while !thread_stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    std::thread::sleep(Self::INTERVAL);
+                    if thread_stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        break;
+                    }
+                    // Same lock order as the snapshot (table, then parked),
+                    // but never blocking: a wedged holder must leave this
+                    // sampler alive to report the wedge.
+                    let table = match state.threads.try_lock() {
+                        Ok(table) => table,
+                        Err(_) => {
+                            locked_samples += 1;
+                            if locked_samples == Self::LOCKED_SAMPLES && !locked_reported {
+                                locked_reported = true;
+                                eprintln!(
+                                    "[xenora-invariant] source=watchdog table=locked after={}s",
+                                    locked_samples as u64 * Self::INTERVAL.as_secs()
+                                );
+                            }
+                            continue;
+                        }
+                    };
+                    let parked = match host_parked.try_lock() {
+                        Ok(parked) => parked.iter().copied().collect::<Vec<u32>>(),
+                        Err(_) => {
+                            locked_samples += 1;
+                            if locked_samples == Self::LOCKED_SAMPLES && !locked_reported {
+                                locked_reported = true;
+                                eprintln!(
+                                    "[xenora-invariant] source=watchdog host_parked=locked after={}s",
+                                    locked_samples as u64 * Self::INTERVAL.as_secs()
+                                );
+                            }
+                            continue;
+                        }
+                    };
+                    locked_samples = 0;
+                    locked_reported = false;
+                    let (ready_not_queued, no_cpu_unparked, queued) =
+                        bookkeeping_violations_at(&table, &parked);
+                    drop(table);
+                    if ready_not_queued.is_empty() && no_cpu_unparked.is_empty() {
+                        streak = 0;
+                        continue;
+                    }
+                    streak += 1;
+                    // First line at the streak threshold, then one every ten
+                    // samples: the violating set rotates while the wave
+                    // livelocks, so each line names the current pair.
+                    if streak >= Self::STREAK_SAMPLES
+                        && (streak - Self::STREAK_SAMPLES).is_multiple_of(10)
+                    {
+                        eprintln!(
+                            "[xenora-invariant] source=watchdog streak_samples={streak} ready_not_queued={ready_not_queued:?} no_cpu_unparked={no_cpu_unparked:?} queue={queued:?} host_parked={parked:?} qpc={}",
+                            state.clock.performance_count()
+                        );
+                    }
+                }
+            })
+            .ok();
+        Self { stop, handle }
+    }
+}
+
+impl Drop for BookkeepingWatchdog {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 /// Parking bookkeeping for a slice that stopped `GuestBlocked`: mint the
@@ -14054,39 +14284,47 @@ mod notification_wake_tests {
 mod word_park_default_tests {
     use super::blocked_slice_park;
 
-    /// The Mach word park is selected for an addressable guest word with the
-    /// preemptive switch unset; object waits stay behind the switch and a
-    /// pending notification forbids every park. The park machinery itself is
-    /// covered by `park_rescue_tests::word_park_wakes_on_its_own_word_store`.
+    /// A kernel-object wait parks on its object condition with the preemptive
+    /// switch unset (no scheduler retry); the Mach word park is selected for
+    /// an addressable guest word; guest-lock waits still follow the switch;
+    /// and a pending notification forbids every park. The park machinery
+    /// itself is covered by
+    /// `park_rescue_tests::word_park_wakes_on_its_own_word_store`.
     #[test]
-    fn an_addressable_word_parks_with_the_preemptive_switch_unset() {
-        // Object wait, switch unset: no host park, no word.
+    fn an_object_wait_parks_with_the_preemptive_switch_unset() {
+        // Object wait, switch unset: the object condition is the park.
         assert_eq!(
-            blocked_slice_park(false, true, None::<u32>, false),
+            blocked_slice_park(false, true, true, None::<u32>, false),
+            (true, None)
+        );
+        // Guest-lock wait (host-parkable only with its own switch),
+        // preemptive switch unset: cooperative retry, no word.
+        assert_eq!(
+            blocked_slice_park(false, false, true, None::<u32>, false),
             (false, None)
         );
         // Address wait with a resolved word, switch unset: Mach word park.
         assert_eq!(
-            blocked_slice_park(false, false, Some(7u32), false),
+            blocked_slice_park(false, false, false, Some(7u32), false),
             (false, Some(7))
         );
-        // Switch set: the object park still wins when the wait is parkable,
-        // and the word is used otherwise.
+        // Switch set: a guest-lock park wins when the wait is parkable, and
+        // the word is used otherwise.
         assert_eq!(
-            blocked_slice_park(true, true, Some(7u32), false),
+            blocked_slice_park(true, false, true, Some(7u32), false),
             (true, None)
         );
         assert_eq!(
-            blocked_slice_park(true, false, Some(7u32), false),
+            blocked_slice_park(true, false, false, Some(7u32), false),
             (false, Some(7))
         );
         // A pending DLL notification forbids every park.
         assert_eq!(
-            blocked_slice_park(false, false, Some(7u32), true),
+            blocked_slice_park(false, false, false, Some(7u32), true),
             (false, None)
         );
         assert_eq!(
-            blocked_slice_park(true, true, Some(7u32), true),
+            blocked_slice_park(true, true, true, Some(7u32), true),
             (false, None)
         );
     }
@@ -14387,6 +14625,107 @@ mod wave_take_hardening_tests {
             "the due waiter was not serviced with an empty ready queue"
         );
     }
+
+    /// A refused DLL notification inside a real turn is reported as a fault,
+    /// and the thread is left queued (never Ready-but-unqueued) so the run
+    /// boundary sees a consistent table.
+    #[test]
+    fn a_refused_notification_is_reported_and_the_thread_stays_queued() {
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let mut registry = ImportRegistry::new();
+        register_standard_services(&mut registry, Arc::clone(&state));
+        let modules = registry.module_catalog.get().expect("module catalog");
+        crate::services::modules::register_dynamic_module(
+            &registry,
+            DynamicModuleRegistration {
+                name: "notify.dll".into(),
+                base: 0x40_0000,
+                size: 0x1000,
+                exports: None,
+                detach: Some(DetachInit {
+                    tls_callbacks: Vec::new(),
+                    dll_main: 0x40_0100,
+                }),
+                batch_members: Vec::new(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            modules
+                .begin_thread_notification(Some(u64::MAX))
+                .unwrap()
+                .len(),
+            1
+        );
+        let mut memory = GuestMemory::new();
+        let main = CpuState::new(0x1000, 0x2000);
+        let main_id = state.attach_scheduler(&main, &memory).unwrap();
+        state
+            .threads
+            .lock()
+            .unwrap()
+            .threads
+            .get_mut(&main_id)
+            .unwrap()
+            .attach_cutoff = Some(u64::MAX);
+        let scheduler = Scheduler::new(Arc::clone(&state), 1);
+        let exit_latch = Mutex::new(None);
+        let mut engine = SliceEngine::Interpreter {
+            registry: &registry,
+            state: &state,
+            exit_latch: &exit_latch,
+        };
+        let mut report = super::ScheduleReport {
+            outcome: Outcome::BudgetExhausted,
+            instructions: 0,
+            turns: 0,
+            peak_threads: 0,
+            main: main.clone(),
+        };
+        let turn = scheduler.turn(&mut engine, &mut memory, main_id, 10_000, &mut report);
+        assert!(
+            matches!(
+                turn,
+                Turn::Stop(Outcome::Fault {
+                    reason: ExitReason::ServiceAbiViolation,
+                    ..
+                })
+            ),
+            "the refused notification was not reported as a fault"
+        );
+        let table = state.threads.lock().unwrap();
+        let thread = &table.threads[&main_id];
+        assert_eq!(thread.run, RunState::Ready);
+        assert!(thread.cpu.is_some(), "the refused take dropped the CPU");
+        assert!(
+            table.queue.contains(&main_id),
+            "the faulted thread was left Ready and unqueued"
+        );
+        let facts: Vec<(u32, bool, bool, bool)> = table
+            .threads
+            .iter()
+            .map(|(&id, thread)| {
+                (
+                    id,
+                    thread.run == RunState::Ready,
+                    thread.suspend != 0,
+                    thread.cpu.is_some(),
+                )
+            })
+            .collect();
+        let queued: Vec<u32> = table.queue.iter().copied().collect();
+        let parked: Vec<u32> = scheduler
+            .host_parked
+            .lock()
+            .unwrap()
+            .iter()
+            .copied()
+            .collect();
+        assert_eq!(
+            super::bookkeeping_violations(&facts, &queued, &parked),
+            (Vec::new(), Vec::new())
+        );
+    }
 }
 
 #[cfg(test)]
@@ -14531,5 +14870,90 @@ mod park_bookkeeping_tests {
         assert_eq!(from_function.dispatch_turn.get(&from_function.id), Some(&7));
         assert_eq!(from_function.tried.get(&from_function.id), Some(&3));
         assert!(from_function.futex.contains_key(&(from_function.id, 1)));
+    }
+}
+
+#[cfg(test)]
+mod shared_gate_tests {
+    use crate::dbt::GuestAccess;
+    use crate::memory::GuestMemory;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A block in progress holds the quiescence gate: an exclusive service
+    /// window cannot overlap it (it gives up after its bounded wait), and it
+    /// succeeds once the block ends.
+    #[test]
+    fn an_exclusive_window_cannot_overlap_a_shared_block() {
+        let memory = GuestMemory::new();
+        let mut access = GuestAccess::shared(&memory).expect("shared access");
+        let block = access.enter_block().expect("a shared handle enters a block");
+        assert_eq!(
+            access.with_exclusive(|_| ()),
+            None,
+            "an exclusive window ran beside a shared block"
+        );
+        drop(block);
+        assert_eq!(
+            access.with_exclusive(|_| ()),
+            Some(()),
+            "the exclusive window was refused with no block running"
+        );
+    }
+
+    /// Two shared bodies plus the main thread's shared slice all get blocks:
+    /// the gate serializes only exclusive windows, not shared work.
+    #[test]
+    fn two_shared_bodies_and_a_main_slice_all_make_progress() {
+        let memory = GuestMemory::new();
+        let counter = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    let access = GuestAccess::shared(&memory).expect("shared access");
+                    for _ in 0..64 {
+                        let block = access.enter_block().expect("shared enters a block");
+                        counter.fetch_add(1, Ordering::Relaxed);
+                        drop(block);
+                    }
+                });
+            }
+            // The scheduler's own slice, same shared discipline.
+            let access = GuestAccess::shared(&memory).expect("shared access");
+            for _ in 0..64 {
+                let block = access.enter_block().expect("shared enters a block");
+                counter.fetch_add(1, Ordering::Relaxed);
+                drop(block);
+            }
+        });
+        assert_eq!(counter.load(Ordering::Relaxed), 3 * 64);
+    }
+}
+
+#[cfg(test)]
+mod parked_handback_tests {
+    use super::{ParkedHandback, ParkedReady};
+    use crate::cpu::CpuState;
+    use crate::dbt::DbtEngine;
+
+    /// A panic after the Parked completion must still return the CPU and
+    /// engine through the ready channel: the worker's Err arm swallows it
+    /// (`completed` is already true), so this guard is the only hand-back.
+    #[test]
+    fn a_panicking_park_still_hands_the_cpu_back() {
+        let (ready, ready_rx) = std::sync::mpsc::channel();
+        let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _handback = ParkedHandback {
+                ready,
+                id: 57,
+                cpu: Some(CpuState::new(0x1000, 0x2000)),
+                engine: Some(DbtEngine::new(1024 * 1024).unwrap()),
+            };
+            panic!("park panic");
+        }));
+        assert!(unwind.is_err(), "the park did not unwind");
+        let ParkedReady { id, .. } = ready_rx
+            .recv()
+            .expect("the panicking park dropped the CPU instead of handing it back");
+        assert_eq!(id, 57);
     }
 }

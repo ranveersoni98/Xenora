@@ -2356,16 +2356,15 @@ fn decode_mubuf(first: u32, bytes: &[u8]) -> Result<(Instruction, u8), DecodeErr
     const MUBUF_OPCODE_MASK: u32 = 0xfffc_0000;
     // MUBUF encodings only (111000); other families skip the width scans (larp gfx10 top-bits dispatch).
     if first >> 26 == 0x38 {
-        let load_width = [
-            (0xe020_0000, BufferLoadWidth::U8, "buffer_load_ubyte"),
-            (0xe024_0000, BufferLoadWidth::S8, "buffer_load_sbyte"),
-            (0xe028_0000, BufferLoadWidth::U16, "buffer_load_ushort"),
-            (0xe02c_0000, BufferLoadWidth::S16, "buffer_load_sshort"),
-            (0xe030_0000, BufferLoadWidth::Dword, "buffer_load_dword"),
-        ]
-        .into_iter()
-        .find(|(bits, _, _)| first & MUBUF_OPCODE_MASK == *bits);
-        if let Some((_, width, mnemonic)) = load_width {
+        let load_width = match first & MUBUF_OPCODE_MASK {
+            0xe020_0000 => Some((BufferLoadWidth::U8, "buffer_load_ubyte")),
+            0xe024_0000 => Some((BufferLoadWidth::S8, "buffer_load_sbyte")),
+            0xe028_0000 => Some((BufferLoadWidth::U16, "buffer_load_ushort")),
+            0xe02c_0000 => Some((BufferLoadWidth::S16, "buffer_load_sshort")),
+            0xe030_0000 => Some((BufferLoadWidth::Dword, "buffer_load_dword")),
+            _ => None,
+        };
+        if let Some((width, mnemonic)) = load_width {
             let len = 8;
             let second = word(bytes, len)?;
             let (data, index, resource, _) = buffer_operands(first, second, mnemonic, false)?;
@@ -2379,14 +2378,13 @@ fn decode_mubuf(first: u32, bytes: &[u8]) -> Result<(Instruction, u8), DecodeErr
                 len,
             ));
         }
-        let store_width = [
-            (0xe060_0000, BufferStoreWidth::Byte, "buffer_store_byte"),
-            (0xe068_0000, BufferStoreWidth::Short, "buffer_store_short"),
-            (0xe070_0000, BufferStoreWidth::Dword, "buffer_store_dword"),
-        ]
-        .into_iter()
-        .find(|(bits, _, _)| first & MUBUF_OPCODE_MASK == *bits);
-        if let Some((_, width, mnemonic)) = store_width {
+        let store_width = match first & MUBUF_OPCODE_MASK {
+            0xe060_0000 => Some((BufferStoreWidth::Byte, "buffer_store_byte")),
+            0xe068_0000 => Some((BufferStoreWidth::Short, "buffer_store_short")),
+            0xe070_0000 => Some((BufferStoreWidth::Dword, "buffer_store_dword")),
+            _ => None,
+        };
+        if let Some((width, mnemonic)) = store_width {
             let len = 8;
             let second = word(bytes, len)?;
             let (data, index, resource, _) = buffer_operands(first, second, mnemonic, false)?;

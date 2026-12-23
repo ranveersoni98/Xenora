@@ -16,9 +16,11 @@
 //!
 //! Addressable guest words park through the Mach ULW primitives
 //! (`os_sync_wait_on_address` / `os_sync_wake_by_address_*`) by default:
-//! the word registry and the MONITORX/MWAITX park are always on. The
-//! generation-counted [`HostParker`] and [`WaitPark`] remain the fallback
-//! for waits that have no guest word to wait on.
+//! the word registry and the MONITORX/MWAITX park are always on. A kernel-
+//! object wait parks on the object's own condition
+//! (`services::events::park_on_object_wait`), not here. The generation-
+//! counted [`HostParker`] and [`WaitPark`] remain the fallback for the
+//! other waits that have no guest word and no object condition.
 //!
 //! [`HostExecutor`] starts every body on its own host thread without taking
 //! the token by default, matching the native reference thread model: two

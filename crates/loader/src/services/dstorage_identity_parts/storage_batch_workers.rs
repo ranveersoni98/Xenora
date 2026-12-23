@@ -593,7 +593,10 @@ fn run_job_guarded(
 
 struct FileWorker {
     jobs: Option<SyncSender<FileJob>>,
-    results: Receiver<FileResult>,
+    /// `Some` while the worker is usable. `Drop` closes it before
+    /// joining (see there): a worker parked handing back a result is
+    /// woken by the disconnect, not left blocked forever.
+    results: Option<Receiver<FileResult>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -630,7 +633,7 @@ impl FileWorker {
             })?;
         Ok(Self {
             jobs: Some(send_jobs),
-            results,
+            results: Some(results),
             thread: Some(thread),
         })
     }
@@ -667,7 +670,13 @@ impl FileWorker {
 
 impl Drop for FileWorker {
     fn drop(&mut self) {
+        // Close both ends before joining. Dropping the job sender wakes a
+        // worker parked in `recv`; dropping the result receiver wakes one
+        // parked in `send` (a result the drain never collected). Joining
+        // while the receiver was still alive would wait forever on the
+        // second, because nothing else can consume that buffered result.
         drop(self.jobs.take());
+        drop(self.results.take());
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -740,10 +749,11 @@ impl FileWorkers {
         const FIRST_REPORT: Duration = Duration::from_secs(10);
         const REPEAT_REPORT: Duration = Duration::from_secs(30);
         let worker = self.workers.get(slot).ok_or(FAIL)?;
+        let results = worker.results.as_ref().ok_or(FAIL)?;
         let started = Instant::now();
         let mut report_in = FIRST_REPORT;
         loop {
-            match worker.results.recv_timeout(report_in) {
+            match results.recv_timeout(report_in) {
                 Ok(result) => return Ok(result),
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     eprintln!(
@@ -1186,6 +1196,58 @@ mod worker_copy_tests {
         assert!(matches!(result.data, Ok(FileData::Plain)));
         assert_eq!(result.scratch.capacity(), 32);
         assert_eq!(result.io.read_bytes, 32);
+    }
+
+    fn plain_result() -> FileResult {
+        FileResult {
+            scratch: Vec::new(),
+            data: Ok(FileData::Plain),
+            io: IoStats::default(),
+        }
+    }
+
+    /// Pool shutdown must wake a worker parked in its result send, not
+    /// just one parked in `recv`. A worker whose result the drain never
+    /// collected blocks on the capacity-1 result channel; `Drop` used
+    /// to join it while the receiver was still alive, and nothing could
+    /// ever consume the buffered result, so the join hung. Closing the
+    /// receiver first turns that send into a disconnect and the worker
+    /// exits. The synthetic worker below reproduces exactly that park.
+    #[test]
+    fn dropping_a_worker_with_an_unread_result_wakes_the_parked_sender() {
+        let (jobs, _jobs_rx) = mpsc::sync_channel::<FileJob>(1);
+        let (results_tx, results) = mpsc::sync_channel::<FileResult>(1);
+        let (filled_tx, filled_rx) = mpsc::channel::<()>();
+        let (exited_tx, exited_rx) = mpsc::channel::<()>();
+        let worker_thread = thread::spawn(move || {
+            // Fill the one-slot result buffer...
+            results_tx.send(plain_result()).expect("first result");
+            filled_tx.send(()).expect("filled");
+            // ...then park exactly like a worker whose earlier result
+            // was never collected by the drain.
+            let _ = results_tx.send(plain_result());
+            let _ = exited_tx.send(());
+        });
+        filled_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("worker buffered its first result");
+        let worker = FileWorker {
+            jobs: Some(jobs),
+            results: Some(results),
+            thread: Some(worker_thread),
+        };
+        let (dropped_tx, dropped_rx) = mpsc::channel::<()>();
+        let dropper = thread::spawn(move || {
+            drop(worker);
+            let _ = dropped_tx.send(());
+        });
+        dropped_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("dropping the worker must not join a sender nothing can wake");
+        exited_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("worker must observe the closed result channel and exit");
+        dropper.join().unwrap();
     }
 
     #[test]

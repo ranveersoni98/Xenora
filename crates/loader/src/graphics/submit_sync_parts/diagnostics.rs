@@ -65,6 +65,14 @@ static INDIRECT_DISPATCH_ARGS_MATERIALIZED: std::sync::atomic::AtomicU64 =
 /// not expanded and not silently dropped.
 pub(crate) const EXECUTE_INDIRECT_MAX_EXPANSIONS: usize = 4096;
 
+/// Largest admitted indirect record stride in bytes.
+///
+/// The admitted single-argument records are 12, 16 or 20 bytes, so a
+/// genuine signature needs only a little padding. A guest-supplied stride
+/// is a `u32`: reading a record at an unchecked one allocates up to ~4 GiB
+/// for a single record. A stride past this bound is a counted drop.
+pub(crate) const EXECUTE_INDIRECT_MAX_STRIDE: u32 = 4096;
+
 /// Dropped dispatches *attributable to the guest `XboxBvhBuilder.dll`
 /// builder compute*, counted separately from the generic compute drops
 /// above, with the reason recorded in the `[compute-dispatch-dropped]`

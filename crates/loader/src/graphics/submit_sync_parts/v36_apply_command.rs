@@ -622,16 +622,18 @@ impl GraphicsContext {
                     viewport: st.viewport,
                     clear_color: st.clear_color,
                     initial_pixels,
-                    texture: sampled
-                        .as_ref()
-                        .map(|(fmt, w, h, bytes, hash, _)| TextureView {
+                    texture: sampled.as_ref().map(
+                        |(fmt, w, h, bytes, hash, _, mip_levels, mip_level)| TextureView {
                             format: *fmt,
                             width: *w,
                             height: *h,
                             bytes,
+                            mip_levels: *mip_levels,
+                            mip_level: *mip_level,
                             content_hash: *hash,
-                        }),
-                    sampler: sampled.as_ref().map(|(_, _, _, _, _, s)| *s),
+                        },
+                    ),
+                    sampler: sampled.as_ref().map(|(_, _, _, _, _, s, _, _)| *s),
                 })?;
                 st.draw_count += 1;
                 Self::phoenix_v36_commit_draw_full(
@@ -1096,16 +1098,18 @@ impl GraphicsContext {
                         viewport: st.viewport,
                         clear_color: st.clear_color,
                         initial_pixels,
-                        texture: sampled
-                            .as_ref()
-                            .map(|(fmt, w, h, bytes, hash, _)| TextureView {
+                        texture: sampled.as_ref().map(
+                            |(fmt, w, h, bytes, hash, _, mip_levels, mip_level)| TextureView {
                                 format: *fmt,
                                 width: *w,
                                 height: *h,
                                 bytes,
+                                mip_levels: *mip_levels,
+                                mip_level: *mip_level,
                                 content_hash: *hash,
-                            }),
-                        sampler: sampled.as_ref().map(|(_, _, _, _, _, s)| *s),
+                            },
+                        ),
+                        sampler: sampled.as_ref().map(|(_, _, _, _, _, s, _, _)| *s),
                     })?;
                     st.draw_count += 1;
                     Self::phoenix_v36_commit_draw_full(
@@ -1607,16 +1611,18 @@ impl GraphicsContext {
                         viewport: st.viewport,
                         clear_color: st.clear_color,
                         initial_pixels,
-                        texture: sampled
-                            .as_ref()
-                            .map(|(fmt, w, h, bytes, hash, _)| TextureView {
+                        texture: sampled.as_ref().map(
+                            |(fmt, w, h, bytes, hash, _, mip_levels, mip_level)| TextureView {
                                 format: *fmt,
                                 width: *w,
                                 height: *h,
                                 bytes,
+                                mip_levels: *mip_levels,
+                                mip_level: *mip_level,
                                 content_hash: *hash,
-                            }),
-                        sampler: sampled.as_ref().map(|(_, _, _, _, _, s)| *s),
+                            },
+                        ),
+                        sampler: sampled.as_ref().map(|(_, _, _, _, _, s, _, _)| *s),
                     })?;
                     st.draw_count += 1;
                     Self::phoenix_v36_commit_draw_full(

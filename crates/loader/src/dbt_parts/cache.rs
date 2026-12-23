@@ -760,15 +760,24 @@ fn stamp_link_epoch(target: *mut LinkTarget, epoch: u64) {
     }
 }
 
+/// What one locked probe pass decided: either the entry was epoch-fresh and
+/// is already settled, or its source must be compared with the lock released.
+enum ProbeStep {
+    Settled(BlockProbe),
+    Check(CachedBlock),
+}
+
 /// Probe `key` in `cache` for the dispatcher.
 ///
-/// The entry is looked up under a short lock, its source is compared
-/// against guest memory with the lock released (the comparison is pure and
-/// idempotent, and can walk a lot of guest memory), and the lock is taken
-/// again only to restamp the exact entry that was checked. A concurrent
-/// replacement in between makes the probe retry on the now-published entry,
-/// so a verification is never credited to a different translation. Returns
-/// `None` on a miss.
+/// One locked pass settles an epoch-fresh entry in place: it restamps the
+/// entry and its link target and takes the returned fields, without cloning
+/// the entry or releasing the lock. Otherwise the pass snapshots the entry,
+/// its source is compared against guest memory with the lock released (the
+/// comparison is pure and idempotent, and can walk a lot of guest memory),
+/// and the lock is taken again only to restamp the exact entry that was
+/// checked. A concurrent replacement in between makes the probe retry on the
+/// now-published entry, so a verification is never credited to a different
+/// translation. Returns `None` on a miss.
 fn probe_block<K: BlockCacheKey>(
     cache: &SharedBlockCache<K, CachedBlock>,
     key: &K,
@@ -777,12 +786,34 @@ fn probe_block<K: BlockCacheKey>(
     stamp: u64,
 ) -> Option<BlockProbe> {
     loop {
-        let cached = cache.get(key)?;
-        // Epoch 0 is RETIRED_EPOCH, never a live epoch: a block stamped 0
-        // must still pay the comparison.
-        let epoch_fresh = epoch != RETIRED_EPOCH && cached.verified_epoch == epoch;
-        let compared = !epoch_fresh;
-        let current = epoch_fresh || cached.is_current(memory);
+        let step = cache.with_entry_mut(key, |entry| {
+            // Epoch 0 is RETIRED_EPOCH, never a live epoch: a block stamped 0
+            // must still pay the comparison.
+            if epoch != RETIRED_EPOCH && entry.verified_epoch == epoch {
+                entry.last_used = stamp;
+                if !entry.links.is_null() {
+                    // SAFETY: the link record belongs to the shared arena and
+                    // this entry is still published. The stamp is an atomic
+                    // release publication that never resurrects a retired
+                    // target, so a concurrent retire or republish wins.
+                    let target = unsafe { std::ptr::addr_of_mut!((*entry.links).target) };
+                    stamp_link_epoch(target, epoch);
+                }
+                return ProbeStep::Settled(BlockProbe::Hit {
+                    code: entry.code,
+                    links: entry.links,
+                    source_len: entry.source.len(),
+                    native_bytes: entry.native_bytes,
+                    compared: false,
+                });
+            }
+            ProbeStep::Check(entry.clone())
+        })?;
+        let cached = match step {
+            ProbeStep::Settled(probe) => return Some(probe),
+            ProbeStep::Check(cached) => cached,
+        };
+        let current = cached.is_current(memory);
         let restamped = cache.with_entry_mut(key, |entry| {
             // Only the entry that was just checked may inherit the result:
             // a concurrent translation has its own source allocation.
@@ -791,16 +822,11 @@ fn probe_block<K: BlockCacheKey>(
             }
             entry.last_used = stamp;
             if current {
-                if compared {
-                    // Never lower a stamp: a sibling may have verified in a
-                    // newer epoch between the snapshot and this lock.
-                    entry.verified_epoch = entry.verified_epoch.max(epoch);
-                }
+                // Never lower a stamp: a sibling may have verified in a
+                // newer epoch between the snapshot and this lock.
+                entry.verified_epoch = entry.verified_epoch.max(epoch);
                 if !entry.links.is_null() {
-                    // SAFETY: the link record belongs to the shared arena and
-                    // this entry is still published. The stamp is an atomic
-                    // release publication that never resurrects a retired
-                    // target, so a concurrent retire or republish wins.
+                    // SAFETY: as above.
                     let target = unsafe { std::ptr::addr_of_mut!((*entry.links).target) };
                     stamp_link_epoch(target, epoch);
                 }
@@ -814,7 +840,7 @@ fn probe_block<K: BlockCacheKey>(
                     links: cached.links,
                     source_len: cached.source.len(),
                     native_bytes: cached.native_bytes,
-                    compared,
+                    compared: true,
                 }
             } else {
                 BlockProbe::Stale {

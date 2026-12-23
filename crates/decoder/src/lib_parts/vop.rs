@@ -579,7 +579,8 @@ fn vop3_vgpr2(
     first: u32,
     second: u32,
 ) -> Result<Instruction, DecodeErrorKind> {
-    let (src0, src1) = vop3_vgpr2_sources(op.assembly_name(), first, second)?;
+    let float_op = matches!(op.base().lowering(), VectorLowering::Binary(b) if b.is_float() || b.is_f16());
+    let (src0, src1) = vop3_vgpr2_sources(op.assembly_name(), float_op, first, second)?;
     Ok(Instruction::VectorAluVop3 {
         op,
         dst: first as u8,
@@ -618,6 +619,7 @@ fn vop3_cmp_vgpr2_sources(
 /// CLAMP, OMOD and NEG are clear.
 fn vop3_vgpr2_sources(
     mnemonic: &'static str,
+    float_op: bool,
     first: u32,
     second: u32,
 ) -> Result<(u8, u8), DecodeErrorKind> {
@@ -626,8 +628,9 @@ fn vop3_vgpr2_sources(
     // Guest LLPC output sets the CLAMP bit (15) on float VOP3 ops; clamp
     // has no effect on floating-point results, so it is accepted and
     // ignored for f32/f16 mnemonics. Integer ops keep the strict check
-    // (clamp saturation is not modeled).
-    let float_op = mnemonic.contains("_f32") || mnemonic.contains("_f16");
+    // (clamp saturation is not modeled). The caller derives `float_op` from
+    // the operation's lowering; `vop3_lowering_class_matches_the_mnemonic`
+    // pins it to the mnemonic test this replaced.
     let modifiers_ok = if float_op {
         first & 0x7f00 == 0
     } else {
@@ -687,6 +690,35 @@ mod dpp_meta_tests {
             let first = 0x7c00_0000 | (opcode << 17) | (9 << 9) | 250;
             check(first, 0x1234_5678, 0);
             check(first, 0x1234_5678, 8);
+        }
+    }
+}
+
+#[cfg(test)]
+mod vop3_float_class_tests {
+    use super::*;
+
+    /// The mnemonic test `vop3_vgpr2_sources` used before it took the class
+    /// from the operation's lowering.
+    fn mnemonic_is_float(name: &str) -> bool {
+        name.contains("_f32") || name.contains("_f16")
+    }
+
+    #[test]
+    fn vop3_lowering_class_matches_the_mnemonic_it_replaces() {
+        for op in VectorAluVop3Op::ALL {
+            let lowered = matches!(
+                op.base().lowering(),
+                VectorLowering::Binary(b) if b.is_float() || b.is_f16()
+            );
+            assert_eq!(lowered, mnemonic_is_float(op.assembly_name()), "{}", op.assembly_name());
+        }
+        for op in VectorBinaryVop3Op::ALL {
+            let lowered = matches!(
+                op.lowering(),
+                VectorLowering::Binary(b) if b.is_float() || b.is_f16()
+            );
+            assert_eq!(lowered, mnemonic_is_float(op.assembly_name()), "{}", op.assembly_name());
         }
     }
 }

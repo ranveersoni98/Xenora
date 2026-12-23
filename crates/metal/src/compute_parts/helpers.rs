@@ -251,6 +251,30 @@ fn size(width: usize) -> MTLSize {
     }
 }
 
+/// Derive the threadgroup grid for a one-dimensional `dispatchThreads` call.
+///
+/// `threads` is the total thread count and `width` the threads per group, so
+/// the grid is `[ceil(threads / width), 1, 1]`. The conversion to `u32` is
+/// checked: an oversized grid is an error, never a wrapped count. The helper
+/// is pure arithmetic, so callers run it before creating an encoder and a
+/// rejected grid encodes nothing.
+fn checked_threadgroups(threads: usize, width: usize) -> Result<[u32; 3], MetalError> {
+    if width == 0 {
+        return Err(MetalError::new(
+            "dispatch counts",
+            "threadgroup width must be nonzero",
+        ));
+    }
+    let groups = threads.div_ceil(width);
+    let groups = u32::try_from(groups).map_err(|_| {
+        MetalError::new(
+            "dispatch counts",
+            format!("threadgroups {groups} do not fit in 32 bits"),
+        )
+    })?;
+    Ok([groups, 1, 1])
+}
+
 /// Hard upper bound on the threadgroups one dispatch record may ask for.
 ///
 /// The bound applies to the product of the record's three axes, not to each
@@ -414,10 +438,21 @@ mod dispatch_count_tests {
     }
 
     #[test]
+    fn oversized_group_axis_is_rejected_before_encoding() {
+        // [1 << 24, 1, 1] is far over the threadgroup cap. Both the grid
+        // derivation and the validator are pure arithmetic and touch no
+        // encoder, so the error means nothing was encoded.
+        let groups = checked_threadgroups(1 << 24, 1).expect("the count fits in u32");
+        assert_eq!(groups, [1 << 24, 1, 1]);
+        let error = rejected(check(groups, 0, 0, 0));
+        assert_eq!(error.operation, "dispatch counts");
+        assert!(error.detail.contains("threadgroups"), "{error}");
+    }
+
+    #[test]
     fn zero_work_records_pass() {
         // A zero threadgroup axis asks for no work whatever the other axes are.
         assert!(check([0, u32::MAX, u32::MAX], 0, 0, 0).is_ok());
         assert!(check([1, 1, 1], 0, u32::MAX, u32::MAX).is_ok());
     }
 }
-

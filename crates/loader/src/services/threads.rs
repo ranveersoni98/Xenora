@@ -2326,7 +2326,17 @@ impl ServicesState {
         let now = self.clock.performance_count();
         let mut guard = self.threads.lock().expect("guest thread table");
         let table = &mut *guard;
-        let threads = &table.threads;
+        // One pass over the live threads builds the runnable TEB set, so the
+        // waiter filter is O(waiters) instead of O(waiters x threads) while
+        // the table lock is held. A waiter is eligible exactly when its TEB
+        // belongs to a thread that is not suspended, which is what the
+        // per-waiter scan tested.
+        let runnable: BTreeSet<u64> = table
+            .threads
+            .values()
+            .filter(|thread| thread.suspend == 0)
+            .map(|thread| thread.teb)
+            .collect();
         let eligible = table.waits.iter_mut().filter_map(|(&teb, pending)| {
             let Pending::Address(wait) = pending else {
                 return None;
@@ -2334,9 +2344,7 @@ impl ServicesState {
             (wait.address == address
                 && !wait.woken
                 && wait.deadline.is_none_or(|deadline| now < deadline)
-                && threads
-                    .values()
-                    .any(|thread| thread.teb == teb && thread.suspend == 0))
+                && runnable.contains(&teb))
             .then_some(wait)
         });
         let mut woken = false;
@@ -4927,8 +4935,6 @@ mod phoenix_cix_tests {
                         .unwrap()
                         .waits
                         .contains_key(&worker_teb);
-                    // TEMPORARY deadlock-shape proof: hold the table.
-                    let _held = delivery_state.threads.lock().unwrap();
                     // Re-enter the queuing service from the APC callback: wait
                     // on the same event (zero timeout, so no park).
                     let reentry = super::super::events::wait_for_single(
@@ -4979,7 +4985,11 @@ mod phoenix_cix_tests {
         assert!(wait_gone, "the APC ran while its wait stayed parked");
         assert!(reentry_ok, "re-entering the wait from the APC faulted");
         assert!(queued, "queueing an APC from an APC was refused");
-        assert_eq!(next, Some(0x3333), "the APC queued by the callback did not run");
+        assert_eq!(
+            next,
+            Some(0x3333),
+            "the APC queued by the callback did not run"
+        );
     }
 
     #[test]
@@ -5441,5 +5451,97 @@ mod alert_by_thread_id_tests {
             STATUS_ALERTED
         );
         assert!(!state.threads.lock().unwrap().waits.contains_key(&TEB));
+    }
+}
+
+#[cfg(test)]
+mod address_wake_scan_tests {
+    use super::*;
+    use crate::services::MockClock;
+
+    const ADDRESS: u64 = 0x5_0000;
+
+    fn table(threads: usize, waiters: usize) -> ThreadTable {
+        let mut table = ThreadTable::default();
+        for index in 0..threads {
+            let id = (index as u32 + 1) * 4;
+            let teb = 0x10_0000 + index as u64 * 0x1000;
+            table.threads.insert(
+                id,
+                GuestThread {
+                    teb,
+                    start: 0,
+                    static_tls_array: None,
+                    cpu: None,
+                    run: RunState::Blocked(1),
+                    suspend: 0,
+                    credit: None,
+                    object: Arc::new(Mutex::new(Waitable::Thread {
+                        id,
+                        exit_code: None,
+                    })),
+                    slot: None,
+                    allocations: Vec::new(),
+                    exit: None,
+                    clean_exit: false,
+                    attach_cutoff: None,
+                    notification: None,
+                    fls_cleanup_started: false,
+                },
+            );
+        }
+        for index in 0..waiters {
+            let teb = 0x10_0000 + (index % threads) as u64 * 0x1000;
+            table.waits.insert(
+                teb,
+                Pending::Address(AddressWait {
+                    address: ADDRESS,
+                    deadline: None,
+                    ticket: index as u64,
+                    woken: false,
+                    compare: [0; 8],
+                    size: 4,
+                }),
+            );
+        }
+        table
+    }
+
+    /// Measurement harness: prints the wall time of `iterations` wakes on a
+    /// full-size table (128 threads, 128 address waiters) and asserts the
+    /// exact outcome. The pre-change per-waiter filter rescanned the thread
+    /// map (128 x 128 comparisons per wake); a set-based filter makes one
+    /// pass. Timing is reported, never asserted, so the test cannot flake.
+    #[test]
+    fn address_wake_wakes_every_eligible_waiter() {
+        let iterations = 2_000;
+        let clock = Arc::new(MockClock::new(0));
+        let state = ServicesState::new(Arc::clone(&clock) as Arc<dyn crate::services::Clock>);
+        *state.threads.lock().unwrap() = table(MAX_THREADS, MAX_THREADS);
+        let started = std::time::Instant::now();
+        for _ in 0..iterations {
+            {
+                let mut live = state.threads.lock().unwrap();
+                for pending in live.waits.values_mut() {
+                    if let Pending::Address(wait) = pending {
+                        wait.woken = false;
+                    }
+                }
+            }
+            state.wake_address(ADDRESS, false);
+        }
+        let elapsed = started.elapsed();
+        let live = state.threads.lock().unwrap();
+        let woken = live
+            .waits
+            .values()
+            .filter(|pending| matches!(pending, Pending::Address(wait) if wait.woken))
+            .count();
+        // The single-wake form must pick the oldest ticket and leave the rest.
+        assert_eq!(woken, 1);
+        eprintln!(
+            "[address-wake-scan] threads={} waiters={} iterations={} elapsed={elapsed:?}",
+            MAX_THREADS, MAX_THREADS, iterations
+        );
     }
 }

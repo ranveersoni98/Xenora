@@ -1636,10 +1636,11 @@ impl Emitter<'_> {
                         self.asm.sub_reg_64(X14, XZR, X14);
                     }
                     4 => {
+                        // The sign fill is 0 or 0xFFFF_FFFF. A 32-bit SUB
+                        // writes exactly that and zero-extends into X14, so
+                        // no separate mask is needed.
                         self.asm.ubfx_bit_32(X14, X11, 31);
-                        self.asm.sub_reg_64(X14, XZR, X14);
-                        self.asm.load_imm_64(X15, 0xFFFF_FFFF);
-                        self.asm.and_reg_64(X14, X14, X15);
+                        self.asm.sub_reg_32(X14, XZR, X14);
                     }
                     2 => {
                         self.asm.ubfx_bit_32(X14, X11, 15);
@@ -4973,5 +4974,58 @@ mod inline_load_tests {
             "concurrent mode must not emit the inline CASAL: {words:08x?}"
         );
         assert!(words.iter().any(|word| word & 0xffff_fc1f == 0xd63f_0000));
+    }
+
+    #[test]
+    fn mul_32_signed_overflow_masks_with_a_zero_extending_sub() {
+        // imul eax, ecx with CF/OF live forces the signed overflow arm. The
+        // sign fill is 0 or 0xffff_ffff; SUB W14, WZR, W14 writes exactly
+        // that and zero-extends into X14, so the 64-bit SUB plus the
+        // 0xffff_ffff mask it needed are gone.
+        let insn = decode_one(&[0x0F, 0xAF, 0xC1]);
+        let mut asm = Arm64Assembler::new();
+        {
+            let mut emitter = Emitter {
+                asm: &mut asm,
+                fault_guards: Vec::new(),
+                portable: true,
+                spin_backedge: None,
+            };
+            emitter.mul(&insn, 0, CF_BIT | OF_BIT);
+        }
+        let words = asm.instructions();
+        let arm = [0x531f_7d6e, 0x4b0e_03ee]; // UBFX W14,W11,#31,#1 ; SUB W14,WZR,W14
+        assert!(
+            words
+                .windows(arm.len())
+                .any(|pair| pair[0] == arm[0] && pair[1] == arm[1]),
+            "{words:08x?}"
+        );
+        assert!(!words.contains(&0xcb0e_03ee), "{words:08x?}"); // SUB X14, XZR, X14
+        assert!(!words.contains(&0xb240_7fef), "{words:08x?}"); // ORR X15, XZR, #0xffff_ffff
+        assert!(!words.contains(&0x8a0f_01ce), "{words:08x?}"); // AND X14, X14, X15
+        assert_eq!(words.len(), 28, "{words:08x?}");
+    }
+
+    #[test]
+    fn mul_32_signed_overflow_flags_match_the_interpreter() {
+        // imul eax, ecx; jo +1; nop; hlt -- the branch keeps OF live, so the
+        // overflow arm above is emitted and its flags are observable.
+        let code = [0x0F, 0xAF, 0xC1, 0x70, 0x01, 0x90, 0xF4];
+        for (eax, ecx, overflow) in [
+            (0x4000_0000u32, 2u32, true),
+            (0x0000_0002, 3, false),
+            (0xFFFF_FFFF, 0xFFFF_FFFF, false),
+            (0x8000_0000, 0xFFFF_FFFF, true),
+            (0x1000_0000, 0x10, true),
+            (0x7FFF_FFFF, 1, false),
+        ] {
+            let (cpu, _, fallbacks, _) = run_both(&code, 0, |cpu| {
+                cpu.set(Register::Rax, u64::from(eax));
+                cpu.set(Register::Rcx, u64::from(ecx));
+            });
+            assert_eq!(fallbacks, 0, "eax={eax:#x} ecx={ecx:#x}");
+            assert_eq!(cpu.flags.of, overflow, "eax={eax:#x} ecx={ecx:#x}");
+        }
     }
 }

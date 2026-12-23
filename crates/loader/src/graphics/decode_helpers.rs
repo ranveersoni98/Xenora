@@ -229,6 +229,8 @@ fn stencil_x32_view_reads_byte4_of_each_packed_texel() {
             width: 2,
             height: 2,
             bytes: &bytes,
+            mip_levels: 1,
+            mip_level: 0,
             content_hash: None,
         }),
         Ok(expected)
@@ -252,6 +254,8 @@ fn stencil_x24_view_reads_top_byte_of_each_packed_texel() {
             width: 2,
             height: 1,
             bytes: &bytes,
+            mip_levels: 1,
+            mip_level: 0,
             content_hash: None,
         }),
         Ok(expected)
@@ -273,6 +277,8 @@ fn a8_unorm_is_named_one_byte_and_samples_as_alpha() {
             width: 3,
             height: 1,
             bytes: &bytes,
+            mip_levels: 1,
+            mip_level: 0,
             content_hash: None,
         }),
         Ok(expected)

@@ -339,16 +339,19 @@ fn emit_instruction(
             out.push_str("if(active && (!svalid[106]||!svalid[107])) fault=true;\n");
             emit_vwrite(out, dst, &value);
         }
-        // PHOENIX_V70_READFIRSTLANE: true lane-0 read into an SGPR (like
-        // NativeReadLane below). Register sources go through the lane
-        // scratch exchange (lane 0 of the full 64-lane wave, not a
-        // half-wave); scalar/immediate sources are uniform by construction
-        // and are written directly.
+        // PHOENIX_V70_READFIRSTLANE: V_READFIRSTLANE_B32 reads the value of
+        // the lowest EXEC-active lane (FindFirst1fromLSB(exec), and lane 0
+        // when EXEC is empty), not this thread's own lane or an
+        // unconditional slot 0. Register sources go through the lane
+        // scratch exchange: publish the active bits, find the lowest set
+        // lane, then publish and read the value at that lane of the full
+        // 64-lane wave (never a half-wave). Scalar/immediate sources are
+        // uniform by construction and are written directly.
         NativeReadFirstLane { dst, src } => match src {
             VectorSource::Register(r) => {
                 writeln!(
                     out,
-                    "scratch[lane]=v[{r}]; scratch_valid[lane]=vvalid[{r}]?1u:0u; threadgroup_barrier(mem_flags::mem_threadgroup); if(scratch_valid[0u]==0u) fault=true; uint value=scratch[0u]; threadgroup_barrier(mem_flags::mem_threadgroup);"
+                    "scratch[lane]=active?1u:0u; threadgroup_barrier(mem_flags::mem_threadgroup); uint first=64u; for(uint i=0u;i<64u;i++) {{ if(scratch[i]!=0u) {{ first=i; break; }} }} threadgroup_barrier(mem_flags::mem_threadgroup); scratch[lane]=v[{r}]; scratch_valid[lane]=vvalid[{r}]?1u:0u; threadgroup_barrier(mem_flags::mem_threadgroup); first=(first==64u)?0u:first; if(scratch_valid[first]==0u) fault=true; uint value=scratch[first]; threadgroup_barrier(mem_flags::mem_threadgroup);"
                 )
                 .unwrap();
                 emit_swrite(out, dst, "value")?;

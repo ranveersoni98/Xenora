@@ -13,7 +13,7 @@ mod history;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr::NonNull;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use objc2::Message;
@@ -46,6 +46,13 @@ const MAX_CACHED_BUFFERS: usize = 256;
 /// Upper bound on the total bytes of cached default-heap buffer copies:
 /// the count bound alone permits 256 copies of arbitrarily large slices.
 const MAX_CACHED_BUFFER_BYTES: usize = 64 * 1024 * 1024;
+/// Idle upload staging buffers kept for reuse. An upload checks one out per
+/// blit and returns it only after that blit's command buffer completed, so a
+/// buffer can never be overwritten while the GPU still reads it.
+const MAX_POOLED_UPLOAD_BUFFERS: usize = 8;
+/// Byte bound for the same pool: one large upload must not pin the whole
+/// budget of a smaller frame.
+const MAX_POOLED_UPLOAD_BYTES: usize = 64 * 1024 * 1024;
 const MAX_CACHED_PIPELINES: usize = 256;
 /// Texture views kept between draws. A view is a distinct Metal object per
 /// (texture, level range); without this cache every draw that binds a
@@ -202,6 +209,10 @@ pub struct MetalFrameBackend {
     depth_states: HashMap<DepthState, Retained<ProtocolObject<dyn MTLDepthStencilState>>>,
     /// Native copies of default-heap buffers by identity: version and bytes.
     buffers: HashMap<u64, (u64, Buffer)>,
+    /// Reusable shared staging buffers for texture uploads. A buffer is
+    /// checked out for a blit and returned only by the submission that owns
+    /// the command buffer, after that command buffer completed.
+    upload_staging: Arc<Mutex<UploadStagingPool<Buffer>>>,
     /// Texture views by (texture id, first level, level count), so repeated
     /// draws binding the same subresource range reuse one Metal object.
     views: HashMap<(u64, u32, u32), Retained<ProtocolObject<dyn MTLTexture>>>,
@@ -222,6 +233,130 @@ unsafe impl Send for MetalFrameBackend {}
 
 fn failed(operation: &'static str) -> FrameError {
     FrameError::Backend(format!("{operation} failed"))
+}
+
+/// A buffer the upload staging pool can retain and rewrite.
+trait StagingBuffer {
+    /// Allocated length in bytes.
+    fn length(&self) -> usize;
+    /// Overwrite the first `bytes.len()` bytes; the caller only passes a
+    /// slice that fits.
+    fn write_upload(&mut self, bytes: &[u8]);
+}
+
+impl StagingBuffer for Buffer {
+    fn length(&self) -> usize {
+        MTLBuffer::length(&**self)
+    }
+
+    fn write_upload(&mut self, bytes: &[u8]) {
+        debug_assert!(self.length() >= bytes.len());
+        // SAFETY: the buffer is exclusively checked out and spans at least
+        // `bytes.len()` bytes of shared storage; the source and destination
+        // do not overlap.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                self.contents().cast::<u8>().as_ptr(),
+                bytes.len(),
+            );
+        }
+    }
+}
+
+/// Idle upload staging buffers, best fit by length. Contents are always
+/// fully rewritten by `write_upload` before a blit reads them.
+struct UploadStagingPool<T> {
+    idle: Vec<T>,
+    idle_bytes: usize,
+    allocations: u64,
+    reuses: u64,
+}
+
+impl<T> Default for UploadStagingPool<T> {
+    fn default() -> Self {
+        Self {
+            idle: Vec::new(),
+            idle_bytes: 0,
+            allocations: 0,
+            reuses: 0,
+        }
+    }
+}
+
+impl<T: StagingBuffer> UploadStagingPool<T> {
+    /// Take the smallest idle buffer that covers `length`, or allocate one.
+    fn checkout(
+        &mut self,
+        length: usize,
+        allocate: impl FnOnce(usize) -> Result<T, FrameError>,
+    ) -> Result<T, FrameError> {
+        let best = self
+            .idle
+            .iter()
+            .enumerate()
+            .filter(|(_, buffer)| buffer.length() >= length)
+            .min_by_key(|(_, buffer)| buffer.length())
+            .map(|(index, _)| index);
+        if let Some(index) = best {
+            let buffer = self.idle.swap_remove(index);
+            self.idle_bytes = self.idle_bytes.saturating_sub(buffer.length());
+            self.reuses = self.reuses.saturating_add(1);
+            return Ok(buffer);
+        }
+        self.allocations = self.allocations.saturating_add(1);
+        allocate(length)
+    }
+
+    /// Keep a completed buffer for a later upload, within the pool bounds.
+    fn retire(&mut self, buffer: T) {
+        let bytes = buffer.length();
+        if self.idle.len() >= MAX_POOLED_UPLOAD_BUFFERS
+            || bytes > MAX_POOLED_UPLOAD_BYTES.saturating_sub(self.idle_bytes)
+        {
+            return;
+        }
+        self.idle_bytes += bytes;
+        self.idle.push(buffer);
+    }
+}
+
+/// Staging buffers checked out by one command buffer. They are returned to
+/// the pool only by [`Self::retire`], which the submission calls after the
+/// command buffer completed; dropping this value first merely releases them.
+struct StagingRetirement<T> {
+    pool: Arc<Mutex<UploadStagingPool<T>>>,
+    buffers: Vec<T>,
+}
+
+// SAFETY: the buffers are retained Metal objects that may move between
+// threads, and every pool access goes through the shared mutex. A buffer is
+// only handed back after its command buffer completed.
+unsafe impl Send for StagingRetirement<Buffer> {}
+
+impl<T: StagingBuffer> StagingRetirement<T> {
+    fn new(pool: Arc<Mutex<UploadStagingPool<T>>>) -> Self {
+        Self {
+            pool,
+            buffers: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, buffer: T) {
+        self.buffers.push(buffer);
+    }
+
+    /// Return every held buffer to the pool. Called only once the command
+    /// buffer that used them completed.
+    fn retire(&mut self) {
+        if self.buffers.is_empty() {
+            return;
+        }
+        let mut pool = self.pool.lock().unwrap_or_else(PoisonError::into_inner);
+        for buffer in self.buffers.drain(..) {
+            pool.retire(buffer);
+        }
+    }
 }
 
 impl From<MetalError> for FrameError {
@@ -363,6 +498,7 @@ impl MetalFrameBackend {
                 pipelines: HashMap::new(),
                 depth_states: HashMap::new(),
                 buffers: HashMap::new(),
+                upload_staging: Arc::new(Mutex::new(UploadStagingPool::default())),
                 views: HashMap::new(),
                 view_creations: 0,
                 view_hits: 0,
@@ -425,9 +561,10 @@ impl MetalFrameBackend {
         &mut self,
         command: &ProtocolObject<dyn MTLCommandBuffer>,
         mut ops: &[Op],
-    ) -> Result<(Vec<Pending>, usize), FrameError> {
+    ) -> Result<(Vec<Pending>, usize, StagingRetirement<Buffer>), FrameError> {
         let mut readbacks = Vec::new();
         let mut encoders = 0;
+        let mut staging = StagingRetirement::new(Arc::clone(&self.upload_staging));
         while let Some((op, tail)) = ops.split_first() {
             // Validation forbids sampling a bound attachment. There are no
             // guest fences inside a submission, and an upload, clear, readback
@@ -498,7 +635,7 @@ impl MetalFrameBackend {
             }
             match op {
                 Op::UploadTexture { id, region, bytes } => {
-                    self.encode_upload(command, *id, *region, bytes)?;
+                    self.encode_upload(command, *id, *region, bytes, &mut staging)?;
                 }
                 Op::ClearColor { id, color } => {
                     Self::encode_clear(command, &self.texture(*id)?.texture, *color)?;
@@ -515,7 +652,7 @@ impl MetalFrameBackend {
             }
             ops = tail;
         }
-        Ok((readbacks, encoders))
+        Ok((readbacks, encoders, staging))
     }
 
     fn new_buffer(&self, bytes: &[u8]) -> Result<Buffer, FrameError> {
@@ -625,6 +762,17 @@ impl MetalFrameBackend {
     /// only: a hit avoids one Metal view allocation, not GPU work.
     pub fn texture_view_cache_stats(&self) -> (u64, u64) {
         (self.view_creations, self.view_hits)
+    }
+
+    /// (upload staging buffer allocations, reused upload staging checkouts)
+    /// since construction. Counters only: a reuse avoids one Metal buffer
+    /// allocation, not GPU work.
+    pub fn upload_staging_stats(&self) -> (u64, u64) {
+        let pool = self
+            .upload_staging
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        (pool.allocations, pool.reuses)
     }
 
     fn pipeline(
@@ -810,9 +958,24 @@ impl MetalFrameBackend {
         id: u64,
         region: Region,
         bytes: &[u8],
+        staging: &mut StagingRetirement<Buffer>,
     ) -> Result<(), FrameError> {
+        if bytes.is_empty() {
+            return Err(failed("empty buffer"));
+        }
         let target = self.texture(id)?;
-        let staging = self.new_buffer(bytes)?;
+        // Check out from the pool and rewrite every byte the blit reads. The
+        // buffer is not returned until this command buffer completes.
+        let mut buffer = self
+            .upload_staging
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .checkout(bytes.len(), |length| {
+                self.device
+                    .newBufferWithLength_options(length, MTLResourceOptions::StorageModeShared)
+                    .ok_or_else(|| failed("newBufferWithLength"))
+            })?;
+        buffer.write_upload(bytes);
         let blit = command
             .blitCommandEncoder()
             .ok_or_else(|| failed("blitCommandEncoder"))?;
@@ -821,7 +984,7 @@ impl MetalFrameBackend {
         // the staging bytes to its tightly packed rows.
         unsafe {
             blit.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
-                &staging,
+                &buffer,
                 0,
                 row,
                 row * region.height as usize,
@@ -837,6 +1000,7 @@ impl MetalFrameBackend {
             );
         }
         blit.endEncoding();
+        staging.push(buffer);
         Ok(())
     }
 
@@ -1264,6 +1428,9 @@ struct MetalSubmission {
     /// Present until the command buffer's completion is collected.
     ticket: Option<MetalTimelineTicket>,
     readbacks: Option<Vec<Pending>>,
+    /// Upload staging buffers the command buffer reads; returned to the
+    /// pool only after it completed.
+    staging: StagingRetirement<Buffer>,
 }
 
 /// Collect `ticket`, waiting at most `timeout`; it is kept while pending.
@@ -1299,6 +1466,8 @@ impl Submission for MetalSubmission {
         if !collect(&self.timeline, &mut self.ticket, timeout)? {
             return Ok(None);
         }
+        // The command buffer completed: its upload staging buffers are idle.
+        self.staging.retire();
         Ok(self
             .readbacks
             .take()
@@ -1350,6 +1519,7 @@ impl FrameBackend for MetalFrameBackend {
             // Private storage starts undefined; the contract is zero texels.
             // A clear render pass writes the attachment directly, so it costs
             // one pass instead of a staging write plus a blit read and write.
+            let mut staging = StagingRetirement::new(Arc::clone(&self.upload_staging));
             let (_, ticket) = self.commit(|backend, command| match initial_clear(&desc) {
                 InitialClear::DepthPass => {
                     let stencil = desc.format.has_stencil().then_some(0);
@@ -1365,12 +1535,20 @@ impl FrameBackend for MetalFrameBackend {
                 }),
                 InitialClear::Upload => (0..desc.mip_levels).try_for_each(|level| {
                     let zeros = vec![0; desc.level_bytes(level)];
-                    backend.encode_upload(command, id, Region::whole(&desc, level), &zeros)
+                    backend.encode_upload(
+                        command,
+                        id,
+                        Region::whole(&desc, level),
+                        &zeros,
+                        &mut staging,
+                    )
                 }),
             })?;
             // Later submissions follow it on the timeline; waiting here only
             // surfaces a failure to the creation that caused it.
             if collect(&self.timeline, &mut Some(ticket), CREATION_TIMEOUT)? {
+                // Completed: the zero-fill staging buffers are idle again.
+                staging.retire();
                 Ok(())
             } else {
                 Err(failed("texture initialization"))
@@ -1405,7 +1583,7 @@ impl FrameBackend for MetalFrameBackend {
             validate_op(op, |id| self.textures.get(&id).map(|texture| texture.desc))?;
         }
         autoreleasepool(|_| {
-            let ((readbacks, encoders), ticket) =
+            let ((readbacks, encoders, staging), ticket) =
                 self.commit(|backend, command| backend.encode_ops(command, ops))?;
             if let Some(history) = &mut self.history {
                 for op in ops {
@@ -1421,6 +1599,7 @@ impl FrameBackend for MetalFrameBackend {
                 timeline: Arc::clone(&self.timeline),
                 ticket: Some(ticket),
                 readbacks: Some(readbacks),
+                staging,
             }) as Box<dyn Submission>)
         })
     }
@@ -1714,5 +1893,83 @@ mod readback_allocation_tests {
 
         assert_eq!(depths, expected);
         assert_eq!(measured, 0, "the in-place pack must not allocate");
+    }
+}
+
+#[cfg(test)]
+mod upload_staging_tests {
+    use super::*;
+
+    /// A CPU stand-in for a staging buffer. The pool bookkeeping and upload
+    /// copy are the same code the Metal path runs; only the buffer object
+    /// differs, so this proves reuse accounting and byte preservation
+    /// without a GPU.
+    struct FakeBuffer {
+        bytes: Vec<u8>,
+    }
+
+    impl StagingBuffer for FakeBuffer {
+        fn length(&self) -> usize {
+            self.bytes.len()
+        }
+
+        fn write_upload(&mut self, bytes: &[u8]) {
+            assert!(self.bytes.len() >= bytes.len());
+            self.bytes[..bytes.len()].copy_from_slice(bytes);
+        }
+    }
+
+    fn checkout(
+        pool: &Arc<Mutex<UploadStagingPool<FakeBuffer>>>,
+        allocations: &mut u64,
+        length: usize,
+    ) -> FakeBuffer {
+        pool.lock()
+            .unwrap()
+            .checkout(length, |length| {
+                *allocations += 1;
+                Ok(FakeBuffer {
+                    bytes: vec![0; length],
+                })
+            })
+            .unwrap()
+    }
+
+    /// A buffer is reused only after its command completed, and a reused
+    /// (possibly oversized) buffer still receives exactly the upload bytes.
+    #[test]
+    fn completed_uploads_reuse_staging_and_preserve_bytes() {
+        let pool = Arc::new(Mutex::new(UploadStagingPool::<FakeBuffer>::default()));
+        let mut allocations = 0;
+
+        let first_payload: Vec<u8> = (0..64).map(|byte| byte as u8).collect();
+        let mut first = checkout(&pool, &mut allocations, 64);
+        first.write_upload(&first_payload);
+        assert_eq!(&first.bytes[..first_payload.len()], &first_payload[..]);
+
+        // The first command has not completed, so its buffer is still held
+        // and the second upload must allocate a distinct one.
+        let mut pending = StagingRetirement::new(Arc::clone(&pool));
+        pending.push(first);
+        let second_payload = [0x5A; 32];
+        let mut second = checkout(&pool, &mut allocations, second_payload.len());
+        second.write_upload(&second_payload);
+        assert_eq!(allocations, 2);
+        assert_eq!(&second.bytes[..second_payload.len()], &second_payload[..]);
+
+        // Completion retires both; the next upload reuses instead of
+        // allocating and still delivers exact bytes.
+        pending.push(second);
+        pending.retire();
+        let mut reused = checkout(&pool, &mut allocations, 32);
+        let third_payload = [0xC3; 32];
+        reused.write_upload(&third_payload);
+        assert_eq!(allocations, 2, "completed uploads must be reused");
+        assert_eq!(&reused.bytes[..third_payload.len()], &third_payload[..]);
+        let (allocated, reused_count) = {
+            let pool = pool.lock().unwrap();
+            (pool.allocations, pool.reuses)
+        };
+        assert_eq!((allocated, reused_count), (2, 1));
     }
 }

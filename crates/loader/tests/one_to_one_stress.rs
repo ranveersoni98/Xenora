@@ -546,12 +546,12 @@ fn run_guest(main: &'static str, progress: Arc<Vec<AtomicU64>>) -> Run {
 
 /// Latch the all-cores configuration for this binary: concurrent per-thread
 /// engines, parallel waves, the main guest thread admitted as a wave slice and
-/// preemptive host parking of blocked object waits. Address waits park on
-/// their own word regardless of the last switch.
+/// preemptive host parking of blocked object waits. The wave has no width cap,
+/// so every runnable guest thread is dispatched together. Address waits park
+/// on their own word regardless of the last switch.
 fn latch_all_cores_environment() {
     static LATCH: std::sync::Once = std::sync::Once::new();
     LATCH.call_once(|| {
-        let width = std::thread::available_parallelism().map_or(2, |n| n.get());
         // SAFETY: this binary has a single test and the supervisor worker is
         // spawned only after this returns, so no other thread reads or writes
         // the environment while this runs.
@@ -559,7 +559,6 @@ fn latch_all_cores_environment() {
             std::env::set_var("XENORA_THREADS", "concurrent");
             std::env::set_var("XENORA_CONCURRENT_PAIR", "1");
             std::env::set_var("XENORA_MAIN_WAVE_SLICE", "1");
-            std::env::set_var("XENORA_CONCURRENT_SLICES", width.to_string());
             std::env::set_var("XENORA_PREEMPTIVE_WAITS", "1");
         }
     });

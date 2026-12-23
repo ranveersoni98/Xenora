@@ -4,7 +4,7 @@
 //! resolve at once blocks the guest thread if a scheduler is attached, and is
 //! unsupported otherwise.
 
-use super::threads::{Pending, PendingWait, ThreadTable};
+use super::threads::{Pending, PendingWait, ThreadTable, WaitProbe};
 use super::{
     ERROR_ACCESS_DENIED, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_NOACCESS,
     ERROR_NOT_ENOUGH_MEMORY, ERROR_NOT_SUPPORTED, GuestObject, ObjectState, ServicesState,
@@ -14,7 +14,8 @@ use crate::imports::CallbackStart;
 use crate::memory::{GuestMemory, MemoryError};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
+use std::time::{Duration, Instant};
 
 const CREATE_EVENT_MANUAL_RESET: u32 = 0x0001;
 const CREATE_EVENT_INITIAL_SET: u32 = 0x0002;
@@ -954,11 +955,16 @@ fn signal_object_handle(state: &ServicesState, teb: u64, handle: u64) -> Result<
     };
     let signal = Arc::clone(signal);
     let access = *access;
-    let wake = signal_waitable(
-        &mut signal.lock().expect("guest waitable state"),
-        access,
-        teb,
-    )?;
+    let wake = {
+        let mut object = signal.lock().expect("guest waitable state");
+        let wake = signal_waitable(&mut object, access, teb)?;
+        if wake {
+            // Release the object's own blocked waits under its lock: they
+            // proceed on the object condition, not on a scheduler turn.
+            notify_object_wake(&signal);
+        }
+        wake
+    };
     if wake {
         wake_object_waiters(state);
     }
@@ -1052,6 +1058,205 @@ fn wake_object_waiters(state: &ServicesState) {
     state.hooks.bump_wake_generation();
 }
 
+/// One blocked wait's notification channel, registered on every object the
+/// wait names. A signal path bumps the generation and notifies while it
+/// still holds the object's lock, so the blocked thread sleeps directly on
+/// the object's condition instead of the process-wide scheduler park that a
+/// turn loop has to drain.
+struct ObjectWake {
+    /// Bumped by every signal of any registered object. A waiter samples it
+    /// before re-checking readiness and only sleeps when it is unchanged, so
+    /// a signal that lands between the check and the sleep is never lost.
+    generation: Mutex<u64>,
+    changed: Condvar,
+}
+
+impl ObjectWake {
+    fn new() -> Self {
+        Self {
+            generation: Mutex::new(0),
+            changed: Condvar::new(),
+        }
+    }
+
+    fn generation(&self) -> u64 {
+        *self.generation.lock().expect("object wake")
+    }
+
+    /// Record a signal and release every waiter sharing this channel.
+    fn notify(&self) {
+        let mut generation = self.generation.lock().expect("object wake");
+        *generation = generation.wrapping_add(1);
+        self.changed.notify_all();
+    }
+}
+
+/// Waiter channels registered per waitable, keyed by the waitable's stable
+/// `Arc` address. Entries are weak: a wait that ends leaves nothing behind,
+/// and the next registration or signal prunes the dead entries.
+fn object_wakes() -> &'static Mutex<BTreeMap<usize, Vec<Weak<ObjectWake>>>> {
+    static WAKES: OnceLock<Mutex<BTreeMap<usize, Vec<Weak<ObjectWake>>>>> = OnceLock::new();
+    WAKES.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+/// Register `wake` as a waiter on `object`, so a later signal of the object
+/// reaches it. Registration is not a wake decision: a signal that lands
+/// before it is caught by the waiter's readiness re-check.
+fn register_object_wake(object: &Arc<Mutex<Waitable>>, wake: &Arc<ObjectWake>) {
+    let key = Arc::as_ptr(object) as usize;
+    let mut map = object_wakes().lock().expect("object wake registry");
+    let entries = map.entry(key).or_default();
+    entries.retain(|entry| entry.strong_count() > 0);
+    entries.push(Arc::downgrade(wake));
+}
+
+/// Removes one waiter's registration from every object it registered on.
+/// Kept as a guard so an early return from the blocking loop leaves nothing
+/// behind: without it the registry would retain a dead weak entry for every
+/// object that is never signalled again.
+struct ObjectWakeRegistration {
+    objects: Vec<Arc<Mutex<Waitable>>>,
+    wake: Arc<ObjectWake>,
+}
+
+impl Drop for ObjectWakeRegistration {
+    fn drop(&mut self) {
+        let wake = Arc::as_ptr(&self.wake);
+        let mut map = object_wakes().lock().expect("object wake registry");
+        for object in &self.objects {
+            let key = Arc::as_ptr(object) as usize;
+            let Some(entries) = map.get_mut(&key) else {
+                continue;
+            };
+            entries.retain(|entry| !std::ptr::eq(entry.as_ptr(), wake));
+            if entries.is_empty() {
+                map.remove(&key);
+            }
+        }
+    }
+}
+
+/// Wake every wait registered on `object`. The signal paths call this while
+/// they still hold the object lock, so the notification is ordered after the
+/// state change it reports; the waiter's generation check closes the window
+/// between its readiness re-check and its sleep either way.
+fn notify_object_wake(object: &Arc<Mutex<Waitable>>) {
+    let key = Arc::as_ptr(object) as usize;
+    let wakes: Vec<Arc<ObjectWake>> = {
+        let mut map = object_wakes().lock().expect("object wake registry");
+        let Some(entries) = map.get_mut(&key) else {
+            return;
+        };
+        entries.retain(|entry| entry.strong_count() > 0);
+        let wakes: Vec<Arc<ObjectWake>> = entries.iter().filter_map(Weak::upgrade).collect();
+        if entries.is_empty() {
+            map.remove(&key);
+        }
+        wakes
+    };
+    for wake in wakes {
+        wake.notify();
+    }
+}
+
+/// Block thread `id` directly on the conditions of every object its parked
+/// wait names, instead of the process-wide scheduler park that a turn loop
+/// must drain. Returns `false` when `id` is not parked on objects, so the
+/// caller keeps its own park. Returns `true` when the wait is ready, the
+/// backstop expires, or the pool shuts down: the caller re-probes and runs
+/// its owner rescue either way.
+///
+/// The 1 s backstop is only a safety net for a signal path that does not
+/// notify the object; the normal wake is the object's own condition.
+pub(crate) fn park_on_object_wait(
+    state: &ServicesState,
+    id: u32,
+    shutdown: &std::sync::atomic::AtomicBool,
+    backstop: Duration,
+) -> bool {
+    let objects = {
+        let table = state.threads.lock().expect("guest thread table");
+        let Some(thread) = table.threads.get(&id) else {
+            return false;
+        };
+        match table.waits.get(&thread.teb) {
+            Some(Pending::Objects(wait)) => wait.objects.clone(),
+            _ => return false,
+        }
+    };
+    park_on_condition(
+        &objects,
+        || {
+            // The probe takes the thread table and try-locks the objects; it
+            // runs without the wake lock, because a signaler may hold one of
+            // those while it waits for it.
+            let now = state.clock.performance_count();
+            let table = state.threads.lock().expect("guest thread table");
+            let Some(thread) = table.threads.get(&id) else {
+                return true;
+            };
+            // A wait resumed or replaced while this worker parked is done
+            // here: report ready so the caller re-evaluates instead of
+            // sleeping to the backstop on an object wait that no longer
+            // exists.
+            if !matches!(thread.run, super::threads::RunState::Blocked(_))
+                || !matches!(table.waits.get(&thread.teb), Some(Pending::Objects(_)))
+            {
+                return true;
+            }
+            matches!(table.wait_probe_snapshot(id, now), WaitProbe::Ready)
+        },
+        shutdown,
+        backstop,
+    )
+}
+
+/// The blocking loop shared by object waits: register one wake on every
+/// object, re-check readiness, and sleep on the objects' condition until a
+/// signal or the backstop. Returns `true` on readiness, backstop or
+/// shutdown; the caller re-probes either way. Pure of the scheduler: no
+/// turn loop and no dispatch run here.
+fn park_on_condition(
+    objects: &[Arc<Mutex<Waitable>>],
+    ready: impl Fn() -> bool,
+    shutdown: &std::sync::atomic::AtomicBool,
+    backstop: Duration,
+) -> bool {
+    let wake = Arc::new(ObjectWake::new());
+    for object in objects {
+        register_object_wake(object, &wake);
+    }
+    let _registration = ObjectWakeRegistration {
+        objects: objects.to_vec(),
+        wake: Arc::clone(&wake),
+    };
+    let deadline = Instant::now() + backstop;
+    let mut observed = wake.generation();
+    loop {
+        if shutdown.load(std::sync::atomic::Ordering::Acquire) {
+            return true;
+        }
+        if ready() {
+            return true;
+        }
+        let generation = wake.generation.lock().expect("object wake");
+        if *generation != observed {
+            // A signal landed after the sample above: re-probe instead of
+            // sleeping on it.
+            observed = *generation;
+            continue;
+        }
+        let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+            return true;
+        };
+        let (generation, _) = wake
+            .changed
+            .wait_timeout(generation, left)
+            .expect("object wake");
+        observed = *generation;
+    }
+}
+
 fn signal_and_wait(
     state: &ServicesState,
     teb: u64,
@@ -1080,13 +1285,17 @@ fn signal_and_wait(
     // this signal either lands before its check (seen) or after its park
     // (latched for its resume), never in the window between. Dropping the
     // table lock first (the previous shape) reopened that window here.
-    let wake = match signal_waitable(
-        &mut signal.lock().expect("guest waitable state"),
-        access,
-        teb,
-    ) {
-        Ok(wake) => wake,
-        Err(error) => return state.fail(teb, error, WAIT_FAILED),
+    let wake = {
+        let mut object = signal.lock().expect("guest waitable state");
+        match signal_waitable(&mut object, access, teb) {
+            Ok(wake) => {
+                if wake {
+                    notify_object_wake(&signal);
+                }
+                wake
+            }
+            Err(error) => return state.fail(teb, error, WAIT_FAILED),
+        }
     };
     if wake {
         wake_object_waiters(state);
@@ -1887,7 +2096,7 @@ impl ServicesState {
             Pending::Objects(wait) => wait.objects.as_slice(),
             _ => &[],
         });
-        let mut freed_any = false;
+        let mut freed: Vec<Arc<Mutex<Waitable>>> = Vec::new();
         for object in handles.chain(waiting) {
             if let Waitable::Mutex {
                 owner,
@@ -1898,14 +2107,20 @@ impl ServicesState {
                 && *owner == Some(teb)
             {
                 (*owner, *recursion, *abandoned) = (None, 0, true);
-                freed_any = true;
+                freed.push(Arc::clone(object));
             }
         }
-        // Abandoning is a release: wake parked waiters promptly (signal
-        // plus generation bump) instead of relying on the caller's later
-        // signal. The woken waiter re-checks under the object lock and
-        // consumes as WAIT_ABANDONED, so exactly one waiter proceeds.
-        if freed_any {
+        drop(table);
+        drop(objects);
+        // Abandoning is a release: wake parked waiters promptly (the
+        // object's own condition plus the generation bump) instead of
+        // relying on the caller's later signal. The woken waiter re-checks
+        // under the object lock and consumes as WAIT_ABANDONED, so exactly
+        // one waiter proceeds.
+        for object in &freed {
+            notify_object_wake(object);
+        }
+        if !freed.is_empty() {
             wake_object_waiters(self);
         }
     }
@@ -2188,6 +2403,7 @@ pub(super) fn release_semaphore_typed(
         return state.fail(teb, ERROR_INVALID_HANDLE, 0);
     };
     let waitable_ptr = Arc::as_ptr(waitable) as u64;
+    let waitable_object = Arc::clone(waitable);
     let mut waitable = waitable.lock().expect("guest waitable state");
     let Waitable::Semaphore { count, maximum, .. } = &mut *waitable else {
         return state.fail(teb, ERROR_INVALID_HANDLE, 0);
@@ -2215,6 +2431,9 @@ pub(super) fn release_semaphore_typed(
             state.hooks.wake_generation()
         );
     }
+    // Still under the semaphore lock: release its own blocked waits on the
+    // object condition before the process-wide generation.
+    notify_object_wake(&waitable_object);
     wake_object_waiters(state);
     Ok(1)
 }
@@ -2252,6 +2471,7 @@ pub(super) fn force_semaphore_token(
             return false;
         }
         *count += 1;
+        notify_object_wake(waitable);
         *maximum
     };
     static FORCED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -2494,8 +2714,13 @@ pub(super) fn set_or_reset_event_typed(
             *current = false;
         }
     }
-    drop(waitable);
     drop(table);
+    if signaled {
+        // Under the event lock (the thread table is already gone): release
+        // this object's own blocked waits on its condition.
+        notify_object_wake(&object);
+    }
+    drop(waitable);
     trace_handle_transition("set_or_reset", handle, teb, &format!("signaled={signaled}"));
     // Sampled set/reset trace: first 200 per kind (set vs reset), then
     // every 10,000th.
@@ -2531,6 +2756,7 @@ pub(super) fn pulse_event_typed(
         return state.fail(teb, ERROR_INVALID_HANDLE, 0);
     };
     let event_ptr = Arc::as_ptr(event);
+    let event_object = Arc::clone(event);
     let mut event = event.lock().expect("guest waitable state");
     let Waitable::Event { pulse_epoch, .. } = &mut *event else {
         return state.fail(teb, ERROR_INVALID_HANDLE, 0);
@@ -2546,6 +2772,7 @@ pub(super) fn pulse_event_typed(
             state.hooks.wake_generation()
         );
     }
+    notify_object_wake(&event_object);
     wake_object_waiters(state);
     Ok(1)
 }
@@ -2581,6 +2808,7 @@ pub(super) fn signal_event_handle(state: &ServicesState, handle: u64) -> bool {
         return false;
     }
     let event_ptr = Arc::as_ptr(event);
+    let event_object = Arc::clone(event);
     let mut event = event.lock().expect("guest waitable state");
     let Waitable::Event {
         manual_reset,
@@ -2606,6 +2834,7 @@ pub(super) fn signal_event_handle(state: &ServicesState, handle: u64) -> bool {
             state.hooks.wake_generation()
         );
     }
+    notify_object_wake(&event_object);
     wake_object_waiters(state);
     true
 }
@@ -3029,6 +3258,7 @@ pub(super) fn release_mutex_typed(
     else {
         return state.fail(teb, ERROR_INVALID_HANDLE, 0);
     };
+    let waitable_object = Arc::clone(waitable);
     let mut waitable = waitable.lock().expect("guest waitable state");
     let Waitable::Mutex {
         owner, recursion, ..
@@ -3042,6 +3272,9 @@ pub(super) fn release_mutex_typed(
     *recursion = (*recursion).saturating_sub(1);
     if *recursion == 0 {
         *owner = None;
+        // Under the mutex lock: the release is what a blocked waiter on this
+        // object is waiting for.
+        notify_object_wake(&waitable_object);
         wake_object_waiters(state);
     }
     Ok(1)
@@ -5424,6 +5657,56 @@ mod tests {
             "the APC must stay queued for a later alertable wait"
         );
         state.threads.lock().unwrap().waits.remove(&TEST_TEB);
+    }
+
+    /// A blocked object wait sleeps on the object's own condition, not the
+    /// scheduler's process-wide park: thread A blocks on a mutex owned by
+    /// thread B, B releases it and notifies under the object lock, and A
+    /// proceeds - with no scheduler, thread table or turn loop involved.
+    /// The 5 s backstop makes the proof: returning in well under a second
+    /// means the object's signal, not the timeout, released A.
+    #[test]
+    fn object_wait_blocks_on_the_object_condition_without_scheduler_turns() {
+        const A: u64 = TEST_TEB + 0x1000;
+        let object = Arc::new(Mutex::new(Waitable::Mutex {
+            owner: Some(TEST_TEB),
+            recursion: 1,
+            abandoned: false,
+            name: None,
+        }));
+        let shutdown = std::sync::atomic::AtomicBool::new(false);
+        let park_object = Arc::clone(&object);
+        let ready_object = Arc::clone(&object);
+        let started = std::time::Instant::now();
+        let waiter = std::thread::spawn(move || {
+            park_on_condition(
+                &[park_object],
+                || ready_object.lock().unwrap().is_ready(A),
+                &shutdown,
+                Duration::from_secs(5),
+            )
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        {
+            // Thread B releases the mutex under its lock and notifies the
+            // object's waiters, exactly as `release_mutex_typed` does.
+            let mut guard = object.lock().unwrap();
+            let Waitable::Mutex {
+                owner, recursion, ..
+            } = &mut *guard
+            else {
+                unreachable!("the test object is a mutex")
+            };
+            *owner = None;
+            *recursion = 0;
+            notify_object_wake(&object);
+        }
+        assert!(waiter.join().unwrap(), "the object wait did not proceed");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "the wait woke on the 5 s backstop, not the object condition: {elapsed:?}"
+        );
     }
 }
 

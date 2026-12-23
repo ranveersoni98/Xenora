@@ -574,16 +574,15 @@ impl GraphicsContext {
     /// (its pipeline cache and the metal crate's pooled detile ring make
     /// repeat detiles cheap); a creation failure is remembered for the
     /// thread so GPU-less hosts do not retry device creation per read.
-    fn try_gpu_detile_bc1(
-        layout: &xenora_texture::TiledBcTextureLayout,
-        tiled: &[u8],
-    ) -> Option<Vec<u8>> {
+    /// The per-thread `NativeCompute` context shared by the BC detile paths,
+    /// created once and remembered even when creation fails.
+    fn bc_detile_context() -> Option<std::sync::Arc<xenora_metal::NativeCompute>> {
         thread_local! {
             static BC_DETILE_CONTEXT: std::cell::RefCell<
                 Option<Option<std::sync::Arc<xenora_metal::NativeCompute>>>,
             > = const { std::cell::RefCell::new(None) };
         }
-        let context = BC_DETILE_CONTEXT.with_borrow_mut(|slot| {
+        BC_DETILE_CONTEXT.with_borrow_mut(|slot| {
             if slot.is_none() {
                 *slot = Some(match xenora_metal::NativeCompute::new() {
                     Ok(context) => Some(std::sync::Arc::new(context)),
@@ -599,12 +598,59 @@ impl GraphicsContext {
                 Some(Some(context)) => Some(std::sync::Arc::clone(context)),
                 _ => None,
             }
-        })?;
+        })
+    }
+
+    fn try_gpu_detile_bc1(
+        layout: &xenora_texture::TiledBcTextureLayout,
+        tiled: &[u8],
+    ) -> Option<Vec<u8>> {
+        let context = Self::bc_detile_context()?;
         let upload = xenora_texture::TiledBcUpload::new(layout, tiled).ok()?;
         match context.detile_tiled_bc(&upload) {
             Ok((bytes, _report)) => Some(bytes),
             Err(error) => {
                 Self::note_bc_detile_fallback(&format!("GPU detile failed: {error}"));
+                None
+            }
+        }
+    }
+
+    /// GPU-detile a tiled BC level straight out of the guest's dense region:
+    /// the region is wrapped once as a shared `MTLBuffer` (cached on the
+    /// region, reused by later reads) and the detile reads those host bytes
+    /// in place, with no guest-to-scratch copy. `None` on any failure, so the
+    /// caller falls back to the copying scratch path.
+    fn try_dense_uma_detile_bc1(
+        layout: &xenora_texture::TiledBcTextureLayout,
+        memory: &GuestMemory,
+        backing: u64,
+    ) -> Option<Vec<u8>> {
+        let context = Self::bc_detile_context()?;
+        let tiled_len = layout.byte_len();
+        let wrapped = memory.with_dense_uma(
+            backing,
+            tiled_len as u64,
+            &context,
+            |buffer, offset| {
+                let end = offset.checked_add(tiled_len)?;
+                let tiled = buffer.as_bytes().get(offset..end)?;
+                let upload = xenora_texture::TiledBcUpload::new(layout, tiled).ok()?;
+                match context.detile_tiled_bc(&upload) {
+                    Ok((bytes, _report)) => Some(bytes),
+                    Err(error) => {
+                        Self::note_bc_detile_fallback(&format!(
+                            "GPU detile from dense guest UMA failed: {error}"
+                        ));
+                        None
+                    }
+                }
+            },
+        );
+        match wrapped {
+            Ok(bytes) => bytes.flatten(),
+            Err(error) => {
+                Self::note_bc_detile_fallback(&format!("dense guest UMA wrap failed: {error}"));
                 None
             }
         }
@@ -651,6 +697,15 @@ impl GraphicsContext {
             .map_err(|_| GraphicsError::Unsupported("tiled BC surface layout"))?;
         if (texture.data.len() as u64).max(texture.shadow_len) as usize != layout.byte_len() {
             return Err(GraphicsError::InvalidDescriptor);
+        }
+        // Prefer the no-copy guest region: wrap it once as a shared
+        // `MTLBuffer` and detile directly from those host bytes.
+        if let Some(backing) = backing
+            && let Some(linear) = Self::try_dense_uma_detile_bc1(&layout, memory, backing)
+            && linear.len() == layout.linear_layout().byte_len()
+        {
+            let content_hash = compute_hash.then(|| Self::sampled_texture_content_hash(&linear));
+            return Ok(((texture_format, width, height, linear), content_hash));
         }
         let linear = Self::read_and_detile_tiled_scratch(
             layout.byte_len(),
@@ -880,8 +935,8 @@ impl GraphicsContext {
     /// stored check — a CPU-written plane rewrite (Bink writeback)
     /// then re-checks in the same frame instead of serving the
     /// previous frame's hash as current.
-    fn sampled_hash_wants_check(&self, resource: GraphicsHandle) -> bool {
-        let key = (self.sampled_registry_context(), resource.to_u64());
+    fn sampled_hash_wants_check(&self, resource: GraphicsHandle, level: u32) -> bool {
+        let key = (self.sampled_registry_context(), resource.to_u64(), level);
         let epoch = self.guest_write_epoch(resource).unwrap_or(0);
         TEX_HASH_REGISTRY
             .lock()
@@ -973,11 +1028,11 @@ impl GraphicsContext {
     /// `FirstWriteProbeBudget` (handles.rs) admits one probe per resource
     /// per frame, at most `XENORA_TEX_FIRST_WRITE_PROBES`, resuming after
     /// the last admitted key.
-    fn sampled_first_write_probe_wants(&self, resource: GraphicsHandle) -> bool {
+    fn sampled_first_write_probe_wants(&self, resource: GraphicsHandle, level: u32) -> bool {
         if !tex_hash_first_write_enabled() {
             return false;
         }
-        let key = (self.sampled_registry_context(), resource.to_u64());
+        let key = (self.sampled_registry_context(), resource.to_u64(), level);
         TEX_HASH_REGISTRY
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -998,13 +1053,14 @@ impl GraphicsContext {
     fn record_sampled_hash_check(
         &self,
         resource: GraphicsHandle,
+        level: u32,
         len: u64,
         hash: (u64, u64),
         blank: bool,
         probe: bool,
     ) {
         use std::sync::atomic::Ordering::Relaxed;
-        let key = (self.sampled_registry_context(), resource.to_u64());
+        let key = (self.sampled_registry_context(), resource.to_u64(), level);
         let frame = self.present_sequence;
         let uav = probe && self.sampled_resource_has_uav(resource);
         let record = TEX_HASH_REGISTRY
@@ -1088,15 +1144,22 @@ impl GraphicsContext {
         // in place with no counted store, so only its content can show the
         // write. Film textures already hash on every read and do not spend a
         // rotation slot.
-        let probe = !film && self.sampled_first_write_probe_wants(resource);
-        if film || probe || self.sampled_hash_wants_check(resource) {
+        let probe = !film && self.sampled_first_write_probe_wants(resource, level);
+        if film || probe || self.sampled_hash_wants_check(resource, level) {
             let (sampled, hash) =
                 self.read_sampled_texture_level_hashed(resource, memory, format, level)?;
             self.note_sampled_read_trace(
                 resource, sampled.0, sampled.1, sampled.2, &sampled.3, hash, level,
             );
             let blank = sampled.3.iter().all(|&byte| byte == 0);
-            self.record_sampled_hash_check(resource, sampled.3.len() as u64, hash, blank, probe);
+            self.record_sampled_hash_check(
+                resource,
+                level,
+                sampled.3.len() as u64,
+                hash,
+                blank,
+                probe,
+            );
             if film {
                 Self::note_sampled_film_read();
             }
@@ -1516,6 +1579,10 @@ impl GraphicsContext {
             Vec<u8>,
             Option<(u64, u64)>,
             SamplerDesc,
+            // Levels in the view from `mip_level`, and the guest level the
+            // bytes were read from. See `TextureView`.
+            u32,
+            u32,
         )>,
         GraphicsError,
     > {
@@ -1543,7 +1610,7 @@ impl GraphicsContext {
         let Descriptor::Sampler(mut sampler) = sampler else {
             return Err(GraphicsError::InvalidDescriptor);
         };
-        let (format, width, height, bytes, content_hash) = match srv {
+        let (format, width, height, bytes, content_hash, mip_levels, mip_level) = match srv {
             Descriptor::NullSrv { dimension, format } => {
                 if !dimension.supports_texture2d_sample() || !float_sample_compatible_format(format)
                 {
@@ -1552,7 +1619,7 @@ impl GraphicsContext {
                     ));
                 }
                 sampler.border_color = [0.0; 4];
-                (TextureFormat::Rgba8Unorm, 1, 1, vec![0; 4], None)
+                (TextureFormat::Rgba8Unorm, 1, 1, vec![0; 4], None, 1, 0)
             }
             Descriptor::PhoenixV17MsaaSrv {
                 resource,
@@ -1563,7 +1630,7 @@ impl GraphicsContext {
                 }
                 let (f, w, h, b) =
                     self.phoenix_v370_sample_bgra(resource, root_signature.device, memory)?;
-                (f, w, h, b, None)
+                (f, w, h, b, None, 1, 0)
             }
             Descriptor::PhoenixV17MsaaSrv {
                 resource,
@@ -1574,7 +1641,7 @@ impl GraphicsContext {
                 }
                 let (f, w, h, b) =
                     self.phoenix_v369_sample_alpha(resource, root_signature.device, memory)?;
-                (f, w, h, b, None)
+                (f, w, h, b, None, 1, 0)
             }
             Descriptor::Srv {
                 resource,
@@ -1600,7 +1667,33 @@ impl GraphicsContext {
                 {
                     return Err(GraphicsError::ResourceLifetimeViolation);
                 }
-                self.read_sampled_texture_level_with_hash(resource, memory, format, level)?
+                // Levels this view can still reach from `level`: the SRV
+                // names the most detailed level, and the sampler's LOD is
+                // relative to it.
+                let mip_levels = if let Some(entry) = self.phoenix_v16_msaa.get(&resource) {
+                    entry.desc.mip_levels.saturating_sub(level).max(1)
+                } else {
+                    u32::from(
+                        self.resources
+                            .get(&resource)
+                            .ok_or(GraphicsError::InvalidResourceHandle)?
+                            .desc
+                            .mip_levels,
+                    )
+                    .saturating_sub(level)
+                    .max(1)
+                };
+                let (format, width, height, bytes, content_hash) =
+                    self.read_sampled_texture_level_with_hash(resource, memory, format, level)?;
+                (
+                    format,
+                    width,
+                    height,
+                    bytes,
+                    content_hash,
+                    mip_levels,
+                    level,
+                )
             }
             Descriptor::SparseTextureSrv {
                 _address: address,
@@ -1613,11 +1706,20 @@ impl GraphicsContext {
                 let (format, width, height, bytes) = Self::read_sparse_texture_srv_level(
                     memory, address, bytes_len, tex_format, dimension, width, height,
                 )?;
-                (format, width, height, bytes, None)
+                (format, width, height, bytes, None, 1, 0)
             }
             _ => return Err(GraphicsError::InvalidDescriptor),
         };
-        Ok(Some((format, width, height, bytes, content_hash, sampler)))
+        Ok(Some((
+            format,
+            width,
+            height,
+            bytes,
+            content_hash,
+            sampler,
+            mip_levels,
+            mip_level,
+        )))
     }
 
     /// Resolve constant-buffer streams declared by an explicit-ABI pipeline
@@ -1999,7 +2101,7 @@ impl GraphicsContext {
         let Descriptor::Sampler(mut sampler) = sampler else {
             return Err(GraphicsError::InvalidDescriptor);
         };
-        let (format, width, height, bytes, content_hash) = match srv {
+        let (format, width, height, bytes, content_hash, mip_levels, mip_level) = match srv {
             Descriptor::NullSrv { dimension, format } => {
                 // A null view reads zero, but only under a compatible access
                 // contract. Revalidate here so a direct call path cannot feed a
@@ -2011,7 +2113,7 @@ impl GraphicsContext {
                     ));
                 }
                 sampler.border_color = [0.0; 4];
-                (TextureFormat::Rgba8Unorm, 1, 1, vec![0; 4], None)
+                (TextureFormat::Rgba8Unorm, 1, 1, vec![0; 4], None, 1, 0)
             }
             Descriptor::PhoenixV17MsaaSrv {
                 resource,
@@ -2022,7 +2124,7 @@ impl GraphicsContext {
                 }
                 let (f, w, h, b) =
                     self.phoenix_v370_sample_bgra(resource, root_signature.device, memory)?;
-                (f, w, h, b, None)
+                (f, w, h, b, None, 1, 0)
             }
             Descriptor::PhoenixV17MsaaSrv {
                 resource,
@@ -2033,7 +2135,7 @@ impl GraphicsContext {
                 }
                 let (f, w, h, b) =
                     self.phoenix_v369_sample_alpha(resource, root_signature.device, memory)?;
-                (f, w, h, b, None)
+                (f, w, h, b, None, 1, 0)
             }
             Descriptor::Srv {
                 resource,
@@ -2059,7 +2161,30 @@ impl GraphicsContext {
                 {
                     return Err(GraphicsError::ResourceLifetimeViolation);
                 }
-                self.read_sampled_texture_level_with_hash(resource, memory, format, level)?
+                let mip_levels = if let Some(entry) = self.phoenix_v16_msaa.get(&resource) {
+                    entry.desc.mip_levels.saturating_sub(level).max(1)
+                } else {
+                    u32::from(
+                        self.resources
+                            .get(&resource)
+                            .ok_or(GraphicsError::InvalidResourceHandle)?
+                            .desc
+                            .mip_levels,
+                    )
+                    .saturating_sub(level)
+                    .max(1)
+                };
+                let (format, width, height, bytes, content_hash) =
+                    self.read_sampled_texture_level_with_hash(resource, memory, format, level)?;
+                (
+                    format,
+                    width,
+                    height,
+                    bytes,
+                    content_hash,
+                    mip_levels,
+                    level,
+                )
             }
             Descriptor::SparseTextureSrv {
                 _address: address,
@@ -2072,7 +2197,7 @@ impl GraphicsContext {
                 let (format, width, height, bytes) = Self::read_sparse_texture_srv_level(
                     memory, address, bytes_len, tex_format, dimension, width, height,
                 )?;
-                (format, width, height, bytes, None)
+                (format, width, height, bytes, None, 1, 0)
             }
             _ => return Err(GraphicsError::InvalidDescriptor),
         };
@@ -2088,6 +2213,8 @@ impl GraphicsContext {
             width,
             height,
             bytes: &bytes,
+            mip_levels,
+            mip_level,
             content_hash,
         };
         let draw = TexturedDraw {
@@ -2110,6 +2237,8 @@ impl GraphicsContext {
                     width,
                     height,
                     bytes: &bytes,
+                    mip_levels,
+                    mip_level,
                     content_hash,
                 }),
                 sampler: Some(sampler),
@@ -2828,7 +2957,7 @@ mod proven_guest_backing_tests {
         // Per-key state assertions (the mismatch counter is process-wide
         // and other parallel tests may advance it; this resource's
         // stored hash/doubt are the precise expectations).
-        let key = (g.sampled_registry_context(), h.to_u64());
+        let key = (g.sampled_registry_context(), h.to_u64(), 0);
         let hash1 = GraphicsContext::sampled_texture_content_hash(&frame1);
         let hash2 = GraphicsContext::sampled_texture_content_hash(&frame2);
         let state_of = || {
@@ -2891,6 +3020,66 @@ mod proven_guest_backing_tests {
     }
 
     #[test]
+    fn hash_registry_keys_per_level_not_per_resource() {
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        let desc = ResourceDesc {
+            dimension: ResourceDimension::Texture2D,
+            width: 2,
+            height: 2,
+            depth_or_array_size: 1,
+            mip_levels: 2,
+            format_rgba8: true,
+        };
+        let h = g
+            .create_committed_resource(device, desc, ResourceStates::COMMON, None)
+            .unwrap();
+        // Two levels of a 2x2 RGBA8 texture: 16 bytes at level 0, 4 at level 1.
+        let len = g.resources[&h].shadow_len;
+        assert_eq!(len, 20);
+        g.reserve_gpu_address(device, 0x80000, len).unwrap();
+        g.map_gpu_address(device, 0x80000, len, h, 0).unwrap();
+        let mut m = GuestMemory::new();
+        m.map_region(0x80000, 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        m.write_bytes(0x80000, &[1u8; 16]).unwrap();
+        m.write_bytes(0x80010, &[2u8; 4]).unwrap();
+
+        let context = g.sampled_registry_context();
+        let key = |level: u32| (context, h.to_u64(), level);
+        let observed = |level: u32| {
+            TEX_HASH_REGISTRY
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .states[&key(level)]
+                .observed_writes
+        };
+
+        // A later frame forces both reads through the hashed path. Keyed by
+        // resource alone, level 1 would be compared against level 0's hash
+        // and report a false write; keyed per level each is a first sight.
+        g.read_sampled_texture_level(h, &m, TextureFormat::Rgba8Unorm, 0)
+            .unwrap();
+        g.present_sequence = 1;
+        g.read_sampled_texture_level(h, &m, TextureFormat::Rgba8Unorm, 1)
+            .unwrap();
+        assert_eq!(observed(0), 0);
+        assert_eq!(observed(1), 0);
+
+        let key0_before = g.sampled_texture_freshness_key(h, 0).unwrap();
+        let key1_before = g.sampled_texture_freshness_key(h, 1).unwrap();
+        // Rewrite only level 1's bytes and sample it in the next frame.
+        m.write_bytes(0x80010, &[3u8; 4]).unwrap();
+        g.present_sequence = 2;
+        g.read_sampled_texture_level(h, &m, TextureFormat::Rgba8Unorm, 1)
+            .unwrap();
+        assert_eq!(observed(0), 0);
+        assert_eq!(observed(1), 1);
+        assert_eq!(g.sampled_texture_freshness_key(h, 0), Some(key0_before));
+        assert_ne!(g.sampled_texture_freshness_key(h, 1), Some(key1_before));
+    }
+
+    #[test]
     fn epoch_bump_forces_same_frame_hash_recheck_on_mapped_plane() {
         // Non-film (two mips) mapped plane: a plain same-frame rewrite
         // does not rehash (pinned by
@@ -2910,7 +3099,7 @@ mod proven_guest_backing_tests {
         let frame2 = [16u8, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1];
         m.write_bytes(0x80000, &frame1).unwrap();
 
-        let key = (g.sampled_registry_context(), h.to_u64());
+        let key = (g.sampled_registry_context(), h.to_u64(), 0);
         let stored = || {
             let registry = TEX_HASH_REGISTRY
                 .lock()
@@ -2928,14 +3117,17 @@ mod proven_guest_backing_tests {
             frame1
         );
         assert_eq!(stored(), (Some(hash1), Some(0)));
-        let freshness_before = g.sampled_texture_freshness_key(h).unwrap();
+        let freshness_before = g.sampled_texture_freshness_key(h, 0).unwrap();
 
         // Guest rewrites the plane and the writeback lands as an epoch
         // bump: the freshness key changes and the very next read in
         // the same present frame rehashes (stored entry invalidated).
         m.write_bytes(0x80000, &frame2).unwrap();
         assert_eq!(g.note_guest_write(0x80000, 1), vec![h]);
-        assert_ne!(g.sampled_texture_freshness_key(h), Some(freshness_before));
+        assert_ne!(
+            g.sampled_texture_freshness_key(h, 0),
+            Some(freshness_before)
+        );
         assert_eq!(
             g.read_sampled_texture_level(h, &m, TextureFormat::Rgba8Unorm, 0)
                 .unwrap()
@@ -2976,7 +3168,7 @@ mod proven_guest_backing_tests {
         let frame1 = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
         let frame2 = [16u8, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1];
         m.write_bytes(0x80000, &frame1).unwrap();
-        let key = (g.sampled_registry_context(), h.to_u64());
+        let key = (g.sampled_registry_context(), h.to_u64(), 0);
         let hash2 = GraphicsContext::sampled_texture_content_hash(&frame2);
         let film_before = GraphicsContext::sampled_film_read_count();
 
@@ -3023,7 +3215,7 @@ mod proven_guest_backing_tests {
         assert!(g.resources[&h].guest_backing_addr.is_some());
         assert!(g.sampled_texture_is_film(h));
 
-        let key = (g.sampled_registry_context(), h.to_u64());
+        let key = (g.sampled_registry_context(), h.to_u64(), 0);
         let stored = || {
             TEX_HASH_REGISTRY
                 .lock()
@@ -3166,7 +3358,7 @@ mod proven_guest_backing_tests {
         assert!(!g.sampled_texture_is_film(plane));
         assert!(g.sampled_texture_awaits_first_write(plane));
 
-        let key = (g.sampled_registry_context(), plane.to_u64());
+        let key = (g.sampled_registry_context(), plane.to_u64(), 0);
         let stored = || {
             let registry = TEX_HASH_REGISTRY
                 .lock()

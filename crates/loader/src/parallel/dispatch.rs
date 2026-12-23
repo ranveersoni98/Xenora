@@ -301,9 +301,6 @@ impl Dispatch {
                 Quiescence::Deadlocked => return Ok(Claim::Deadlocked),
                 _ => {}
             }
-            if now >= deadline {
-                return Ok(Claim::Timeout);
-            }
             let mut best = None;
             for (position, id) in state.ready.iter().enumerate() {
                 let guest = &state.guests[id];
@@ -324,6 +321,12 @@ impl Dispatch {
                     worker_bit,
                     returned: false,
                 }));
+            }
+            // The deadline bounds waiting, not work that is already eligible:
+            // a caller polling with an expired deadline still gets a ready
+            // guest instead of a timeout that starves it for another turn.
+            if now >= deadline {
+                return Ok(Claim::Timeout);
             }
             let until = state
                 .next_deadline()
@@ -466,5 +469,19 @@ mod tests {
         });
         assert!(panic.is_err());
         assert_eq!(lease.complete(), Err(DispatchError::Poisoned));
+    }
+
+    #[test]
+    fn ready_work_is_claimed_even_at_an_expired_deadline() {
+        let dispatch = Dispatch::new(1).unwrap();
+        dispatch.submit(1, 0, 1).unwrap();
+        // The deadline bounds waiting, not work that is already eligible: a
+        // poll with an expired deadline must take the ready guest instead of
+        // reporting a timeout and starving it for another turn.
+        let Claim::Work(lease) = dispatch.claim(0, Instant::now()).unwrap() else {
+            panic!("ready work must be claimed before the deadline is reported");
+        };
+        assert_eq!(lease.id(), 1);
+        lease.complete().unwrap();
     }
 }

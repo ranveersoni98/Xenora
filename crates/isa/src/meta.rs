@@ -296,21 +296,41 @@ fn read_dword(bytes: &[u8], index: usize) -> Option<u32> {
     Some(u32::from_le_bytes(chunk.try_into().ok()?))
 }
 
-/// Candidate forms whose identifying bits agree with `raw` on bits 31:26.
+/// Bits below the first-level bucket that the second-level index splits on.
+///
+/// One VOP3 bucket holds 426 forms whose opcodes are bits 25:16, so splitting
+/// on bits 25:19 leaves at most 8 of them per bucket.
+const SUB_BITS: u32 = 7;
+const SUB_SHIFT: u32 = 26 - SUB_BITS;
+const SUB_BUCKETS: usize = 1 << SUB_BITS;
+
+/// Candidate forms whose identifying bits agree with `raw` on bits 31:19.
 ///
 /// Every form's mask covers bits 31:26 of the first dword, so a form that
-/// matches `raw` is always in this bucket. Buckets keep the table order, so
-/// the first match is the same form a full linear scan would return.
+/// matches `raw` is always in `raw`'s first-level bucket. The second level
+/// splits on bits 25:19: a form joins every sub-bucket its mask does not rule
+/// out, so a form matching `raw` is in `raw`'s sub-bucket too. Buckets keep the
+/// table order, so the first match is the same form a full linear scan returns.
 fn candidates(raw: u64) -> &'static [&'static Form] {
-    static INDEX: OnceLock<[Vec<&'static Form>; 64]> = OnceLock::new();
+    static INDEX: OnceLock<[[Vec<&'static Form>; SUB_BUCKETS]; 64]> = OnceLock::new();
     let index = INDEX.get_or_init(|| {
-        let mut buckets: [Vec<&'static Form>; 64] = std::array::from_fn(|_| Vec::new());
+        let mut buckets: [[Vec<&'static Form>; SUB_BUCKETS]; 64] =
+            std::array::from_fn(|_| std::array::from_fn(|_| Vec::new()));
         for form in &FORMS {
-            buckets[((form.bits >> 26) & 0x3f) as usize].push(form);
+            let level = ((form.bits >> 26) & 0x3f) as usize;
+            for (sub, bucket) in buckets[level].iter_mut().enumerate() {
+                let consistent = (SUB_SHIFT..26).all(|bit| {
+                    let wanted = ((sub >> (bit - SUB_SHIFT)) & 1) as u64;
+                    (form.mask >> bit) & 1 == 0 || (form.bits >> bit) & 1 == wanted
+                });
+                if consistent {
+                    bucket.push(form);
+                }
+            }
         }
         buckets
     });
-    &index[((raw >> 26) & 0x3f) as usize]
+    &index[((raw >> 26) & 0x3f) as usize][((raw >> SUB_SHIFT) & (SUB_BUCKETS as u64 - 1)) as usize]
 }
 
 /// Finds the form whose identifying bits match.
@@ -328,8 +348,19 @@ pub fn identify(bytes: &[u8]) -> Result<Identified, IdentifyError> {
     let first = read_dword(bytes, 0).ok_or(IdentifyError::Truncated { needed: 4 })?;
     let second = read_dword(bytes, 1);
     let raw_guess = u64::from(first) | (u64::from(second.unwrap_or(0)) << 32);
+    identify_within(candidates(raw_guess), bytes, first, second)
+}
+
+/// Identifies the instruction among `bucket`, which must contain every form
+/// whose identifying bits agree with the first two dwords.
+fn identify_within(
+    bucket: &[&'static Form],
+    bytes: &[u8],
+    first: u32,
+    second: Option<u32>,
+) -> Result<Identified, IdentifyError> {
+    let raw_guess = u64::from(first) | (u64::from(second.unwrap_or(0)) << 32);
     // A 32-bit form never inspects the second dword; a 64-bit form needs it.
-    let bucket = candidates(raw_guess);
     let form = bucket
         .iter()
         .copied()
@@ -433,9 +464,103 @@ pub fn identify(bytes: &[u8]) -> Result<Identified, IdentifyError> {
     })
 }
 
+/// Number of forms per encoding family in the metadata.
+pub fn inventory() -> Vec<(EncodingFamily, usize)> {
+    EncodingFamily::ALL
+        .iter()
+        .map(|&family| {
+            (
+                family,
+                FORMS.iter().filter(|form| form.family == family).count(),
+            )
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn next(state: &mut u64) -> u64 {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        *state
+    }
+
+    /// Every form's identifying bits with don't-care bits varied, plus every
+    /// first- and second-level index key with the remaining bits zero and one,
+    /// so a bucket error cannot hide behind a lucky operand.
+    fn raw_corpus() -> Vec<u64> {
+        let mut raws = Vec::new();
+        let mut state = 0x1234_5678_9abc_def0u64;
+        for form in &FORMS {
+            raws.push(form.bits);
+            raws.push(form.bits | (next(&mut state) & !form.mask));
+            raws.push(form.bits & !(next(&mut state) & form.mask));
+            raws.push(form.bits ^ (next(&mut state) & form.mask));
+            raws.push(form.bits ^ (next(&mut state) & !form.mask));
+        }
+        for key in 0..(64 << SUB_BITS) {
+            let key = (key as u64) << SUB_SHIFT;
+            raws.push(key);
+            raws.push(key | 0xffff_ffff_0000_0000);
+            raws.push(key | 0x0000_0000_0007_ffff);
+            raws.push(key | 0xffff_ffff_0007_ffff);
+        }
+        raws.push(0);
+        raws.push(u64::MAX);
+        raws
+    }
+
+    /// Two-dword words for the raw corpus, plus every extension selector and a
+    /// second dword of zero, all ones and random bits on every form.
+    fn word_corpus() -> Vec<(u32, Option<u32>)> {
+        let mut state = 0x0ddc_0ffe_e1de_f00du64;
+        let mut words = Vec::new();
+        for raw in raw_corpus() {
+            let (first, second) = (raw as u32, (raw >> 32) as u32);
+            words.push((first, None));
+            words.push((first, Some(second)));
+            words.push((first, Some(0)));
+            words.push((first, Some(u32::MAX)));
+        }
+        for form in &FORMS {
+            for selector in [SRC_LITERAL, SRC_SDWA, SRC_DPP16, SRC_DPP8, SRC_DPP8_FI] {
+                let first = (form.bits as u32 & !0x1ff) | selector;
+                words.push((first, Some(next(&mut state) as u32)));
+            }
+        }
+        words.sort_unstable();
+        words.dedup();
+        words
+    }
+
+    #[test]
+    fn lookup_and_identify_match_a_linear_scan_over_the_whole_table() {
+        let all: Vec<&'static Form> = FORMS.iter().collect();
+        for raw in raw_corpus() {
+            assert_eq!(
+                lookup(raw),
+                all.iter()
+                    .copied()
+                    .find(|form| raw & form.mask == form.bits),
+                "lookup {raw:#018x}"
+            );
+        }
+        for (first, second) in word_corpus() {
+            let mut full = first.to_le_bytes().to_vec();
+            if let Some(second) = second {
+                full.extend(second.to_le_bytes());
+            }
+            // A word without a second dword is the 4-byte prefix case.
+            assert_eq!(
+                identify(&full),
+                identify_within(&all, &full, first, second),
+                "identify {first:#010x} {second:?}"
+            );
+        }
+    }
 
     /// The bits-31:26 candidate bucket is sound only while every form
     /// constrains all six of those bits.
@@ -450,17 +575,4 @@ mod tests {
             );
         }
     }
-}
-
-/// Number of forms per encoding family in the metadata.
-pub fn inventory() -> Vec<(EncodingFamily, usize)> {
-    EncodingFamily::ALL
-        .iter()
-        .map(|&family| {
-            (
-                family,
-                FORMS.iter().filter(|form| form.family == family).count(),
-            )
-        })
-        .collect()
 }

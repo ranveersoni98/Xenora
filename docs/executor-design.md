@@ -1,11 +1,13 @@
 # Concurrent guest executor: design
 
 Status: in progress. Phase 1 (host threads under one execution token, Mach word
-waits) is implemented and opt-in as `XENORA_THREADS=host`; the token-free
-executor (`XENORA_HOST_FREE_THREADS=1`) and phase 2's per-thread engines over
-shared arenas (`XENORA_THREADS=concurrent`) are implemented but opt-in; real
-overlap still needs `XENORA_CONCURRENT_PAIR=1` (wave width
-`XENORA_CONCURRENT_SLICES`, default 2, capped by the host's cores). Phase 3's
+waits) is implemented and opt-in as `XENORA_THREADS=host`; the
+`HostExecutor` itself is token-free by default
+(`XENORA_HOST_FREE_THREADS=0` restores the token), and phase 2's per-thread
+engines over shared arenas (`XENORA_THREADS=concurrent`) are implemented but
+opt-in; real overlap still needs `XENORA_CONCURRENT_PAIR=1` (the wave has no
+width cap: every runnable guest thread is dispatched, bounded by the worker
+stack budget). Phase 3's
 Mach ULW waits on addressable guest words are the default. With no options the
 scheduler stays cooperative and runs one guest thread at a time. See
 `docs/progress.md`, "The submitter lost post".
@@ -40,9 +42,9 @@ OpenGL fallback. Everything below is ARM64 macOS with Metal.
 - `host_threads`: `ExecutionToken`, `HostExecutor`/`TokenGuard`, `HostParker`,
   Mach ULW word waits (`os_sync_wait_on_address`), value-keyed `WordWatch`,
   `park_on_word`, and the lock-free MONITORX/MWAITX park registry.
-- `HostExecutor`'s token-free mode (`XENORA_HOST_FREE_THREADS=1`, default
-  off): bodies run at once on their own host threads and token
-  relinquish/reacquire become no-ops.
+- `HostExecutor`'s token-free mode (the default;
+  `XENORA_HOST_FREE_THREADS=0` restores the token): bodies run at once on
+  their own host threads and token relinquish/reacquire become no-ops.
 - `SharedCodeArena` (one `JitMemory` behind a lock), `SharedLinkArena`,
   `SharedBlockCache` (one publication per key), and `DbtEngine::sibling`:
   per-guest-thread engines over those shared structures with one shared
@@ -80,12 +82,12 @@ recorder/submitter cycle, which needs both threads to run.
 Phase 2 (partly implemented, opt-in): `XENORA_THREADS=concurrent` gives every
 guest thread except main its own `DbtEngine::sibling` over the shared code
 arena, link arena and block cache, while the scheduler still runs one guest
-thread at a time. `XENORA_HOST_FREE_THREADS=1` (default off) drops the
-execution token in the host executor so bodies genuinely run at once; the
-default stays token-serialized because guest memory windows and HLE state are
-not yet per-thread. Real overlap of slices additionally needs
-`XENORA_CONCURRENT_PAIR=1`, which runs a wave of slices through the
-region-locked `GuestAccess::Shared` path.
+thread at a time. The host executor is token-free by default
+(`XENORA_HOST_FREE_THREADS=0` restores the token), so bodies genuinely run at
+once without the token; guest memory windows and HLE state are still not
+per-thread, so the token remains the conservative A/B fallback. Real overlap
+of slices additionally needs `XENORA_CONCURRENT_PAIR=1`, which runs a wave of
+slices through the region-locked `GuestAccess::Shared` path.
 
 Phase 3 (implemented, default): waits on addressable 1/2/4-byte dense guest
 words go through Mach ULW (`GuestWord` plus `WordWatch`), with the guest's own
@@ -110,10 +112,11 @@ HLE handle waits keep their existing waitable queues.
   wave width and reuses them every turn instead of spawning host threads per
   slice. `Scheduler::parallel_slices` counts the dispatches, and
   `parallel_workers`/`parallel_waves` expose the pool size and wave count.
-  The wave width is `XENORA_CONCURRENT_SLICES` (default 2), capped by the
-  host's available parallelism; the wave test in
+  There is no wave width cap and no host-core cap: every runnable guest
+  thread joins the wave, bounded only by the documented 512 MiB worker-stack
+  budget and the turn's instruction budget. The wave test in
   `crates/loader/tests/concurrent_threads.rs` witnesses ten guest threads
-  executing at once on this ten-core host (`XENORA_TEST_WAVE_WIDTH=10`).
+  executing at once on this ten-core host.
 - `XENORA_PARK_LOCK_TRACE=1` logs `[park-holding-lock]` once per (thread,
   lock) when a thread parks while its registers or stack still reference a
   guest lock it owns (the title's recursive mapping lock at RVA 0x78f5e00,
@@ -124,10 +127,12 @@ HLE handle waits keep their existing waitable queues.
 
 ### Defaults and the v94 wedge
 
-None of the overlap modes is the default. The scheduler keeps the cooperative
-one-slice dispatch unless `XENORA_THREADS` selects `host` or `concurrent`, and
-even `concurrent` stays one-slice unless `XENORA_CONCURRENT_PAIR=1` requests a
-wave. All-cores overlap was once tried as the default and rolled back: in the
+None of the wave overlap modes is the default. The host executor is
+token-free by default, but the scheduler still keeps the cooperative
+one-slice dispatch unless `XENORA_THREADS` selects `host` or `concurrent`,
+and even `concurrent` stays one-slice unless `XENORA_CONCURRENT_PAIR=1`
+requests a wave. All-cores overlap was once tried as the default and rolled
+back: in the
 v94 paired run at width 10 the guest wedged at qpc ~0.49e9 with an empty ready
 queue while threads marked Ready had CPUs that were no longer in the thread
 table. That invariant - a Ready thread whose CPU is missing from the table, so
@@ -155,8 +160,9 @@ invariants; it is not a reproduction of the wedge.
 
 - The v94 Ready-not-queued invariant above is unexplained.
 - Guest memory aliasing is the main unsafety: overlapping slices still rely on
-  region locks plus the quiescence gate, and the token-free executor is off
-  until memory windows and HLE state are per-thread.
+  region locks plus the quiescence gate, and the token-free executor now runs
+  by default even though memory windows and HLE state are not per-thread;
+  `XENORA_HOST_FREE_THREADS=0` is the conservative fallback.
 - A parked slice still holds its wave slot unless
   `XENORA_PREEMPTIVE_WAITS=1`; guest-lock parking
   (`XENORA_PREEMPTIVE_GUEST_LOCKS=1`) has hung on an owner cycle.

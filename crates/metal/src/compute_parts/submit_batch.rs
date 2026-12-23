@@ -171,6 +171,12 @@ impl NativeCompute {
                     "device or pipeline would require too many groups",
                 ));
             }
+            Self::validate_dispatch_counts(
+                checked_threadgroups(command.input.len(), width)?,
+                0,
+                0,
+                0,
+            )?;
             pipelines.push(pipeline);
             widths.push(width);
             build_times.push((library_seconds, pipeline_seconds));

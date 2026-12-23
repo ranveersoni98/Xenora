@@ -124,11 +124,21 @@ impl<K: Ord + Clone, V> Lru<K, V> {
         K: Borrow<Q>,
         Q: Ord + ?Sized,
     {
-        let Some((stored, &(old_stamp, _))) = self.entries.get_key_value(key) else {
+        if !self.entries.contains_key(key) {
+            return;
+        }
+        let stamp = self.allocate_stamp();
+        // `allocate_stamp` renumbers every entry at the counter's wrap, which
+        // changes this key's stamp: read it back afterwards, or the removal
+        // below drops a different key from the eviction index and strands this
+        // one in `entries` where `pop_lru` can never reach it.
+        let Some((stored, old_stamp)) = self
+            .entries
+            .get_key_value(key)
+            .map(|(stored, &(stamp, _))| (stored.clone(), stamp))
+        else {
             return;
         };
-        let stored = stored.clone();
-        let stamp = self.allocate_stamp();
         if let Some(entry) = self.entries.get_mut(key) {
             entry.0 = stamp;
         }
@@ -220,6 +230,36 @@ mod lru_tests {
         assert_eq!(lru.pop_lru(), Some((b"third".to_vec(), 3)));
         assert_eq!(lru.pop_lru(), Some((b"second".to_vec(), 20)));
         assert!(lru.pop_lru().is_none());
+    }
+
+    #[test]
+    fn a_touch_at_stamp_exhaustion_keeps_every_key_evictable() {
+        use std::collections::BTreeSet;
+        let mut lru = Lru::new();
+        // Gapped stamps, as a long-lived cache has after many evictions and
+        // inserts. Touching "a" exhausts the counter and renumbers every
+        // entry: its old stamp (3) now names a different entry's rank.
+        for (key, stamp) in [
+            (b"a".to_vec(), 3u64),
+            (b"e".to_vec(), 10),
+            (b"f".to_vec(), 20),
+            (b"g".to_vec(), 30),
+        ] {
+            lru.entries.insert(key.clone(), (stamp, 0u32));
+            lru.order.insert(stamp, key);
+        }
+        lru.next = u64::MAX;
+        assert_eq!(lru.get(b"a".as_slice()), Some(&0));
+        assert_eq!(
+            lru.order.values().cloned().collect::<BTreeSet<_>>(),
+            lru.entries.keys().cloned().collect::<BTreeSet<_>>(),
+            "the eviction index must name every live key exactly once"
+        );
+        let mut evicted = 0;
+        while lru.pop_lru().is_some() {
+            evicted += 1;
+        }
+        assert_eq!(evicted, 4, "a stranded entry is never evicted");
     }
 
     #[test]

@@ -106,6 +106,9 @@ fn phoenix_v13_inline_and_mixed_sources(){
 }
 
 fn phoenix_v14_decode(first:u32,bytes:&[u8])->Result<Option<(Instruction,u8)>,DecodeErrorKind>{
+    // Every mask below fixes the primary opcode (bits 31-26), so a word from
+    // another family cannot match: skip the mask chain for it.
+    if !matches!(first>>26,0x1f|0x2f|0x38|0x3c|0x3e){return Ok(None);}
     // Leave the historical exact waits to their established representations.
     if first&0xffff_0000==0xbf8c_0000 && !matches!(first,0xbf8c3f70|0xbf8cc07f) {
         if first&0x80!=0{return Err(unsupported("s_waitcnt","reserved wait bit"));}
@@ -202,6 +205,9 @@ fn phoenix_scan_gate_covers_every_vop1_form() {
 // Observed forms checked against GFX1030 disassembly. Modifier and operand
 // restrictions are intentional; do not discard unknown bits.
 fn phoenix_v15_decode(first:u32,bytes:&[u8])->Result<Option<(Instruction,u8)>,DecodeErrorKind>{
+    // Every mask below fixes the primary opcode (bits 31-26), so a word from
+    // another family cannot match: skip the mask chain for it.
+    if !matches!(first>>26,0x0f|0x15|0x1f|0x35|0x38|0x3c){return Ok(None);}
     let fp_src=|word0:u32,name:&'static str| -> Result<(VectorSource,u8),DecodeErrorKind> {
         let selector=word0&511;
         if let Some(bits)=phoenix_v13_fp32_inline(selector){return Ok((VectorSource::Immediate(bits),4));}
@@ -276,6 +282,9 @@ fn phoenix_v15_decode_forms(){
 // Exact observed GFX1030 forms, with register and reserved-bit checks.
 // NSA 2D-array addresses have THREE VGPRs, not a contiguous 2D pair.
 fn phoenix_v16_decode(first:u32,bytes:&[u8])->Result<Option<(Instruction,u8)>,DecodeErrorKind>{
+    // Every mask below fixes the primary opcode (bits 31-26), so a word from
+    // another family cannot match: skip the mask chain for it.
+    if !matches!(first>>26,0x1f|0x2f|0x35|0x3c){return Ok(None);}
     if first&!0xf00==0xf020102a {
         let second=word(bytes,8)?;let extra=word(bytes,12)?;
         let data=(second>>8)as u8;let resource=(((second>>16)&31)*4)as u8;let dmask=((first>>8)&15)as u8;
@@ -340,6 +349,9 @@ fn phoenix_v16_observed_forms(){
 // V17: preserve scalar register classes and immediate VCC selection. The
 // older VGPR-only forms remain authoritative for everything else.
 fn phoenix_v17_decode(first:u32,bytes:&[u8])->Result<Option<(Instruction,u8)>,DecodeErrorKind>{
+    // Every mask below fixes the primary opcode (bits 31-26), so a word from
+    // another family cannot match: skip the mask chain for it.
+    if first>>26!=0x35{return Ok(None);}
     if first&0xffff_ff00==0xd5030000 {
         let second=word(bytes,8)?;let x=second&511;let y=(second>>9)&511;
         if x<=105&&y<=105&&matches!(second>>18,0|128){

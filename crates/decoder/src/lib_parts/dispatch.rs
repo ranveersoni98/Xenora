@@ -87,7 +87,20 @@ fn decode_sop2_pair(first: u32, bytes: &[u8]) -> Result<(Instruction, u8), Decod
 }
 
 fn decode_wait_vscnt(first: u32, bytes: &[u8]) -> Result<(Instruction, u8), DecodeErrorKind> {
-
+    // S_WAITCNT_VSCNT is a SOPK-shaped word. The SOPK tables below and the
+    // SOP2 fallback all key off bits 23-31, which this opcode mask fixes, and
+    // every one of them misses for it (pinned by the
+    // `s_waitcnt_vscnt_is_not_a_scalar_form` test below). Matching it first
+    // avoids three registry lookups for the most common 0x2e word.
+    if S_WAITCNT_VSCNT.matches(first) {
+        return scalar_form(
+            first,
+            S_WAITCNT_VSCNT.byte_len(),
+            0xbbfd_0000,
+            Instruction::WaitStore,
+            "expected null, 0",
+        );
+    }
 
     if let Some(op) = masked(first & 0xf000_0000 == 0xb000_0000, || {
         ScalarImmediateOp::from_word(first)
@@ -119,20 +132,22 @@ fn decode_wait_vscnt(first: u32, bytes: &[u8]) -> Result<(Instruction, u8), Deco
     if let Some(decoded) = decode_sop2_alu(first, bytes)? { return Ok(decoded); }
 
 
-    if first & 0xff80_0000 == 0xbb80_0000 && S_WAITCNT_VSCNT.matches(first) {
-        return scalar_form(
-            first,
-            S_WAITCNT_VSCNT.byte_len(),
-            0xbbfd_0000,
-            Instruction::WaitStore,
-            "expected null, 0",
-        );
-    }
-
-
     Err(DecodeErrorKind::UnsupportedOpcode { word: first })
 }
 
+/// Pins the reordering in [`decode_wait_vscnt`]: for every word matching
+/// `S_WAITCNT_VSCNT`, the SOPK and SOP2 lookups it now skips return `None`.
+/// All three lookups read only bits 23-31 (the opcode mask fixes them), so the
+/// single representative word covers the whole opcode range.
+#[cfg(test)]
+#[test]
+fn s_waitcnt_vscnt_is_not_a_scalar_form() {
+    let word = 0xbb80_0000;
+    assert!(S_WAITCNT_VSCNT.matches(word));
+    assert!(ScalarImmediateOp::from_word(word).is_none());
+    assert!(ScalarImmediateCompareOp::from_word(word).is_none());
+    assert!(ScalarAluOp::from_word(word).is_none());
+}
 
 /// The only forms in `phoenix_v16_decode`, `phoenix_v15_decode` and
 /// `phoenix_v14_decode` whose first-word mask can match a VOP1/VOPC word

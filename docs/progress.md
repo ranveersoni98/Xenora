@@ -1877,6 +1877,22 @@ neither explains the wedge. Default 1:1 also still needs per-thread memory and
 HLE state, parked slices counted out of the wave width, and a fix for the
 title's job-graph stall, which is present without overlap as well.
 
+### Free-thread host executor is the default (2026-12-22)
+
+Evidence class S (source read, the `host_threads` suite and the scheduler's
+child-process probe run; no PE or GPU run).
+
+`HostExecutor` now runs every body on its own host thread without taking the
+execution token unless `XENORA_HOST_FREE_THREADS=0`, matching the native
+reference thread model of real preemptive threads and superseding the
+"default off" statement in the entry above. The token stays available as the
+A/B fallback. This default flip does not fix the open blockers recorded above:
+per-thread guest state and memory windows, HLE reentrancy, parked slices in
+the wave width, and the unexplained v94 wedge are unchanged. Verified by the
+`host_threads` module (37 passed) and
+`scheduler::host_executor_tests::free_switch_controls_slice_overlap` (1
+passed: unset and `=1` reach peak 2 in-flight slices, `=0` stays at peak 1).
+
 ## Remaining work
 
 The proposed 32-byte Xbox descriptor heap layout remains unverified (evidence

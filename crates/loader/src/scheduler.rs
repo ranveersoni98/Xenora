@@ -3819,8 +3819,9 @@ impl Scheduler {
     /// the ready queue and has a CPU in the table or is host-parked. A wave
     /// slice still in flight is exempt from both halves: `next_ready` took it
     /// out of the queue while its worker holds the CPU, until the slice
-    /// settles. Panics naming every violating id
-    /// instead of leaving only a run state behind.
+    /// settles. A thread on a direct host body is exempt the same way: its
+    /// body owns the CPU outside the queue by design. Panics naming every
+    /// violating id instead of leaving only a run state behind.
     #[cfg(any(debug_assertions, test))]
     fn assert_thread_bookkeeping(&self) {
         let parked: Vec<u32> = self
@@ -3851,15 +3852,19 @@ impl Scheduler {
             })
             .collect();
         let queued: Vec<u32> = table.queue.iter().copied().collect();
+        // Direct host bodies own their thread's CPU outside the ready
+        // queue by design (`ThreadTable::direct`), so they are exempt from
+        // both halves exactly like an in-flight wave slice.
+        let direct: Vec<u32> = table.direct_ids().collect();
         let (mut ready_not_queued, mut ready_no_cpu) =
             park_postcondition_violations(&facts, &queued, &parked);
-        ready_not_queued.retain(|id| !in_flight.contains(id));
-        ready_no_cpu.retain(|id| !in_flight.contains(id));
+        ready_not_queued.retain(|id| !in_flight.contains(id) && !direct.contains(id));
+        ready_no_cpu.retain(|id| !in_flight.contains(id) && !direct.contains(id));
         assert!(
             ready_not_queued.is_empty() && ready_no_cpu.is_empty(),
             "thread bookkeeping invariant violated: ready_not_queued={ready_not_queued:?} \
              ready_no_cpu_unparked={ready_no_cpu:?} queue={queued:?} \
-             host_parked={parked:?} in_flight={in_flight:?}"
+             host_parked={parked:?} in_flight={in_flight:?} direct={direct:?}"
         );
     }
 
@@ -6056,7 +6061,7 @@ impl Scheduler {
             // instead of fabricating a semaphore token. The stack
             // classification is the safety gate; the mode is not.
             if table.wait_stack_references_futex_manager_wait(memory, id)
-                && self.arm_word_wake(memory, id)
+                && self.arm_word_wake_locked(memory, &table, id)
             {
                 continue;
             }
@@ -6074,17 +6079,28 @@ impl Scheduler {
     /// guest really changes the word. Returns whether a helper is watching
     /// (`false`: no registry, no readable word, or already armed).
     fn arm_word_wake(&self, memory: &GuestMemory, id: u32) -> bool {
+        let table = self.state.threads.lock().expect("guest thread table");
+        self.arm_word_wake_locked(memory, &table, id)
+    }
+
+    /// [`Self::arm_word_wake`] under an already-held thread table: the
+    /// stall breaker holds that guard across its whole forced-wake loop, so
+    /// re-locking it here was a self-deadlock (`std::sync::Mutex` is not
+    /// reentrant) on the first long-parked futex-manager waiter with a
+    /// readable word.
+    fn arm_word_wake_locked(
+        &self,
+        memory: &GuestMemory,
+        table: &crate::services::threads::ThreadTable,
+        id: u32,
+    ) -> bool {
         let Some(watch) = crate::host_threads::WordWatch::global() else {
             return false;
         };
-        let (teb, word) = {
-            let table = self.state.threads.lock().expect("guest thread table");
-            let Some(teb) = table.threads.get(&id).map(|thread| thread.teb) else {
-                return false;
-            };
-            (teb, table.wait_submit_futex_word(memory, id))
+        let Some(teb) = table.threads.get(&id).map(|thread| thread.teb) else {
+            return false;
         };
-        let Some((guest_addr, expected)) = word else {
+        let Some((guest_addr, expected)) = table.wait_submit_futex_word(memory, id) else {
             return false;
         };
         let Some((host, guest_base, _)) = memory.dense_write_span(guest_addr, 4) else {

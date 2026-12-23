@@ -1003,6 +1003,14 @@ impl ThreadTable {
         self.direct.contains(&id)
     }
 
+    /// The threads created for direct execution, for the scheduler's
+    /// bookkeeping assertion: a direct body owns its thread's CPU while it
+    /// runs, so such a thread is Ready without a queue slot by design and
+    /// must be exempt rather than reported lost.
+    pub(crate) fn direct_ids(&self) -> impl Iterator<Item = u32> + '_ {
+        self.direct.iter().copied()
+    }
+
     pub(crate) fn cix_defer_sleep(&self, id: u32, now: u64) -> bool {
         self.threads.get(&id).is_some_and(|thread| {
             thread.exit.is_none() && cix_sleep_not_due(self.waits.get(&thread.teb), now)

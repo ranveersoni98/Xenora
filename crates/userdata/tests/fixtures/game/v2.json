@@ -1,13 +1,13 @@
 {
   "schema_version": 2,
-  "identity": "Grand Theft Auto VI",
+  "identity": "Example Game VI",
   "identity_source": "microsoft_game_config.override_display_name",
   "aliases": [
-    "GTA VI"
+    "Example Game VI"
   ],
   "created_at": "2026-12-21T18:04:11Z",
   "last_seen_at": "2026-12-21T18:05:00Z",
-  "display_name": "Grand Theft Auto VI",
+  "display_name": "Example Game VI",
   "publisher": "Rockstar Games",
   "version": "1.0.2.1",
   "title_id": "7952987A",
@@ -15,7 +15,7 @@
   "content_id": null,
   "service_configuration_id": null,
   "cover_art": {
-    "source_path": "/games/GTAVI/xbs_logo_480.png",
+    "source_path": "/games/ExampleGameVI/xbs_logo_480.png",
     "path": null,
     "resolved": false
   },

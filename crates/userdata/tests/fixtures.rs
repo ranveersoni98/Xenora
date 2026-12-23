@@ -35,10 +35,10 @@ fn fixture(relative: &str) -> PathBuf {
 
 fn game() -> AchievementGame {
     AchievementGame {
-        identity: "Grand Theft Auto VI".to_owned(),
+        identity: "Example Game VI".to_owned(),
         identity_source: IdentitySource::MicrosoftGameConfigDefaultDisplayName,
-        directory: "Grand-Theft-Auto-VI".to_owned(),
-        executable: "GTAVI.exe".to_owned(),
+        directory: "Example-Game-VI".to_owned(),
+        executable: "ExampleGameVI.exe".to_owned(),
         executable_sha256: None,
         service_configuration_id: None,
     }
@@ -76,7 +76,7 @@ fn valid_achievements_fixture_parses() {
     let value = json::parse_strict(&text, MAX_FILE_BYTES).unwrap();
     let store = AchievementStore::from_value(&value).unwrap();
     assert!(!store.read_only);
-    assert_eq!(store.game.identity, "Grand Theft Auto VI");
+    assert_eq!(store.game.identity, "Example Game VI");
     assert_eq!(store.profiles.len(), 1);
     let profile = &store.profiles["player-one"];
     assert_eq!(profile.display_name, "Player One");
@@ -239,7 +239,7 @@ fn game_record_v1_fixture_migrates_to_v2() {
         record.executables,
         [ExecutableRecord::named("game_scarlett_master.exe")]
     );
-    assert_eq!(record.aliases, ["GTA VI"]);
+    assert_eq!(record.aliases, ["Example Game VI"]);
     assert_eq!(record.display_name, None);
     assert!(record.dlc.is_empty());
     let written = record.to_value();

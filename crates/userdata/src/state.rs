@@ -388,9 +388,9 @@ mod tests {
             assert!(!state_keys.iter().any(|key| key == forbidden));
         }
         let record = crate::identity::GameRecord::new(
-            "Grand Theft Auto VI",
+            "Example Game VI",
             crate::identity::IdentitySource::PeProductName,
-            Some("GTAVI.exe"),
+            Some("ExampleGameVI.exe"),
             NOW,
         );
         for forbidden in [

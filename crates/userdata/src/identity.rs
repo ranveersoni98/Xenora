@@ -1309,7 +1309,7 @@ mod tests {
     #[test]
     fn sanitization_matches_the_documented_goldens() {
         for (identity, expected) in [
-            ("Grand Theft Auto VI", "Grand-Theft-Auto-VI"),
+            ("Example Game VI", "Example-Game-VI"),
             ("Marvel's Spider-Man 2", "Marvel-s-Spider-Man-2"),
             ("龍が如く 8", "龍が如く-8"),
             ("../../etc", "etc"),
@@ -1462,21 +1462,21 @@ mod tests {
         let second = TempDir::new("move-b");
         let a = resolve_game_directory(
             &first.0,
-            "Grand Theft Auto VI",
+            "Example Game VI",
             IdentitySource::PeProductName,
-            Some("GTAVI.exe"),
+            Some("ExampleGameVI.exe"),
             NOW,
         )
         .unwrap();
         let b = resolve_game_directory(
             &second.0,
-            "Grand Theft Auto VI",
+            "Example Game VI",
             IdentitySource::PeProductName,
             Some("renamed.exe"),
             NOW,
         )
         .unwrap();
-        assert_eq!(a.directory, "Grand-Theft-Auto-VI");
+        assert_eq!(a.directory, "Example-Game-VI");
         assert_eq!(a.directory, b.directory);
     }
 
@@ -1731,38 +1731,40 @@ mod tests {
     #[test]
     fn an_unreadable_game_record_is_left_alone_and_a_second_directory_is_used() {
         let root = TempDir::new("unreadable-record");
-        let first = root.0.join("Grand Theft Auto VI");
+        let first = root.0.join("Example Game VI");
         fs::create_dir_all(&first).unwrap();
         let path = first.join(GAME_RECORD_FILE);
         fs::write(&path, b"{not json").unwrap();
         let resolved = resolve_game_directory(
             &root.0,
-            "Grand Theft Auto VI",
+            "Example Game VI",
             IdentitySource::PeProductName,
             None,
             NOW,
         )
         .unwrap();
-        assert_ne!(resolved.directory, "Grand Theft Auto VI");
+        assert_ne!(resolved.directory, "Example Game VI");
         assert_eq!(fs::read(&path).unwrap(), b"{not json");
     }
 
     #[test]
     fn record_round_trips_and_rejects_newer_versions() {
         let mut record = GameRecord::new(
-            "Grand Theft Auto VI",
+            "Example Game VI",
             IdentitySource::MicrosoftGameConfigDefaultDisplayName,
-            Some("GTAVI.exe"),
+            Some("ExampleGameVI.exe"),
             NOW,
         );
-        record.add_alias("GTA VI");
+        record.add_alias("Example Game VI");
         record.apply_metadata(&GameMetadata {
-            display_name: Some("Grand Theft Auto VI".into()),
+            display_name: Some("Example Game VI".into()),
             publisher: Some("Rockstar Games".into()),
             version: Some("1.0.2.1".into()),
             title_id: Some("7952987A".into()),
             product_id: Some("9NL3WWNZLZZN".into()),
-            cover_art: Some(CoverArt::unresolved("/games/GTAVI/xbs_logo_480.png")),
+            cover_art: Some(CoverArt::unresolved(
+                "/games/ExampleGameVI/xbs_logo_480.png",
+            )),
             dlc: vec![DlcRecord {
                 id: "dlc-1".into(),
                 name: Some("Example DLC".into()),
@@ -1771,7 +1773,7 @@ mod tests {
             ..GameMetadata::default()
         });
         record.add_executable_record(ExecutableRecord {
-            name: "GTAVI.exe".into(),
+            name: "ExampleGameVI.exe".into(),
             sha256: Some("0".repeat(64)),
             size: Some(123),
             pe_timestamp: Some(1_700_000_000),
@@ -1791,12 +1793,12 @@ mod tests {
         let v1 = json::parse_strict(
             r#"{
               "schema_version": 1,
-              "identity": "Grand Theft Auto VI",
+              "identity": "Example Game VI",
               "identity_source": "pe_product_name",
-              "aliases": ["GTA VI"],
+              "aliases": ["Example Game VI"],
               "created_at": "2026-12-21T18:04:11Z",
               "last_seen_at": "2026-12-21T18:04:11Z",
-              "executables": ["GTAVI.exe"]
+              "executables": ["ExampleGameVI.exe"]
             }"#,
             MAX_GAME_RECORD_BYTES,
         )
@@ -1804,8 +1806,11 @@ mod tests {
         let record = GameRecord::from_value(&v1).unwrap();
         // Migrated in memory.
         assert_eq!(record.schema_version, GAME_RECORD_SCHEMA_VERSION);
-        assert_eq!(record.aliases, ["GTA VI"]);
-        assert_eq!(record.executables, [ExecutableRecord::named("GTAVI.exe")]);
+        assert_eq!(record.aliases, ["Example Game VI"]);
+        assert_eq!(
+            record.executables,
+            [ExecutableRecord::named("ExampleGameVI.exe")]
+        );
         assert_eq!(record.display_name, None);
         assert_eq!(record.title_id, None);
         assert!(record.dlc.is_empty());
@@ -1835,13 +1840,10 @@ mod tests {
               <TitleId>7952987A</TitleId>
               <StoreId>9NL3WWNZLZZN</StoreId>
               <Identity Name="RockstarGamesInc.28872443D20A7" Publisher="CN=3164" Version="1.0.2.1" />
-              <ShellVisuals DefaultDisplayName="Grand Theft Auto VI" PublisherDisplayName="Rockstar Games" Square480x480Logo="xbs_logo_480.png" />
+              <ShellVisuals DefaultDisplayName="Example Game VI" PublisherDisplayName="Rockstar Games" Square480x480Logo="xbs_logo_480.png" />
             </Game>"#;
         let metadata = parse_package_metadata(xml).unwrap();
-        assert_eq!(
-            metadata.display_name.as_deref(),
-            Some("Grand Theft Auto VI")
-        );
+        assert_eq!(metadata.display_name.as_deref(), Some("Example Game VI"));
         assert_eq!(metadata.publisher.as_deref(), Some("Rockstar Games"));
         assert_eq!(metadata.version.as_deref(), Some("1.0.2.1"));
         assert_eq!(metadata.title_id.as_deref(), Some("7952987A"));

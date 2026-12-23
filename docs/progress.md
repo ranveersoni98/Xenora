@@ -1342,7 +1342,7 @@ progress.
 
 ### Reference-port sweep: descriptor walk, graph bodies, CRC paths (2026-12-19)
 
-All Apple Silicon GTA VI ports under `~/Developer/clones-vi` were swept
+All Apple Silicon ports of the title under `~/Developer/clones-vi` were swept
 (3r1-Native-Metal, BareMetalVI, larp, LarpCity, macbox-gdk,
 macbox-gdk-neonframes, native-victory-macos, rustory-vi, VIvid, vodka,
 WinMac) for recursive descriptor traversal, descriptor caching, node

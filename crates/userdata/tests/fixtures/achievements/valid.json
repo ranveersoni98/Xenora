@@ -1,10 +1,10 @@
 {
   "schema_version": 1,
   "game": {
-    "identity": "Grand Theft Auto VI",
+    "identity": "Example Game VI",
     "identity_source": "microsoft_game_config.default_display_name",
-    "directory": "Grand-Theft-Auto-VI",
-    "executable": "GTAVI.exe",
+    "directory": "Example-Game-VI",
+    "executable": "ExampleGameVI.exe",
     "executable_sha256": "9f2c0d4e6a8b1c3d5e7f90123456789abcdef0123456789abcdef0123456789a",
     "service_configuration_id": "00000000-0000-0000-0000-000000000000"
   },

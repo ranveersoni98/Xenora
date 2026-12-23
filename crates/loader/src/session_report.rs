@@ -523,12 +523,12 @@ mod tests {
 
     #[test]
     fn report_messages_do_not_export_home_paths_or_credentials() {
-        let text = "open /Users/alice/Documents/Xenora/GTAVI/config.json failed: \
+        let text = "open /Users/alice/Documents/Xenora/ExampleGame/config.json failed: \
                     token=abc123 password=\"hunter2\" Bearer eyJhbGciOi; retry";
         let redacted = redact_with_home(text, Some("/Users/alice"));
         assert_eq!(
             redacted,
-            "open ~/Documents/Xenora/GTAVI/config.json failed: \
+            "open ~/Documents/Xenora/ExampleGame/config.json failed: \
              token=<redacted> password=\"<redacted>\" Bearer <redacted>; retry"
         );
         // Another user's home is not this process's HOME but is still personal.

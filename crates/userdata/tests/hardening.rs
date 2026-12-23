@@ -82,10 +82,10 @@ fn fixture_corpus() -> Vec<Vec<u8>> {
 
 fn game() -> AchievementGame {
     AchievementGame {
-        identity: "Grand Theft Auto VI".to_owned(),
+        identity: "Example Game VI".to_owned(),
         identity_source: IdentitySource::MicrosoftGameConfigDefaultDisplayName,
-        directory: "Grand-Theft-Auto-VI".to_owned(),
-        executable: "GTAVI.exe".to_owned(),
+        directory: "Example-Game-VI".to_owned(),
+        executable: "ExampleGameVI.exe".to_owned(),
         executable_sha256: None,
         service_configuration_id: None,
     }

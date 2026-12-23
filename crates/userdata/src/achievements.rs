@@ -1000,10 +1000,10 @@ mod tests {
 
     fn game() -> AchievementGame {
         AchievementGame {
-            identity: "Grand Theft Auto VI".to_owned(),
+            identity: "Example Game VI".to_owned(),
             identity_source: IdentitySource::MicrosoftGameConfigDefaultDisplayName,
-            directory: "Grand-Theft-Auto-VI".to_owned(),
-            executable: "GTAVI.exe".to_owned(),
+            directory: "Example-Game-VI".to_owned(),
+            executable: "ExampleGameVI.exe".to_owned(),
             executable_sha256: Some("0".repeat(64)),
             service_configuration_id: Some("00000000-0000-0000-0000-000000000000".to_owned()),
         }

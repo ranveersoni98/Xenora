@@ -814,13 +814,26 @@ impl GraphicsContext {
                 });
             }
         }
-        let started = Instant::now();
         for &(handle, value) in waits {
             let fence = self.fence(handle)?;
             if let Some(native) = &fence.native {
-                let timeout = MAX_FENCE_WAIT.saturating_sub(started.elapsed());
+                // Probe the GPU timeline once instead of host-holding the
+                // CPU in 10 ms waitUntilSignaledValue slices for up to
+                // MAX_FENCE_WAIT. This layer has no guest memory and no
+                // scheduler handle, so it cannot pump a lagging producer;
+                // returning FenceTimeout leaves `fence_waits` recorded and
+                // lets the caller park the guest thread cooperatively
+                // (submission holds, the V33/V36 pumps retry).
+                let completed = native(FenceOperation::CompletedValue)?;
+                Self::check_fence_value(handle, queue, value, completed)?;
+                // The value is already on the GPU timeline: encode the wait
+                // with a zero budget so the dependency is still recorded on
+                // the queue exactly as before, without any host hold.
                 let wait_started = Instant::now();
-                let completed = native(FenceOperation::QueueWait { value, timeout })?;
+                let completed = native(FenceOperation::QueueWait {
+                    value,
+                    timeout: Duration::ZERO,
+                })?;
                 if graphics_wait_trace_enabled() {
                     let elapsed_ms = wait_started.elapsed().as_millis();
                     if elapsed_ms >= GRAPHICS_WAIT_TRACE_MIN_MS {
@@ -1285,5 +1298,83 @@ mod wait_promptness_tests {
         assert_eq!(g.poll_ready_fence_events().unwrap(), vec![0x515]);
         assert!(g.fence_events.is_empty());
         g.destroy_fence(fence).unwrap();
+    }
+
+    /// Extends the budget-exhaustion scenario (a CPU hold that never sees
+    /// the value signal) to the loader boundary: `apply_queue_waits` must
+    /// probe the GPU timeline once and report `FenceTimeout` promptly
+    /// instead of host-holding for up to `MAX_FENCE_WAIT`, and it must
+    /// leave `fence_waits` recorded so the submission can be held and
+    /// retried cooperatively rather than losing the dependency.
+    #[test]
+    fn queue_wait_probe_reports_timeout_without_host_hold_and_keeps_waits() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let queue_wait_calls = Arc::new(AtomicU64::new(0));
+        let calls = queue_wait_calls.clone();
+        let mut g = GraphicsContext::new();
+        g.backend_id = GraphicsBackendId::MetalNative;
+        g.set_native_fence_factory(move |initial_value| {
+            let completed = Arc::new(AtomicU64::new(initial_value));
+            let calls = calls.clone();
+            Ok(Box::new(move |operation| match operation {
+                FenceOperation::CompletedValue => Ok(completed.load(Ordering::SeqCst)),
+                // The CPU timeline advances, but the GPU never catches up.
+                FenceOperation::Signal(value) => Ok(value),
+                FenceOperation::QueueWait { timeout, .. } => {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    // Model the old host hold: it spends its budget in
+                    // slices without the value ever signaling. Capped so a
+                    // regression fails the promptness assertion quickly
+                    // instead of sleeping the full ~1 s.
+                    std::thread::sleep(timeout.min(Duration::from_millis(200)));
+                    Ok(completed.load(Ordering::SeqCst))
+                }
+                FenceOperation::HostWait { timeout, .. } => {
+                    std::thread::sleep(timeout.min(Duration::from_millis(200)));
+                    Ok(completed.load(Ordering::SeqCst))
+                }
+            }))
+        })
+        .unwrap();
+        let device = g.create_device().unwrap();
+        let producer = g
+            .create_command_queue(device, CommandListType::Direct)
+            .unwrap();
+        let consumer = g
+            .create_command_queue(device, CommandListType::Direct)
+            .unwrap();
+        let gate = g.create_fence(device, 0).unwrap();
+        // CPU-side timeline reaches 3, GPU completed value stays 0.
+        g.queue_signal(producer, gate, 3).unwrap();
+        g.queue_wait(consumer, gate, 3).unwrap();
+
+        let started = Instant::now();
+        let result = g.apply_queue_waits(consumer, GraphicsBackendId::MetalNative);
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(
+                result,
+                Err(GraphicsError::FenceTimeout {
+                    requested: 3,
+                    completed: 0,
+                    ..
+                })
+            ),
+            "unsignaled GPU value must time out, got {result:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(50),
+            "apply_queue_waits host-held instead of probing: {elapsed:?}"
+        );
+        assert_eq!(
+            queue_wait_calls.load(Ordering::SeqCst),
+            0,
+            "an incomplete value must not enter the host-holding queue wait"
+        );
+        assert_eq!(
+            g.queues[&consumer].fence_waits,
+            vec![(gate, 3)],
+            "a timed-out wait must stay recorded for the cooperative retry"
+        );
     }
 }

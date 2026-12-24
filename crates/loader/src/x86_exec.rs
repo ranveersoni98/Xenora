@@ -10,8 +10,10 @@
 //! the state unchanged. Flags that the architecture leaves undefined keep their
 //! previous value, which is permitted but not something guests may rely on.
 
+use std::ops::{Deref, DerefMut};
+
 use crate::cpu::xstate::PointerFormat;
-use crate::cpu::{CpuState, ExitReason, RFlags, Register, cpuid};
+use crate::cpu::{CpuState, ExitReason, MonitorState, RFlags, Register, cpuid};
 use crate::memory::GuestMemory;
 use crate::x86_decode::{Encoding, Insn, MemOperand, RegOperand, RmOperand, Segment};
 use crate::x86_simd;
@@ -449,11 +451,11 @@ pub fn execute(
     insn: &Insn,
 ) -> Result<Option<ExitReason>, ExitReason> {
     let restartable = !(insn.rep && matches!(insn.op, Op::Cmps | Op::Scas));
-    let before = cpu.clone();
-    match execute_inner(cpu, memory, insn) {
+    let mut transaction = CpuTransaction::begin(cpu);
+    match execute_inner(&mut transaction, memory, insn) {
         Err(reason) => {
             if restartable && reason != ExitReason::SimdException {
-                *cpu = before;
+                transaction.rollback();
             }
             Err(reason)
         }
@@ -461,9 +463,108 @@ pub fn execute(
     }
 }
 
+/// The scalar half of [`CpuState`]: every field outside
+/// [`CpuState::extended_state`] (integer registers, RIP, flags, segment bases
+/// and the non-architectural monitor/repeat bookkeeping).
+#[derive(Clone, Copy)]
+struct ScalarState {
+    gpr: [u64; 16],
+    rip: u64,
+    flags: RFlags,
+    gs_base: u64,
+    fs_base: u64,
+    df: bool,
+    repeat_flags: Option<(u64, RFlags)>,
+    monitor: MonitorState,
+    rflags_system: u32,
+}
+
+impl ScalarState {
+    fn capture(cpu: &CpuState) -> Self {
+        Self {
+            gpr: cpu.gpr,
+            rip: cpu.rip,
+            flags: cpu.flags,
+            gs_base: cpu.gs_base,
+            fs_base: cpu.fs_base,
+            df: cpu.df,
+            repeat_flags: cpu.repeat_flags,
+            monitor: cpu.monitor,
+            rflags_system: cpu.rflags_system,
+        }
+    }
+
+    fn restore(self, cpu: &mut CpuState) {
+        cpu.gpr = self.gpr;
+        cpu.rip = self.rip;
+        cpu.flags = self.flags;
+        cpu.gs_base = self.gs_base;
+        cpu.fs_base = self.fs_base;
+        cpu.df = self.df;
+        cpu.repeat_flags = self.repeat_flags;
+        cpu.monitor = self.monitor;
+        cpu.rflags_system = self.rflags_system;
+    }
+}
+
+enum SavedState {
+    Scalar(ScalarState),
+    Full(CpuState),
+}
+
+/// Per-instruction fault rollback without cloning the whole [`CpuState`] on
+/// the common path. Beginning a transaction saves only the scalar fields,
+/// which every arm of [`execute_inner`] that never reaches the vector or x87
+/// state can change. An arm that does reach it calls [`Self::widen`] *before*
+/// the extended state changes, upgrading the save to a full [`CpuState`]; the
+/// scalar fields in that copy are taken from the original save, so a scalar
+/// write made earlier in the same instruction is rolled back too.
+struct CpuTransaction<'a> {
+    cpu: &'a mut CpuState,
+    saved: SavedState,
+}
+
+impl<'a> CpuTransaction<'a> {
+    fn begin(cpu: &'a mut CpuState) -> Self {
+        let saved = SavedState::Scalar(ScalarState::capture(cpu));
+        Self { cpu, saved }
+    }
+
+    /// Preserve the full state before an instruction touches vector, MXCSR or
+    /// x87 state.
+    fn widen(&mut self) {
+        if let SavedState::Scalar(scalar) = self.saved {
+            let mut full = self.cpu.clone();
+            scalar.restore(&mut full);
+            self.saved = SavedState::Full(full);
+        }
+    }
+
+    fn rollback(self) {
+        match self.saved {
+            SavedState::Scalar(scalar) => scalar.restore(self.cpu),
+            SavedState::Full(full) => *self.cpu = full,
+        }
+    }
+}
+
+impl Deref for CpuTransaction<'_> {
+    type Target = CpuState;
+
+    fn deref(&self) -> &CpuState {
+        self.cpu
+    }
+}
+
+impl DerefMut for CpuTransaction<'_> {
+    fn deref_mut(&mut self) -> &mut CpuState {
+        self.cpu
+    }
+}
+
 /// [`execute`]'s instruction dispatch, without the fault rollback.
 fn execute_inner(
-    cpu: &mut CpuState,
+    cpu: &mut CpuTransaction<'_>,
     memory: &mut GuestMemory,
     insn: &Insn,
 ) -> Result<Option<ExitReason>, ExitReason> {
@@ -521,7 +622,10 @@ fn execute_inner(
             write_rm(cpu, memory, insn, !a & mask(size))?;
         }
         Op::Mov => match insn.encoding {
-            Encoding::RmReg => write_rm(cpu, memory, insn, read_reg(cpu, insn.reg, size))?,
+            Encoding::RmReg => {
+                let value = read_reg(cpu, insn.reg, size);
+                write_rm(cpu, memory, insn, value)?;
+            }
             Encoding::RegRm => {
                 let value = read_rm(cpu, memory, insn)?;
                 write_reg(cpu, insn.reg, size, value);
@@ -544,7 +648,10 @@ fn execute_inner(
             }
         }
         // A non-temporal store is an ordinary store: there is no cache to bypass.
-        Op::Movnti => write_rm(cpu, memory, insn, read_reg(cpu, insn.reg, size))?,
+        Op::Movnti => {
+            let value = read_reg(cpu, insn.reg, size);
+            write_rm(cpu, memory, insn, value)?;
+        }
         Op::Movzx => {
             let value = read_rm(cpu, memory, insn)?;
             write_reg(cpu, insn.reg, size, value);
@@ -555,7 +662,8 @@ fn execute_inner(
         }
         Op::Lea => {
             if let Some(operand) = insn.memory() {
-                write_reg(cpu, insn.reg, size, offset(cpu, &operand));
+                let value = offset(cpu, &operand);
+                write_reg(cpu, insn.reg, size, value);
             }
         }
         Op::Xchg if insn.encoding == Encoding::OpReg => {
@@ -1099,6 +1207,7 @@ fn execute_inner(
             cpu.gpr[dst.index as usize] = 0;
         }
         Op::Extrq | Op::Insertq => {
+            cpu.widen();
             let RmOperand::Reg(rm) = rm_operand(insn)? else {
                 return Err(ExitReason::IllegalInstruction(0x0f));
             };
@@ -1173,11 +1282,13 @@ fn execute_inner(
         // FNINIT is a no-wait reset of the x87 environment; the physical
         // data registers retain their payloads and are only tagged empty.
         Op::Fninit => {
+            cpu.widen();
             let mut state = cpu.extended_state();
             state.fninit();
             cpu.restore_extended_state(state);
         }
         Op::Fxsave | Op::Fxrstor => {
+            cpu.widen();
             let RmOperand::Mem(operand) = rm_operand(insn)? else {
                 return Err(ExitReason::IllegalInstruction(0));
             };
@@ -1329,7 +1440,10 @@ fn execute_inner(
             cpu.rip = next;
             return Ok(Some(ExitReason::Syscall(cpu.gpr[RAX])));
         }
-        _ => x86_simd::execute(cpu, memory, insn)?,
+        _ => {
+            cpu.widen();
+            x86_simd::execute(cpu, memory, insn)?;
+        }
     }
     cpu.rip = next;
     Ok(None)
@@ -1706,5 +1820,79 @@ mod fault_restart_tests {
             Err(ExitReason::MemoryFault(_))
         ));
         assert_eq!(cpu, before);
+    }
+
+    #[test]
+    fn a_faulting_vector_load_leaves_the_pre_instruction_state() {
+        // movdqa xmm0, [rbx] with RBX unmapped: the vector arm widens the
+        // transaction, which must still restore the whole pre-instruction state.
+        let insn = decode_bytes(&[0x66, 0x0F, 0x6F, 0x03]);
+        assert_eq!(insn.op, Op::Movdqa);
+        let mut memory = memory();
+        let mut cpu = CpuState::new(0x1000, 0x8000);
+        cpu.xmm[0] = 0x0011_2233_4455_6677_8899_AABB_CCDD_EEFF;
+        cpu.xmm[1] = 0x0102_0304_0506_0708_090A_0B0C_0D0E_0F10;
+        cpu.gpr[RBX] = 0x9000;
+        cpu.flags.cf = true;
+        cpu.mxcsr = crate::cpu::Mxcsr(0x1F80);
+        let before = cpu.clone();
+        assert!(matches!(
+            execute(&mut cpu, &mut memory, &insn),
+            Err(ExitReason::MemoryFault(_))
+        ));
+        assert_eq!(cpu, before);
+    }
+
+    #[test]
+    fn widening_after_a_scalar_write_rolls_back_to_the_start() {
+        let mut cpu = CpuState::new(0x1000, 0x8000);
+        cpu.gpr[RAX] = 0xAAAA;
+        cpu.xmm[3] = 0x1234;
+        cpu.flags.zf = true;
+        let before = cpu.clone();
+        {
+            let mut transaction = CpuTransaction::begin(&mut cpu);
+            transaction.gpr[RAX] = 0xBBBB;
+            transaction.flags.zf = false;
+            transaction.df = true;
+            // The scalar writes above happen before the vector state is
+            // touched, exactly as in an instruction that first updates a
+            // register and then reaches the vector arm.
+            transaction.widen();
+            transaction.xmm[3] = 0;
+            transaction.rollback();
+        }
+        assert_eq!(cpu, before);
+    }
+
+    #[test]
+    fn a_normal_instruction_matches_the_interpreter_reference() {
+        // add rax, rbx: the interpreter's register fast path and the
+        // transactional shared dispatch must agree on the whole CPU state.
+        let code = [0x48, 0x01, 0xD8];
+        let insn = decode_bytes(&code);
+        let mut cpu = CpuState::new(0x1000, 0x8000);
+        cpu.gpr[RAX] = 0x7FFF_FFFF_FFFF_FFFF;
+        cpu.gpr[RBX] = 1;
+        cpu.flags.cf = true;
+        cpu.flags.zf = true;
+
+        let mut reference_memory = GuestMemory::new();
+        reference_memory
+            .map_region_with_data(
+                0x1000,
+                0x1000,
+                MemoryPermissions::READ_WRITE_EXECUTE,
+                &code,
+            )
+            .unwrap();
+        let mut interpreter = crate::cpu::Interpreter::new(cpu.clone(), &mut reference_memory, 1);
+        assert_eq!(interpreter.step(), Ok(None));
+        let expected = interpreter.cpu;
+
+        let mut memory = memory();
+        let mut actual = cpu;
+        assert_eq!(execute(&mut actual, &mut memory, &insn), Ok(None));
+        assert_eq!(actual, expected);
     }
 }

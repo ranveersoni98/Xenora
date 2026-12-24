@@ -11,6 +11,7 @@ pub mod cci;
 pub mod com_rpc;
 pub mod com_wire;
 pub mod compat_report;
+pub(crate) mod console_profile;
 pub mod cpu;
 pub mod dbt;
 pub mod dbt_cache;

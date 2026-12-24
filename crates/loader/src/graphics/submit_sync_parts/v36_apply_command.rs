@@ -1,3 +1,36 @@
+#[cfg(test)]
+std::thread_local! {
+    /// Draw-arm active-pipeline resolutions, counted per thread so parallel
+    /// tests cannot observe each other's draws.
+    static ACTIVE_PIPELINE_LOOKUPS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn reset_active_pipeline_lookup_count() {
+    ACTIVE_PIPELINE_LOOKUPS.with(|count| count.set(0));
+}
+
+#[cfg(test)]
+fn active_pipeline_lookup_count() -> usize {
+    ACTIVE_PIPELINE_LOOKUPS.with(std::cell::Cell::get)
+}
+
+/// Resolve the list's active pipeline entry from the per-step snapshot.
+///
+/// A draw arm resolves this once and reuses the borrow. The snapshot values
+/// are `Arc`s, so repeating the map lookup per branch and cloning the `Arc`
+/// only to end the borrow is wasted work. Under `cfg(test)` the number of
+/// resolutions is counted so a test can pin one lookup per draw.
+fn resolve_active_pipeline_entry<'a>(
+    active: Option<GraphicsHandle>,
+    snapshot: &'a PipelineMap,
+) -> Option<&'a Arc<Rdna2PipelineEntry>> {
+    #[cfg(test)]
+    ACTIVE_PIPELINE_LOOKUPS.with(|count| count.set(count.get() + 1));
+    active.and_then(|handle| snapshot.get(&handle))
+}
+
 impl GraphicsContext {
     /// Apply one recorded command to the executing list state.
     ///
@@ -833,12 +866,11 @@ impl GraphicsContext {
                 base_vertex_location,
                 start_instance_location,
             } => {
-                if let Some(entry) = st
-                    .active_rdna2_pipeline
-                    .and_then(|h| ctx.rdna2_pipelines_snapshot.get(&h))
-                    .filter(|e| e.phoenix_v44.is_some())
-                    .cloned()
-                {
+                let pipeline_entry = resolve_active_pipeline_entry(
+                    st.active_rdna2_pipeline,
+                    &ctx.rdna2_pipelines_snapshot,
+                );
+                if let Some(entry) = pipeline_entry.filter(|e| e.phoenix_v44.is_some()) {
                     if *instance_count == 0 || *index_count_per_instance < 3 {
                         return Ok(true);
                     }
@@ -856,7 +888,7 @@ impl GraphicsContext {
                     match &mut ctx.memory_access {
                         PhoenixV27Memory::Live(m) => self.phoenix_v44_draw_explicit(
                             st,
-                            &entry,
+                            entry,
                             m,
                             ctx.device,
                             count,
@@ -865,7 +897,7 @@ impl GraphicsContext {
                         )?,
                         PhoenixV27Memory::ReadOnly(m) => self.phoenix_v44_draw_explicit_ro(
                             st,
-                            &entry,
+                            entry,
                             m,
                             ctx.device,
                             count,
@@ -876,10 +908,7 @@ impl GraphicsContext {
                     return Ok(true);
                 }
                 if st.additional[0].is_some()
-                    && !st
-                        .active_rdna2_pipeline
-                        .and_then(|h| ctx.rdna2_pipelines_snapshot.get(&h))
-                        .is_some_and(|e| e.phoenix_v36_graphics.is_some())
+                    && !pipeline_entry.is_some_and(|e| e.phoenix_v36_graphics.is_some())
                 {
                     if let Some(n) = submit_sync_log_sample(&MRT_DRAW_DROP_LOG_COUNT) {
                         eprintln!("[PHOENIX-MRT-DRAW-DROP] count={n} no matching native pipeline");
@@ -890,10 +919,7 @@ impl GraphicsContext {
                     || st
                         .target_handle
                         .is_some_and(|h| self.phoenix_v16_msaa.contains_key(&h)))
-                    && !st
-                        .active_rdna2_pipeline
-                        .and_then(|h| ctx.rdna2_pipelines_snapshot.get(&h))
-                        .is_some_and(|e| e.phoenix_v36_graphics.is_some())
+                    && !pipeline_entry.is_some_and(|e| e.phoenix_v36_graphics.is_some())
                 {
                     // The list's pipeline was recorded but never translated to
                     // a native one (its bind is dropped at the service
@@ -921,11 +947,7 @@ impl GraphicsContext {
                         "triangle-strip indexed draws are not expanded outside V44",
                     ));
                 }
-                if let Some(entry) = st
-                    .active_rdna2_pipeline
-                    .and_then(|h| ctx.rdna2_pipelines_snapshot.get(&h))
-                    .filter(|p| p.phoenix_v36_graphics.is_some())
-                    .cloned()
+                if let Some(entry) = pipeline_entry.filter(|p| p.phoenix_v36_graphics.is_some())
                 {
                     if *instance_count == 0 || *index_count_per_instance < 3 {
                         return Ok(true);
@@ -970,7 +992,7 @@ impl GraphicsContext {
                     }
                     self.phoenix_v36_draw_pulling(
                         st,
-                        &entry,
+                        entry,
                         memory,
                         ctx.device,
                         count,
@@ -990,10 +1012,7 @@ impl GraphicsContext {
                 if *index_count_per_instance < 3 || *instance_count == 0 {
                     return Ok(true);
                 }
-                if let Some(entry) = st
-                    .active_rdna2_pipeline
-                    .and_then(|h| ctx.rdna2_pipelines_snapshot.get(&h))
-                    .filter(|e| e.abi.is_some())
+                if let Some(entry) = pipeline_entry.filter(|e| e.abi.is_some())
                 {
                     let abi = entry.abi.as_ref().unwrap();
                     let compiled = entry.compiled.as_ref().ok_or(GraphicsError::Unsupported(
@@ -1219,9 +1238,7 @@ impl GraphicsContext {
                     let range = index_range(triangle)?;
                     let (pixels, coverage) = if let Some(root_signature) = textured {
                         let indices = Self::resolve_triangle_indices(memory, view, range)?;
-                        let custom_msl = st
-                            .active_rdna2_pipeline
-                            .and_then(|h| ctx.rdna2_pipelines_snapshot.get(&h))
+                        let custom_msl = pipeline_entry
                             .and_then(|p| p.compiled.as_ref())
                             .filter(|_| ctx.rdna2_backend.is_some())
                             .map(|c| (&*c.msl, ctx.rdna2_backend.as_ref().unwrap()));
@@ -1239,9 +1256,7 @@ impl GraphicsContext {
                         let vertices =
                             self.fetch_indexed_positions(memory, vertex_view, view, range)?;
                         let coverage = Self::triangle_coverage(&vertices, st.viewport)?;
-                        let custom_msl = st
-                            .active_rdna2_pipeline
-                            .and_then(|h| ctx.rdna2_pipelines_snapshot.get(&h))
+                        let custom_msl = pipeline_entry
                             .and_then(|p| p.compiled.as_ref())
                             .filter(|_| ctx.rdna2_backend.is_some())
                             .map(|c| (&*c.msl, ctx.rdna2_backend.as_ref().unwrap()));
@@ -1295,12 +1310,11 @@ impl GraphicsContext {
                 start_vertex_location,
                 start_instance_location,
             } => {
-                if let Some(entry) = st
-                    .active_rdna2_pipeline
-                    .and_then(|h| ctx.rdna2_pipelines_snapshot.get(&h))
-                    .filter(|e| e.phoenix_v44.is_some())
-                    .cloned()
-                {
+                let pipeline_entry = resolve_active_pipeline_entry(
+                    st.active_rdna2_pipeline,
+                    &ctx.rdna2_pipelines_snapshot,
+                );
+                if let Some(entry) = pipeline_entry.filter(|e| e.phoenix_v44.is_some()) {
                     if *instance_count == 0 || *vertex_count_per_instance < 3 {
                         return Ok(true);
                     }
@@ -1318,7 +1332,7 @@ impl GraphicsContext {
                     match &mut ctx.memory_access {
                         PhoenixV27Memory::Live(m) => self.phoenix_v44_draw_explicit(
                             st,
-                            &entry,
+                            entry,
                             m,
                             ctx.device,
                             count,
@@ -1327,7 +1341,7 @@ impl GraphicsContext {
                         )?,
                         PhoenixV27Memory::ReadOnly(m) => self.phoenix_v44_draw_explicit_ro(
                             st,
-                            &entry,
+                            entry,
                             m,
                             ctx.device,
                             count,
@@ -1338,10 +1352,7 @@ impl GraphicsContext {
                     return Ok(true);
                 }
                 if st.additional[0].is_some()
-                    && !st
-                        .active_rdna2_pipeline
-                        .and_then(|h| ctx.rdna2_pipelines_snapshot.get(&h))
-                        .is_some_and(|e| e.phoenix_v36_graphics.is_some())
+                    && !pipeline_entry.is_some_and(|e| e.phoenix_v36_graphics.is_some())
                 {
                     if let Some(n) = submit_sync_log_sample(&MRT_DRAW_DROP_LOG_COUNT) {
                         eprintln!("[PHOENIX-MRT-DRAW-DROP] count={n} no matching native pipeline");
@@ -1352,10 +1363,7 @@ impl GraphicsContext {
                     || st
                         .target_handle
                         .is_some_and(|h| self.phoenix_v16_msaa.contains_key(&h)))
-                    && !st
-                        .active_rdna2_pipeline
-                        .and_then(|h| ctx.rdna2_pipelines_snapshot.get(&h))
-                        .is_some_and(|e| e.phoenix_v36_graphics.is_some())
+                    && !pipeline_entry.is_some_and(|e| e.phoenix_v36_graphics.is_some())
                 {
                     // The list's pipeline was recorded but never translated to
                     // a native one (its bind is dropped at the service
@@ -1383,11 +1391,7 @@ impl GraphicsContext {
                         "triangle-strip draws are not expanded outside V44",
                     ));
                 }
-                if let Some(entry) = st
-                    .active_rdna2_pipeline
-                    .and_then(|h| ctx.rdna2_pipelines_snapshot.get(&h))
-                    .filter(|p| p.phoenix_v36_graphics.is_some())
-                    .cloned()
+                if let Some(entry) = pipeline_entry.filter(|p| p.phoenix_v36_graphics.is_some())
                 {
                     if *instance_count == 0 || *vertex_count_per_instance < 3 {
                         return Ok(true);
@@ -1401,7 +1405,7 @@ impl GraphicsContext {
                     }
                     self.phoenix_v36_draw_pulling(
                         st,
-                        &entry,
+                        entry,
                         memory,
                         ctx.device,
                         count,
@@ -1418,9 +1422,7 @@ impl GraphicsContext {
                         .filter(|(_, signature)| {
                             signature.srv.is_some()
                                 && signature.sampler.is_some()
-                                && !st
-                                    .active_rdna2_pipeline
-                                    .and_then(|h| ctx.rdna2_pipelines_snapshot.get(&h))
+                                && !pipeline_entry
                                     .is_some_and(|e| e.phoenix_v27_roots.is_some())
                         })
                 {
@@ -1487,9 +1489,7 @@ impl GraphicsContext {
                     }
                     st.draw_count += 1;
                     for triangle in 0..triangle_count {
-                        let custom_msl = st
-                            .active_rdna2_pipeline
-                            .and_then(|h| ctx.rdna2_pipelines_snapshot.get(&h))
+                        let custom_msl = pipeline_entry
                             .and_then(|p| p.compiled.as_ref())
                             .filter(|_| ctx.rdna2_backend.is_some())
                             .map(|c| (&*c.msl, ctx.rdna2_backend.as_ref().unwrap()));
@@ -1526,10 +1526,7 @@ impl GraphicsContext {
                 if *vertex_count_per_instance < 3 || *instance_count == 0 {
                     return Ok(true);
                 }
-                if let Some(entry) = st
-                    .active_rdna2_pipeline
-                    .and_then(|h| ctx.rdna2_pipelines_snapshot.get(&h))
-                    .filter(|e| e.abi.is_some())
+                if let Some(entry) = pipeline_entry.filter(|e| e.abi.is_some())
                 {
                     let abi = entry.abi.as_ref().unwrap();
                     let compiled = entry.compiled.as_ref().ok_or(GraphicsError::Unsupported(
@@ -1662,9 +1659,7 @@ impl GraphicsContext {
                     return Err(GraphicsError::InvalidDescriptor);
                 }
 
-                let custom_msl = st
-                    .active_rdna2_pipeline
-                    .and_then(|h| ctx.rdna2_pipelines_snapshot.get(&h))
+                let custom_msl = pipeline_entry
                     .and_then(|p| p.compiled.as_ref())
                     .filter(|_| ctx.rdna2_backend.is_some())
                     .map(|c| (&*c.msl, ctx.rdna2_backend.as_ref().unwrap()));

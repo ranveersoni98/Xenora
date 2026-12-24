@@ -3598,6 +3598,14 @@ impl Scheduler {
                 self.clear_spin(id);
                 self.clear_blocked_since(id);
                 self.clear_cix_steps(id);
+                // The thread is gone (ids are never reused), so its minted
+                // engine has no owner left. A wave slice that ends here has
+                // its engine in `engines_back`/the wave ticket rather than
+                // this map; the hand-back gate discards it there.
+                self.thread_engines
+                    .lock()
+                    .expect("thread engines")
+                    .remove(&id);
                 self.requeue_if_unqueued(id);
                 // Waiters on this thread's object can now complete.
                 self.bump_wake_generation();
@@ -3810,6 +3818,28 @@ impl Scheduler {
             for id in front {
                 front_inserted_push(&mut recorded, id);
             }
+        }
+    }
+
+    /// Hand a wave slice's engine back to `engines`, but only while `id`'s
+    /// guest thread still exists in the thread table. A slice that ended during
+    /// the wave already had its engine dropped by [`Self::apply_stop`]'s
+    /// `Ended` arm, and ids are never reused, so re-inserting would keep the
+    /// dead thread's engine alive for the rest of the run.
+    ///
+    /// The caller holds the `thread_engines` lock; the thread table is taken
+    /// inside it. That is the established engines -> table order (the same as
+    /// [`Self::drain_host_parked_ready`] and the skipped-job hand-back), never
+    /// the reverse.
+    fn hand_back_engine(
+        &self,
+        engines: &mut std::collections::BTreeMap<u32, DbtEngine>,
+        id: u32,
+        engine: DbtEngine,
+    ) {
+        let table = self.state.threads.lock().expect("guest thread table");
+        if table.threads.contains_key(&id) {
+            engines.insert(id, engine);
         }
     }
 
@@ -8938,7 +8968,7 @@ impl Scheduler {
             {
                 let mut engines = self.thread_engines.lock().expect("thread engines");
                 for (id, engine) in engines_back.drain(..) {
-                    engines.insert(id, engine);
+                    self.hand_back_engine(&mut engines, id, engine);
                 }
                 // Jobs no worker could start: put their threads (CPU, engine
                 // and queue place) back exactly as `next_ready` took them,
@@ -8996,10 +9026,10 @@ impl Scheduler {
             if matches!(wave_turn, Turn::Continue) {
                 wave_turn = stopped;
             }
-            self.thread_engines
-                .lock()
-                .expect("thread engines")
-                .insert(id, engine);
+            {
+                let mut engines = self.thread_engines.lock().expect("thread engines");
+                self.hand_back_engine(&mut engines, id, engine);
+            }
         }
         self.assert_thread_bookkeeping();
         Some(wave_turn)
@@ -15358,6 +15388,98 @@ mod park_bookkeeping_tests {
         assert_eq!(from_function.dispatch_turn.get(&from_function.id), Some(&7));
         assert_eq!(from_function.tried.get(&from_function.id), Some(&3));
         assert!(from_function.futex.contains_key(&(from_function.id, 1)));
+    }
+
+    /// Ending every thread must leave no minted engine behind: the `Ended`
+    /// fold drops the thread's entry, and a wave hand-back for a thread that
+    /// already ended is discarded instead of re-inserting it.
+    #[test]
+    fn ended_threads_drop_their_engines() {
+        use crate::dbt::DbtEngine;
+        use crate::services::threads::GuestThread;
+
+        const N: usize = 4;
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let mut memory = GuestMemory::new();
+        let main = CpuState::new(0x1000, 0x2000);
+        let main_id = state.attach_scheduler(&main, &memory).unwrap();
+        // Mint N live table entries on the one state: detach re-arms attach,
+        // so each cycle renames the entries set aside and attaches one more.
+        let mut next_id = main_id + 4;
+        for _ in 1..N {
+            let saved: Vec<(u32, GuestThread)> = {
+                let mut table = state.threads.lock().unwrap();
+                let ids: Vec<u32> = table.threads.keys().copied().collect();
+                let saved = ids
+                    .into_iter()
+                    .map(|id| (id, table.threads.remove(&id).unwrap()))
+                    .collect();
+                table.queue.clear();
+                saved
+            };
+            state.detach_scheduler(&mut memory, None);
+            {
+                let mut table = state.threads.lock().unwrap();
+                for (_, thread) in saved {
+                    table.threads.insert(next_id, thread);
+                    table.queue.push_back(next_id);
+                    next_id += 4;
+                }
+            }
+            state.attach_scheduler(&main, &memory).unwrap();
+        }
+        let ids: Vec<u32> = state
+            .threads
+            .lock()
+            .unwrap()
+            .threads
+            .keys()
+            .copied()
+            .collect();
+        assert_eq!(ids.len(), N, "test setup must model N live threads");
+        let scheduler = Scheduler::new(Arc::clone(&state), 1);
+        for &id in &ids {
+            scheduler
+                .thread_engines
+                .lock()
+                .unwrap()
+                .insert(id, DbtEngine::new(1024 * 1024).unwrap());
+        }
+        // A hand-back for a live thread keeps its engine...
+        let live = ids[0];
+        {
+            let mut engines = scheduler.thread_engines.lock().unwrap();
+            scheduler.hand_back_engine(&mut engines, live, DbtEngine::new(1024 * 1024).unwrap());
+            assert!(engines.contains_key(&live));
+        }
+        // ...and one for a thread that already ended is dropped.
+        let gone = next_id;
+        {
+            let mut engines = scheduler.thread_engines.lock().unwrap();
+            scheduler.hand_back_engine(&mut engines, gone, DbtEngine::new(1024 * 1024).unwrap());
+            assert!(
+                !engines.contains_key(&gone),
+                "hand-back resurrected an ended thread's engine"
+            );
+        }
+        // End every thread: the exit path reclaims the table entry first
+        // (`reclaim_thread`), then the scheduler folds the `Ended` stop.
+        for &id in &ids {
+            state.threads.lock().unwrap().threads.remove(&id);
+            let mut report = ScheduleReport {
+                outcome: Outcome::BudgetExhausted,
+                instructions: 0,
+                turns: 0,
+                peak_threads: 0,
+                main: main.clone(),
+            };
+            let turn = scheduler.apply_stop(id, main_id, Stop::Ended, 100, 0, None, 0, &mut report);
+            assert!(matches!(turn, Turn::Continue));
+        }
+        assert!(
+            scheduler.thread_engines.lock().unwrap().is_empty(),
+            "an ended thread left its engine behind"
+        );
     }
 
     /// Forced interleaving: put the one live thread into every table-state

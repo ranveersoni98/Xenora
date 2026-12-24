@@ -55,11 +55,7 @@ const XSYSTEM_DEVICE_XBOX_SCARLETT_ANACONDA: u64 = 0x07;
 /// owns the guest-visible value and makes the same `XENORA_CONSOLE`
 /// selection).
 fn console_mode_value() -> u32 {
-    if std::env::var_os("XENORA_CONSOLE").is_some_and(|v| v == "series-s") {
-        0x60
-    } else {
-        0x64
-    }
+    crate::console_profile::ConsoleProfile::from_env().console_mode()
 }
 
 /// Map the registry console mode to the documented `XSystemDeviceType`.
@@ -875,7 +871,7 @@ fn complete_offline_terminal(
 fn add_async(
     state: &ServicesState,
     memory: &mut GuestMemory,
-    _options: u64,
+    options: u64,
     block: u64,
 ) -> Result<u64, ExitReason> {
     // Options are accepted and ignored: the offline local user is added the
@@ -883,6 +879,10 @@ fn add_async(
     if block == 0 {
         return Ok(E_INVALIDARG);
     }
+    // Picker-gate marker: this is the call the title makes when it is ready
+    // to show the account screen, so every run log names it exactly once
+    // per request. Diagnostic only; it changes no state.
+    eprintln!("[xuser-add] XUserAddAsync block={block:#x} options={options:#x}");
     let handle = {
         let mut users = state.xusers.lock().expect("XUser state");
         if users.add_results.contains_key(&block) {

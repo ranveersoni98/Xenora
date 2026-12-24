@@ -694,12 +694,9 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     // range counted as standard, selected by `XENORA_CONSOLE=series-s`.
     // These are modelled guest-visible budgets, not host commitments: the
     // dense XMem arena stays bounded by the dynamic budget in budgets.rs.
-    let (xmem_gpu_optimal, xmem_standard): (u64, u64) =
-        if std::env::var_os("XENORA_CONSOLE").is_some_and(|v| v == "series-s") {
-            (0, 7_776 << 20)
-        } else {
-            (10 * (1 << 30), 7 * (1 << 30) / 2)
-        };
+    let console_profile = crate::console_profile::ConsoleProfile::from_env();
+    let (xmem_gpu_optimal, xmem_standard) = console_profile.title_memory_budgets();
+    let reservation_size = console_profile.reservation_size();
     // Cumulative title-to-system transfer, shared only by the working-set
     // and transfer handlers of this registration. Per-registration (not
     // process-static) so independent registries in one host process do not
@@ -911,7 +908,7 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
         "xmem.dll",
         "XMemVirtualAlloc",
         ServiceStatus::Partial,
-        |a, _, m| {
+        move |a, _, m| {
             // The fifth argument (protection) rides on the guest stack. If
             // it cannot be read, this allocation has failed: answer null,
             // which the guest checks and falls back on, instead of faulting
@@ -994,7 +991,7 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
                 fifth,
                 std::env::var_os(
                     "XENORA_CLXXXV_PHYSICAL_RESERVE"
-                ).is_some_and(|v| v == "1"),
+                ).is_some_and(|v| v == "1").then_some(reservation_size),
             ) {
                 let (logical, resident) =
                     m.wave50_xmem_usage();
@@ -1914,12 +1911,8 @@ mod xmem_tests {
     fn xmem_working_set_and_transfer_report_modelled_figures() {
         let registry = xmem_registry();
         let mut mem = GuestMemory::new();
-        let (gpu_optimal, standard): (u64, u64) =
-            if std::env::var_os("XENORA_CONSOLE").is_some_and(|v| v == "series-s") {
-                (0, 7_776 << 20)
-            } else {
-                (10 * (1 << 30), 7 * (1 << 30) / 2)
-            };
+        let (gpu_optimal, standard) =
+            crate::console_profile::ConsoleProfile::from_env().title_memory_budgets();
         // The output record lives in its own 100-byte XMem allocation,
         // page-rounded to one page: the only guest region, so the
         // reported title-used bytes are exactly that page.

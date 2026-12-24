@@ -190,6 +190,7 @@ pub(super) fn create_xbox_device_object(
             cxviii_queue_desc: None,
             cxx_list_desc: None,
             cxxviii_placed_desc: None,
+            generic_resource_budgeted: false,
             clxxi_query_heap: None,
             clxxix_signature: None,
             clxxxvi_page_pools: ClxxxviPagePools::default(),

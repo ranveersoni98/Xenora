@@ -1163,17 +1163,48 @@ fn apply_archive_writer_qos() {
 #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 fn apply_archive_writer_qos() {}
 
+/// Lower bound of the PSO-prewarm worker pool.
+const PREWARM_WORKERS_MIN: usize = 2;
+/// Upper bound of the PSO-prewarm worker pool.
+const PREWARM_WORKERS_MAX: usize = 6;
+
+/// PSO-prewarm worker count for `parallelism` logical cores:
+/// `min(parallelism - 2, 6)`, floored at 2. This mirrors the loader's
+/// `slot86_prewarm_worker_count_for`
+/// (`crates/loader/src/services/d3d12_device/pso.rs`) exactly: two cores
+/// stay with the guest thread and host runtime, six caps concurrent-compile
+/// RAM. The formula is duplicated rather than shared because this crate
+/// sits below the loader and cannot call it; both copies must stay
+/// identical.
+fn prewarm_worker_count_for(parallelism: usize) -> usize {
+    parallelism
+        .saturating_sub(2)
+        .clamp(PREWARM_WORKERS_MIN, PREWARM_WORKERS_MAX)
+}
+
+/// This machine's PSO-prewarm worker count (see
+/// [`prewarm_worker_count_for`]).
+pub(crate) fn prewarm_worker_count() -> usize {
+    let parallelism =
+        std::thread::available_parallelism().map_or(PREWARM_WORKERS_MIN, |count| count.get());
+    prewarm_worker_count_for(parallelism)
+}
+
 /// Default number of pipeline builds that may compile from source
-/// (archive miss) concurrently. Local Xenora policy bound, mirroring the
-/// loader's bounded PSO-compile permits: the driver-internal compile
-/// tasks are already capped by the device
-/// (`maximumConcurrentCompilationTaskCount`, maximized at device setup),
-/// and a small bound here only has to stop a burst of first-time builds
+/// (archive miss) concurrently: the PSO-prewarm worker count (see
+/// [`prewarm_worker_count`]), so first-time builds overlap exactly as
+/// widely as the prewarm pool that already drives concurrent compiles.
+/// Local Xenora policy bound, mirroring the loader's bounded PSO-compile
+/// permits: the driver-internal compile tasks are already capped by the
+/// device (`maximumConcurrentCompilationTaskCount`, maximized at device
+/// setup), and this bound only has to stop a burst of first-time builds
 /// from submitting unbounded concurrent driver compiles while still
 /// overlapping them (and overlapping them with the pure-CPU translation
 /// phase upstream). Archive hits never take this semaphore (see the
 /// probe in `prepared_prepare.rs` / `compile_compute_pipeline_with_archives`).
-pub(crate) const DEFAULT_MISS_BUILD_PARALLELISM: usize = 2;
+pub(crate) fn default_miss_build_parallelism() -> usize {
+    prewarm_worker_count()
+}
 /// Upper clamp for `XENORA_PSO_MISS_BUILD_PARALLELISM`. Local policy.
 pub(crate) const MAX_MISS_BUILD_PARALLELISM: usize = 16;
 
@@ -1193,7 +1224,7 @@ fn miss_build_permits_for(serial: Option<&str>, override_env: Option<&str>) -> u
         Some("1") => 1,
         _ => match override_env.and_then(|value| value.parse::<usize>().ok()) {
             Some(permits @ 1..=MAX_MISS_BUILD_PARALLELISM) => permits,
-            _ => DEFAULT_MISS_BUILD_PARALLELISM,
+            _ => default_miss_build_parallelism(),
         },
     }
 }
@@ -1292,15 +1323,20 @@ pub(crate) fn acquire_miss_build_permit() -> SemaphorePermit<'static> {
     miss_build_semaphore().acquire()
 }
 
-/// Default number of cold Metal library compiles allowed to overlap.
-/// The former default was a process-wide mutex (one at a time): every
-/// first-use pipeline paid its MSL compile end to end with no overlap,
-/// even though Apple's compiler is a separate service and the pipeline
-/// preparation around it (translation, archive probes) is pure CPU.
-/// Two keeps compiler memory and driver pressure bounded while letting
-/// one compile overlap with another's preparation. Local Xenora policy;
-/// tune with `XENORA_PSO_LIBRARY_COMPILE_PARALLELISM`.
-pub(crate) const DEFAULT_LIBRARY_COMPILE_PARALLELISM: usize = 2;
+/// Default number of cold Metal library compiles allowed to overlap: the
+/// PSO-prewarm worker count (see [`prewarm_worker_count`]), matching the
+/// archive-miss default above. The former default was a process-wide
+/// mutex (one at a time): every first-use pipeline paid its MSL compile
+/// end to end with no overlap, even though Apple's compiler is a separate
+/// service and the pipeline preparation around it (translation, archive
+/// probes) is pure CPU. Sizing the gate to the prewarm pool keeps
+/// compiler memory and driver pressure bounded by the same policy that
+/// already bounds concurrent compiles, while letting every prewarm-sized
+/// burst overlap. Local Xenora policy; tune with
+/// `XENORA_PSO_LIBRARY_COMPILE_PARALLELISM`.
+pub(crate) fn default_library_compile_parallelism() -> usize {
+    prewarm_worker_count()
+}
 /// Upper clamp for `XENORA_PSO_LIBRARY_COMPILE_PARALLELISM`.
 pub(crate) const MAX_LIBRARY_COMPILE_PARALLELISM: usize = 8;
 
@@ -1321,7 +1357,7 @@ pub(crate) fn library_compile_permits_for(
         Some("1") => 1,
         _ => match override_env.and_then(|value| value.parse::<usize>().ok()) {
             Some(permits @ 1..=MAX_LIBRARY_COMPILE_PARALLELISM) => permits,
-            _ => DEFAULT_LIBRARY_COMPILE_PARALLELISM,
+            _ => default_library_compile_parallelism(),
         },
     }
 }
@@ -1372,8 +1408,9 @@ pub(crate) fn with_serial_library_compile<T>(compile: impl FnOnce() -> T) -> T {
 // create working pipelines. That load path never touches the bounded
 // library-compile gate above: only a true cold `newLibraryWithSource`
 // (no memory hit, no verified disk hit) takes the gate, which admits a
-// bounded number of overlapping compiles (default two; fully serial
-// under `XENORA_PSO_SERIAL_COMPILE=1`, unbounded under `=0`).
+// bounded number of overlapping compiles (by default the PSO-prewarm
+// worker count; fully serial under `XENORA_PSO_SERIAL_COMPILE=1`,
+// unbounded under `=0`).
 //
 // Only option shapes whose full varying input the digest captures are
 // eligible ([`library_options_cache_eligible`]): the sole in-tree
@@ -2967,6 +3004,7 @@ fn ensure_archive_object(inner: &ArchiveInner, state: &mut ArchiveState) -> bool
             }
             state.stats.opened_existing |= opened_existing;
             state.base_len = base_len;
+            state.quarantined = false;
             install_archive_object(inner, Some(archive));
             true
         }
@@ -2997,6 +3035,7 @@ fn ensure_archive_object(inner: &ArchiveInner, state: &mut ArchiveState) -> bool
                 state.base_len = 0;
                 state.serialized = false;
                 state.lazy_open_failed = false;
+                state.quarantined = true;
                 return true;
             }
             state.lazy_open_failed = true;
@@ -3109,6 +3148,7 @@ fn apply_completed_periodic_save(inner: &ArchiveInner, state: &mut ArchiveState)
                 fold_stats_for_replacement(state);
                 state.serialized = false;
                 state.base_len = replacement_base_len;
+                state.quarantined = false;
                 install_archive_object(inner, Some(fresh));
                 *inner
                     .source_path
@@ -3211,6 +3251,7 @@ fn apply_completed_save_on_writer(inner: &ArchiveInner) {
             fold_stats_for_replacement(&mut state);
             state.serialized = false;
             state.base_len = base_len;
+            state.quarantined = false;
             install_archive_object(inner, Some(fresh));
             *inner
                 .source_path
@@ -3286,6 +3327,12 @@ struct ArchiveState {
     /// don't retry the Metal open on every build (one log line per
     /// session per shard). Cleared by `detach_loaded_object_keeping_path`.
     lazy_open_failed: bool,
+    /// The shard file was quarantined as corrupt and the resident object is
+    /// the fresh empty rebuild target (see `ensure_archive_object`). Kept
+    /// resident like `lazy_open_failed` shards: the idle trim must not
+    /// detach a shard whose on-disk identity is still being rebuilt.
+    /// Cleared when a healthy archive is opened or saved again.
+    quarantined: bool,
     /// Serialized length of the file this shard object was opened from
     /// (zero for a fresh empty object): the base every size estimate
     /// for this object grows from, because a reopened archive keeps
@@ -3898,6 +3945,7 @@ impl PipelineBinaryArchive {
                 completed_save: None,
                 applied_save: None,
                 lazy_open_failed: false,
+                quarantined: false,
                 base_len,
                 bytes_per_add_estimate: DEFAULT_BYTES_PER_ADD_ESTIMATE,
                 bytes_per_add_measured: false,
@@ -3961,6 +4009,7 @@ impl PipelineBinaryArchive {
                     completed_save: None,
                     applied_save: None,
                     lazy_open_failed: false,
+                    quarantined: false,
                     base_len,
                     bytes_per_add_estimate: DEFAULT_BYTES_PER_ADD_ESTIMATE,
                     bytes_per_add_measured: false,
@@ -3984,13 +4033,40 @@ impl PipelineBinaryArchive {
         {
             return;
         }
-        let Some(path) = self
+        // A failed lazy open or a quarantined shard is mid-recovery, not
+        // idle-clean: keep it resident until it is opened or saved again.
+        if state.lazy_open_failed || state.quarantined {
+            return;
+        }
+        let periodic_path = self
             .inner
             .periodic_save_path
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-        else {
+            .clone();
+        let Some(path) = periodic_path else {
+            // A plain attach clears the periodic target, but the shard still
+            // remembers the file it was opened from. A fully clean shard can
+            // be detached through that source path: dropping the object
+            // loses nothing because there are no unsaved harvests and no
+            // pending or awaiting save. Never save to it from here -- only
+            // the periodic target may be written by the idle trim.
+            if state.serialized
+                || state.completed_save.is_some()
+                || state.stats.recorded_functions != 0
+            {
+                return;
+            }
+            let source = self
+                .inner
+                .source_path
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            if source.is_none() {
+                return;
+            }
+            install_archive_object(&self.inner, None);
             return;
         };
         if let Some(done) = state.completed_save.as_ref() {
@@ -5334,28 +5410,29 @@ mod tests {
         ArchiveSaveEnqueue, ArchiveState, AsyncSaveQueue, BINARY_ARCHIVE_LAYOUT_VERSION,
         BINARY_ARCHIVE_ROUTING_VERSION, BinaryArchiveStats, CachedLibraryLoad,
         CompletedArchiveSave, CountingSemaphore, DEFAULT_ARCHIVE_DIR_MAX_BYTES,
-        DEFAULT_BYTES_PER_ADD_ESTIMATE, DEFAULT_LIBRARY_COMPILE_PARALLELISM,
-        DEFAULT_MISS_BUILD_PARALLELISM, HARVEST_SIZE_BUDGET_BYTES, HarvestAdmission,
+        DEFAULT_BYTES_PER_ADD_ESTIMATE, HARVEST_SIZE_BUDGET_BYTES, HarvestAdmission,
         LIBRARY_CACHE_DIR_NAME, LruCache, MAX_ARCHIVE_BYTES, MAX_ATTACHED_BINARY_ARCHIVES,
-        MAX_BYTES_PER_ADD_ESTIMATE, MAX_HARVESTED_FUNCTIONS_PER_SHARD, MAX_MISS_BUILD_PARALLELISM,
-        MIN_BYTES_PER_ADD_ESTIMATE, OPEN_FAILURE_QUARANTINE_THRESHOLD, OpenFailureKind,
-        RENDER_ARCHIVE_AUTOSAVE_EVERY_ADDS, RENDER_ARCHIVE_AUTOSAVE_MIN_INTERVAL_MS,
-        RENDER_ARCHIVE_UNMEASURED_AUTOSAVE_EVERY_ADDS, Sha256,
-        apply_measured_bytes_per_add_estimate, archive_dir_max_bytes_from,
+        MAX_BYTES_PER_ADD_ESTIMATE, MAX_HARVESTED_FUNCTIONS_PER_SHARD,
+        MAX_LIBRARY_COMPILE_PARALLELISM, MAX_MISS_BUILD_PARALLELISM, MIN_BYTES_PER_ADD_ESTIMATE,
+        OPEN_FAILURE_QUARANTINE_THRESHOLD, OpenFailureKind, RENDER_ARCHIVE_AUTOSAVE_EVERY_ADDS,
+        RENDER_ARCHIVE_AUTOSAVE_MIN_INTERVAL_MS, RENDER_ARCHIVE_UNMEASURED_AUTOSAVE_EVERY_ADDS,
+        Sha256, apply_measured_bytes_per_add_estimate, archive_dir_max_bytes_from,
         archive_open_failure_kind, archive_writer_qos_keeping_from, binary_archive_identity_dir,
         build_slug_from_version_string, classify_io_error, cleanup_archive_dir_inner,
-        compile_options_fingerprint, ensure_not_serialized, fnv1a_64, fold_stats_for_replacement,
-        harvest_admission, is_quarantined_shard_name, is_uuid_metallib_name,
-        library_cache_dir_from_save_path, library_cache_id, library_cache_id_from_hasher,
-        library_compile_permits, library_compile_permits_for, library_manifest_matches,
-        library_manifest_path, library_metallib_path, library_options_cache_eligible,
-        load_cached_library, maybe_quarantine_after_open_failure, miss_build_permits_for,
-        msl_content_hasher, msl_content_id_cached, open_failure_count_path, os_build_slug,
-        periodic_save_debounce_due, persist_library_metallib, prune_quarantined_copies,
-        quarantine_corrupt_shard, read_open_failure_count, record_completed_save,
-        render_autosave_due, sanitize_device_slug, save_is_redundant, serialized_size_estimate,
-        shard_file_names, shard_index, sorted_library_function_names, stale_temp_pid,
-        take_flushable_save, updated_bytes_per_add_estimate, validate_attached_archive_count,
+        compile_options_fingerprint, default_library_compile_parallelism,
+        default_miss_build_parallelism, ensure_not_serialized, fnv1a_64,
+        fold_stats_for_replacement, harvest_admission, is_quarantined_shard_name,
+        is_uuid_metallib_name, library_cache_dir_from_save_path, library_cache_id,
+        library_cache_id_from_hasher, library_compile_permits, library_compile_permits_for,
+        library_manifest_matches, library_manifest_path, library_metallib_path,
+        library_options_cache_eligible, load_cached_library, maybe_quarantine_after_open_failure,
+        miss_build_permits_for, msl_content_hasher, msl_content_id_cached, open_failure_count_path,
+        os_build_slug, periodic_save_debounce_due, persist_library_metallib, prewarm_worker_count,
+        prewarm_worker_count_for, prune_quarantined_copies, quarantine_corrupt_shard,
+        read_open_failure_count, record_completed_save, render_autosave_due, sanitize_device_slug,
+        save_is_redundant, serialized_size_estimate, shard_file_names, shard_index,
+        sorted_library_function_names, stale_temp_pid, take_flushable_save,
+        updated_bytes_per_add_estimate, validate_attached_archive_count,
         validate_serialized_archive_len, with_serial_library_compile, write_library_manifest,
         write_open_failure_count,
     };
@@ -5509,6 +5586,7 @@ mod tests {
             completed_save: None,
             applied_save: None,
             lazy_open_failed: false,
+            quarantined: false,
             base_len: 0,
             bytes_per_add_estimate: DEFAULT_BYTES_PER_ADD_ESTIMATE,
             bytes_per_add_measured: false,
@@ -5701,6 +5779,7 @@ mod tests {
             completed_save: None,
             applied_save: None,
             lazy_open_failed: false,
+            quarantined: false,
             base_len: 0,
             bytes_per_add_estimate: DEFAULT_BYTES_PER_ADD_ESTIMATE,
             bytes_per_add_measured: false,
@@ -5816,6 +5895,7 @@ mod tests {
             completed_save: None,
             applied_save: None,
             lazy_open_failed: false,
+            quarantined: false,
             base_len: 0,
             bytes_per_add_estimate: DEFAULT_BYTES_PER_ADD_ESTIMATE,
             bytes_per_add_measured: false,
@@ -5860,6 +5940,7 @@ mod tests {
                 outcome: Ok(22),
             }),
             lazy_open_failed: false,
+            quarantined: false,
             base_len: 0,
             bytes_per_add_estimate: DEFAULT_BYTES_PER_ADD_ESTIMATE,
             bytes_per_add_measured: false,
@@ -6397,7 +6478,7 @@ mod tests {
         // Bounded default, and the explicit override inside its clamp.
         assert_eq!(
             miss_build_permits_for(None, None),
-            DEFAULT_MISS_BUILD_PARALLELISM
+            default_miss_build_parallelism()
         );
         assert_eq!(miss_build_permits_for(None, Some("3")), 3);
         assert_eq!(miss_build_permits_for(Some(""), Some("4")), 4);
@@ -6405,7 +6486,7 @@ mod tests {
         // (never to zero, which would deadlock every miss build).
         assert_eq!(
             miss_build_permits_for(None, Some("0")),
-            DEFAULT_MISS_BUILD_PARALLELISM
+            default_miss_build_parallelism()
         );
         assert_eq!(
             miss_build_permits_for(None, Some(&MAX_MISS_BUILD_PARALLELISM.to_string().leak())),
@@ -6413,11 +6494,11 @@ mod tests {
         );
         assert_eq!(
             miss_build_permits_for(None, Some("999")),
-            DEFAULT_MISS_BUILD_PARALLELISM
+            default_miss_build_parallelism()
         );
         assert_eq!(
             miss_build_permits_for(None, Some("many")),
-            DEFAULT_MISS_BUILD_PARALLELISM
+            default_miss_build_parallelism()
         );
     }
 
@@ -6511,19 +6592,54 @@ mod tests {
 
     #[test]
     fn library_compile_permits_table() {
-        assert_eq!(library_compile_permits_for(None, None), 2);
+        assert_eq!(
+            library_compile_permits_for(None, None),
+            default_library_compile_parallelism()
+        );
         assert_eq!(library_compile_permits_for(Some("1"), None), 1);
         assert_eq!(library_compile_permits_for(Some("0"), None), usize::MAX);
         assert_eq!(library_compile_permits_for(None, Some("3")), 3);
         assert_eq!(
             library_compile_permits_for(None, Some("0")),
-            DEFAULT_LIBRARY_COMPILE_PARALLELISM
+            default_library_compile_parallelism()
         );
         assert_eq!(
             library_compile_permits_for(None, Some("99")),
-            DEFAULT_LIBRARY_COMPILE_PARALLELISM
+            default_library_compile_parallelism()
         );
         assert_eq!(library_compile_permits_for(Some("1"), Some("8")), 1);
+    }
+
+    #[test]
+    fn cold_compile_defaults_track_the_prewarm_worker_count() {
+        // The mirrored prewarm pool formula: two cores reserved for the
+        // guest and host runtime, capped at six.
+        assert_eq!(prewarm_worker_count_for(0), 2);
+        assert_eq!(prewarm_worker_count_for(1), 2);
+        assert_eq!(prewarm_worker_count_for(2), 2);
+        assert_eq!(prewarm_worker_count_for(3), 2);
+        assert_eq!(prewarm_worker_count_for(4), 2);
+        assert_eq!(prewarm_worker_count_for(7), 5);
+        assert_eq!(prewarm_worker_count_for(8), 6);
+        assert_eq!(prewarm_worker_count_for(16), 6);
+        assert_eq!(prewarm_worker_count_for(usize::MAX), 6);
+
+        // Both cold-compile gates default to this machine's prewarm count,
+        // which stays inside their override clamps.
+        let prewarm = prewarm_worker_count();
+        assert_eq!(default_miss_build_parallelism(), prewarm);
+        assert_eq!(default_library_compile_parallelism(), prewarm);
+        assert!(prewarm <= MAX_MISS_BUILD_PARALLELISM);
+        assert!(prewarm <= MAX_LIBRARY_COMPILE_PARALLELISM);
+        assert_eq!(miss_build_permits_for(None, None), prewarm);
+        assert_eq!(library_compile_permits_for(None, None), prewarm);
+
+        // An explicit override still wins over the default, and the legacy
+        // serial switch still dominates the override.
+        assert_eq!(miss_build_permits_for(None, Some("3")), 3);
+        assert_eq!(library_compile_permits_for(None, Some("3")), 3);
+        assert_eq!(miss_build_permits_for(Some("1"), Some("3")), 1);
+        assert_eq!(library_compile_permits_for(Some("1"), Some("3")), 1);
     }
 
     fn sha256_hex(data: &[u8]) -> String {
@@ -7201,6 +7317,54 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Device-gated: a clean, idle shard whose periodic-save target was
+    /// cleared (a plain attach) still detaches through its remembered source
+    /// path. The trim only detaches -- it never writes that path, because it
+    /// was not the periodic target.
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    #[test]
+    fn idle_trim_detaches_clean_shard_through_source_path_without_periodic_target() {
+        use objc2_metal::MTLCreateSystemDefaultDevice;
+
+        let device = MTLCreateSystemDefaultDevice().expect("Metal device should open");
+        let dir = archive_cleanup_test_dir("trim");
+        let path = dir.join("shard-00.metallib");
+        let archive =
+            super::PipelineBinaryArchive::deferred(&device, &path).expect("deferred shard");
+        // Materialize it from the remembered source path under the shard lock.
+        drop(archive.lock_for_search());
+        assert!(
+            archive
+                .inner
+                .archive
+                .lock()
+                .expect("archive slot")
+                .is_some(),
+            "the search lock materialized the deferred shard"
+        );
+        // A plain attach leaves no periodic-save target.
+        archive.set_periodic_save_path(None);
+        {
+            let mut state = archive.inner.state.lock().expect("shard state");
+            state.last_search = Instant::now() - Duration::from_secs(60);
+        }
+        archive.trim_if_idle(true);
+        assert!(
+            archive
+                .inner
+                .archive
+                .lock()
+                .expect("archive slot")
+                .is_none(),
+            "clean idle shard is detached through its source path"
+        );
+        assert!(
+            !path.exists(),
+            "the trim detaches without writing the non-periodic source path"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn open_failure_classification_separates_corruption_from_transient_errors() {
         use OpenFailureKind::{Corrupt, Transient, Unclassified};
@@ -7525,6 +7689,7 @@ mod tests {
             completed_save: None,
             applied_save: None,
             lazy_open_failed: false,
+            quarantined: false,
             base_len: 100,
             bytes_per_add_estimate: DEFAULT_BYTES_PER_ADD_ESTIMATE,
             bytes_per_add_measured: true,

@@ -103,9 +103,12 @@ fn allocate_deferred_pipeline(
 // was reached. The extraction is a pure function of (stage, container
 // bytes) -- it reads no guest memory, no live backend and no env opt-in
 // -- so a SHA-256 content key is sound, following the V44 plan-cache
-// precedent in `phoenix_v44_parts/plan_cache.rs`. Callers receive clones
-// and may truncate `program.code`, so a hit can never be poisoned by an
-// earlier caller's mutation. Only the extraction result is cached:
+// precedent in `phoenix_v44_parts/plan_cache.rs`. The cache holds
+// `Arc<[PhoenixV3Program]>`, so a hit is one refcount bump instead of a
+// deep clone of every program; a caller that must mutate (the V33B path
+// truncates `program.code`) clones exactly the one program it changes,
+// so a hit can never be poisoned by an earlier caller's mutation. Only
+// the extraction result is cached:
 // container admission (V36/V33B acceptance), `phoenix_v70_capture_slot86`
 // and native compilation still run per attempt, and failures of native
 // creation are never memoized (a backend installed later must be able to
@@ -122,7 +125,7 @@ struct Slot86NumericCache {
         Vec<u8>,
         (
             usize,
-            Result<Vec<crate::cci::PhoenixV3Program>, &'static str>,
+            Result<Arc<[crate::cci::PhoenixV3Program]>, &'static str>,
         ),
     >,
     /// Summed charged bytes of all entries (key + value, see
@@ -139,13 +142,15 @@ static SLOT86_NUMERIC_CACHE: Mutex<Slot86NumericCache> = Mutex::new(Slot86Numeri
 });
 
 fn slot86_numeric_cache_value_bytes(
-    value: &Result<Vec<crate::cci::PhoenixV3Program>, &'static str>,
+    value: &Result<Arc<[crate::cci::PhoenixV3Program]>, &'static str>,
 ) -> usize {
     match value {
         Err(_) => std::mem::size_of::<&'static str>(),
         Ok(programs) => {
-            let mut total = std::mem::size_of_val(programs.as_slice());
-            for program in programs {
+            // Charge the shared allocation's payload once per entry; the
+            // Arc control block is a fixed per-entry cost.
+            let mut total = std::mem::size_of::<Arc<[crate::cci::PhoenixV3Program]>>();
+            for program in programs.iter() {
                 total = total
                     .saturating_add(std::mem::size_of_val(program))
                     .saturating_add(program.code.len())
@@ -159,7 +164,7 @@ fn slot86_numeric_cache_value_bytes(
 
 fn slot86_numeric_cache_entry_bytes(
     key: &[u8],
-    value: &Result<Vec<crate::cci::PhoenixV3Program>, &'static str>,
+    value: &Result<Arc<[crate::cci::PhoenixV3Program]>, &'static str>,
 ) -> usize {
     key.len()
         .saturating_add(slot86_numeric_cache_value_bytes(value))
@@ -183,7 +188,7 @@ fn slot86_numeric_cache_key(stage: crate::cci::ShaderStage, blob: &[u8]) -> Vec<
 
 fn slot86_numeric_cache_get(
     key: &[u8],
-) -> Option<Result<Vec<crate::cci::PhoenixV3Program>, &'static str>> {
+) -> Option<Result<Arc<[crate::cci::PhoenixV3Program]>, &'static str>> {
     match SLOT86_NUMERIC_CACHE.lock() {
         Ok(mut cache) => cache.map.get(key).map(|(_, value)| value.clone()),
         Err(_) => None,
@@ -192,7 +197,7 @@ fn slot86_numeric_cache_get(
 
 fn slot86_numeric_cache_put(
     key: Vec<u8>,
-    value: Result<Vec<crate::cci::PhoenixV3Program>, &'static str>,
+    value: Result<Arc<[crate::cci::PhoenixV3Program]>, &'static str>,
 ) {
     let entry_bytes = slot86_numeric_cache_entry_bytes(&key, &value);
     // An entry that alone exceeds the budget is never cached (and must
@@ -224,7 +229,7 @@ fn slot86_numeric_cache_put(
 fn slot86_extract_numeric_cached(
     blob: &[u8],
     expected: crate::cci::ShaderStage,
-) -> Result<Vec<crate::cci::PhoenixV3Program>, &'static str> {
+) -> Result<Arc<[crate::cci::PhoenixV3Program]>, &'static str> {
     let key = slot86_stage_blob_digest(expected, blob);
     slot86_extract_numeric_cached_with_key(blob, expected, &key)
 }
@@ -236,53 +241,103 @@ fn slot86_extract_numeric_cached_with_key(
     blob: &[u8],
     expected: crate::cci::ShaderStage,
     key: &[u8],
-) -> Result<Vec<crate::cci::PhoenixV3Program>, &'static str> {
+) -> Result<Arc<[crate::cci::PhoenixV3Program]>, &'static str> {
     if let Some(cached) = slot86_numeric_cache_get(key) {
         return cached;
     }
-    let result = crate::cci::phoenix_v3_extract_numeric_programs(blob, expected);
+    let result: Result<Arc<[crate::cci::PhoenixV3Program]>, &'static str> =
+        crate::cci::phoenix_v3_extract_numeric_programs(blob, expected).map(Arc::from);
     slot86_numeric_cache_put(key.to_vec(), result.clone());
     result
 }
 
-// SLOT86_AUTHORED_PARSE_FAILURES: memoize `ConsoleShader::parse`
-// failures by content key. Guest containers here are numeric XDAT:
-// the authored (DXIL) parser fails per shader per creation -- tens
+// SLOT86_AUTHORED_PARSE_MEMO: memoize `ConsoleShader::parse`
+// outcomes by content key. Guest containers here are numeric XDAT:
+// the authored (DXIL) parser runs per shader per creation -- tens
 // of thousands of PSO creations over a few hundred distinct
 // containers -- before the numeric-cached fallback above ever
-// runs. A success cannot be cached: `ConsoleShader<'a>` borrows
-// the blob. A failure is content-determined, though:
-// `ConsoleShader::parse` (`cci.rs:710`) is a pure function of
+// runs. `ConsoleShader::parse` (`cci.rs:710`) is a pure function of
 // `(bytes, expected)` -- it calls only `DxbcContainer::parse`,
 // `DxilEnvelope::parse`, `XbchRecord::parse`, `parse_xr2s` and
 // `FssmMetadata::parse` on its inputs, and `cci.rs` contains no
 // `std::env`, filesystem, clock, randomness or static state -- so
-// identical `(stage, blob)` always yields the same `Err`, and
-// remembering the failure is semantically transparent (always-on,
-// no env gate). The key reuses `slot86_numeric_cache_key` (stage +
-// length + blob, digest via `graphics_cache_digest`): the same
-// content addressing as the numeric cache. On a memo hit the
-// caller feeds a synthesized `Err` into the exact branch a real
-// parse failure takes (numeric fallback, then the trace-only
-// diagnostics), so the only observable difference is the error
-// text in the trace-gated line that names the original parse
-// error. Bounded exactly like the numeric cache: an entry cap
-// plus a charged byte budget, evicting least-recently-used keys
-// until the new key fits; an evicted failure
-// is simply re-parsed on its next attempt, and a poisoned lock
-// degrades to a miss, as in `slot86_numeric_cache_get`.
-const SLOT86_AUTHORED_PARSE_FAIL_MAX: usize = 4096;
-const SLOT86_AUTHORED_PARSE_FAIL_BYTE_BUDGET: usize = crate::graphics::GRAPHICS_CACHE_LIMIT;
+// identical `(stage, blob)` always yields the same outcome, and
+// remembering it is semantically transparent (always-on, no env
+// gate). A success borrows the caller's blob (`ConsoleShader<'a>`),
+// so the memo stores an owned form (native code as `Cow::Owned`)
+// and a hit returns a clone of it, skipping the parse itself.
+// The key reuses `slot86_numeric_cache_key` (stage + length + blob,
+// digest via `graphics_cache_digest`): the same content addressing
+// as the numeric cache. On a failure hit the caller feeds a
+// synthesized `Err` into the exact branch a real parse failure takes
+// (numeric fallback, then the trace-only diagnostics), so the only
+// observable difference is the error text in the trace-gated line
+// that names the original parse error. Bounded exactly like the
+// numeric cache: an entry cap plus a charged byte budget, evicting
+// least-recently-used keys until the new entry fits; an evicted
+// outcome is simply recomputed on its next attempt, and a poisoned
+// lock degrades to a miss, as in `slot86_numeric_cache_get`.
+const SLOT86_AUTHORED_PARSE_MAX: usize = 4096;
+const SLOT86_AUTHORED_PARSE_BYTE_BUDGET: usize = crate::graphics::GRAPHICS_CACHE_LIMIT;
 
-struct Slot86AuthoredParseFailures {
-    set: crate::graphics::Lru<Vec<u8>, ()>,
-    /// Summed key bytes of all remembered failures (each key is a
-    /// digest, so this tracks `set.len()` times the digest size);
-    /// maintained on every insert/evict so the budget check is O(1).
+/// One remembered authored-parse outcome. A success owns its native
+/// code so it can outlive the blob it was parsed from.
+#[derive(Clone)]
+enum Slot86AuthoredParse {
+    Failed,
+    Parsed(Box<crate::cci::ConsoleShader<'static>>),
+}
+
+fn slot86_authored_parse_value_bytes(value: &Slot86AuthoredParse) -> usize {
+    match value {
+        Slot86AuthoredParse::Failed => 0,
+        Slot86AuthoredParse::Parsed(shader) => {
+            let mut total = std::mem::size_of_val(&**shader);
+            for program in &shader.native {
+                total = total.saturating_add(program.code.len());
+            }
+            total.saturating_add(
+                shader
+                    .entry_tags
+                    .len()
+                    .saturating_mul(std::mem::size_of::<[u8; 4]>()),
+            )
+        }
+    }
+}
+
+/// Owned form of a parsed shader: every borrowed native program is
+/// copied so the value can live in the process-wide memo.
+fn slot86_console_shader_into_owned(
+    shader: crate::cci::ConsoleShader<'_>,
+) -> crate::cci::ConsoleShader<'static> {
+    crate::cci::ConsoleShader {
+        stage: shader.stage,
+        shader_model: shader.shader_model,
+        dxil_version: shader.dxil_version,
+        metadata: shader.metadata,
+        native: shader
+            .native
+            .into_iter()
+            .map(|program| crate::cci::NativeProgram {
+                stage: program.stage,
+                code: std::borrow::Cow::Owned(program.code.into_owned()),
+            })
+            .collect(),
+        entry_tags: shader.entry_tags,
+    }
+}
+
+struct Slot86AuthoredParseMemo {
+    set: crate::graphics::Lru<Vec<u8>, Slot86AuthoredParse>,
+    /// Summed charged bytes (key plus value, see
+    /// `slot86_authored_parse_value_bytes`) of all remembered
+    /// outcomes; maintained on every insert/replace/evict so the
+    /// budget check is O(1).
     bytes: usize,
 }
 
-impl Slot86AuthoredParseFailures {
+impl Slot86AuthoredParseMemo {
     const fn new() -> Self {
         Self {
             set: crate::graphics::Lru::new(),
@@ -291,63 +346,114 @@ impl Slot86AuthoredParseFailures {
     }
 
     fn contains(&self, key: &[u8]) -> bool {
-        self.set.contains_key(&key.to_vec())
+        // `Lru::contains_key` borrows the key: the digest is already a
+        // slice, so a lookup needs no `to_vec` copy.
+        self.set.contains_key(key)
     }
 
-    fn insert(&mut self, key: Vec<u8>) {
-        self.insert_capped(
+    fn get(&self, key: &[u8]) -> Option<Slot86AuthoredParse> {
+        self.set.peek(key).cloned()
+    }
+
+    fn insert_failure(&mut self, key: Vec<u8>) {
+        self.insert_value_capped(
             key,
-            SLOT86_AUTHORED_PARSE_FAIL_MAX,
-            SLOT86_AUTHORED_PARSE_FAIL_BYTE_BUDGET,
+            Slot86AuthoredParse::Failed,
+            SLOT86_AUTHORED_PARSE_MAX,
+            SLOT86_AUTHORED_PARSE_BYTE_BUDGET,
         );
     }
 
+    fn insert_success(&mut self, key: Vec<u8>, shader: crate::cci::ConsoleShader<'static>) {
+        self.insert_value_capped(
+            key,
+            Slot86AuthoredParse::Parsed(Box::new(shader)),
+            SLOT86_AUTHORED_PARSE_MAX,
+            SLOT86_AUTHORED_PARSE_BYTE_BUDGET,
+        );
+    }
+
+    /// Failure-only insert with explicit bounds, used by the cap tests.
     fn insert_capped(&mut self, key: Vec<u8>, max_entries: usize, byte_budget: usize) {
-        let entry_bytes = key.len();
-        // A key that alone exceeds the budget is never remembered
+        self.insert_value_capped(key, Slot86AuthoredParse::Failed, max_entries, byte_budget);
+    }
+
+    fn insert_value_capped(
+        &mut self,
+        key: Vec<u8>,
+        value: Slot86AuthoredParse,
+        max_entries: usize,
+        byte_budget: usize,
+    ) {
+        let entry_bytes = key
+            .len()
+            .saturating_add(slot86_authored_parse_value_bytes(&value));
+        // An entry that alone exceeds the budget is never remembered
         // (and must not evict useful entries trying to fit), and a
         // zero entry cap remembers nothing; the caller still gets
-        // the freshly computed failure either way.
+        // the freshly computed outcome either way.
         if entry_bytes > byte_budget || max_entries == 0 {
             return;
         }
-        if self.set.remove(&key).is_some() {
-            self.bytes = self.bytes.saturating_sub(entry_bytes);
+        if let Some(old) = self.set.remove(&key) {
+            self.bytes = self.bytes.saturating_sub(
+                key.len()
+                    .saturating_add(slot86_authored_parse_value_bytes(&old)),
+            );
         }
         while self.set.len() >= max_entries || self.bytes.saturating_add(entry_bytes) > byte_budget
         {
-            let Some((evicted, ())) = self.set.pop_lru() else {
+            let Some((evicted, old)) = self.set.pop_lru() else {
                 break;
             };
-            self.bytes = self.bytes.saturating_sub(evicted.len());
+            self.bytes = self.bytes.saturating_sub(
+                evicted
+                    .len()
+                    .saturating_add(slot86_authored_parse_value_bytes(&old)),
+            );
         }
         self.bytes = self.bytes.saturating_add(entry_bytes);
-        self.set.insert(key, ());
+        self.set.insert(key, value);
     }
 }
 
-static SLOT86_AUTHORED_PARSE_FAILURES: Mutex<Slot86AuthoredParseFailures> =
-    Mutex::new(Slot86AuthoredParseFailures::new());
+static SLOT86_AUTHORED_PARSE_MEMO: Mutex<Slot86AuthoredParseMemo> =
+    Mutex::new(Slot86AuthoredParseMemo::new());
 
-fn slot86_authored_parse_failure_contains(key: &[u8]) -> bool {
-    match SLOT86_AUTHORED_PARSE_FAILURES.lock() {
-        Ok(failures) => failures.contains(key),
-        Err(_) => false,
+fn slot86_authored_parse_memo_get(key: &[u8]) -> Option<Slot86AuthoredParse> {
+    match SLOT86_AUTHORED_PARSE_MEMO.lock() {
+        Ok(memo) => memo.get(key),
+        Err(_) => None,
     }
+}
+
+/// Whether this exact `(stage, blob)` is remembered as a failed parse.
+fn slot86_authored_parse_failure_contains(key: &[u8]) -> bool {
+    matches!(
+        slot86_authored_parse_memo_get(key),
+        Some(Slot86AuthoredParse::Failed)
+    )
 }
 
 fn slot86_authored_parse_remember_failure(key: Vec<u8>) {
-    if let Ok(mut failures) = SLOT86_AUTHORED_PARSE_FAILURES.lock() {
-        failures.insert(key);
+    if let Ok(mut memo) = SLOT86_AUTHORED_PARSE_MEMO.lock() {
+        memo.insert_failure(key);
     }
 }
 
-/// Runs the authored parse unless this exact `(stage, blob)` is
-/// already remembered as a failure, in which case the parse is
-/// skipped and a synthesized `Err` is returned (see the cache
-/// comment above for why that is transparent). Only failures are
-/// remembered; a success is re-parsed per attempt because it
-/// borrows the caller's blob.
+fn slot86_authored_parse_remember_success(
+    key: Vec<u8>,
+    shader: crate::cci::ConsoleShader<'static>,
+) {
+    if let Ok(mut memo) = SLOT86_AUTHORED_PARSE_MEMO.lock() {
+        memo.insert_success(key, shader);
+    }
+}
+
+/// Runs the authored parse unless this exact `(stage, blob)` already
+/// has a remembered outcome: a failure returns a synthesized `Err`
+/// (see the cache comment above for why that is transparent) and a
+/// success returns the memoized owned clone instead of re-parsing.
 fn slot86_console_shader_parse_memoized<'a>(
     blob: &'a [u8],
     expected: crate::cci::ShaderStage,
@@ -372,14 +478,24 @@ fn slot86_console_shader_parse_memoized_with_key<'a>(
         crate::cci::ShaderStage,
     ) -> Result<crate::cci::ConsoleShader<'a>, crate::cci::CciError>,
 ) -> Result<crate::cci::ConsoleShader<'a>, crate::cci::CciError> {
-    if slot86_authored_parse_failure_contains(key) {
-        return Err(crate::cci::CciError::Unsupported(
-            "authored parse failed for identical (stage, blob); memoized failure",
-        ));
+    match slot86_authored_parse_memo_get(key) {
+        Some(Slot86AuthoredParse::Failed) => {
+            return Err(crate::cci::CciError::Unsupported(
+                "authored parse failed for identical (stage, blob); memoized failure",
+            ));
+        }
+        // The memo owns its bytes, so the `'static` shader coerces to
+        // the caller's blob lifetime.
+        Some(Slot86AuthoredParse::Parsed(shader)) => return Ok(*shader),
+        None => {}
     }
     let result = parse(blob, expected);
-    if result.is_err() {
-        slot86_authored_parse_remember_failure(key.to_vec());
+    match &result {
+        Ok(shader) => {
+            let owned = slot86_console_shader_into_owned(shader.clone());
+            slot86_authored_parse_remember_success(key.to_vec(), owned);
+        }
+        Err(_) => slot86_authored_parse_remember_failure(key.to_vec()),
     }
     result
 }
@@ -5140,8 +5256,8 @@ fn slot86_create_pipeline_state(
                 // PHOENIX_V42_SLOT86_RESOURCE: failure of the authored parser
                 // is not a container rejection if numeric ingestion succeeds.
                 match slot86_extract_numeric_cached_with_key(blob, *expected, &digest) {
-                    Ok(mut programs) if programs.len() == 1 => {
-                        let mut program = programs.pop().unwrap();
+                    Ok(programs) if programs.len() == 1 => {
+                        let program = &programs[0];
                         // PHOENIX_V70_SLOT86_CAPTURE: record the numeric program
                         // exactly as the compiler will see it (pre-relocation,
                         // pre-fetch-link), deduplicated by content hash.
@@ -5167,7 +5283,10 @@ fn slot86_create_pipeline_state(
                                     program.record.resource_count
                                 );
                             }
-                            numeric.push(program);
+                            // `numeric` owns its programs, so this admission
+                            // copies the one program; the cached Arc is
+                            // untouched.
+                            numeric.push(program.clone());
                             continue;
                         }
                         if program.record.roots.iter().all(|r| r.kind == 1)
@@ -5179,6 +5298,11 @@ fn slot86_create_pipeline_state(
                             ) {
                                 Ok(code) => {
                                     let len = code.len();
+                                    // Only this program is mutated (truncated),
+                                    // so clone exactly it: the cached entry
+                                    // keeps the full extraction for later
+                                    // attempts.
+                                    let mut program = program.clone();
                                     program.code.truncate(len);
                                     if trace {
                                         eprintln!(
@@ -6305,17 +6429,27 @@ mod pso_tests {
             code: vec![1, 2, 3, 4],
         };
         let key = slot86_numeric_cache_key(crate::cci::ShaderStage::Vertex, b"pso-cache-test-blob");
-        slot86_numeric_cache_put(key.clone(), Ok(vec![program.clone()]));
-        let mut got = slot86_numeric_cache_get(&key)
+        slot86_numeric_cache_put(key.clone(), Ok(Arc::from(vec![program.clone()])));
+        let first = slot86_numeric_cache_get(&key)
             .expect("cache hit")
             .expect("cached Ok");
-        assert_eq!(got, vec![program]);
-        // Callers truncate the returned code (the V33B admission path); the
-        // cached entry must keep the full extraction.
-        got[0].code.truncate(2);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0], program);
+        // Two hits share one allocation: the cache hands out the Arc, not
+        // a deep copy of every program.
+        let second = slot86_numeric_cache_get(&key)
+            .expect("cache hit")
+            .expect("cached Ok");
+        assert!(Arc::ptr_eq(&first, &second), "hits must share the Arc");
+        // A caller that needs to mutate (the V33B admission path truncates
+        // the code) clones exactly the one program; the cached entry keeps
+        // the full extraction.
+        let mut caller = first[0].clone();
+        caller.code.truncate(2);
         let again = slot86_numeric_cache_get(&key)
             .expect("cache hit")
             .expect("cached Ok");
+        assert!(Arc::ptr_eq(&first, &again));
         assert_eq!(again[0].code, vec![1, 2, 3, 4]);
 
         // The stage is part of the key: the same bytes as a pixel container
@@ -6897,7 +7031,8 @@ mod pso_tests {
         );
         assert_eq!(attempts.get(), 3, "distinct stage must be attempted");
 
-        // Successes borrow the blob and are never memoized.
+        // Successes are memoized too: the borrowed result is stored in an
+        // owned form, so the repeat is served without re-parsing.
         let successes = Rc::new(Cell::new(0usize));
         let succeeding = |attempts: Rc<Cell<usize>>| {
             move |_blob: &[u8], stage: crate::cci::ShaderStage| {
@@ -6929,9 +7064,12 @@ mod pso_tests {
             )
             .is_ok()
         );
-        assert_eq!(successes.get(), 2, "success must be re-parsed per attempt");
-        assert!(!slot86_authored_parse_failure_contains(
-            &slot86_numeric_cache_key(crate::cci::ShaderStage::Vertex, blob_ok)
+        assert_eq!(successes.get(), 1, "success memo hit must skip the parse");
+        let ok_key = slot86_numeric_cache_key(crate::cci::ShaderStage::Vertex, blob_ok);
+        assert!(!slot86_authored_parse_failure_contains(&ok_key));
+        assert!(matches!(
+            slot86_authored_parse_memo_get(&ok_key),
+            Some(Slot86AuthoredParse::Parsed(_))
         ));
 
         // The real parser goes through the same wrapper: garbage
@@ -6965,7 +7103,7 @@ mod pso_tests {
 
         // Entry cap: inserting past the cap evicts the least recently
         // used key, mirroring `slot86_numeric_cache_put`.
-        let mut failures = Slot86AuthoredParseFailures::new();
+        let mut failures = Slot86AuthoredParseMemo::new();
         failures.insert_capped(key(0), 2, usize::MAX);
         failures.insert_capped(key(1), 2, usize::MAX);
         assert_eq!(failures.set.len(), 2);
@@ -6983,7 +7121,7 @@ mod pso_tests {
         assert_eq!(failures.bytes, 64);
 
         // Byte budget binds the same way.
-        let mut budgeted = Slot86AuthoredParseFailures::new();
+        let mut budgeted = Slot86AuthoredParseMemo::new();
         budgeted.insert_capped(key(3), usize::MAX, 40);
         budgeted.insert_capped(key(4), usize::MAX, 40);
         assert!(!budgeted.contains(&key(3)));

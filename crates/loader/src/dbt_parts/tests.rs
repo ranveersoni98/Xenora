@@ -1484,7 +1484,9 @@ fn only_shared_semantics_blocks_keep_decoded_instructions() {
         assert_eq!(actual.instructions_executed, 4);
         let profile = engine.profile();
         assert_eq!(profile.cached_source_bytes, 13);
-        assert_eq!(profile.retained_instruction_bytes, 2 * size_of::<Insn>());
+        // Only the shared DIV embeds its instruction address; the native HLT
+        // beside it is not retained.
+        assert_eq!(profile.retained_instruction_bytes, size_of::<Insn>());
     }
     assert_eq!(engine.metrics.blocks_compiled, 2);
     assert_eq!(engine.metrics.interpreter_fallbacks, 2);
@@ -1497,6 +1499,23 @@ fn only_shared_semantics_blocks_keep_decoded_instructions() {
     assert_eq!(actual.exit_reason, expected.exit_reason);
     assert_eq!(actual.final_state, expected.final_state);
     assert_eq!(actual.instructions_executed, 4);
+}
+
+#[test]
+fn retained_helper_instructions_exclude_native_neighbours() {
+    // One block: 62 native NOPs, a shared DIV, and HLT. Only the DIV embeds
+    // its instruction address, so only it may be retained; copying the whole
+    // block would pin all 64 instructions for the engine's life.
+    let mut code = vec![0x90u8; 62];
+    code.extend_from_slice(&[0x48, 0xF7, 0xF1, 0xF4]); // div rcx; hlt
+    let (mut engine, _, memory) = fixture(&code);
+    engine
+        .select_block(ENTRY, &memory, MAX_BLOCK_INSTRUCTIONS)
+        .unwrap();
+    let profile = engine.profile();
+    assert_eq!(profile.retained_instruction_bytes, size_of::<Insn>());
+    assert_eq!(engine.decoded_blocks.len(), 1);
+    assert_eq!(engine.decoded_blocks[0].len(), 1);
 }
 
 #[test]

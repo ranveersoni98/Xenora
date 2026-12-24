@@ -76,7 +76,7 @@
 //! `DisassociateCurrentThreadFromCallback` key on.
 
 use super::events::{TICKS_PER_MILLI, WAIT_TIMEOUT, Waitable};
-use super::threads::{RunState, ThreadRequest};
+use super::threads::{RunState, SchedulerHooks, ThreadRequest};
 use super::{
     ERROR_INVALID_PARAMETER, ERROR_NOT_ENOUGH_MEMORY, ERROR_NOT_SUPPORTED, KERNEL32, ServicesState,
 };
@@ -243,6 +243,22 @@ pub(crate) struct ThreadpoolState {
     /// `deadline_hint` holds an exact-or-conservative value (vs. the
     /// initial unknown state, where the probe must scan once).
     deadline_hint_valid: bool,
+    /// Completion event, advanced by every finished callback instance
+    /// (`finish_work`/`finish_timer`/`finish_wait`) and every reaped pool
+    /// or legacy worker (`refresh_pool_workers`/`refresh_legacy_workers`).
+    /// A parked threadpool wait used to re-arm a 1 ms poll deadline; it now
+    /// parks without one and is released when a completion advances the
+    /// scheduler wake generation, which also signals the condvar-backed
+    /// host park. A batch of completions forwards one wake.
+    completions: u64,
+    /// Highest `completions` value already forwarded as a wake.
+    completions_forwarded: u64,
+    /// Test hook: how many threadpool waits parked, and how many of those
+    /// parked with a timed poll deadline (the old 1 ms shape).
+    #[cfg(test)]
+    parks: u64,
+    #[cfg(test)]
+    poll_parks: u64,
 }
 
 impl ThreadpoolState {
@@ -350,6 +366,47 @@ impl ThreadpoolState {
             CallbackObject::Timer(id) => self.finish_timer(id, now),
             CallbackObject::Wait(id) => self.finish_wait(id),
         }
+        self.note_completion();
+    }
+
+    /// Record one completed callback or reaped worker in the completion
+    /// event. The wake itself is forwarded in one batch by
+    /// [`Self::notify_completions`].
+    fn note_completion(&mut self) {
+        self.completions = self.completions.wrapping_add(1);
+    }
+
+    /// Drain the completion event: true when something completed since the
+    /// last drain. Callers forward exactly one wake per batch.
+    fn drain_completions(&mut self) -> bool {
+        if self.completions == self.completions_forwarded {
+            return false;
+        }
+        self.completions_forwarded = self.completions;
+        true
+    }
+
+    /// Forward a completion batch to the scheduler wake generation (the
+    /// event the condvar-backed host park and the cooperative retry both
+    /// wait on). One bump covers every completion drained together.
+    fn notify_completions(&mut self, hooks: &SchedulerHooks) {
+        if self.drain_completions() {
+            hooks.bump_wake_generation();
+        }
+    }
+
+    /// Test hook for the park shape: counts a parked wait and whether it
+    /// still armed a timed poll deadline.
+    fn note_park(&mut self, deadline: Option<u64>) {
+        #[cfg(test)]
+        {
+            self.parks = self.parks.saturating_add(1);
+            if deadline.is_some() {
+                self.poll_parks = self.poll_parks.saturating_add(1);
+            }
+        }
+        #[cfg(not(test))]
+        let _ = deadline;
     }
 
     /// Associated count for `object` excluding the calling thread's own
@@ -537,11 +594,15 @@ impl ThreadpoolState {
             }
             !ended
         });
+        let reaped = finished.len();
         for timer in finished.into_iter().flatten() {
             if let Some(entry) = self.legacy_timers.get_mut(&timer) {
                 entry.running = entry.running.saturating_sub(1);
             }
             self.remove_legacy_timer_if_finished(timer);
+        }
+        for _ in 0..reaped {
+            self.note_completion();
         }
     }
 
@@ -549,8 +610,9 @@ impl ThreadpoolState {
     /// whose guest thread object now reports an exit code. The instance
     /// is ended only when its token and object still match the worker's,
     /// so a TEB slot reused before this refresh cannot end a newer
-    /// thread's instance (or double-release this worker's counts).
-    fn refresh_pool_workers(&mut self, now: u64) {
+    /// thread's instance (or double-release this worker's counts). Every
+    /// reaped worker is a completion, forwarded as one batched wake.
+    fn refresh_pool_workers(&mut self, now: u64, hooks: &SchedulerHooks) {
         let mut finished = Vec::new();
         self.pool_workers.retain(|worker| {
             let ended = matches!(
@@ -568,6 +630,7 @@ impl ThreadpoolState {
         for (teb, token, kind) in finished {
             self.end_instance_for_token(teb, token, kind, now);
         }
+        self.notify_completions(hooks);
     }
 
     fn remove_legacy_timer_if_finished(&mut self, id: u64) {
@@ -1332,7 +1395,7 @@ fn start_work_wait(
     }
     let now = state.clock.performance_count();
     let mut tp = state.threadpool().lock().expect("threadpool state");
-    tp.refresh_pool_workers(now);
+    tp.refresh_pool_workers(now, &state.hooks);
     if !tp.works.contains_key(&work) {
         return Ok(CallbackStart::Return(0));
     }
@@ -1349,24 +1412,21 @@ fn start_work_wait(
     if associated > 0 {
         // Associated callbacks (pool workers spawned by the pump, or
         // another waiter draining inline) own this object's callbacks
-        // now. Block and retry on a short deadline instead of draining
-        // inline beside them, so this wait returns only once queued and
-        // associated counts reach zero. A callback that disassociated
-        // itself no longer counts and does not block the wait. With
-        // `cancel`, the retry re-runs the (idempotent) cancellation
-        // above and then observes the drained object.
+        // now. Block and retry instead of draining inline beside them,
+        // so this wait returns only once queued and associated counts
+        // reach zero. A callback that disassociated itself no longer
+        // counts and does not block the wait. With `cancel`, the retry
+        // re-runs the (idempotent) cancellation above and then observes
+        // the drained object. No poll deadline: the completion event
+        // (finish_*/refresh_pool_workers) wakes the parked thread.
+        tp.note_park(None);
         drop(tp);
         state
             .threads
             .lock()
             .expect("guest thread table")
             .waits
-            .insert(
-                teb,
-                super::threads::Pending::Threadpool {
-                    deadline: Some(now.saturating_add(TICKS_PER_MILLI)),
-                },
-            );
+            .insert(teb, super::threads::Pending::Threadpool { deadline: None });
         return Err(ExitReason::GuestBlocked);
     }
     if pending == 0 {
@@ -1426,9 +1486,10 @@ impl CallbackTask for WorkWait {
     ) -> Result<CallbackStep, ExitReason> {
         let now = self.state.clock.performance_count();
         let mut tp = self.state.threadpool().lock().expect("threadpool state");
-        tp.refresh_pool_workers(now);
+        tp.refresh_pool_workers(now, &self.state.hooks);
         if !self.ended {
             tp.end_instance(teb, now);
+            tp.notify_completions(&self.state.hooks);
             self.ended = true;
             tp.note_drain_progress(CallbackObject::Work(self.work));
         }
@@ -1456,18 +1517,14 @@ impl CallbackTask for WorkWait {
         // A disassociated escape worker does not hold the wait.
         let associated = tp.works.get(&self.work).map_or(0, |work| work.associated);
         if associated > 0 {
+            tp.note_park(None);
             drop(tp);
             self.state
                 .threads
                 .lock()
                 .expect("guest thread table")
                 .waits
-                .insert(
-                    teb,
-                    super::threads::Pending::Threadpool {
-                        deadline: Some(now.saturating_add(TICKS_PER_MILLI)),
-                    },
-                );
+                .insert(teb, super::threads::Pending::Threadpool { deadline: None });
             return Err(ExitReason::GuestBlocked);
         }
         tp.end_inline_drainer(CallbackObject::Work(self.work));
@@ -1493,7 +1550,7 @@ fn start_timer_wait(
     }
     let now = state.clock.performance_count();
     let mut tp = state.threadpool().lock().expect("threadpool state");
-    tp.refresh_pool_workers(now);
+    tp.refresh_pool_workers(now, &state.hooks);
     if !tp.timers.contains_key(&timer) {
         state
             .threads
@@ -1522,22 +1579,18 @@ fn start_timer_wait(
     if associated > 0 {
         // An associated pool worker (or another waiter) owns the
         // callbacks; block and retry instead of draining inline beside
-        // them. A disassociated callback does not hold the wait.
-        let deadline = tp
-            .any_timer_due(timer, now)
-            .unwrap_or_else(|| now.saturating_add(TICKS_PER_MILLI));
+        // them. A disassociated callback does not hold the wait. A due
+        // timer keeps its real deadline; association alone is released
+        // by the completion event.
+        let deadline = tp.any_timer_due(timer, now);
+        tp.note_park(deadline);
         drop(tp);
         state
             .threads
             .lock()
             .expect("guest thread table")
             .waits
-            .insert(
-                teb,
-                super::threads::Pending::Threadpool {
-                    deadline: Some(deadline),
-                },
-            );
+            .insert(teb, super::threads::Pending::Threadpool { deadline });
         return Err(ExitReason::GuestBlocked);
     }
     if let Some((id, callback, context)) = tp.pop_timer(timer, now) {
@@ -1574,20 +1627,17 @@ fn start_timer_wait(
         CallbackObject::Timer(timer),
         tp.timers.get(&timer).map_or(0, |timer| timer.associated),
     ) != 0;
+    if deadline.is_some() || associated {
+        tp.note_park(deadline);
+    }
     drop(tp);
     if deadline.is_some() || associated {
-        let deadline = deadline.unwrap_or_else(|| now.saturating_add(TICKS_PER_MILLI));
         state
             .threads
             .lock()
             .expect("guest thread table")
             .waits
-            .insert(
-                teb,
-                super::threads::Pending::Threadpool {
-                    deadline: Some(deadline),
-                },
-            );
+            .insert(teb, super::threads::Pending::Threadpool { deadline });
         return Err(ExitReason::GuestBlocked);
     }
     state
@@ -1608,9 +1658,10 @@ impl CallbackTask for TimerWait {
     ) -> Result<CallbackStep, ExitReason> {
         let now = self.state.clock.performance_count();
         let mut tp = self.state.threadpool().lock().expect("threadpool state");
-        tp.refresh_pool_workers(now);
+        tp.refresh_pool_workers(now, &self.state.hooks);
         if !self.ended {
             tp.end_instance(teb, now);
+            tp.notify_completions(&self.state.hooks);
             self.ended = true;
             tp.note_drain_progress(CallbackObject::Timer(self.timer));
         }
@@ -1637,18 +1688,14 @@ impl CallbackTask for TimerWait {
             .get(&self.timer)
             .map_or(0, |timer| timer.associated);
         if associated > 0 {
+            tp.note_park(None);
             drop(tp);
             self.state
                 .threads
                 .lock()
                 .expect("guest thread table")
                 .waits
-                .insert(
-                    teb,
-                    super::threads::Pending::Threadpool {
-                        deadline: Some(now.saturating_add(TICKS_PER_MILLI)),
-                    },
-                );
+                .insert(teb, super::threads::Pending::Threadpool { deadline: None });
             return Err(ExitReason::GuestBlocked);
         }
         tp.end_inline_drainer(CallbackObject::Timer(self.timer));
@@ -1673,7 +1720,7 @@ fn start_wait_wait(
         return Ok(CallbackStart::Return(0));
     }
     let mut tp = state.threadpool().lock().expect("threadpool state");
-    tp.refresh_pool_workers(state.clock.performance_count());
+    tp.refresh_pool_workers(state.clock.performance_count(), &state.hooks);
     if !tp.waits.contains_key(&wait) {
         state
             .threads
@@ -1700,21 +1747,15 @@ fn start_wait_wait(
     );
     if associated > 0 {
         let now = state.clock.performance_count();
-        let poll_deadline = tp
-            .wait_deadline(wait, now)
-            .unwrap_or_else(|| now.saturating_add(TICKS_PER_MILLI));
+        let deadline = tp.wait_deadline(wait, now);
+        tp.note_park(deadline);
         drop(tp);
         state
             .threads
             .lock()
             .expect("guest thread table")
             .waits
-            .insert(
-                teb,
-                super::threads::Pending::Threadpool {
-                    deadline: Some(poll_deadline),
-                },
-            );
+            .insert(teb, super::threads::Pending::Threadpool { deadline });
         return Err(ExitReason::GuestBlocked);
     }
     if let Some((id, callback, context, wait_result)) = tp.pop_wait_ready(wait, state, teb) {
@@ -1753,20 +1794,17 @@ fn start_wait_wait(
         CallbackObject::Wait(wait),
         tp.waits.get(&wait).map_or(0, |w| w.associated),
     ) != 0;
+    if has_pending || associated {
+        tp.note_park(deadline);
+    }
     drop(tp);
     if has_pending || associated {
-        let poll_deadline = deadline.or_else(|| Some(now.saturating_add(TICKS_PER_MILLI)));
         state
             .threads
             .lock()
             .expect("guest thread table")
             .waits
-            .insert(
-                teb,
-                super::threads::Pending::Threadpool {
-                    deadline: poll_deadline,
-                },
-            );
+            .insert(teb, super::threads::Pending::Threadpool { deadline });
         return Err(ExitReason::GuestBlocked);
     }
     state
@@ -1787,9 +1825,10 @@ impl CallbackTask for WaitWait {
     ) -> Result<CallbackStep, ExitReason> {
         let now = self.state.clock.performance_count();
         let mut tp = self.state.threadpool().lock().expect("threadpool state");
-        tp.refresh_pool_workers(now);
+        tp.refresh_pool_workers(now, &self.state.hooks);
         if !self.ended {
             tp.end_instance(teb, now);
+            tp.notify_completions(&self.state.hooks);
             self.ended = true;
             tp.note_drain_progress(CallbackObject::Wait(self.wait));
         }
@@ -1815,18 +1854,14 @@ impl CallbackTask for WaitWait {
         // and retry instead of returning before them (see WorkWait).
         let associated = tp.waits.get(&self.wait).map_or(0, |wait| wait.associated);
         if associated > 0 {
+            tp.note_park(None);
             drop(tp);
             self.state
                 .threads
                 .lock()
                 .expect("guest thread table")
                 .waits
-                .insert(
-                    teb,
-                    super::threads::Pending::Threadpool {
-                        deadline: Some(now.saturating_add(TICKS_PER_MILLI)),
-                    },
-                );
+                .insert(teb, super::threads::Pending::Threadpool { deadline: None });
             return Err(ExitReason::GuestBlocked);
         }
         tp.end_inline_drainer(CallbackObject::Wait(self.wait));
@@ -1943,7 +1978,8 @@ pub(crate) fn pump_legacy_at(
     let needs_blocked_snapshot = {
         let mut tp = state.threadpool().lock().expect("threadpool state");
         tp.refresh_legacy_workers();
-        tp.refresh_pool_workers(now);
+        tp.notify_completions(&state.hooks);
+        tp.refresh_pool_workers(now, &state.hooks);
         if !tp.deadline_hint_valid || tp.deadline_hint.is_none_or(|hint| hint <= now) {
             tp.queue_due_legacy_timers(now);
             tp.deadline_hint = tp.exact_min_deadline(now);
@@ -2461,6 +2497,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
             let teb = cpu.gs_base;
             let mut tp = s.threadpool().lock().expect("threadpool state");
             tp.refresh_legacy_workers();
+            tp.notify_completions(&s.hooks);
             let retry = tp.sync_deletes.get(&teb).copied() == Some(args.rdx);
             let Some(timer) = tp.legacy_timers.get_mut(&args.rdx) else {
                 return s.fail(teb, ERROR_INVALID_PARAMETER, 0);
@@ -2490,12 +2527,12 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                     return s.fail(teb, ERROR_INVALID_PARAMETER, 0);
                 }
                 tp.sync_deletes.insert(teb, args.rdx);
-                s.threads.lock().expect("guest thread table").waits.insert(
-                    teb,
-                    super::threads::Pending::Threadpool {
-                        deadline: Some(s.clock.performance_count().saturating_add(TICKS_PER_MILLI)),
-                    },
-                );
+                tp.note_park(None);
+                s.threads
+                    .lock()
+                    .expect("guest thread table")
+                    .waits
+                    .insert(teb, super::threads::Pending::Threadpool { deadline: None });
                 return Err(ExitReason::GuestBlocked);
             }
             tp.sync_deletes.remove(&teb);
@@ -2918,6 +2955,73 @@ mod tests {
             Ok(CallbackStart::Return(0))
         ));
         assert!(!state.threads.lock().unwrap().waits.contains_key(&MAIN_TEB));
+        state.detach_scheduler(&mut memory, None);
+    }
+
+    #[test]
+    fn blocked_wait_parks_on_completion_event_not_a_fixed_poll() {
+        let (state, mut memory, _main_id) = attached_state();
+        let work = create_and_submit(&state, 1);
+        pump_legacy(&state, MAIN_TEB, &mut memory).unwrap();
+
+        // While the pumped worker owns the callback the waiter parks.
+        assert!(matches!(
+            start_work_wait(&state, &work_args(work, false), MAIN_TEB),
+            Err(ExitReason::GuestBlocked)
+        ));
+        {
+            let tp = state.threadpool().lock().unwrap();
+            assert_eq!(tp.parks, 1);
+            assert_eq!(
+                tp.poll_parks, 0,
+                "association wait must not arm a fixed poll deadline"
+            );
+        }
+        {
+            let table = state.threads.lock().unwrap();
+            assert!(matches!(
+                table.waits.get(&MAIN_TEB),
+                Some(crate::services::threads::Pending::Threadpool { deadline: None })
+            ));
+        }
+
+        // The worker exits: the pump reaps it, which records one
+        // completion and forwards exactly one batched wake.
+        let (object, worker_id) = {
+            let tp = state.threadpool().lock().unwrap();
+            let worker = &tp.pool_workers[0];
+            let worker_id = match *worker.thread_object.lock().unwrap() {
+                Waitable::Thread { id, .. } => id,
+                _ => panic!("pool worker object is not a thread"),
+            };
+            (Arc::clone(&worker.thread_object), worker_id)
+        };
+        *object.lock().unwrap() = Waitable::Thread {
+            id: worker_id,
+            exit_code: Some(0),
+        };
+        let generation = state.hooks.wake_generation();
+        pump_legacy(&state, MAIN_TEB, &mut memory).unwrap();
+        {
+            let tp = state.threadpool().lock().unwrap();
+            assert_eq!(tp.completions, 1, "one completion recorded");
+        }
+        assert_eq!(
+            state.hooks.wake_generation(),
+            generation + 1,
+            "one wake forwarded for the completion batch"
+        );
+
+        // The retry returns instead of parking again: the completion
+        // woke it, no poll deadline was needed.
+        assert!(matches!(
+            start_work_wait(&state, &work_args(work, false), MAIN_TEB),
+            Ok(CallbackStart::Return(0))
+        ));
+        let tp = state.threadpool().lock().unwrap();
+        assert_eq!(tp.parks, 1, "completion woke the wait without another park");
+        assert_eq!(tp.poll_parks, 0);
+        drop(tp);
         state.detach_scheduler(&mut memory, None);
     }
 

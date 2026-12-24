@@ -185,6 +185,31 @@ fn register_resource_services(
 // The attribute is an experimental allocation class, not a general Xbox ABI.
 const CLXVI_ATTR: u64 = 0x00808000;
 const CLXVI_GRAN: u64 = 65536;
+// Experimental display allocation for both profiles: a 64 KiB square tile contains
+// 128 x 128 RGBA8 texels. Reserve complete tile rows and columns in guest
+// memory while keeping the host-visible pixel payload tightly packed.
+fn clxvi_display_tile_bytes(width: u64, height: u32) -> Option<u64> {
+    let padded_width = width.checked_next_multiple_of(128)?;
+    let padded_height = u64::from(height).checked_next_multiple_of(128)?;
+    let footprint = padded_width.checked_mul(padded_height)?.checked_mul(4)?;
+    clxvi_aligned(usize::try_from(footprint).ok()?)
+}
+
+#[test]
+fn clxvi_display_tile_footprints() {
+    // 30 columns by 17 rows and 15 columns by 9 rows respectively.
+    assert_eq!(clxvi_display_tile_bytes(3840, 2160), Some(0x1fe0000));
+    assert_eq!(clxvi_display_tile_bytes(1920, 1080), Some(0x870000));
+    assert_eq!(clxvi_display_tile_bytes(129, 129), Some(0x40000));
+    assert_eq!(clxvi_display_tile_bytes(128, 128), Some(0x10000));
+    assert_eq!(clxvi_display_tile_bytes(129, 128), Some(0x20000));
+    assert_eq!(clxvi_display_tile_bytes(128, 129), Some(0x20000));
+    assert_eq!(clxvi_display_tile_bytes(4096, 4096), Some(0x4000000));
+    assert_eq!(clxvi_display_tile_bytes(128, 0), None);
+    assert_eq!(clxvi_display_tile_bytes(0, 128), None);
+    assert_eq!(clxvi_display_tile_bytes(u64::MAX, u32::MAX), None);
+}
+
 fn clxvi_aligned(bytes: usize) -> Option<u64> {
     u64::try_from(bytes)
         .ok()?
@@ -330,7 +355,9 @@ pub(super) fn clxvi_register_arena(
         let bytes = {
             let o = objs.lock().map_err(|_| FAULT)?;
             let info = o.0.get(&object).and_then(|x| x.resource.as_ref()).ok_or(FAULT)?;
-            clxvi_aligned(info.bytes).filter(|n| *n <= 64 * 1024 * 1024).ok_or(FAULT)?
+            clxvi_display_tile_bytes(info.width, info.height)
+                .filter(|n| *n <= 64 * 1024 * 1024)
+                .ok_or(FAULT)?
         };
         m.write_u64(out, 0).map_err(ExitReason::MemoryFault)?;
         eprintln!("[CLXVI] request guest backing resource={object:#x} size={bytes:#x} attr={CLXVI_ATTR:#x}");

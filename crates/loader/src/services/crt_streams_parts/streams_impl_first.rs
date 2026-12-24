@@ -39,6 +39,12 @@ impl StandardStreams {
         self.cwd.clone()
     }
 
+    /// The working directory by reference, for a caller that resolves
+    /// within the borrow and needs no owned copy.
+    pub(super) fn working_directory_ref(&self) -> &str {
+        &self.cwd
+    }
+
     /// `_chdir`'s replacement working directory, already validated against
     /// the drive's directories.
     pub(super) fn set_working_directory(&mut self, cwd: String) {
@@ -51,7 +57,10 @@ impl StandardStreams {
     /// caller already resolved is safe to resolve again.
     pub(super) fn resolve_path(&self, name: &[u8]) -> Option<String> {
         let text = std::str::from_utf8(name).ok()?;
-        let resolved = super::crt::resolve_directory(&self.cwd, text);
+        // The readers hand over folded paths, so the folded entry point
+        // takes the fast path for them and falls back to the CRT oracle
+        // for a direct caller's raw name.
+        let resolved = super::crt::resolve_directory_folded(&self.cwd, text);
         ObjectState::drive_path(resolved.as_bytes())
     }
 

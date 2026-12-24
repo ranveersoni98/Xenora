@@ -788,7 +788,7 @@ mod phoenix_iv_tests {
     }
 
     #[test]
-    fn phoenix_copy_descriptors_rtv_preserves_slot_identity() {
+    fn phoenix_copy_descriptors_view_heap_preserves_slot_identity() {
         let state = Arc::new(ServicesState::new(Arc::new(super::super::MockClock::new(
             0,
         ))));
@@ -803,9 +803,9 @@ mod phoenix_iv_tests {
         create_xbox_device_object(&state, &objects, &mut memory, &DEVICE, 0x10100).unwrap();
         let device = memory.read_u64(0x10100).unwrap();
         memory.write_bytes(0x10040, &RTV_HEAP).unwrap();
-        // Two 4-slot RTV heaps via standard 16-byte descriptor.
+        // Two 4-slot DSV heaps via standard 16-byte descriptor.
         let mut heap_desc = [0u8; 16];
-        heap_desc[0..4].copy_from_slice(&2u32.to_le_bytes());
+        heap_desc[0..4].copy_from_slice(&3u32.to_le_bytes());
         heap_desc[4..8].copy_from_slice(&4u32.to_le_bytes());
         heap_desc[12..16].copy_from_slice(&1u32.to_le_bytes());
         memory.write_bytes(0x10200, &heap_desc).unwrap();
@@ -866,7 +866,7 @@ mod phoenix_iv_tests {
         memory.write_u64(0x8000 + 40, 1).unwrap();
         memory.write_u64(0x8000 + 48, 0x10440).unwrap();
         memory.write_u64(0x8000 + 56, 0x10460).unwrap();
-        memory.write_u64(0x8000 + 64, 2).unwrap();
+        memory.write_u64(0x8000 + 64, 3).unwrap();
         let args = Win64Args {
             rcx: device,
             rdx: 1,
@@ -888,8 +888,8 @@ mod phoenix_iv_tests {
             assert_eq!(dst.slots[0], None);
             assert_eq!(dst.slots[3], None);
         }
-        // Kind separation: ty=3 (DSV) against RTV heaps faults, writes nothing.
-        memory.write_u64(0x8000 + 64, 3).unwrap();
+        // Kind separation: ty=2 (RTV) against DSV heaps faults, writes nothing.
+        memory.write_u64(0x8000 + 64, 2).unwrap();
         assert!(rtv_method("CopyDescriptors", &state, &objects, &args, &mut memory).is_err());
         {
             let o = objects.lock().unwrap();
@@ -899,7 +899,7 @@ mod phoenix_iv_tests {
         }
         // Overlapping same-heap copy observes the pre-copy snapshot:
         // src[0..2] -> dst[1..3] yields [A, A, B, None], not a smeared [A, A, A, None].
-        memory.write_u64(0x8000 + 64, 2).unwrap();
+        memory.write_u64(0x8000 + 64, 3).unwrap();
         memory.write_u64(0x10400, src_base + 32).unwrap();
         memory.write_u64(0x10440, src_base).unwrap();
         assert_eq!(
@@ -4320,6 +4320,133 @@ mod phoenix_iv_tests {
 
         assert!(!objects.lock().unwrap().0.contains_key(&object));
         assert!(m.read_u8(backing).is_err());
+    }
+
+    #[test]
+    fn phoenix_readback_observed_xbox_uma_pool_and_display_budget_isolation() {
+        let (objects, _, r, mut m) = setup_with_state();
+        assert_eq!(
+            call(
+                &r,
+                DLL,
+                "D3D12CreateDevice",
+                &mut m,
+                [0, 0xb000, 0x10000, 0x10100]
+            ),
+            0
+        );
+        let device = m.read_u64(0x10100).unwrap();
+
+        // Observed Xbox READBACK creation: abstract READBACK (3),
+        // CPU-page UNKNOWN (0), UMA pool L0 (1), node masks 1/1.
+        m.write_bytes(0x10400, &[0; 20]).unwrap();
+        m.write_u32(0x10400, 3).unwrap();
+        m.write_u32(0x10408, 1).unwrap();
+        m.write_u32(0x1040c, 1).unwrap();
+        m.write_u32(0x10410, 1).unwrap();
+
+        let mut desc = [0u8; 56];
+        desc[0..4].copy_from_slice(&1u32.to_le_bytes());
+        desc[16..24].copy_from_slice(&19680u64.to_le_bytes());
+        desc[24..28].copy_from_slice(&1u32.to_le_bytes());
+        desc[28..30].copy_from_slice(&1u16.to_le_bytes());
+        desc[30..32].copy_from_slice(&1u16.to_le_bytes());
+        desc[36..40].copy_from_slice(&1u32.to_le_bytes());
+        desc[44..48].copy_from_slice(&1u32.to_le_bytes());
+        m.write_bytes(0x10300, &desc).unwrap();
+
+        m.write_u64(0x8028, 0x400).unwrap();
+        m.write_u64(0x8030, 0).unwrap();
+        m.write_u64(0x8038, 0x100e0).unwrap();
+        m.write_u64(0x8040, 0x10108).unwrap();
+
+        assert_eq!(
+            call(
+                &r,
+                PRIVATE,
+                "CreateCommittedResource",
+                &mut m,
+                [device, 0x10400, 0, 0x10300]
+            ),
+            0
+        );
+        let first = m.read_u64(0x10108).unwrap();
+        assert_ne!(first, 0);
+
+        // A large display surface has its own CXLIX budget and must not
+        // count against the generic committed-resource budget.
+        let display = {
+            let mut o = objects.lock().unwrap();
+            allocate(
+                &mut m,
+                &mut o,
+                Kind::Resource,
+                GraphicsHandle::NULL,
+                Some(device),
+                &[],
+            )
+            .unwrap()
+            .unwrap()
+        };
+        {
+            let mut o = objects.lock().unwrap();
+            let obj = o.0.get_mut(&display).unwrap();
+            obj.resource = Some(ResourceInfo {
+                bytes: MAX_TOTAL_RESOURCE_BYTES + 1,
+                upload: None,
+                dimension: ResourceDimension::Texture2D,
+                width: 3840,
+                height: 2160,
+                mip_levels: 1,
+                format: 28,
+                initial_state: 8,
+                flags: 0x00c0_0005,
+                device_ptr: device,
+                maps: 0,
+            });
+            assert!(!obj.generic_resource_budgeted);
+        }
+        m.write_u64(0x10108, 0).unwrap();
+        assert_eq!(
+            call(
+                &r,
+                PRIVATE,
+                "CreateCommittedResource",
+                &mut m,
+                [device, 0x10400, 0, 0x10300]
+            ),
+            0
+        );
+        let second = m.read_u64(0x10108).unwrap();
+        assert_ne!(second, 0);
+
+        // Malformed/unobserved combinations stay refused.
+        m.write_u32(0x10408, 2).unwrap();
+        m.write_u64(0x10108, 0).unwrap();
+        assert_eq!(
+            call(
+                &r,
+                PRIVATE,
+                "CreateCommittedResource",
+                &mut m,
+                [device, 0x10400, 0, 0x10300]
+            ),
+            UNSUPPORTED
+        );
+        assert_eq!(m.read_u64(0x10108).unwrap(), 0);
+        m.write_u32(0x10408, 1).unwrap();
+        m.write_u32(0x10404, 3).unwrap();
+        assert_eq!(
+            call(
+                &r,
+                PRIVATE,
+                "CreateCommittedResource",
+                &mut m,
+                [device, 0x10400, 0, 0x10300]
+            ),
+            UNSUPPORTED
+        );
+        assert_eq!(m.read_u64(0x10108).unwrap(), 0);
     }
 
     #[test]

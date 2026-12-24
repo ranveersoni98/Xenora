@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 /// What follows a one-letter drive prefix (`g:` in `g:\name` or
 /// `g:name`). Every drive letter names the one synthetic volume here -
 /// the package drive `G:` a title opens beside its executable spells
@@ -11,10 +13,11 @@ fn drive_letter_rest(path: &str) -> Option<&str> {
 /// The rooted form a drive prefix canonicalises to: `g:\name` anchors
 /// at the volume root exactly as `\name` does, while a drive-relative
 /// `g:name` keeps its prefix for the working-directory resolution.
-fn rooted_drive_name(path: &str) -> String {
+/// Both answers are slices of `path`, so nothing is copied.
+fn rooted_drive_name(path: &str) -> Cow<'_, str> {
     match drive_letter_rest(path) {
-        Some(rest) if rest.starts_with('\\') => rest.to_owned(),
-        _ => path.to_owned(),
+        Some(rest) if rest.starts_with('\\') => Cow::Borrowed(rest),
+        _ => Cow::Borrowed(path),
     }
 }
 
@@ -51,8 +54,12 @@ fn scheme_rest(path: &str) -> Option<&str> {
     })
 }
 
-fn scheme_rooted(path: &str) -> String {
-    let rest = scheme_rest(path).unwrap_or(path).replace('/', "\\");
+/// Root what follows a scheme prefix: fold the separators, then collapse
+/// the leading and trailing ones into the single root anchor. Taking the
+/// remainder rather than the whole path keeps the scheme parse with the
+/// caller that already did it.
+fn root_scheme_rest(rest: &str) -> String {
+    let rest = rest.replace('/', "\\");
     let rest = rest.trim_start_matches('\\').trim_end_matches('\\');
     if rest.is_empty() {
         "\\".to_owned()
@@ -61,11 +68,14 @@ fn scheme_rooted(path: &str) -> String {
     }
 }
 
-fn rooted_scheme_name(path: &str) -> String {
-    if scheme_rest(path).is_some() {
-        scheme_rooted(path)
-    } else {
-        rooted_drive_name(path)
+fn scheme_rooted(path: &str) -> String {
+    root_scheme_rest(scheme_rest(path).unwrap_or(path))
+}
+
+fn rooted_scheme_name(path: &str) -> Cow<'_, str> {
+    match scheme_rest(path) {
+        Some(rest) => Cow::Owned(root_scheme_rest(rest)),
+        None => rooted_drive_name(path),
     }
 }
 
@@ -266,7 +276,7 @@ fn read_guest_path(memory: &GuestMemory, address: u64) -> Result<Option<String>,
             // the moment the process leaves its start directory (#1342).
             let rooted = rooted_scheme_name(&path);
             trace_guest_path(&path, &rooted);
-            return Ok(Some(rooted));
+            return Ok(Some(rooted.into_owned()));
         }
         units.push(unit);
     }
@@ -343,8 +353,7 @@ fn valid_key(name: &str) -> bool {
 /// is the volume root. `None` when any component is not a name the drive
 /// accepts.
 fn resolve_bare_path(state: &ServicesState, name: &str) -> Option<String> {
-    let cwd = state.crt_streams().working_directory();
-    resolve_bare_path_from(&cwd, name)
+    resolve_bare_path_from(state.crt_streams().working_directory_ref(), name)
 }
 
 fn resolve_bare_path_from(cwd: &str, name: &str) -> Option<String> {
@@ -356,13 +365,16 @@ fn resolve_bare_path_from(cwd: &str, name: &str) -> Option<String> {
     // drive, whatever the working directory is; the rooted form keeps
     // the shape validation below (interior double separators and the
     // like stay rejected) while the scheme's own leading and trailing
-    // separators collapse in `scheme_rooted`.
+    // separators collapse in `root_scheme_rest`.
     let scheme_owned;
-    let body: &str = if scheme_rest(&stripped).is_some() {
-        scheme_owned = scheme_rooted(&stripped);
-        &scheme_owned
-    } else {
-        drive_letter_rest(&stripped).unwrap_or(&stripped)
+    let body: &str = match scheme_rest(&stripped) {
+        // The scheme is parsed once: its remainder goes straight to the
+        // root folding rather than through `scheme_rooted`'s second parse.
+        Some(rest) => {
+            scheme_owned = root_scheme_rest(rest);
+            &scheme_owned
+        }
+        None => drive_letter_rest(&stripped).unwrap_or(&stripped),
     };
     // `resolve_directory` deliberately drops empty segments while resolving
     // dot components against the working directory. Validate the raw shape
@@ -383,7 +395,7 @@ fn resolve_bare_path_from(cwd: &str, name: &str) -> Option<String> {
     if !shape_ok {
         return None;
     }
-    let resolved = super::crt::resolve_directory(cwd, body);
+    let resolved = super::crt::resolve_directory_folded(cwd, body);
     if resolved
         .split('\\')
         .all(|part| part.is_empty() || valid_component(part))
@@ -449,7 +461,7 @@ fn read_guest_path_a(memory: &GuestMemory, address: u64) -> Result<Option<String
             // the moment the process leaves its start directory (#1342).
             let rooted = rooted_scheme_name(&path);
             trace_guest_path(&path, &rooted);
-            return Ok(Some(rooted));
+            return Ok(Some(rooted.into_owned()));
         }
         bytes.push(byte);
     }

@@ -276,9 +276,10 @@ fn new_rtv_heap(
     let result = new_rtv_heap_core(state, objects, vt, a, m, layout, &mut reason);
     if trace {
         eprintln!(
-            "[phoenix-cxxx] CreateDescriptorHeap device={:#x} layout={} return={return_address:#x?} desc_ptr={:#x} iid={} output={:#x} {} hresult={} reason={reason}",
+            "[phoenix-cxxx] CreateDescriptorHeap device={:#x} layout={} return={} desc_ptr={:#x} iid={} output={:#x} {} hresult={} reason={reason}",
             a.rcx,
             layout.trace_name(),
+            return_address.map_or_else(|| "none".to_owned(), |address| format!("{address:#x}")),
             a.rdx,
             heap_caller_identity(m, a),
             a.r9,
@@ -700,7 +701,14 @@ fn new_rtv_heap_core(
     o.0.get_mut(&ptr).unwrap().rtv = Some(RtvInfo {
         heap_type,
         base,
-        dsv_views: vec![None; count as usize],
+        // Only DSV heaps carry per-slot depth/stencil view metadata; RTV
+        // heaps keep the vector empty so a 200k-slot heap does not pay for
+        // a parallel metadata array it can never use.
+        dsv_views: if heap_type == 3 {
+            vec![None; count as usize]
+        } else {
+            Vec::new()
+        },
         slots,
     });
     o.0.get_mut(&ptr).unwrap().descriptor_backing = backing;

@@ -1069,6 +1069,17 @@ fn wake_object_waiters(state: &ServicesState) {
     state.hooks.bump_wake_generation();
 }
 
+/// Publish the wake for a thread object whose exit code was just set
+/// outside the ordinary signal path (thread exit and process shutdown):
+/// the object's own condition first, then the scheduler's generation, the
+/// same pairing a signal makes. Without it a thread parked in
+/// `WaitForSingleObject(thread handle)` only wakes on the bounded backstop
+/// instead of exactly when the thread ends.
+pub(super) fn notify_thread_object_exit(state: &ServicesState, object: &Arc<Mutex<Waitable>>) {
+    notify_object_wake(object);
+    wake_object_waiters(state);
+}
+
 /// One blocked wait's notification channel, registered on every object the
 /// wait names. A signal path bumps the generation and notifies while it
 /// still holds the object's lock, so the blocked thread sleeps directly on
@@ -1806,6 +1817,12 @@ fn resume_parked_wait_reserved_locked(
     let Some(Pending::Objects(pending)) = table.waits.get(&teb) else {
         return None;
     };
+    // Consume the word-wake hint for this TEB now, whatever this wait's
+    // shape and whatever the outcome below. A hint noted while a
+    // multi-object or wait-all park was in place is never used to complete
+    // that park, so leaving it set would let it complete a later
+    // single-object wait with no signal behind it.
+    let word_woken = state.take_word_woken(teb);
     let expired = pending
         .deadline
         .is_some_and(|deadline| state.clock.performance_count() >= deadline);
@@ -1842,7 +1859,8 @@ fn resume_parked_wait_reserved_locked(
     // Hybrid word wake: a host helper observed the parked futex word
     // change, or the scheduler's bounded futex recheck
     // (XENORA_FUTEX_RECHECK=1) decided the waiter has waited long enough.
-    let word_woken = !pending.all && pending.objects.len() == 1 && state.take_word_woken(teb);
+    // The hint itself was taken unconditionally above; whether it may
+    // complete this wait is decided below.
     // A word wake is a hint to recheck, never a signal. It may complete an
     // event wait (the guest re-reads the latch and re-parks harmlessly),
     // but not a wait whose success has to correspond to a real state change:
@@ -1867,7 +1885,8 @@ fn resume_parked_wait_reserved_locked(
     // Only a genuine release/post completes these waits; the release path
     // already bumps the wake generation, so a real signal retries the
     // waiter through `satisfied`.
-    let word_wake_completes = pending.objects.len() == 1
+    let word_wake_completes = !pending.all
+        && pending.objects.len() == 1
         && !matches!(
             &*pending.objects[0].lock().expect("guest waitable state"),
             Waitable::Semaphore { .. } | Waitable::Mutex { .. }
@@ -4117,6 +4136,35 @@ mod tests {
             Waitable::Semaphore { count, .. } => assert_eq!(*count, 0),
             _ => panic!("expected a semaphore"),
         }
+    }
+
+    #[test]
+    fn stale_word_wake_from_a_multi_object_wait_does_not_complete_a_later_wait() {
+        let (state, _memory) = test_state();
+        let teb = TEST_TEB + 0x1000;
+        let first = create_event_typed(&state, TEST_TEB, 0, 0, 0, 0).unwrap();
+        let second = create_event_typed(&state, TEST_TEB, 0, 0, 0, 0).unwrap();
+        // Park a multi-object wait and note a word wake. That hint is never
+        // used to complete a multi-object park, so it must not survive it.
+        park_wait(
+            &state,
+            teb,
+            vec![waitable_arc(&state, first), waitable_arc(&state, second)],
+            false,
+        );
+        state.note_word_woken(teb);
+        assert!(matches!(
+            resume_wait(&state, teb),
+            Some(Err(ExitReason::GuestBlocked))
+        ));
+        // The same TEB now parks on one event. Nothing signaled it, so the
+        // stale hint must not complete this wait.
+        let event = create_event_typed(&state, TEST_TEB, 0, 0, 0, 0).unwrap();
+        park_wait(&state, teb, vec![waitable_arc(&state, event)], false);
+        assert!(
+            matches!(resume_wait(&state, teb), Some(Err(ExitReason::GuestBlocked))),
+            "a word wake noted for an earlier multi-object wait completed a later wait"
+        );
     }
 
     #[test]

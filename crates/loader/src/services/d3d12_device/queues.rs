@@ -263,7 +263,7 @@ fn phoenix_v36_2_barrier146(
                     && r.clxvi_backing.is_some()
                     && r.resource.as_ref().is_some_and(|i| {
                         i.device_ptr == device
-                            && i.flags == 0x00300005
+                            && display_texture_flags_supported(i.flags)
                             && i.dimension == ResourceDimension::Texture2D
                             && i.format == 28
                             && i.mip_levels == 1

@@ -702,15 +702,10 @@ impl ImportRegistry {
             }
             // Record the invocation without changing the call: the registered
             // handler still decides whether to refuse, and no return value is
-            // synthesized for a contract we do not implement.
-            self.record_diagnostic(ImportDiagnostic {
-                module: descriptor.module.clone(),
-                symbol: descriptor.symbol.clone(),
-                kind: descriptor.kind,
-                image: None,
-                iat_rva: None,
-                status: ImportDiagnosticStatus::UnsupportedStub,
-            });
+            // synthesized for a contract we do not implement. The entry is
+            // shared after the first call, so this path allocates no strings
+            // while tracing is off (or on: only a snapshot copies them).
+            self.record_stub_diagnostic(service_idx, descriptor);
         }
 
         // Read the return address first, so a call that cannot return has no effect.
@@ -863,6 +858,70 @@ mod shared_dispatch_tests {
         assert_eq!(cpu.get(Register::Rax), 0x99);
         assert_eq!(cpu.rip, RETURN);
         assert_eq!(memory.read_u64(OUT).unwrap(), 0x1234);
+    }
+
+    /// The per-call lookup reads the published bitmap without taking the
+    /// table's writer lock, and a registration published concurrently is
+    /// still visible afterwards. The read path has no lock of its own: the
+    /// only lock in `TrampolineTable` is the writer's, counted by the test
+    /// hook.
+    #[test]
+    fn repeated_dynamic_dispatch_takes_no_table_lock_and_sees_new_registration() {
+        const STACK: u64 = 0x1000;
+        const RETURN: u64 = 0x2000;
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(STACK, 0x100, MemoryPermissions::READ_WRITE)
+            .unwrap();
+
+        let mut registry = ImportRegistry::new();
+        registry.register("test.dll", "First", |_, _, _| Ok(0x11));
+        registry.register("test.dll", "Second", |_, _, _| Ok(0x22));
+        let first = registry.service_index("test.dll", "First").unwrap();
+        let second = registry.service_index("test.dll", "Second").unwrap();
+        let table = registry.dynamic_trampolines();
+        let first_address = table.expose(first);
+        let baseline = table.write_acquisitions();
+
+        let mut cpu = CpuState::new(first_address, STACK);
+        let mut call = |address: u64| {
+            memory.write_u64(STACK, RETURN).unwrap();
+            cpu.rip = address;
+            cpu.set(Register::Rsp, STACK);
+            registry
+                .dispatch(address, &mut cpu, &mut memory)
+                .unwrap();
+            cpu.get(Register::Rax)
+        };
+
+        for _ in 0..1000 {
+            assert_eq!(call(first_address), 0x11);
+        }
+        assert_eq!(
+            table.write_acquisitions(),
+            baseline,
+            "the lookup path took the table's writer lock"
+        );
+
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let table = table.clone();
+            scope.spawn(move || {
+                table.expose(second);
+                ready_tx.send(()).unwrap();
+            });
+            let mut spins = 0u32;
+            while ready_rx.try_recv().is_err() {
+                assert_eq!(call(first_address), 0x11);
+                spins += 1;
+                assert!(spins < 1_000_000, "the concurrent registration never finished");
+            }
+        });
+
+        // The concurrent expose took exactly one writer lock, and its bit is
+        // now visible to an ordinary dispatch.
+        assert_eq!(table.write_acquisitions(), baseline + 1);
+        assert_eq!(call(trampoline_address(second)), 0x22);
     }
 }
 

@@ -443,22 +443,25 @@ impl GuestMemory {
     /// A binding is dropped only when its token is gone on every authority:
     /// not in `cxxvii_mapped_tokens`, no longer allocated as a CXIV page
     /// (i.e. `cxiv_free_pages` actually freed it), and its slice is not
-    /// reachable from any live region view. Mapped tokens are therefore
-    /// never dropped: `cxiv_free_pages` skips them and both map paths
-    /// require their canonical binding to alias a second window onto the
-    /// identical backing (dropping it would split the views). Stores are
-    /// then retained only while a surviving binding or a live region view
-    /// references them, tracked by `(store ptr, offset)` identity within
-    /// this address space rather than `Arc::strong_count`, which other
-    /// holders (cloned/rolled-back copies) could skew either way.
+    /// reachable from any live region view. `cxiv_free_pages` skips tokens
+    /// that are still mapped, and both map paths require a mapped token's
+    /// canonical binding to alias a second window onto the identical
+    /// backing (dropping it would split the views), so a live mapping keeps
+    /// its binding. Stores are then retained only while a surviving binding
+    /// or a live region view references them, tracked by `(store ptr,
+    /// offset)` identity within this address space rather than
+    /// `Arc::strong_count`, which other holders (cloned/rolled-back copies)
+    /// could skew either way.
     ///
-    /// Today there is no unmap: mapped tokens are never cleared from
-    /// `cxxvii_mapped_tokens` and `cxiv_free_pages` skips them, so this is
-    /// a no-op for live mappings and only reclaims bindings whose regions
-    /// were torn down by a path that also released the token. It runs at
-    /// the contiguous/scatter commit points and after module-image
-    /// teardown — deliberately not inside `phoenix_physical_views`, which
-    /// scatter calls once per run.
+    /// A scatter unmap erases the unmapped page's token from
+    /// `cxxvii_mapped_tokens` once no remaining `cxxvii_mapped_ranges`
+    /// entry still lists it. The canonical binding survives that unmap,
+    /// but only until the CXIV page itself is freed: `cxiv_free_pages` no
+    /// longer skips the token, and the next compaction drops the binding
+    /// and its store. This runs at the contiguous/scatter commit points,
+    /// after module-image teardown and after a scatter unmap --
+    /// deliberately not inside `phoenix_physical_views`, which scatter
+    /// calls once per run.
     fn phoenix_physical_compact_stores(&mut self) {
         let mut region_slices: std::collections::BTreeSet<(usize, u64)> =
             std::collections::BTreeSet::new();
@@ -621,8 +624,11 @@ impl GuestMemory {
     /// shape): the PhoenixPhysical page is torn down and its span
     /// returns to the reservation holes, split-aware for multi-page
     /// regions; unmapping an already-free hole page is a no-op success.
-    /// Canonical bindings are retained, so a later remap of the same
-    /// token restores its bytes. Live destination replacement (map
+    /// Canonical bindings are retained across the unmap, so a later remap
+    /// of the same token restores its bytes while its CXIV page is still
+    /// allocated. Unmapping erases a token from the mapped set once no
+    /// window still lists it, so freeing that page afterwards lets
+    /// compaction reclaim the binding. Live destination replacement (map
     /// onto a still-mapped span) remains unsupported.
     pub(crate) fn phoenix_scatter_map(
         &mut self,
@@ -887,7 +893,9 @@ impl GuestMemory {
     /// (and mapped-range record) around the page, drop the page's
     /// mapping, and return the freed span to the reservation holes
     /// (merged with neighbours) plus placeholders. Already-free hole
-    /// pages are a no-op. Canonical token bindings are retained.
+    /// pages are a no-op. Canonical token bindings are retained, but a
+    /// token no remaining mapped range lists is erased from the mapped set
+    /// and dead bindings are compacted.
     fn phoenix_scatter_unmap_page(&mut self, addr: u64) {
         const PAGE: u64 = 65536;
         let Some(idx) = self.regions.iter().position(|r| {
@@ -985,6 +993,23 @@ impl GuestMemory {
             }
             self.cxxvi_placeholders.insert(start, (stop, prot));
         }
+        // The page's token is no longer mapped by this window. Erase it from
+        // the mapped set only when no split-off range still lists it: a
+        // duplicate token or a second window keeps it mapped. The canonical
+        // binding survives here; it is reclaimed once its CXIV page is freed.
+        let unmapped = range
+            .as_ref()
+            .and_then(|(_, _, tokens)| tokens.get(k))
+            .copied();
+        if let Some(token) = unmapped
+            && !self
+                .cxxvii_mapped_ranges
+                .values()
+                .any(|(_, _, tokens)| tokens.contains(&token))
+        {
+            self.cxxvii_mapped_tokens.remove(&token);
+        }
+        self.phoenix_physical_compact_stores();
         self.regions.sort_by_key(|r| r.base);
     }
 
@@ -1226,5 +1251,55 @@ mod pager_window_alias_tests {
         assert_eq!(m.phoenix_physical_stores.len(), stores_before);
         assert_eq!(m.wave50_xmem_usage().0, 3 * PAGE);
         assert_eq!(m.read_u64(gpu_va).unwrap(), 0x1122_3344_5566_7788);
+    }
+
+    /// Scatter unmap drops only the page's token from the mapped set; the
+    /// canonical binding survives until the CXIV page is freed, at which
+    /// point compaction reclaims it and the logical usage returns to the
+    /// pre-mapping baseline once the surviving window is torn down too.
+    #[test]
+    fn scatter_unmap_erases_only_unreferenced_token_then_reclaims_binding() {
+        let (mut m, tokens) = pager_memory(2);
+        let baseline = m.wave50_xmem_usage();
+
+        let va = placeholder(&mut m, 2, 0x1004);
+        write_list(&mut m, PAGE_LIST, &tokens);
+        assert_eq!(m.cxxvii_map_physical_pages(va, 2, PAGE_LIST), Ok(va));
+        assert_eq!(m.wave50_xmem_usage().0, baseline.0 + 2 * PAGE);
+        assert_eq!(m.phoenix_physical_bindings.len(), 2);
+
+        // Scatter-unmap the first page of the two-page mapping.
+        write_list(&mut m, ADDRS, &[va]);
+        write_list(&mut m, PAGE_LIST, &[0]);
+        assert_eq!(m.phoenix_scatter_map(ADDRS, 1, PAGE_LIST), Ok(()));
+
+        // Only the unmapped page's token leaves the mapped set; the other
+        // page still lists its token.
+        assert!(!m.cxxvii_mapped_tokens.contains(&tokens[0]));
+        assert!(m.cxxvii_mapped_tokens.contains(&tokens[1]));
+        // The binding survives the unmap because its CXIV page is live.
+        assert!(m.phoenix_physical_bindings.contains_key(&tokens[0]));
+        assert_eq!(m.wave50_xmem_usage().0, baseline.0 + 2 * PAGE);
+
+        // Freeing the unmapped token now reaches it (it is no longer in the
+        // mapped set), and compaction drops the binding and its share.
+        write_list(&mut m, PAGE_LIST, &[tokens[0]]);
+        assert_eq!(m.cxiv_free_pages(1, PAGE_LIST), Ok(()));
+        m.phoenix_physical_compact_stores();
+        assert!(!m.phoenix_physical_bindings.contains_key(&tokens[0]));
+        assert!(m.phoenix_physical_bindings.contains_key(&tokens[1]));
+        assert_eq!(m.wave50_xmem_usage().0, baseline.0 + PAGE);
+
+        // Tear down the surviving window: its token is erased, the page is
+        // freed, and compaction returns the usage to the baseline.
+        write_list(&mut m, ADDRS, &[va + PAGE]);
+        write_list(&mut m, PAGE_LIST, &[0]);
+        assert_eq!(m.phoenix_scatter_map(ADDRS, 1, PAGE_LIST), Ok(()));
+        assert!(m.cxxvii_mapped_tokens.is_empty());
+        write_list(&mut m, PAGE_LIST, &[tokens[1]]);
+        assert_eq!(m.cxiv_free_pages(1, PAGE_LIST), Ok(()));
+        m.phoenix_physical_compact_stores();
+        assert!(m.phoenix_physical_bindings.is_empty());
+        assert_eq!(m.wave50_xmem_usage(), baseline);
     }
 }

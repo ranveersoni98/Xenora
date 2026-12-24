@@ -1119,7 +1119,14 @@ fn rtv_method(
                     }
                     (
                         sr.slots[src_i..src_i + cnt].to_vec(),
-                        sr.dsv_views[src_i..src_i + cnt].to_vec(),
+                        if ty == 3 {
+                            sr.dsv_views
+                                .get(src_i..src_i + cnt)
+                                .ok_or(FAULT)?
+                                .to_vec()
+                        } else {
+                            Vec::new()
+                        },
                     )
                 };
                 let dh = o.0.get_mut(&dst_hp).ok_or(FAULT)?;
@@ -1131,11 +1138,17 @@ fn rtv_method(
                     || dst_i
                         .checked_add(cnt)
                         .is_none_or(|end| end > dr.slots.len())
+                    || (ty == 3 && dr.dsv_views.get(dst_i..dst_i + cnt).is_none())
                 {
                     return Err(FAULT);
                 }
                 dr.slots[dst_i..dst_i + cnt].copy_from_slice(&src_slice);
-                dr.dsv_views[dst_i..dst_i + cnt].copy_from_slice(&src_views);
+                if ty == 3 {
+                    dr.dsv_views
+                        .get_mut(dst_i..dst_i + cnt)
+                        .ok_or(FAULT)?
+                        .copy_from_slice(&src_views);
+                }
                 return Ok(0);
             }
             Err(FAULT)
@@ -1221,7 +1234,11 @@ fn rtv_method(
                         .ok_or(FAULT)?;
                     copied.push((
                         r.slots.get(*i).ok_or(FAULT)?.clone(),
-                        r.dsv_views.get(*i).copied().ok_or(FAULT)?,
+                        if ty == 3 {
+                            r.dsv_views.get(*i).copied().ok_or(FAULT)?
+                        } else {
+                            None
+                        },
                     ));
                 }
                 for (hp, i) in &dst_slots {
@@ -1234,14 +1251,16 @@ fn rtv_method(
                         .as_ref()
                         .filter(|r| r.heap_type == ty)
                         .ok_or(FAULT)?;
-                    if *i >= r.slots.len() {
+                    if *i >= r.slots.len() || (ty == 3 && r.dsv_views.get(*i).is_none()) {
                         return Err(FAULT);
                     }
                 }
                 for ((hp, i), (slot, view)) in dst_slots.into_iter().zip(copied) {
                     let dr = o.0.get_mut(&hp).ok_or(FAULT)?.rtv.as_mut().ok_or(FAULT)?;
                     dr.slots[i] = slot;
-                    dr.dsv_views[i] = view;
+                    if ty == 3 {
+                        *dr.dsv_views.get_mut(i).ok_or(FAULT)? = view;
+                    }
                 }
                 return Ok(0);
             }
@@ -1477,9 +1496,9 @@ fn rtv_method(
                 if !known_view_format(format) || dimension != 3 || flags & !3 != 0 || mip != 0 {
                     return Err(FAULT);
                 }
-                o.0.get_mut(&hp).unwrap().rtv.as_mut().unwrap().slots[i] =
-                    Some((0, GraphicsHandle::NULL));
-                o.0.get_mut(&hp).unwrap().rtv.as_mut().unwrap().dsv_views[i] = Some(DsvViewMeta {
+                let r = o.0.get_mut(&hp).ok_or(FAULT)?.rtv.as_mut().ok_or(FAULT)?;
+                r.slots[i] = Some((0, GraphicsHandle::NULL));
+                *r.dsv_views.get_mut(i).ok_or(FAULT)? = Some(DsvViewMeta {
                     format,
                     flags,
                     mip_slice: mip,
@@ -1546,8 +1565,9 @@ fn rtv_method(
                     .unwrap()
                     .phoenix_v368_validate_single_attachment(dev, h, true, 20)
                     .map_err(|_| FAULT)?;
-                o.0.get_mut(&hp).unwrap().rtv.as_mut().unwrap().slots[i] = Some((a.rdx, h));
-                o.0.get_mut(&hp).unwrap().rtv.as_mut().unwrap().dsv_views[i] = Some(meta);
+                let r = o.0.get_mut(&hp).ok_or(FAULT)?.rtv.as_mut().ok_or(FAULT)?;
+                r.slots[i] = Some((a.rdx, h));
+                *r.dsv_views.get_mut(i).ok_or(FAULT)? = Some(meta);
                 return Ok(0);
             }
             // V18: MSAA views retain the existing native placement identity.
@@ -1605,8 +1625,9 @@ fn rtv_method(
                     .unwrap()
                     .phoenix_v18_validate_attachment(device, handle, depth, format)
                     .map_err(|_| FAULT)?;
-                o.0.get_mut(&hp).unwrap().rtv.as_mut().unwrap().slots[i] = Some((a.rdx, handle));
-                o.0.get_mut(&hp).unwrap().rtv.as_mut().unwrap().dsv_views[i] = Some(meta);
+                let r = o.0.get_mut(&hp).ok_or(FAULT)?.rtv.as_mut().ok_or(FAULT)?;
+                r.slots[i] = Some((a.rdx, handle));
+                *r.dsv_views.get_mut(i).ok_or(FAULT)? = Some(meta);
                 eprintln!(
                     "[PHOENIX-V18-ATTACHMENT] kind=CreateDsv resource={:#x} samples={samples} dest={:#x} result=ok",
                     a.rdx, a.r9
@@ -1650,8 +1671,9 @@ fn rtv_method(
                 };
             }
             let handle = res.handle;
-            o.0.get_mut(&hp).unwrap().rtv.as_mut().unwrap().slots[i] = Some((a.rdx, handle));
-            o.0.get_mut(&hp).unwrap().rtv.as_mut().unwrap().dsv_views[i] = Some(meta);
+            let r = o.0.get_mut(&hp).ok_or(FAULT)?.rtv.as_mut().ok_or(FAULT)?;
+            r.slots[i] = Some((a.rdx, handle));
+            *r.dsv_views.get_mut(i).ok_or(FAULT)? = Some(meta);
             Ok(0)
         }
         "ListClearDsv" => {
@@ -1685,7 +1707,14 @@ fn rtv_method(
             // Read-only semantics are preserved per slot: clearing a plane
             // the view declared read-only is refused, never silently
             // performed as a writable clear.
-            let meta = heap.rtv.as_ref().unwrap().dsv_views[i];
+            let meta = heap
+                .rtv
+                .as_ref()
+                .unwrap()
+                .dsv_views
+                .get(i)
+                .copied()
+                .flatten();
             if let Some(meta) = meta {
                 if (clear_flags & 1 != 0 && meta.flags & 1 != 0)
                     || (clear_flags & 2 != 0 && meta.flags & 2 != 0)

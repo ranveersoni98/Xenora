@@ -105,6 +105,90 @@ impl AsyncOperations {
     pub(super) fn clear(&mut self) {
         self.ops.clear();
     }
+
+    /// The recorded terminal status and size, if the operation at `block`
+    /// already completed.
+    fn recorded_status(&self, block: u64) -> Option<(u64, u64)> {
+        self.ops
+            .get(&block)
+            .and_then(|op| op.result.map(|result| (result, op.result_size)))
+    }
+}
+
+/// Test hook: the number of `xasync_ops` critical sections entered on this
+/// thread. It is thread-local so the many parallel tests in one binary do
+/// not disturb each other, and it lets a test assert that an operation
+/// takes the table once instead of once per stage.
+#[cfg(test)]
+thread_local! {
+    static OPS_LOCK_ACQUISITIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The one accessor for the XAsync operation table. Keeping the lock here
+/// gives the test hook a single place to count acquisitions.
+fn lock_ops(state: &ServicesState) -> std::sync::MutexGuard<'_, AsyncOperations> {
+    let guard = state.xasync_ops.lock().expect("XAsync operation table");
+    #[cfg(test)]
+    OPS_LOCK_ACQUISITIONS.with(|count| count.set(count.get() + 1));
+    guard
+}
+
+/// Test hook: how many `xasync_ops` critical sections this thread entered
+/// since the last reset.
+#[cfg(test)]
+fn ops_lock_acquisitions() -> u64 {
+    OPS_LOCK_ACQUISITIONS.with(std::cell::Cell::get)
+}
+
+/// Test hook: clear the acquisition counter before measuring one operation.
+#[cfg(test)]
+fn reset_ops_lock_acquisitions() {
+    OPS_LOCK_ACQUISITIONS.with(|count| count.set(0));
+}
+
+/// A reusable queue of provider calls a callback task chains after the
+/// current one. The backing `VecDeque` comes from a small thread-local pool
+/// and returns to it on drop, so ordinary completions do not allocate a
+/// queue per operation; the pool is thread-local because a task is resumed
+/// on whichever scheduler thread delivers it, and each thread only recycles
+/// buffers it can safely own.
+#[derive(Default)]
+struct FollowUpQueue(Option<std::collections::VecDeque<(u64, [u64; 4])>>);
+
+thread_local! {
+    static FOLLOW_UP_POOL: std::cell::RefCell<
+        Vec<std::collections::VecDeque<(u64, [u64; 4])>>,
+    > = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+impl FollowUpQueue {
+    fn push(&mut self, call: (u64, [u64; 4])) {
+        let queue = self.0.get_or_insert_with(|| {
+            FOLLOW_UP_POOL
+                .with(|pool| pool.borrow_mut().pop())
+                .unwrap_or_default()
+        });
+        queue.push_back(call);
+    }
+
+    fn pop(&mut self) -> Option<(u64, [u64; 4])> {
+        self.0.as_mut().and_then(|queue| queue.pop_front())
+    }
+}
+
+impl Drop for FollowUpQueue {
+    fn drop(&mut self) {
+        let Some(mut queue) = self.0.take() else {
+            return;
+        };
+        queue.clear();
+        FOLLOW_UP_POOL.with(|pool| {
+            let mut pool = pool.borrow_mut();
+            if pool.len() < 8 {
+                pool.push(queue);
+            }
+        });
+    }
 }
 
 fn block_field(block: u64, offset: u64) -> Result<u64, ExitReason> {
@@ -183,12 +267,7 @@ fn guest_size_word(memory: &GuestMemory, block: u64) -> Option<u64> {
 /// Re-publish an operation's recorded terminal status from the host table
 /// (best-effort: the operation may already have left the table).
 fn republish_async_status(state: &ServicesState, memory: &mut GuestMemory, block: u64) {
-    let recorded = {
-        let ops = state.xasync_ops.lock().expect("XAsync operation table");
-        ops.ops
-            .get(&block)
-            .and_then(|op| op.result.map(|result| (result, op.result_size)))
-    };
+    let recorded = lock_ops(state).recorded_status(block);
     if let Some((result, size)) = recorded {
         let _ = publish_async_status(memory, block, result, size);
     }
@@ -221,7 +300,7 @@ struct BeginTask {
     context: u64,
     generation: u64,
     stage: u8,
-    follow_up: std::collections::VecDeque<(u64, [u64; 4])>,
+    follow_up: FollowUpQueue,
     cleanup_pending: bool,
     cleanup_running: bool,
 }
@@ -237,16 +316,10 @@ impl BeginTask {
         teb: u64,
         memory: &mut GuestMemory,
     ) -> Result<(), ExitReason> {
-        let pending = {
-            let ops = self
-                .state
-                .xasync_ops
-                .lock()
-                .expect("XAsync operation table");
-            ops.ops
-                .get(&self.block)
-                .is_some_and(|op| op.generation == self.generation && op.result.is_none())
-        };
+        let pending = lock_ops(&self.state)
+            .ops
+            .get(&self.block)
+            .is_some_and(|op| op.generation == self.generation && op.result.is_none());
         if !pending {
             return Ok(());
         }
@@ -258,10 +331,10 @@ impl BeginTask {
                 .monitors
                 .retain(|(entry, args)| !(*entry == self.provider && args[0] == OP_CLEANUP));
             for monitor in outcome.monitors {
-                self.follow_up.push_back(monitor);
+                self.follow_up.push(monitor);
             }
             if let Some((entry, args, _)) = outcome.immediate {
-                self.follow_up.push_back((entry, args));
+                self.follow_up.push((entry, args));
             }
         }
         // complete_from_run's provisional Cleanup provider-data write
@@ -283,22 +356,23 @@ impl CallbackTask for BeginTask {
     ) -> Result<CallbackStep, ExitReason> {
         if self.cleanup_running {
             self.cleanup_running = false;
-            if let Some(op) = self
-                .state
-                .xasync_ops
-                .lock()
-                .expect("XAsync operation table")
-                .ops
-                .get_mut(&self.block)
-            {
-                if op.generation == self.generation {
+            // Release the provider slot and read the recorded terminal
+            // values under one hold, then restore the guest words.
+            let recorded = {
+                let mut ops = lock_ops(&self.state);
+                if let Some(op) = ops.ops.get_mut(&self.block)
+                    && op.generation == self.generation
+                {
                     op.provider = 0;
                 }
-            }
+                ops.recorded_status(self.block)
+            };
             // The Cleanup provider-data write reused (zeroed) the status
             // words fail_operation published; put the terminal values
             // back for guest-side pollers.
-            republish_async_status(&self.state, memory, self.block);
+            if let Some((result, size)) = recorded {
+                let _ = publish_async_status(memory, self.block, result, size);
+            }
             return Ok(CallbackStep::Return(HResult::OK.guest_return()));
         }
         if self.stage == 0 {
@@ -312,7 +386,7 @@ impl CallbackTask for BeginTask {
                 return Ok(CallbackStep::Return(HResult::OK.guest_return()));
             }
         }
-        if let Some((entry, args)) = self.follow_up.pop_front() {
+        if let Some((entry, args)) = self.follow_up.pop() {
             return Ok(CallbackStep::Call { entry, args });
         }
         if self.cleanup_pending {
@@ -358,8 +432,11 @@ fn xasync_begin_start(
         Ok(queue) => queue,
         Err(error) => return Ok(CallbackStart::Return(error)),
     };
-    {
-        let mut ops = state.xasync_ops.lock().expect("XAsync operation table");
+    // One critical section covers the reclaim check, the provider-data
+    // write, the operation insert and the E_PENDING publish, so Begin
+    // takes the table once instead of once per stage.
+    let (data, generation) = {
+        let mut ops = lock_ops(state);
         if let Some(old) = ops.ops.get(&block) {
             // A pending operation owns the block. A completed failure or
             // zero-size operation has no payload GetResult can consume
@@ -375,10 +452,7 @@ fn xasync_begin_start(
             }
             ops.ops.remove(&block);
         }
-    }
-    let data = write_provider_data(memory, block, 0, 0, context)?;
-    let generation = {
-        let mut ops = state.xasync_ops.lock().expect("XAsync operation table");
+        let data = write_provider_data(memory, block, 0, 0, context)?;
         let generation = ops.fresh_generation();
         ops.ops.insert(
             block,
@@ -392,22 +466,18 @@ fn xasync_begin_start(
                 generation,
             },
         );
-        generation
+        // Publish E_PENDING (size 0) into the guest-visible status words
+        // right before the provider's OP_BEGIN runs, mirroring the
+        // reference: the provider-data write above zeroed the slot it
+        // aliases (bufferSize), so without this a raw poller would read
+        // S_OK while pending. The provider sees these words through its
+        // provider-data pointer.
+        if let Err(error) = publish_async_status(memory, block, E_PENDING, 0) {
+            ops.ops.remove(&block);
+            return Err(error);
+        }
+        (data, generation)
     };
-    // Publish E_PENDING (size 0) into the guest-visible status words right
-    // before the provider's OP_BEGIN runs, mirroring the reference: the
-    // provider-data write above zeroed the slot it aliases (bufferSize),
-    // so without this a raw poller would read S_OK while pending. The
-    // provider sees these words through its provider-data pointer.
-    if let Err(error) = publish_async_status(memory, block, E_PENDING, 0) {
-        state
-            .xasync_ops
-            .lock()
-            .expect("XAsync operation table")
-            .ops
-            .remove(&block);
-        return Err(error);
-    }
     Ok(CallbackStart::Call {
         task: Box::new(BeginTask {
             state: Arc::clone(state),
@@ -416,7 +486,7 @@ fn xasync_begin_start(
             context,
             generation,
             stage: 0,
-            follow_up: std::collections::VecDeque::new(),
+            follow_up: FollowUpQueue::default(),
             cleanup_pending: false,
             cleanup_running: false,
         }),
@@ -438,7 +508,7 @@ struct CancelTask {
     context: u64,
     generation: u64,
     attempted: bool,
-    follow_up: std::collections::VecDeque<(u64, [u64; 4])>,
+    follow_up: FollowUpQueue,
     cleanup_pending: bool,
     cleanup_running: bool,
 }
@@ -457,19 +527,18 @@ impl CallbackTask for CompleteCleanupTask {
         _teb: u64,
         memory: &mut GuestMemory,
     ) -> Result<CallbackStep, ExitReason> {
-        if let Some(op) = self
-            .state
-            .xasync_ops
-            .lock()
-            .expect("XAsync operation table")
-            .ops
-            .get_mut(&self.block)
-        {
-            op.provider = 0;
-        }
+        let recorded = {
+            let mut ops = lock_ops(&self.state);
+            if let Some(op) = ops.ops.get_mut(&self.block) {
+                op.provider = 0;
+            }
+            ops.recorded_status(self.block)
+        };
         // The Cleanup provider-data write reused the status words; put
         // the terminal values back for guest-side pollers.
-        republish_async_status(&self.state, memory, self.block);
+        if let Some((result, size)) = recorded {
+            let _ = publish_async_status(memory, self.block, result, size);
+        }
         Ok(CallbackStep::Return(0))
     }
 }
@@ -503,17 +572,16 @@ impl CallbackTask for CompleteCleanupChainTask {
                 args: [OP_CLEANUP, data, 0, 0],
             });
         }
-        if let Some(op) = self
-            .state
-            .xasync_ops
-            .lock()
-            .expect("XAsync operation table")
-            .ops
-            .get_mut(&self.block)
-        {
-            op.provider = 0;
+        let recorded = {
+            let mut ops = lock_ops(&self.state);
+            if let Some(op) = ops.ops.get_mut(&self.block) {
+                op.provider = 0;
+            }
+            ops.recorded_status(self.block)
+        };
+        if let Some((result, size)) = recorded {
+            let _ = publish_async_status(memory, self.block, result, size);
         }
-        republish_async_status(&self.state, memory, self.block);
         Ok(CallbackStep::Return(self.answer))
     }
 }
@@ -543,7 +611,7 @@ fn xasync_run_start(
         Err(error) => return Ok(CallbackStart::Return(error)),
     };
     {
-        let mut ops = state.xasync_ops.lock().expect("XAsync operation table");
+        let mut ops = lock_ops(state);
         if ops.ops.contains_key(&block) || ops.ops.len() >= 256 {
             return Ok(CallbackStart::Return(E_INVALIDARG));
         }
@@ -587,12 +655,7 @@ fn finish_run_submission(
     match submission {
         Ok(Ok(outcome)) => finish_submission(state, outcome, None, HResult::OK.guest_return()),
         failure => {
-            state
-                .xasync_ops
-                .lock()
-                .expect("XAsync operation table")
-                .ops
-                .remove(&block);
+            lock_ops(state).ops.remove(&block);
             match failure {
                 Ok(Err(hr)) => Ok(CallbackStart::Return(hr)),
                 Err(reason) => Err(reason),
@@ -609,8 +672,11 @@ pub(super) fn complete_from_run(
     block: u64,
     result: u64,
 ) -> Result<Option<SubmissionOutcome>, ExitReason> {
+    // One critical section records the terminal result and takes the
+    // fields the completion needs; the guest-visible words are published
+    // from those values afterwards, without re-locking the table.
     let (queue, provider, context, result_size) = {
-        let mut ops = state.xasync_ops.lock().expect("XAsync operation table");
+        let mut ops = lock_ops(state);
         let Some(op) = ops.ops.get_mut(&block) else {
             return Ok(None);
         };
@@ -620,11 +686,15 @@ pub(super) fn complete_from_run(
         op.result = Some(result);
         (op.queue, op.provider, op.context, op.result_size)
     };
-    republish_async_status(state, memory, block);
+    let _ = publish_async_status(memory, block, result, result_size);
     let callback = memory
         .read_u64(block_field(block, BLOCK_CALLBACK)?)
         .map_err(ExitReason::MemoryFault)?;
-    let outcome = if callback != 0 {
+    // Whether the submission path already notified the scheduler. Queued
+    // and pool deliveries do; an immediate outcome (or the refusal
+    // fallback below) does not, so exactly one wake is issued per
+    // completion either way.
+    let (outcome, wake_already_signalled) = if callback != 0 {
         let scheduled = super::gdk_queue::schedule_async_callback(
             state,
             teb,
@@ -637,20 +707,23 @@ pub(super) fn complete_from_run(
         )?;
         match scheduled {
             Ok(outcome) => {
-                state.gdk_queue_changed.notify_all();
-                Some(outcome)
+                let immediate = outcome.immediate.is_some();
+                (Some(outcome), !immediate)
             }
             // The completion port refused the routine (terminated queue, no
             // pool attachment, closed handle): run it inline on the
             // completing thread instead of dropping it, matching the
             // reference completion submission fallback.
-            Err(_) => Some(SubmissionOutcome {
-                monitors: Vec::new(),
-                immediate: Some((callback, [block, 0, 0, 0], CallbackKind::XAsyncCompletion)),
-            }),
+            Err(_) => (
+                Some(SubmissionOutcome {
+                    monitors: Vec::new(),
+                    immediate: Some((callback, [block, 0, 0, 0], CallbackKind::XAsyncCompletion)),
+                }),
+                false,
+            ),
         }
     } else {
-        None
+        (None, false)
     };
     // Chain provider Cleanup onto this terminal auto-completion like the
     // XAsyncComplete handler does for a failure or zero-size result, when
@@ -686,7 +759,10 @@ pub(super) fn complete_from_run(
     } else {
         outcome
     };
-    state.hooks.signal();
+    if !wake_already_signalled {
+        state.gdk_queue_changed.notify_all();
+        state.hooks.signal();
+    }
     Ok(outcome)
 }
 
@@ -699,7 +775,7 @@ pub(super) fn scheduled_work_is_current(
     block: u64,
     generation: u64,
 ) -> bool {
-    let ops = state.xasync_ops.lock().expect("XAsync operation table");
+    let ops = lock_ops(state);
     ops.ops
         .get(&block)
         .is_some_and(|op| op.generation == generation && op.result.is_none())
@@ -713,8 +789,8 @@ pub(super) fn provider_cleanup_call(
     memory: &mut GuestMemory,
     block: u64,
 ) -> Result<Option<(u64, [u64; 4])>, ExitReason> {
-    let (provider, context) = {
-        let mut ops = state.xasync_ops.lock().expect("XAsync operation table");
+    let (provider, context, recorded) = {
+        let mut ops = lock_ops(state);
         let Some(op) = ops.ops.get_mut(&block) else {
             return Ok(None);
         };
@@ -722,7 +798,8 @@ pub(super) fn provider_cleanup_call(
             return Ok(None);
         }
         let provider = std::mem::replace(&mut op.provider, 0);
-        (provider, op.context)
+        let context = op.context;
+        (provider, context, ops.recorded_status(block))
     };
     let data = write_provider_data(memory, block, 0, 0, context)?;
     // Audit note: this delivery path (serialized pump pool worker) has
@@ -732,7 +809,9 @@ pub(super) fn provider_cleanup_call(
     // Cleanup paths, that leaves the terminal values in the alias slots
     // for this one worker delivery; the host table stays authoritative
     // for XAsyncGetStatus either way.
-    republish_async_status(state, memory, block);
+    if let Some((result, size)) = recorded {
+        let _ = publish_async_status(memory, block, result, size);
+    }
     Ok(Some((provider, [OP_CLEANUP, data, 0, 0])))
 }
 
@@ -751,7 +830,7 @@ pub(super) fn abort_provider_start(
     return_value: u64,
 ) -> Result<CallbackStart, ExitReason> {
     let (provider, context) = {
-        let ops = state.xasync_ops.lock().expect("XAsync operation table");
+        let ops = lock_ops(state);
         let Some(op) = ops.ops.get(&block) else {
             return Ok(CallbackStart::Return(return_value));
         };
@@ -811,36 +890,32 @@ impl CallbackTask for CancelTask {
     ) -> Result<CallbackStep, ExitReason> {
         if self.cleanup_running {
             self.cleanup_running = false;
-            if let Some(op) = self
-                .state
-                .xasync_ops
-                .lock()
-                .expect("XAsync operation table")
-                .ops
-                .get_mut(&self.block)
-            {
-                if op.generation == self.generation {
+            let recorded = {
+                let mut ops = lock_ops(&self.state);
+                if let Some(op) = ops.ops.get_mut(&self.block)
+                    && op.generation == self.generation
+                {
                     op.provider = 0;
                 }
-            }
+                ops.recorded_status(self.block)
+            };
             // The Cleanup provider-data write reused the status words;
             // put the terminal E_ABORT values back for guest pollers.
-            republish_async_status(&self.state, memory, self.block);
+            if let Some((result, size)) = recorded {
+                let _ = publish_async_status(memory, self.block, result, size);
+            }
             return Ok(CallbackStep::Return(0));
         }
         if !self.attempted {
             self.attempted = true;
-            let (disposition, completed_same_generation) = {
-                let ops = self
-                    .state
-                    .xasync_ops
-                    .lock()
-                    .expect("XAsync operation table");
+            let (disposition, recorded) = {
+                let ops = lock_ops(&self.state);
                 match ops.ops.get(&self.block) {
-                    Some(op) if op.generation == self.generation => {
-                        (if op.result.is_none() { 1 } else { 2 }, op.result.is_some())
-                    }
-                    _ => (0, false),
+                    Some(op) if op.generation == self.generation => (
+                        if op.result.is_none() { 1 } else { 2 },
+                        op.result.map(|result| (result, op.result_size)),
+                    ),
+                    _ => (0, None),
                 }
             };
             if disposition == 0 {
@@ -852,8 +927,8 @@ impl CallbackTask for CancelTask {
                 // The provider (or a racing completion) already completed
                 // this operation — first completion wins, so no E_ABORT
                 // completion and no second Cleanup from this task.
-                if completed_same_generation {
-                    republish_async_status(&self.state, memory, self.block);
+                if let Some((result, size)) = recorded {
+                    let _ = publish_async_status(memory, self.block, result, size);
                 }
                 return Ok(CallbackStep::Return(0));
             }
@@ -866,10 +941,10 @@ impl CallbackTask for CancelTask {
                     .monitors
                     .retain(|(entry, args)| !(*entry == self.provider && args[0] == OP_CLEANUP));
                 for monitor in outcome.monitors {
-                    self.follow_up.push_back(monitor);
+                    self.follow_up.push(monitor);
                 }
                 if let Some((entry, args, _)) = outcome.immediate {
-                    self.follow_up.push_back((entry, args));
+                    self.follow_up.push((entry, args));
                 }
             }
             // complete_from_run's provisional Cleanup write zeroed the
@@ -879,7 +954,7 @@ impl CallbackTask for CancelTask {
             republish_async_status(&self.state, memory, self.block);
             self.cleanup_pending = self.provider != 0;
         }
-        if let Some((entry, args)) = self.follow_up.pop_front() {
+        if let Some((entry, args)) = self.follow_up.pop() {
             return Ok(CallbackStep::Call { entry, args });
         }
         if self.cleanup_pending {
@@ -919,7 +994,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
             let block = args.rcx;
             let delay = args.rdx as u32;
             let (provider, queue, generation, context) = {
-                let ops = schedule.xasync_ops.lock().expect("XAsync operation table");
+                let ops = lock_ops(&schedule);
                 match ops.ops.get(&block) {
                     Some(op) if op.result.is_none() && op.provider != 0 => {
                         (op.provider, op.queue, op.generation, op.context)
@@ -983,38 +1058,27 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                 return Ok(CallbackStart::Return(0));
             }
             let callback_address = block_field(block, BLOCK_CALLBACK)?;
-            let (provider, context, queue) = {
-                let ops = complete.xasync_ops.lock().expect("XAsync operation table");
-                let Some(op) = ops.ops.get(&block) else {
+            // One critical section records the terminal outcome and takes the
+            // fields the completion needs; the callback word is read here too
+            // so a completed operation never touches guest memory again.
+            let (provider, context, queue, callback) = {
+                let mut ops = lock_ops(&complete);
+                let Some(op) = ops.ops.get_mut(&block) else {
                     return Ok(CallbackStart::Return(0));
                 };
-                if op.result.is_some() {
-                    return Ok(CallbackStart::Return(0));
-                }
-                (op.provider, op.context, op.queue)
-            };
-            let callback = memory
-                .read_u64(callback_address)
-                .map_err(ExitReason::MemoryFault)?;
-            // Publish the terminal status before the completion routine is
-            // submitted anywhere it could run (a pool worker may start at
-            // once), so a routine querying the status never observes the
-            // still-pending operation it was queued to announce.
-            {
-                let mut ops = complete.xasync_ops.lock().expect("XAsync operation table");
-                let op = ops
-                    .ops
-                    .get_mut(&block)
-                    .ok_or(ExitReason::ServiceAbiViolation)?;
                 if op.result.is_some() {
                     // A racing completion already published the outcome.
                     return Ok(CallbackStart::Return(0));
                 }
+                let callback = memory
+                    .read_u64(callback_address)
+                    .map_err(ExitReason::MemoryFault)?;
                 op.result = Some(result);
                 if (result as u32 as i32) >= 0 {
                     op.result_size = size;
                 }
-            }
+                (op.provider, op.context, op.queue, callback)
+            };
             // Guest-visible terminal words, published before the routine
             // is submitted anywhere it could run.
             publish_async_status(
@@ -1023,7 +1087,11 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                 result,
                 if (result as u32 as i32) >= 0 { size } else { 0 },
             )?;
-            let outcome = if callback != 0 {
+            // Whether the submission path already notified the scheduler.
+            // Queued and pool deliveries do; an immediate outcome (or the
+            // refusal fallback below) does not, so exactly one wake is
+            // issued per completion either way.
+            let (outcome, wake_already_signalled) = if callback != 0 {
                 let scheduled = super::gdk_queue::schedule_async_callback(
                     &complete,
                     teb,
@@ -1036,26 +1104,32 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                 )?;
                 match scheduled {
                     Ok(outcome) => {
-                        complete.gdk_queue_changed.notify_all();
-                        Some(outcome)
+                        let immediate = outcome.immediate.is_some();
+                        (Some(outcome), !immediate)
                     }
                     // The completion port refused the routine (terminated
                     // queue, closed handle, no pool attachment): run it
                     // inline on this thread instead of faulting the guest,
                     // matching the reference completion fallback.
-                    Err(_) => Some(SubmissionOutcome {
-                        monitors: Vec::new(),
-                        immediate: Some((
-                            callback,
-                            [block, 0, 0, 0],
-                            CallbackKind::XAsyncCompletion,
-                        )),
-                    }),
+                    Err(_) => (
+                        Some(SubmissionOutcome {
+                            monitors: Vec::new(),
+                            immediate: Some((
+                                callback,
+                                [block, 0, 0, 0],
+                                CallbackKind::XAsyncCompletion,
+                            )),
+                        }),
+                        false,
+                    ),
                 }
             } else {
-                None
+                (None, false)
             };
-            complete.hooks.signal();
+            if !wake_already_signalled {
+                complete.gdk_queue_changed.notify_all();
+                complete.hooks.signal();
+            }
             let needs_cleanup = provider != 0 && ((result as u32 as i32) < 0 || size == 0);
             if needs_cleanup {
                 // No provider-data write yet: an inline completion
@@ -1114,7 +1188,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                 return Ok(E_INVALIDARG);
             }
             let recorded = {
-                let ops = status.xasync_ops.lock().expect("XAsync operation table");
+                let ops = lock_ops(&status);
                 ops.ops.get(&block).map(|op| op.result)
             };
             match recorded {
@@ -1145,7 +1219,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
         move |args, _teb, memory, _scratch| {
             let block = args.rcx;
             let (provider, context, generation) = {
-                let ops = cancel.xasync_ops.lock().expect("XAsync operation table");
+                let ops = lock_ops(&cancel);
                 match ops.ops.get(&block) {
                     Some(op) if op.result.is_none() => (op.provider, op.context, op.generation),
                     _ => return Ok(CallbackStart::Return(0)),
@@ -1168,7 +1242,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                     context,
                     generation,
                     attempted: false,
-                    follow_up: std::collections::VecDeque::new(),
+                    follow_up: FollowUpQueue::default(),
                     cleanup_pending: false,
                     cleanup_running: false,
                 }),
@@ -1197,10 +1271,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
                 Done(u64, u64),
             }
             let lookup = {
-                let ops = result_size
-                    .xasync_ops
-                    .lock()
-                    .expect("XAsync operation table");
+                let ops = lock_ops(&result_size);
                 match ops.ops.get(&block) {
                     None => Lookup::Absent,
                     Some(op) => match op.result {
@@ -1261,10 +1332,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
             let buffer = args.r9;
             let buffer_used = args.get(4, memory).map_err(ExitReason::MemoryFault)?;
             let (provider, context, result, result_size) = {
-                let ops = get_result
-                    .xasync_ops
-                    .lock()
-                    .expect("XAsync operation table");
+                let ops = lock_ops(&get_result);
                 let Some(op) = ops.ops.get(&block) else {
                     return Ok(CallbackStart::Return(E_INVALIDARG));
                 };
@@ -1360,22 +1428,14 @@ impl CallbackTask for GetResultTask {
                 args: [OP_CLEANUP, data, 0, 0],
             });
         }
+        // Read the recorded terminal values and remove the operation in one
+        // critical section: the two used to take the table separately.
         let recorded = {
-            let ops = self
-                .state
-                .xasync_ops
-                .lock()
-                .expect("XAsync operation table");
-            ops.ops
-                .get(&self.block)
-                .and_then(|op| op.result.map(|result| (result, op.result_size)))
+            let mut ops = lock_ops(&self.state);
+            let recorded = ops.recorded_status(self.block);
+            ops.ops.remove(&self.block);
+            recorded
         };
-        self.state
-            .xasync_ops
-            .lock()
-            .expect("XAsync operation table")
-            .ops
-            .remove(&self.block);
         // The operation leaves the host table here; guest-side pollers
         // keep reading the terminal words from the block itself.
         if let Some((result, size)) = recorded {
@@ -2627,6 +2687,212 @@ mod tests {
         assert_eq!(memory.read_u64(data).unwrap(), block);
         assert!(state.xasync_ops.lock().unwrap().ops.contains_key(&block));
     }
+
+    #[test]
+    fn begin_takes_the_operation_table_once() {
+        let (state, mut memory, mut args, queue) = begin_fixture();
+        let block = 0x1400;
+        args.rcx = block;
+        memory.write_u64(block, queue).unwrap();
+
+        reset_ops_lock_acquisitions();
+        assert!(matches!(
+            xasync_begin_start(&state, &args, &mut memory),
+            Ok(CallbackStart::Call { .. })
+        ));
+        assert_eq!(
+            ops_lock_acquisitions(),
+            1,
+            "Begin must enter the table once"
+        );
+
+        // A duplicate Begin rejects from the same single critical section.
+        reset_ops_lock_acquisitions();
+        assert!(matches!(
+            xasync_begin_start(&state, &args, &mut memory),
+            Ok(CallbackStart::Return(E_INVALIDARG))
+        ));
+        assert_eq!(
+            ops_lock_acquisitions(),
+            1,
+            "a rejected Begin must still enter the table once"
+        );
+
+        // Re-publishing the recorded words is one lookup under one hold.
+        reset_ops_lock_acquisitions();
+        republish_async_status(&state, &mut memory, block);
+        assert_eq!(
+            ops_lock_acquisitions(),
+            1,
+            "republish must enter the table once"
+        );
+    }
+
+    #[test]
+    fn get_result_takes_the_operation_table_once_per_stage() {
+        let (state, mut memory, mut args, queue) = begin_fixture();
+        let block = 0x1400;
+        let buffer = 0x1500;
+        let used = 0x1600;
+        let mut registry = ImportRegistry::new();
+        register_standard_services(&mut registry, Arc::clone(&state));
+        state.xasync_ops.lock().unwrap().ops.insert(
+            block,
+            AsyncOp {
+                provider: 0x3000,
+                context: 0x55,
+                identity: 0,
+                result: Some(0),
+                result_size: 16,
+                queue,
+                generation: 0,
+            },
+        );
+        memory.write_u64(args.rsp + 40, used).unwrap();
+        args.rcx = block;
+        args.rdx = 0;
+        args.r8 = 16;
+        args.r9 = buffer;
+
+        reset_ops_lock_acquisitions();
+        let CallbackStart::Call { mut task, .. } = registry
+            .start_callback_task(
+                MODULE,
+                &ImportName::Name("XAsyncGetResult".into()),
+                &args,
+                0,
+                &mut memory,
+                0,
+            )
+            .unwrap()
+        else {
+            panic!("valid GetResult must invoke the provider");
+        };
+        assert_eq!(
+            ops_lock_acquisitions(),
+            1,
+            "the GetResult entry must take the table once"
+        );
+
+        // Entering provider Cleanup does not need the table.
+        reset_ops_lock_acquisitions();
+        assert!(matches!(
+            task.resume(0, 0, &mut memory),
+            Ok(CallbackStep::Call { .. })
+        ));
+        assert_eq!(
+            ops_lock_acquisitions(),
+            0,
+            "Cleanup entry must not take the table"
+        );
+
+        // Retiring the operation reads the recorded words and removes it
+        // under one hold.
+        reset_ops_lock_acquisitions();
+        assert!(matches!(
+            task.resume(0, 0, &mut memory),
+            Ok(CallbackStep::Return(0))
+        ));
+        assert_eq!(
+            ops_lock_acquisitions(),
+            1,
+            "GetResult retirement must take the table once"
+        );
+    }
+
+    #[test]
+    fn complete_takes_the_operation_table_once_and_wakes_once() {
+        for immediate in [false, true] {
+            let (state, mut memory, mut args, manual_queue) = begin_fixture();
+            let mut registry = ImportRegistry::new();
+            register_standard_services(&mut registry, Arc::clone(&state));
+            let queue = if immediate {
+                let create = registry
+                    .resolve(MODULE, &ImportName::Name("XTaskQueueCreate".into()))
+                    .unwrap();
+                let mut cpu = CpuState::new(0, 0x1100);
+                let create_args = Win64Args {
+                    rcx: 3,
+                    rdx: 3,
+                    r8: 0x1200,
+                    r9: 0,
+                    rsp: 0x1100,
+                };
+                assert_eq!((create.handler)(&create_args, &mut cpu, &mut memory), Ok(0));
+                memory.read_u64(0x1200).unwrap()
+            } else {
+                manual_queue
+            };
+            let block = 0x1400;
+            args.rcx = block;
+            memory.write_u64(block, queue).unwrap();
+            memory.write_u64(block + BLOCK_CALLBACK, 0x3000).unwrap();
+            assert!(matches!(
+                xasync_begin_start(&state, &args, &mut memory),
+                Ok(CallbackStart::Call { .. })
+            ));
+
+            let before = state.hooks.wake_generation();
+            reset_ops_lock_acquisitions();
+            let _ = registry
+                .start_callback_task(
+                    MODULE,
+                    &ImportName::Name("XAsyncComplete".into()),
+                    &Win64Args {
+                        rcx: block,
+                        rdx: 0,
+                        r8: 16,
+                        r9: 0,
+                        rsp: 0x1800,
+                    },
+                    0,
+                    &mut memory,
+                    0,
+                )
+                .unwrap();
+            assert_eq!(
+                ops_lock_acquisitions(),
+                1,
+                "Complete must enter the table once (immediate={immediate})"
+            );
+            assert_eq!(
+                state.hooks.wake_generation() - before,
+                1,
+                "Complete must wake once (immediate={immediate})"
+            );
+        }
+    }
+
+    #[test]
+    fn complete_from_run_takes_the_operation_table_once_and_wakes_once() {
+        let (state, mut memory, mut args, queue) = begin_fixture();
+        let block = 0x1400;
+        args.rcx = block;
+        memory.write_u64(block, queue).unwrap();
+        memory.write_u64(block + BLOCK_CALLBACK, 0x3000).unwrap();
+        assert!(matches!(
+            xasync_begin_start(&state, &args, &mut memory),
+            Ok(CallbackStart::Call { .. })
+        ));
+
+        let before = state.hooks.wake_generation();
+        reset_ops_lock_acquisitions();
+        assert!(
+            complete_from_run(&state, 0, &mut memory, block, 0)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            ops_lock_acquisitions(),
+            1,
+            "a completion must enter the table once"
+        );
+        assert_eq!(
+            state.hooks.wake_generation() - before,
+            1,
+            "a completion must wake once"
+        );
+    }
 }
 
 /// The status a native offline completion left at `block`, for result
@@ -2634,7 +2900,7 @@ mod tests {
 /// while the operation is still recorded pending, or `E_INVALIDARG` when
 /// no operation is recorded at the block at all.
 pub(super) fn native_offline_status(state: &ServicesState, block: u64) -> u64 {
-    let ops = state.xasync_ops.lock().expect("XAsync operation table");
+    let ops = lock_ops(state);
     match ops.ops.get(&block) {
         None => E_INVALIDARG,
         Some(op) => op.result.unwrap_or(E_PENDING),
@@ -2667,7 +2933,7 @@ pub(super) fn complete_native_offline(
         return Ok(E_INVALIDARG);
     }
     {
-        let mut ops = state.xasync_ops.lock().expect("XAsync operation table");
+        let mut ops = lock_ops(state);
         // A completed native-offline op has no payload GetResult can
         // consume (result_size == 0, terminal result published), so a
         // reused stack block may Begin again: reclaim it instead of
@@ -2718,7 +2984,8 @@ pub(super) fn complete_native_offline(
     // Publish terminal status/results-size into the guest block before any
     // completion routine can run, matching the ordinary completion path;
     // guest code polling the block words must observe completion here too.
-    republish_async_status(state, memory, block);
+    // The values are the ones just recorded, so this needs no second lock.
+    let _ = publish_async_status(memory, block, result, 0);
     if callback != 0 {
         let mut queues = state.gdk_queues.lock().expect("GDK queue handle table");
         if let Err(error) = queues.schedule_completion(block, queue, callback) {

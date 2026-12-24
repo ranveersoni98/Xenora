@@ -26,27 +26,15 @@ pub(super) const ADAPTER_LUID: u64 = 0x584e_0001;
 const APPLE_VENDOR_ID: u32 = 0x1002;
 const ADAPTER_DEVICE_ID: u32 = 0x0001;
 
-fn series_s() -> bool {
-    std::env::var_os("XENORA_CONSOLE").is_some_and(|v| v == "series-s")
-}
-
 /// Console adapter memory split: dedicated = GPU-optimal budget, shared =
 /// standard budget (Series X: 10 GiB / 3.5 GiB; Series S: 0 / 7,776 MiB).
 /// The same tuple `XMemGetWorkingSetStatistics` reports.
 fn dedicated_vram_bytes() -> u64 {
-    if series_s() {
-        0
-    } else {
-        10 * 1024 * 1024 * 1024
-    }
+    crate::console_profile::ConsoleProfile::from_env().dedicated_vram_bytes()
 }
 
 fn shared_system_bytes() -> u64 {
-    if series_s() {
-        7_776 * 1024 * 1024
-    } else {
-        3_584 * 1024 * 1024
-    }
+    crate::console_profile::ConsoleProfile::from_env().shared_system_bytes()
 }
 
 const IID_DXGI_OBJECT: [u8; 16] = [

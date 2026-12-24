@@ -119,7 +119,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime};
 
 use xenora_input::PadState;
-use xenora_input::controller::{Family, element};
+use xenora_input::controller::{Family, HostDescription, element, recognize};
 use xenora_input::keyboard::{KeyboardConfig, KeyboardLayout, KeyboardTranslator};
 use xenora_input::prompts::PromptFeed;
 use xenora_loader::FramePresentation;
@@ -215,6 +215,88 @@ pub struct RawPad {
     pub right_stick: [f64; 2],
     pub left_trigger: f64,
     pub right_trigger: f64,
+}
+
+/// What [`recognize`] matches on: the framework's product category plus the
+/// capability flags. Equal identities always recognize to the same family,
+/// so the poll loop can memoize the answer instead of rebuilding the category
+/// string and re-matching it every 8 ms tick.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ControllerIdentity {
+    product_category: String,
+    extended: bool,
+    has_paddles: bool,
+    has_share: bool,
+}
+
+/// Per-slot memo of the last controller identity and its family (see
+/// [`ControllerIdentity`]). The poll thread owns one; a hot-plugged different
+/// controller at a slot replaces that slot's entry.
+#[derive(Default)]
+struct FamilyCache {
+    slots: [Option<(ControllerIdentity, Family)>; MAX_PADS],
+}
+
+impl FamilyCache {
+    /// The family for one controller at `slot`, re-recognizing only when its
+    /// identity changed since the previous tick. `product_category` is
+    /// borrowed: an unchanged identity costs no allocation.
+    fn family(
+        &mut self,
+        slot: usize,
+        product_category: &str,
+        extended: bool,
+        has_paddles: bool,
+        has_share: bool,
+    ) -> Family {
+        cached_family(
+            &mut self.slots[slot],
+            product_category,
+            extended,
+            has_paddles,
+            has_share,
+            |product_category, extended, has_paddles, has_share| {
+                recognize(&HostDescription {
+                    product_category,
+                    extended,
+                    has_paddles,
+                    has_share,
+                })
+            },
+        )
+    }
+}
+
+/// [`FamilyCache::family`] over one slot entry, with the recognizer injected
+/// so tests can count how often it runs. A miss stores the identity (one
+/// owned copy of the category) and the family; a hit reuses both.
+fn cached_family(
+    cached: &mut Option<(ControllerIdentity, Family)>,
+    product_category: &str,
+    extended: bool,
+    has_paddles: bool,
+    has_share: bool,
+    recognize: impl FnOnce(&str, bool, bool, bool) -> Family,
+) -> Family {
+    if let Some((identity, family)) = cached
+        && identity.product_category == product_category
+        && identity.extended == extended
+        && identity.has_paddles == has_paddles
+        && identity.has_share == has_share
+    {
+        return *family;
+    }
+    let family = recognize(product_category, extended, has_paddles, has_share);
+    *cached = Some((
+        ControllerIdentity {
+            product_category: product_category.to_owned(),
+            extended,
+            has_paddles,
+            has_share,
+        },
+        family,
+    ));
+    family
 }
 
 /// One synthetic key transition for `keyboard` mode: a Carbon virtual key
@@ -422,6 +504,63 @@ fn pressed_keycodes_sorted(raw: &RawPad, out: &mut [u16; KEY_FOR_ELEMENT.len()])
 const POLL_PERIOD: Duration = Duration::from_millis(8);
 /// Guest XInput slots this process fills.
 const MAX_PADS: usize = 4;
+
+/// Advances one poll deadline on a fixed grid and returns `(next, sleep)`.
+///
+/// The next deadline is the *previous* deadline plus exactly one `period`,
+/// never `now` plus one period, so a tick's work time cannot accumulate into
+/// drift. When the work overran one or more deadlines they are skipped: the
+/// returned deadline is the first grid point after `now` and `sleep` is zero
+/// (the caller starts the next tick immediately instead of replaying a
+/// backlog). `next` and `now` are monotonic elapsed times with the same
+/// origin.
+fn advance_poll_deadline(next: Duration, now: Duration, period: Duration) -> (Duration, Duration) {
+    if period.is_zero() {
+        return (next, Duration::ZERO);
+    }
+    let mut next = next.saturating_add(period);
+    if now > next {
+        let behind = now - next;
+        let skipped = behind.as_nanos() / period.as_nanos() + 1;
+        let step = u32::try_from(skipped).unwrap_or(u32::MAX);
+        next = period
+            .checked_mul(step)
+            .and_then(|advance| next.checked_add(advance))
+            .unwrap_or_else(|| now.saturating_add(period));
+        if next <= now {
+            next = now.saturating_add(period);
+        }
+    }
+    (next, next.saturating_sub(now))
+}
+
+/// Last guest-facing publication per XInput slot. Re-publishing an identical
+/// snapshot is a no-op in the loader (no state change, no ordinal advance)
+/// but still takes the slot lock, so the poll loop compares here first and
+/// skips the call when nothing changed. The outer `Option` is `None` until a
+/// slot's first publication, so an initial neutral snapshot is never skipped.
+#[derive(Clone, Copy, Debug, Default)]
+struct PublishedSlots {
+    published: [Option<Option<XInputControllerState>>; MAX_PADS],
+}
+
+impl PublishedSlots {
+    /// Publishes `publication` to `slot` unless it equals the last one sent.
+    /// Returns whether the loader setter ran.
+    fn publish(
+        &mut self,
+        state: &ServicesState,
+        slot: usize,
+        publication: Option<XInputControllerState>,
+    ) -> bool {
+        if self.published[slot] == Some(publication) {
+            return false;
+        }
+        state.set_xinput_controller(slot as u32, publication);
+        self.published[slot] = Some(publication);
+        true
+    }
+}
 
 /// Observed down duration (rising-edge sample to release sample) below
 /// which a press counts as a tap for retention purposes.
@@ -1946,6 +2085,16 @@ fn poll_loop(
     let mut logged_count: Option<usize> = None;
     // Monotonic clock for tap retention timestamps.
     let started = std::time::Instant::now();
+    // Deadline grid for the ~125 Hz poll: the next tick's deadline advances
+    // by whole periods from this one, so slow work skips missed deadlines
+    // instead of sliding the whole cadence later (see `advance_poll_deadline`).
+    let mut next_poll = Duration::ZERO;
+    // Last publication per slot: a tick whose snapshot is unchanged skips the
+    // XInput setter (and its slot lock) entirely.
+    let mut published_slots = PublishedSlots::default();
+    // Per-slot controller-family memo for `poll_native_into`: the product
+    // category is recognized once per identity, not on every 8 ms tick.
+    let mut family_cache = FamilyCache::default();
     // One tap-retention tracker per guest slot (auto pads), plus one for
     // the keyboard virtual pad in keyboard mode.
     let mut auto_tap_retention = [TapRetention::default(); MAX_PADS];
@@ -2001,7 +2150,7 @@ fn poll_loop(
         // reused pad buffer stays empty and every merge below sees
         // no physical input (explicit off stays off).
         if mode != ControllerMode::Off {
-            poll_native_into(&mut pads);
+            poll_native_into(&mut pads, &mut family_cache);
         }
         let now_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         // One menu-gate update per tick (only under the synth
@@ -2152,7 +2301,7 @@ fn poll_loop(
                         })
                     };
                     let publication = auto_slot_snapshot(slot, snapshot);
-                    state.set_xinput_controller(slot as u32, publication);
+                    published_slots.publish(&state, slot, publication);
                 }
             }
             ControllerMode::Keyboard => {
@@ -2206,7 +2355,7 @@ fn poll_loop(
                         current_ordinal,
                         last_read_ordinal,
                     );
-                    state.set_xinput_controller(0, Some(snapshot));
+                    published_slots.publish(&state, 0, Some(snapshot));
                 }
             }
             ControllerMode::Off => {
@@ -2240,13 +2389,17 @@ fn poll_loop(
                         current_ordinal,
                         last_read_ordinal,
                     );
-                    state.set_xinput_controller(0, Some(snapshot));
+                    published_slots.publish(&state, 0, Some(snapshot));
                 }
             }
         }
         shared.store_pads_slice(&pads);
         std::mem::swap(&mut previous, &mut pads);
-        std::thread::sleep(POLL_PERIOD);
+        let (next, sleep) = advance_poll_deadline(next_poll, started.elapsed(), POLL_PERIOD);
+        next_poll = next;
+        if !sleep.is_zero() {
+            std::thread::sleep(sleep);
+        }
     }
     // Disconnect every slot this thread filled so a later run phase never
     // observes a stale pad through a still-live service state.
@@ -2271,17 +2424,16 @@ fn poll_loop(
 /// (and when the GameController class is unavailable) this is an empty
 /// stub: the flag then degrades to the same silent no-controller no-op.
 #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
-fn poll_native_into(pads: &mut Vec<RawPad>) {
+fn poll_native_into(pads: &mut Vec<RawPad>, _family_cache: &mut FamilyCache) {
     pads.clear();
 }
 
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-fn poll_native_into(pads: &mut Vec<RawPad>) {
+fn poll_native_into(pads: &mut Vec<RawPad>, family_cache: &mut FamilyCache) {
     pads.clear();
     use objc2::msg_send;
     use objc2::rc::{Retained, autoreleasepool};
     use objc2::runtime::{AnyClass, AnyObject};
-    use xenora_input::controller::{HostDescription, recognize};
 
     // SAFETY (all calls below): every message is guarded by
     // respondsToSelector (or the class lookup), the objects are the
@@ -2369,36 +2521,38 @@ fn poll_native_into(pads: &mut Vec<RawPad>) {
             let Some(controller) = controller else {
                 continue;
             };
-            // The framework's product category, copied out while the string is
+            // The framework's product category, borrowed while the string is
             // alive: it is what `recognize` matches to name the family the
             // prompt look follows. A framework without the property (or a nil
             // category) reports the empty category, which recognizes as a
-            // generic extended pad.
-            let product_category: String = {
+            // generic extended pad. `category` keeps the NSString retained for
+            // as long as the borrowed `Cow` is used, so an unchanged identity
+            // costs no allocation.
+            let category: Option<Retained<AnyObject>> = {
                 let responds = unsafe {
                     msg_send![&*controller, respondsToSelector: objc2::sel!(productCategory)]
                 };
                 if responds {
-                    let category: Option<Retained<AnyObject>> =
-                        unsafe { msg_send![&*controller, productCategory] };
-                    category.map_or_else(String::new, |category| {
-                        // SAFETY: -[NSString UTF8String] returns a
-                        // NUL-terminated pointer owned by the string, which
-                        // outlives this copy.
-                        let utf8: *const std::ffi::c_char =
-                            unsafe { msg_send![&*category, UTF8String] };
-                        if utf8.is_null() {
-                            String::new()
-                        } else {
-                            unsafe { std::ffi::CStr::from_ptr(utf8) }
-                                .to_string_lossy()
-                                .into_owned()
-                        }
-                    })
+                    unsafe { msg_send![&*controller, productCategory] }
                 } else {
-                    String::new()
+                    None
                 }
             };
+            let product_category: std::borrow::Cow<'_, str> =
+                category
+                    .as_ref()
+                    .map_or(std::borrow::Cow::Borrowed(""), |category| {
+                        // SAFETY: -[NSString UTF8String] returns a
+                        // NUL-terminated pointer owned by the string, which
+                        // outlives this borrow.
+                        let utf8: *const std::ffi::c_char =
+                            unsafe { msg_send![&**category, UTF8String] };
+                        if utf8.is_null() {
+                            std::borrow::Cow::Borrowed("")
+                        } else {
+                            unsafe { std::ffi::CStr::from_ptr(utf8) }.to_string_lossy()
+                        }
+                    });
             // Prefer the framework's snapshot copy when offered, so element
             // reads below see one consistent moment.
             let captured: Option<Retained<AnyObject>> = sub!(&*controller, capture);
@@ -2455,12 +2609,13 @@ fn poll_native_into(pads: &mut Vec<RawPad>) {
                 }
                 let has_paddles = has!(&*pad, paddleButton1) || has!(&*pad, paddleButton2);
                 let has_share = has!(&*pad, buttonShare);
-                raw.family = Some(recognize(&HostDescription {
-                    product_category: &product_category,
-                    extended: true,
+                raw.family = Some(family_cache.family(
+                    index,
+                    &product_category,
+                    true,
                     has_paddles,
                     has_share,
-                }));
+                ));
                 pads.push(raw);
             } else if let Some(pad) = {
                 let micro: Option<Retained<AnyObject>> = sub!(owner, microGamepad);
@@ -2476,12 +2631,8 @@ fn poll_native_into(pads: &mut Vec<RawPad>) {
                 if btn!(&*pad, buttonMenu) {
                     raw.elements |= element::MENU;
                 }
-                raw.family = Some(recognize(&HostDescription {
-                    product_category: &product_category,
-                    extended: false,
-                    has_paddles: false,
-                    has_share: false,
-                }));
+                raw.family =
+                    Some(family_cache.family(index, &product_category, false, false, false));
                 let dpad_obj: Option<Retained<AnyObject>> = sub!(&*pad, dpad);
                 if let Some(dpad) = dpad_obj {
                     if btn!(&*dpad, up) {
@@ -2506,10 +2657,11 @@ fn poll_native_into(pads: &mut Vec<RawPad>) {
 #[cfg(test)]
 mod tests {
     use super::{
-        ControllerMode, KeyEdge, KeyScheduleEntry, MenuGate, MenuGateEvent, RawPad, ScheduledKeys,
-        SharedState, TapRetention, auto_fallback_keyboard_state, auto_slot_snapshot, key_edges,
-        key_edges_into, mode_from_env_value, off_mode_scripted_snapshot, parse_key_schedule,
-        parse_menu_gate_buttons, pressed_keys_to_xinput, raw_to_xinput,
+        ControllerIdentity, ControllerMode, FamilyCache, KeyEdge, KeyScheduleEntry, MenuGate,
+        MenuGateEvent, PublishedSlots, RawPad, ScheduledKeys, SharedState, TapRetention,
+        advance_poll_deadline, auto_fallback_keyboard_state, auto_slot_snapshot, cached_family,
+        key_edges, key_edges_into, mode_from_env_value, off_mode_scripted_snapshot,
+        parse_key_schedule, parse_menu_gate_buttons, pressed_keys_to_xinput, raw_to_xinput,
         scripted_input_requested_from_values, synth_buttons_for_tick, synth_pulse_buttons,
         synth_pulse_started,
     };
@@ -4091,5 +4243,123 @@ mod tests {
         assert_eq!(shared.pad_count(), 1);
         shared.store_pads_slice(&[]);
         assert_eq!(shared.pad_count(), 0);
+    }
+
+    #[test]
+    fn poll_deadline_advances_on_the_grid_without_drift() {
+        use std::time::Duration;
+        let period = Duration::from_millis(8);
+        // Fast work (1 ms per tick): every deadline is exactly k * period
+        // for 1000 ticks, so work time never accumulates into drift.
+        let mut next = Duration::ZERO;
+        let mut now = Duration::ZERO;
+        for tick in 1..=1_000u32 {
+            now += Duration::from_millis(1);
+            let (new_next, sleep) = advance_poll_deadline(next, now, period);
+            assert_eq!(new_next, period * tick, "tick {tick}");
+            assert_eq!(now + sleep, new_next);
+            next = new_next;
+            now += sleep;
+        }
+        assert_eq!(next, period * 1_000);
+        // Slow work (20 ms per tick, over two periods): deadlines stay on
+        // the same grid, missed ones are skipped and no debt builds up.
+        let mut next = Duration::ZERO;
+        let mut now = Duration::ZERO;
+        for _ in 0..100 {
+            now += Duration::from_millis(20);
+            let (new_next, sleep) = advance_poll_deadline(next, now, period);
+            assert_eq!(new_next.as_nanos() % period.as_nanos(), 0);
+            assert!(new_next >= now);
+            assert_eq!(now + sleep, new_next);
+            next = new_next;
+            now += sleep;
+        }
+        assert_eq!(next, Duration::from_millis(2_400));
+        // One long stall: the deadline is the first grid point after now,
+        // not a backlog of every missed period.
+        let (after_stall, sleep) =
+            advance_poll_deadline(Duration::ZERO, Duration::from_millis(1_000), period);
+        assert_eq!(after_stall, Duration::from_millis(1_008));
+        assert_eq!(sleep, Duration::from_millis(8));
+    }
+
+    #[test]
+    fn unchanged_slot_publication_skips_the_setter_and_keeps_the_ordinal() {
+        use std::sync::Arc;
+        use xenora_loader::ServicesState;
+        use xenora_loader::services::MockClock;
+
+        let state = ServicesState::new(Arc::new(MockClock::new(0)));
+        let mut published = PublishedSlots::default();
+        let pad = XInputControllerState {
+            buttons: 0x1000,
+            ..XInputControllerState::default()
+        };
+        assert!(published.publish(&state, 0, Some(pad)));
+        let (ordinal, read) = state.xinput_ordinals(0);
+        assert_eq!(read, 0);
+        assert_eq!(ordinal, 1);
+        // The same snapshot again: the setter is skipped, so the ordinal
+        // stays where it was.
+        assert!(!published.publish(&state, 0, Some(pad)));
+        assert_eq!(state.xinput_ordinals(0), (ordinal, 0));
+        // A changed snapshot publishes and advances the ordinal.
+        let other = XInputControllerState {
+            buttons: 0x2000,
+            ..pad
+        };
+        assert!(published.publish(&state, 0, Some(other)));
+        assert_eq!(state.xinput_ordinals(0), (ordinal + 1, 0));
+        // Disconnect once, then skip the repeated disconnect. A disconnected
+        // slot reports current ordinal 0 by contract (`ordinals` masks the
+        // stored publication ordinal), so the skip is proven by the `false`
+        // return above: the setter never ran a second time.
+        assert!(published.publish(&state, 0, None));
+        assert!(!published.publish(&state, 0, None));
+        assert_eq!(state.xinput_ordinals(0), (0, 0));
+    }
+
+    #[test]
+    fn family_cache_recognizes_each_identity_once() {
+        use std::cell::Cell;
+        use xenora_input::controller::{Family, HostDescription, recognize};
+
+        let calls = Cell::new(0u32);
+        let count = |product_category: &str, extended: bool, paddles: bool, share: bool| {
+            calls.set(calls.get() + 1);
+            recognize(&HostDescription {
+                product_category,
+                extended,
+                has_paddles: paddles,
+                has_share: share,
+            })
+        };
+        let mut slot: Option<(ControllerIdentity, Family)> = None;
+        assert_eq!(
+            cached_family(&mut slot, "Xbox One", true, false, false, count),
+            Family::XboxOne
+        );
+        assert_eq!(calls.get(), 1);
+        // Repeated ticks of the same identity reuse the memoized family.
+        for _ in 0..100 {
+            assert_eq!(
+                cached_family(&mut slot, "Xbox One", true, false, false, count),
+                Family::XboxOne
+            );
+        }
+        assert_eq!(calls.get(), 1, "unchanged identity must not re-recognize");
+        // A capability change is a new identity (Elite reports paddles).
+        assert_eq!(
+            cached_family(&mut slot, "Xbox One", true, true, false, count),
+            Family::XboxElite
+        );
+        assert_eq!(calls.get(), 2);
+        // A different product category is a new identity too.
+        assert_eq!(
+            cached_family(&mut slot, "DualSense", true, false, false, count),
+            Family::DualSense
+        );
+        assert_eq!(calls.get(), 3);
     }
 }

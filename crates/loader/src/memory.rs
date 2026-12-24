@@ -1753,9 +1753,12 @@ mod phoenix_clxxvii_tests {
 // Flags remain distinct metadata. Native cache policy and GPU
 // coherency semantics have not yet been established.
 fn clxxxiv_physical_flags_supported(flags: u64, _extended: bool) -> bool {
-    // Both the plain and the TileHeap (0x380) flag shapes are admitted
-    // unconditionally, matching the reference model's always-on exports.
-    flags == 0x280 || flags == 0x380
+    // Observed shapes: plain (0x280), TileHeap (0x380) and 0x180, which the
+    // title requests during boot. The reference model ignores the flag word
+    // entirely, and Xenora only records it per page (no consumer branches on
+    // it), so admitting another observed shape cannot change mapping
+    // behaviour; a shape no reference ever used stays refused.
+    flags == 0x180 || flags == 0x280 || flags == 0x380
 }
 
 #[cfg(test)]
@@ -1772,7 +1775,12 @@ mod phoenix_clxxxiv_tests {
 
         assert!(clxxxiv_physical_flags_supported(0x380, false));
 
-        for flags in [0, 0x180, 0x381, 0x480, u64::MAX] {
+        // The boot's 0x180 request: the reference ignores the flag word and
+        // Xenora only records it, so the shape is admitted.
+        assert!(clxxxiv_physical_flags_supported(0x180, false));
+        assert!(clxxxiv_physical_flags_supported(0x180, true));
+
+        for flags in [0, 0x181, 0x381, 0x480, u64::MAX] {
             assert!(!clxxxiv_physical_flags_supported(flags, true));
         }
     }

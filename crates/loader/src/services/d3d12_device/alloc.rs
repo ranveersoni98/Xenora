@@ -233,6 +233,70 @@ fn device_get_resource_allocation_info(
     Ok(out)
 }
 
+// PHOENIX_V90_MSAA_CONSOLE_LAYOUT: console footprint for 2D single-mip
+// multisampled textures in layout word 0, matching the native reference.
+// Resource flags pick the console swizzle: depth uses SW_64KB_Z_X and render
+// targets SW_64KB_R_X (64 KiB blocks); other 2D targets use SW_4KB_S (4 KiB
+// blocks). A thin MSAA block spans `1 << w` by `1 << (elements_log2 - w)`
+// elements, where `elements_log2 = block_log2 - element_log2 - samples_log2`
+// and `w = (elements_log2 + wide) / 2`. Dimensions pad to whole blocks and
+// the footprint rounds to the layout alignment. A stencil plane follows the
+// depth plane at the next block boundary. Both console profiles share this
+// geometry: their pipe configuration changes XOR addressing only. Formats
+// without a power-of-two element size or block-compressed formats return
+// None and keep the existing conservative model below.
+fn phoenix_msaa_console_shape(raw: &[u8; 56]) -> Option<(u64, u64)> {
+    let flags = read32(raw, 48);
+    let block_log2: u32 = if flags & 3 != 0 { 16 } else { 12 };
+    let block_bytes = 1u64 << block_log2;
+    let align = read64(raw, 8);
+    let width = read64(raw, 16);
+    let height = u64::from(read32(raw, 24));
+    let slices = u64::from(read16(raw, 28));
+    let fmt = read32(raw, 32);
+    let samples = u64::from(read32(raw, 36));
+
+    // Reference console format table: (bytes per element, stencil plane).
+    let (bytes, stencil) = match fmt {
+        1..=4 => (16u64, false),
+        9..=18 => (8, false),
+        19..=22 | 44..=47 => (4, true),
+        23..=43 | 67 | 87..=93 | 116 | 117 => (4, false),
+        48..=59 | 85 | 86 | 115 => (2, false),
+        118..=120 => (2, true),
+        60..=65 => (1, false),
+        _ => return None,
+    };
+    let samples_log2 = samples.trailing_zeros();
+    let plane_bytes = |element_bytes: u64| -> Option<u64> {
+        let element_log2 = element_bytes.trailing_zeros();
+        let elements_log2 = block_log2.checked_sub(element_log2 + samples_log2)?;
+        let wide = samples_log2 & 1 == 0 || block_log2 & 1 != 0;
+        let bw_log2 = (elements_log2 + u32::from(wide)) / 2;
+        let block_w = 1u64 << bw_log2;
+        let block_h = 1u64 << (elements_log2 - bw_log2);
+        let pitch = width.checked_next_multiple_of(block_w)?;
+        let rows = height.checked_next_multiple_of(block_h)?;
+        pitch
+            .checked_mul(rows)?
+            .checked_mul(element_bytes)?
+            .checked_mul(samples)?
+            .checked_mul(slices)
+    };
+    let mut size = plane_bytes(bytes)?;
+    if stencil {
+        let stencil_size = plane_bytes(1)?;
+        size = size
+            .checked_next_multiple_of(block_bytes)?
+            .checked_add(stencil_size)?;
+    }
+    let alignment = align.max(block_bytes);
+    if !alignment.is_power_of_two() {
+        return None;
+    }
+    Some((size.checked_next_multiple_of(alignment)?, alignment))
+}
+
 // PHOENIX_FIRST_LIGHT_V11: the console extended allocation query. The result
 // is allocation metadata, NOT an allocation, resource, GPU binding or PSO.
 // 72-byte DESC1 records, 24-byte {offset, alignment, size} records.
@@ -270,6 +334,11 @@ fn phoenix_v11_shape(raw: &[u8; 56]) -> Option<(u64, u64)> {
     }
     if samples > 1 && (dim != 3 || mips != 1 || layout != 0) {
         return None;
+    }
+    if samples > 1
+        && let Some(shape) = phoenix_msaa_console_shape(raw)
+    {
+        return Some(shape);
     }
     if samples == 1 && super::xg_linear_computer::experimental_xg_enabled() {
         if let Some((bytes, a)) = super::xg_linear_computer::phoenix_v4_surface_allocation(raw) {
@@ -631,6 +700,68 @@ fn phoenix_v36_7_observed_a8_allocation() {
     d[16..20].copy_from_slice(&256u32.to_le_bytes());
     d[24..28].copy_from_slice(&128u32.to_le_bytes());
     assert_eq!(phoenix_v367_a8_allocation(&d, true), Some((65536, 65536)));
+}
+
+#[test]
+fn phoenix_msaa_console_shape_matches_reference_and_preflight() {
+    use crate::memory::MemoryPermissions;
+
+    fn desc(fmt: u32, flags: u32) -> [u8; 56] {
+        let mut d = [0u8; 56];
+        for (o, v) in [(0, 3u32), (16, 1), (24, 1)] {
+            d[o..o + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        d[28..30].copy_from_slice(&1u16.to_le_bytes());
+        d[30..32].copy_from_slice(&1u16.to_le_bytes());
+        d[32..36].copy_from_slice(&fmt.to_le_bytes());
+        d[36..40].copy_from_slice(&4u32.to_le_bytes());
+        d[48..52].copy_from_slice(&flags.to_le_bytes());
+        d
+    }
+
+    // Both console profiles (Series S and Series X) use the same console
+    // block geometry and alignment; the pipe configuration selects XOR
+    // addressing only. The observed 1x1 4x MSAA RGBA8 render target uses
+    // SW_64KB_R_X: one 64x64-element MSAA block (64 KiB), 64 KiB aligned.
+    let rt = desc(28, 1);
+    assert_eq!(phoenix_v11_shape(&rt), Some((65536, 65536)));
+    // The observed 1x1 4x MSAA depth+stencil target uses SW_64KB_Z_X: a
+    // 64 KiB depth plane plus a 32 KiB stencil plane from offset 64 KiB,
+    // rounded up to the 64 KiB alignment.
+    let ds = desc(19, 2);
+    assert_eq!(phoenix_v11_shape(&ds), Some((131072, 65536)));
+
+    // The guest-chosen base is 64 KiB aligned but not 4 MiB aligned; it must
+    // be accepted at the console alignment and refused at a real misalignment.
+    let mut m = GuestMemory::new();
+    m.map_region(0x1830000000, 0x1000, MemoryPermissions::READ_WRITE)
+        .unwrap();
+    let mut clear = [0u8; 20];
+    clear[..4].copy_from_slice(&28u32.to_le_bytes());
+    m.write_bytes(0x1830000100, &clear).unwrap();
+    let mut raw = [0u8; 64];
+    raw[..56].copy_from_slice(&rt);
+    assert_eq!(
+        phoenix_v13_msaa_placed_preflight(&raw, 0x1830000100, 0x1857200000, 6, &m),
+        Ok((65536, 65536, 28, 28, false))
+    );
+    assert_eq!(
+        phoenix_v13_msaa_placed_preflight(&raw, 0x1830000100, 0x1857200008, 6, &m),
+        Err("MSAA placement alignment")
+    );
+
+    clear[..4].copy_from_slice(&20u32.to_le_bytes());
+    clear[4..8].copy_from_slice(&1.0f32.to_bits().to_le_bytes());
+    m.write_bytes(0x1830000100, &clear).unwrap();
+    raw[..56].copy_from_slice(&ds);
+    assert_eq!(
+        phoenix_v13_msaa_placed_preflight(&raw, 0x1830000100, 0x1857200000, 6, &m),
+        Ok((131072, 65536, 19, 20, false))
+    );
+    assert_eq!(
+        phoenix_v13_msaa_placed_preflight(&raw, 0x1830000100, 0x1857208000, 6, &m),
+        Err("MSAA placement alignment")
+    );
 }
 
 #[test]

@@ -9,10 +9,10 @@
 //! otherwise. Every instruction is all-or-nothing.
 
 use crate::cpu::{CpuState, ExitReason, Mxcsr, RFlags};
-use crate::memory::{GuestMemory, MemoryError};
+use crate::memory::MemoryError;
 use crate::x86_decode::{Encoding, Insn, RmOperand, Vex};
 use crate::x86_exec::{
-    address, canonical_access, read_mem, read_reg, rm_operand, write_mem, write_reg,
+    ExecMemory, address, canonical_access, read_mem, read_reg, rm_operand, write_mem, write_reg,
 };
 use crate::x86_float;
 use crate::x86_simd::{
@@ -52,7 +52,7 @@ fn vector_address(cpu: &CpuState, insn: &Insn) -> Result<Option<u64>, ExitReason
 }
 
 /// `size` bytes of memory, zero-extended.
-fn read_bytes(memory: &mut GuestMemory, address: u64, size: u8) -> Result<Vector, ExitReason> {
+fn read_bytes<M: ExecMemory>(memory: &mut M, address: u64, size: u8) -> Result<Vector, ExitReason> {
     if !canonical_access(address, size) {
         return Err(ExitReason::GeneralProtection);
     }
@@ -64,8 +64,8 @@ fn read_bytes(memory: &mut GuestMemory, address: u64, size: u8) -> Result<Vector
     Ok([halves[0], halves[1]].map(u128::from_le_bytes))
 }
 
-fn write_bytes(
-    memory: &mut GuestMemory,
+fn write_bytes<M: ExecMemory>(
+    memory: &mut M,
     address: u64,
     size: u8,
     value: Vector,
@@ -82,9 +82,9 @@ fn write_bytes(
 }
 
 /// The register or memory named by ModRM `rm`.
-fn read_source(
+fn read_source<M: ExecMemory>(
     cpu: &CpuState,
-    memory: &mut GuestMemory,
+    memory: &mut M,
     insn: &Insn,
 ) -> Result<Vector, ExitReason> {
     match (vector_address(cpu, insn)?, rm_operand(insn)?) {
@@ -153,9 +153,9 @@ fn half(a: Vector, b: Vector, control: u64) -> u128 {
 }
 
 /// Execute a VEX-encoded instruction. RIP is advanced by the caller.
-pub(crate) fn execute(
+pub(crate) fn execute<M: ExecMemory>(
     cpu: &mut CpuState,
-    memory: &mut GuestMemory,
+    memory: &mut M,
     insn: &Insn,
     vex: Vex,
 ) -> Result<(), ExitReason> {

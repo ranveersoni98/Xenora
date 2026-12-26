@@ -32,10 +32,45 @@ pub(crate) enum GuestAccess<'a> {
 /// block need not be short and a permit lives for the body, not one slice;
 /// the window's wait is bounded by its timeout, not by a slice's headroom.
 /// The cooperative default never takes any of these locks.
+const IN_BLOCK_STRIPES: usize = 64;
+
+static NEXT_STRIPE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+thread_local! {
+    static THREAD_STRIPE: usize =
+        NEXT_STRIPE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % IN_BLOCK_STRIPES;
+}
+
+fn current_stripe() -> usize {
+    THREAD_STRIPE.with(|s| *s)
+}
+
+#[repr(align(64))]
+struct PaddedCounter(std::sync::atomic::AtomicUsize);
+
+impl PaddedCounter {
+    const fn new() -> Self {
+        Self(std::sync::atomic::AtomicUsize::new(0))
+    }
+}
+
 struct ExecutorGate {
     state: std::sync::Mutex<GateState>,
     quiesced: std::sync::Condvar,
     resumed: std::sync::Condvar,
+    // Withdrawn writers must wait only for the current holder, even when
+    // new readers are still excluded by queued writers.
+    holder_released: std::sync::Condvar,
+    /// Fast-path mirror of `exclusive || !window_waiters.is_empty()`:
+    /// nonzero while an exclusive window is held or queued. Kept in sync
+    /// under `state`; block entry and exit read it without taking the
+    /// mutex, so concurrent translated code does not serialize on one
+    /// global lock at every block boundary.
+    closed: std::sync::atomic::AtomicU32,
+    /// Shared slices currently executing translated code, striped across
+    /// cache-line-aligned counters by owning thread so concurrent threads do
+    /// not bounce a single global cache line at every block boundary.
+    in_block: [PaddedCounter; IN_BLOCK_STRIPES],
 }
 
 #[derive(Default)]
@@ -47,8 +82,6 @@ struct GateState {
     /// only another thread's permits matter, and permits on the window's own
     /// thread never do.
     owners: Vec<OwnerState>,
-    /// Shared slices currently executing translated code.
-    in_block: usize,
     /// An exclusive window is held.
     exclusive: bool,
     /// Exclusive windows queued, oldest first. A non-empty queue is the
@@ -144,19 +177,46 @@ impl ExecutorGate {
         Self {
             state: std::sync::Mutex::new(GateState {
                 owners: Vec::new(),
-                in_block: 0,
                 exclusive: false,
                 window_waiters: std::collections::VecDeque::new(),
             }),
             quiesced: std::sync::Condvar::new(),
             resumed: std::sync::Condvar::new(),
+            holder_released: std::sync::Condvar::new(),
+            closed: std::sync::atomic::AtomicU32::new(0),
+            in_block: [const { PaddedCounter::new() }; IN_BLOCK_STRIPES],
         }
+    }
+
+    fn in_block_sum(&self) -> usize {
+        self.in_block
+            .iter()
+            .map(|c| c.0.load(AtomicOrdering::SeqCst))
+            .sum()
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, GateState> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
+
+    /// Publish `closed` from the mutex-protected state. Callers hold the gate
+    /// mutex; `SeqCst` pairs with the fast path's increment-then-recheck so a
+    /// block never runs beside a granted window.
+    fn publish_closed(&self, state: &GateState) {
+        let closed = state.exclusive || state.window_has_priority();
+        self.closed
+            .store(u32::from(closed), std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Wake a queued window after the last in-flight block left. Taking the
+    /// mutex closes the check-then-sleep window on the waiter side.
+    fn notify_block_exit(&self) {
+        let _state = self.lock();
+        self.quiesced.notify_all();
+    }
 }
+
+use std::sync::atomic::Ordering as AtomicOrdering;
 
 static EXECUTOR_GATE: ExecutorGate = ExecutorGate::new();
 
@@ -232,6 +292,40 @@ impl SharedPermit {
     /// when it expires, this returns [`GateWait::Retry`] with the parked
     /// credit withdrawn, and the caller must not run the block.
     pub(crate) fn enter_block(&self) -> Result<BlockPermit, GateWait> {
+        let stripe = current_stripe();
+        let reentrant = EXCLUSIVE_DEPTH.with(std::cell::Cell::get) > 0;
+        // Fast path: no window held or queued. The increment-then-recheck
+        // sequence is the Dekker pair with `ExclusiveWindow::enter`: a window
+        // either sees this block in `in_block` or this block sees `closed`.
+        if !reentrant
+            && EXECUTOR_GATE.closed.load(AtomicOrdering::Acquire) != 0
+        {
+            return self.enter_block_slow();
+        }
+        EXECUTOR_GATE.in_block[stripe]
+            .0
+            .fetch_add(1, AtomicOrdering::SeqCst);
+        if !reentrant
+            && EXECUTOR_GATE.closed.load(AtomicOrdering::SeqCst) != 0
+        {
+            let previous = EXECUTOR_GATE.in_block[stripe]
+                .0
+                .fetch_sub(1, AtomicOrdering::SeqCst);
+            if previous == 1 && EXECUTOR_GATE.closed.load(AtomicOrdering::Acquire) != 0 {
+                EXECUTOR_GATE.notify_block_exit();
+            }
+            return self.enter_block_slow();
+        }
+        Ok(BlockPermit {
+            stripe: Some(stripe),
+        })
+    }
+
+    /// Slow block entry when a window is held or queued, or after the fast
+    /// path backed out on a closed gate. Publishes this slice as parked so a
+    /// queued window can be granted, and bounds the wait like every other
+    /// gate wait.
+    fn enter_block_slow(&self) -> Result<BlockPermit, GateWait> {
         let mut state = EXECUTOR_GATE.lock();
         if EXCLUSIVE_DEPTH.with(std::cell::Cell::get) == 0 {
             let deadline = std::time::Instant::now() + GATE_WAIT_TIMEOUT;
@@ -245,7 +339,9 @@ impl SharedPermit {
                 // a body looping through blocks is credited only while it is
                 // actually parked here, never while it runs.
                 state.owner_mut(self.owner).parked += 1;
-                EXECUTOR_GATE.quiesced.notify_all();
+                if !state.exclusive {
+                    EXECUTOR_GATE.quiesced.notify_all();
+                }
                 let remaining = deadline.saturating_duration_since(std::time::Instant::now());
                 if remaining.is_zero() {
                     state.owner_mut(self.owner).parked -= 1;
@@ -260,15 +356,23 @@ impl SharedPermit {
                 state.owner_mut(self.owner).parked -= 1;
             }
         }
-        state.in_block += 1;
+        let stripe = current_stripe();
+        // Increment while holding the mutex: a window waiter checking
+        // `in_block_sum() == 0` under the same mutex cannot observe the parked
+        // decrement above before this block is counted.
+        EXECUTOR_GATE.in_block[stripe]
+            .0
+            .fetch_add(1, AtomicOrdering::SeqCst);
         // Every counted block belongs to a live shared slice. A block that
         // outlived its permit would let the gate grant an exclusive window
         // while translated code still runs.
         debug_assert!(
-            state.in_block <= state.total_permits(),
+            EXECUTOR_GATE.in_block_sum() <= state.total_permits(),
             "a shared block ran without its slice's live permit"
         );
-        Ok(BlockPermit { counted: true })
+        Ok(BlockPermit {
+            stripe: Some(stripe),
+        })
     }
 }
 
@@ -288,21 +392,22 @@ impl Drop for SharedPermit {
 
 /// One block's presence in the gate; dropping it is the block boundary.
 pub(crate) struct BlockPermit {
-    /// Whether this permit joined the in-block count. The exclusive handle
-    /// has no gate, so it hands out an uncounted permit to keep the block
-    /// entry outcome uniform.
-    counted: bool,
+    /// Stripe index if this permit joined the in-block count. The exclusive
+    /// handle has no gate, so it hands out an uncounted permit (`None`) to
+    /// keep the block entry outcome uniform.
+    stripe: Option<usize>,
 }
 
 impl Drop for BlockPermit {
     fn drop(&mut self) {
-        if !self.counted {
+        let Some(stripe) = self.stripe else {
             return;
-        }
-        let mut state = EXECUTOR_GATE.lock();
-        state.in_block -= 1;
-        if state.in_block == 0 {
-            EXECUTOR_GATE.quiesced.notify_all();
+        };
+        let previous = EXECUTOR_GATE.in_block[stripe]
+            .0
+            .fetch_sub(1, AtomicOrdering::SeqCst);
+        if previous == 1 && EXECUTOR_GATE.closed.load(AtomicOrdering::Acquire) != 0 {
+            EXECUTOR_GATE.notify_block_exit();
         }
     }
 }
@@ -333,7 +438,7 @@ impl ExclusiveWindow {
     /// owned by the requesting thread do not count: a shared slice that needs
     /// a service callout must not wait on itself, and the window is reentrant
     /// for it.
-    fn enter() -> Option<Self> {
+    pub(crate) fn enter() -> Option<Self> {
         let depth = EXCLUSIVE_DEPTH.with(std::cell::Cell::get);
         if depth > 0 {
             EXCLUSIVE_DEPTH.with(|d| d.set(depth + 1));
@@ -343,13 +448,18 @@ impl ExclusiveWindow {
         let mut state = EXECUTOR_GATE.lock();
         state.owner_mut(owner).waiting += 1;
         state.window_waiters.push_back(owner);
+        // Close the fast path before checking `in_block`, so a block that has
+        // not yet started sees the window and parks.
+        EXECUTOR_GATE.publish_closed(&state);
         // An earlier waiter may now be able to proceed: this thread's permits
         // count as blocked while it waits. Re-evaluate it instead of letting
         // it sleep to its timeout.
-        EXECUTOR_GATE.quiesced.notify_all();
+        if !state.exclusive && state.window_waiters.len() > 1 {
+            EXECUTOR_GATE.quiesced.notify_all();
+        }
         let deadline = std::time::Instant::now() + EXCLUSIVE_WINDOW_TIMEOUT;
         while state.exclusive
-            || state.in_block > 0
+            || EXECUTOR_GATE.in_block_sum() > 0
             // A continuously running body is a live permit: it counts here
             // only once it is provably blocked in the gate (parked at a block
             // entry, or waiting for a window itself), never because a block
@@ -363,6 +473,7 @@ impl ExclusiveWindow {
                 state.owner_mut(owner).waiting -= 1;
                 state.window_waiters.retain(|waiter| *waiter != owner);
                 state.release_owner_if_idle(owner);
+                EXECUTOR_GATE.publish_closed(&state);
                 // Another queued window may have been granted while this one
                 // waited. Its holder was allowed to proceed because this
                 // thread counted as blocked, so this thread must stay blocked
@@ -378,7 +489,7 @@ impl ExclusiveWindow {
                         return None;
                     }
                     state = EXECUTOR_GATE
-                        .resumed
+                        .holder_released
                         .wait_timeout(state, remaining)
                         .unwrap_or_else(|e| e.into_inner())
                         .0;
@@ -400,13 +511,15 @@ impl ExclusiveWindow {
         // no translated block runs. A block still running would make the
         // exclusive `&mut GuestMemory` alias it with no quiescence.
         debug_assert_eq!(
-            state.in_block, 0,
+            EXECUTOR_GATE.in_block_sum(),
+            0,
             "exclusive window granted while translated code ran"
         );
         state.owner_mut(owner).waiting -= 1;
         state.window_waiters.retain(|waiter| *waiter != owner);
         state.release_owner_if_idle(owner);
         state.exclusive = true;
+        EXECUTOR_GATE.publish_closed(&state);
         drop(state);
         EXCLUSIVE_DEPTH.with(|d| d.set(1));
         Some(Self { reentrant: false })
@@ -422,8 +535,13 @@ impl Drop for ExclusiveWindow {
         }
         let mut state = EXECUTOR_GATE.lock();
         state.exclusive = false;
-        EXECUTOR_GATE.quiesced.notify_all();
-        EXECUTOR_GATE.resumed.notify_all();
+        EXECUTOR_GATE.publish_closed(&state);
+        EXECUTOR_GATE.holder_released.notify_all();
+        if state.window_has_priority() {
+            EXECUTOR_GATE.quiesced.notify_all();
+        } else {
+            EXECUTOR_GATE.resumed.notify_all();
+        }
     }
 }
 
@@ -546,7 +664,7 @@ impl<'a> GuestAccess<'a> {
     /// window keeps the gate past the bound.
     pub(crate) fn enter_block(&self) -> Result<BlockPermit, GateWait> {
         match self {
-            Self::Exclusive(_) => Ok(BlockPermit { counted: false }),
+            Self::Exclusive(_) => Ok(BlockPermit { stripe: None }),
             Self::Shared { _permit, .. } => _permit.enter_block(),
         }
     }

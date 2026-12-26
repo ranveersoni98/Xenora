@@ -2182,9 +2182,12 @@ fn poll_loop(
         } else {
             0
         };
-        // Timed supercycle fallback: only until the first
-        // presented frame has ever been observed.
-        let timed_synth_enabled = synth_press && !menu_gate.saw_presented_frame;
+        // Timed supercycle fallback: keeps pressing until the menu gate
+        // detects an interactive screen, not merely until the first
+        // presented frame. A title that only presents a thin/black frame
+        // while waiting for its first button press must still receive
+        // the synthetic A/Start pulses.
+        let timed_synth_enabled = synth_press && !menu_gate.detected;
         if scheduled_keys.refresh(now_ms) {
             eprintln!(
                 "[controller] reloaded scheduled key presses from {}; schedule restarted",

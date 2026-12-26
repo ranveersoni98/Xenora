@@ -2772,6 +2772,34 @@ impl DbtEngine {
                                     words[3]
                                 );
                             }
+                            if std::env::var_os("XENORA_WATCH_RIP_DEREF_RSI").is_some_and(|v| v == "1") {
+                                let rsi = cpu.get(crate::cpu::Register::Rsi);
+                                let rsp = cpu.get(crate::cpu::Register::Rsp);
+                                let rd = |off: u64| {
+                                    access.read().read_u64(rsi.wrapping_add(off)).unwrap_or(0)
+                                };
+                                let sd = |off: u64| {
+                                    access.read().read_u64(rsp.wrapping_add(off)).unwrap_or(0)
+                                };
+                                eprintln!(
+                                    "[watch-rip-obj] rip={rip:#x} hits={} rsi={rsi:#x} buf={:#x},{:#x},{:#x} c25a0={:#x} c25a4={:#x} c25a8={:#x} c25ac={:#x} c25b0={:#x} c25b4={:#x} stack88={:#x} stack58={:#x} stack68={:#x} stack70={:#x} stack60={:#x}",
+                                    n + 1,
+                                    rd(0x1d0),
+                                    rd(0x1d8),
+                                    rd(0x1e0),
+                                    rd(0x5a0) & 0xffff_ffff,
+                                    rd(0x5a4) & 0xffff_ffff,
+                                    rd(0x5a8) & 0xffff_ffff,
+                                    rd(0x5ac) & 0xffff_ffff,
+                                    rd(0x5b0) & 0xffff_ffff,
+                                    rd(0x5b4) & 0xffff_ffff,
+                                    sd(0x88),
+                                    sd(0x58),
+                                    sd(0x68),
+                                    sd(0x70),
+                                    sd(0x60)
+                                );
+                            }
                         }
                     }
                 }

@@ -12,11 +12,21 @@ pub(super) fn read_write_file_typed(
     writing: bool,
 ) -> Result<u64, ExitReason> {
     let count = count as usize;
-    if count > MAX_TRANSFER {
+    // Large offset reads are limited to admitted, read-only host files.
+    // Bound the non-dense staging allocation as well as the time spent
+    // servicing one request under the object table lock.
+    const MAX_STREAM_READ: usize = 32 * 1024 * 1024;
+    if count > MAX_TRANSFER && (writing || overlapped == 0 || count > MAX_STREAM_READ) {
         return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
     }
     let pipe_end = {
         let objects = state.objects.lock().expect("guest object state");
+        if count > MAX_TRANSFER
+            && !matches!(objects.handles.get(&handle), Some(GuestObject::File(file))
+                if objects.cxiii_streams.contains_key(&file.path) && file.completion.is_none())
+        {
+            return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
+        }
         match objects.handles.get(&handle) {
             Some(GuestObject::Pipe {
                 state: pipe_state,

@@ -2958,7 +2958,10 @@ fn slot86_register_deferred_retry(
         // its retry entry and is enqueued on the priority lane by its
         // first bind (`slot86_retry_deferred_on_bind`), exactly like a
         // shed enqueue.
-        if !terminal && (priority || !slot86_prewarm_used_only()) {
+        if !terminal
+            && !slot86_lazy_pso_compile()
+            && (priority || !slot86_prewarm_used_only())
+        {
             slot86_prewarm_try_enqueue(objects, pipeline, shared, graphics, priority, false);
         }
     }

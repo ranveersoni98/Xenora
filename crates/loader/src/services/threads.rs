@@ -2686,6 +2686,13 @@ impl ServicesState {
         }
     }
 
+    pub(super) fn thread_id_shared(&self, teb: u64, memory: &crate::memory::SharedMemory<'_>) -> u32 {
+        match memory.read_u32(teb + TEB_CLIENT_THREAD) {
+            Ok(id) if id != 0 => id,
+            _ => self.thread_id_of(teb),
+        }
+    }
+
     /// Whether the main thread can still be named by its ID.
     pub(super) fn main_thread_alive(&self) -> bool {
         let table = self.threads.lock().expect("guest thread table");
@@ -3094,7 +3101,11 @@ impl ServicesState {
                 thread.start, thread.teb, previous, thread.suspend
             );
         }
+        let woke = resume && previous > 0 && thread.suspend == 0;
         drop(table);
+        if woke {
+            crate::host_threads::notify_wait_park();
+        }
         self.hooks.signal();
         Ok(u64::from(previous))
     }

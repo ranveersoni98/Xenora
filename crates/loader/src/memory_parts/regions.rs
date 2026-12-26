@@ -272,7 +272,7 @@ impl GuestMemory {
             Some(4) => 24u64 << 30,
             _ => return Err(MemoryError::AllocationFailed),
         };
-        if size == 0 || !size.is_multiple_of(ALIGN) || size > max || self.wave48_sparse.len() >= 32
+        if size == 0 || !size.is_multiple_of(ALIGN) || size > max || self.wave48_sparse.len() >= 4096
         {
             return Err(MemoryError::AllocationFailed);
         }

@@ -18,7 +18,7 @@ use super::{
     ERROR_ACCESS_DENIED, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_NOACCESS,
     ERROR_NOT_ENOUGH_MEMORY, ERROR_NOT_SUPPORTED, GuestObject, ObjectState, ServicesState,
 };
-use crate::cpu::ExitReason;
+use crate::cpu::{CpuState, ExitReason, Register};
 use crate::imports::CallbackStart;
 use crate::memory::{GuestMemory, MemoryError};
 use std::collections::BTreeMap;
@@ -220,6 +220,57 @@ fn trace_polled_object(state: &ServicesState, handle: u64, teb: u64, timeout: u3
         None => "unknown-handle".to_string(),
     };
     eprintln!("[poll-trace] handle={handle:#x} teb={teb:#x} polls={count} {described}");
+}
+
+static WAIT_TRACE_ENABLED: AtomicU8 = AtomicU8::new(0);
+static WAIT_TRACE_COUNTS: [AtomicU64; 1024] = [const { AtomicU64::new(0) }; 1024];
+
+fn wait_trace_enabled() -> bool {
+    match WAIT_TRACE_ENABLED.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let enabled = std::env::var_os("XENORA_WAIT_TRACE").is_some_and(|value| value == "1");
+            WAIT_TRACE_ENABLED.store(if enabled { 2 } else { 1 }, Ordering::Relaxed);
+            enabled
+        }
+    }
+}
+
+/// `XENORA_WAIT_TRACE=1`: name each waited object plus the guest call site
+/// (return address at `rsp`) and timeout, sampled per handle. Diagnoses a
+/// main thread that keeps blocking on an object nothing signals.
+pub(super) fn trace_shared_wait(
+    state: &ServicesState,
+    cpu: &CpuState,
+    memory: &crate::memory::SharedMemory<'_>,
+    handle: u64,
+    timeout: u32,
+) {
+    if !wait_trace_enabled() {
+        return;
+    }
+    let count = poll_trace_next_count(&WAIT_TRACE_COUNTS, handle);
+    if !poll_trace_due(count) {
+        return;
+    }
+    let rsp = cpu.get(Register::Rsp);
+    let caller = memory.read_u64(rsp).unwrap_or(0);
+    let objects = state.objects.lock().expect("guest object state");
+    let described = match objects.handles.get(&handle) {
+        Some(GuestObject::Waitable { state: waitable, .. }) => waitable
+            .lock()
+            .expect("guest waitable state")
+            .describe(),
+        Some(GuestObject::Thread(access)) => format!("thread-handle access={access:#x}"),
+        Some(GuestObject::Process) => "process".to_owned(),
+        Some(_) => "non-waitable-object".to_owned(),
+        None => "unknown-handle".to_owned(),
+    };
+    eprintln!(
+        "[wait-trace] handle={handle:#x} teb={:#x} timeout={timeout} caller={caller:#x} rsp={rsp:#x} calls={count} {described}",
+        cpu.gs_base
+    );
 }
 
 impl Waitable {
@@ -435,13 +486,19 @@ fn event_trace_filtered_budget() -> bool {
 /// boot sequence (the graph latch event is `0xa78` in wr47/wr48), while
 /// inner Arc pointers vary per run, so handle matching survives runs
 /// where the pointer filter cannot be preset.
-fn event_trace_handle_filter() -> Option<u64> {
-    static FILTER: OnceLock<Option<u64>> = OnceLock::new();
-    *FILTER.get_or_init(|| {
-        std::env::var("XENORA_EVENT_TRACE_HANDLE")
-            .ok()
-            .and_then(|raw| parse_event_trace_id(&raw))
-    })
+fn event_trace_handle_filter() -> Vec<u64> {
+    static FILTER: OnceLock<Vec<u64>> = OnceLock::new();
+    FILTER
+        .get_or_init(|| {
+            std::env::var("XENORA_EVENT_TRACE_HANDLE")
+                .map(|raw| {
+                    raw.split(|c: char| c == ',' || c.is_whitespace())
+                        .filter_map(|part| parse_event_trace_id(part.trim()))
+                        .collect()
+                })
+                .unwrap_or_default()
+        })
+        .clone()
 }
 
 /// Log one transition of the handle-filtered waitable (own 100k budget:
@@ -450,7 +507,7 @@ fn event_trace_handle_filter() -> Option<u64> {
 /// No-op unless the filter names `handle`.
 fn trace_handle_transition(tag: &str, handle: u64, teb: u64, detail: &str) {
     static LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    if event_trace_handle_filter() == Some(handle) {
+    if event_trace_handle_filter().contains(&handle) {
         let count = LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         if count <= 100_000 {
             eprintln!("[event-trace-handle] {tag} handle={handle:#x} teb={teb:#x} {detail}");
@@ -811,7 +868,7 @@ pub(super) fn wait_for_single(
     // The trace details are formatted only when a trace filter names
     // this handle: formatting first (the previous shape) allocated a
     // String on every poll, including the settled-off busy-poll path.
-    if event_trace_handle_filter() == Some(handle) {
+    if event_trace_handle_filter().contains(&handle) {
         trace_handle_transition(
             "wait_single_entry",
             handle,
@@ -841,6 +898,48 @@ pub(super) fn wait_for_single(
         }
     }
     wait_for_objects(state, teb, &[handle], false, timeout).map(|value| value as u32)
+}
+
+/// Shared fast path for `WaitForSingleObject`: avoids `ExclusiveWindow::enter()`
+/// when running under direct 1:1 host threads (where child threads already run
+/// on their own OS threads and do not need `run_pending_children_for_wait`).
+/// Outside direct mode it returns `PermissionViolation { required: "dense-shared" }`
+/// so `dispatch_with_access` retries on the exclusive path.
+pub(super) fn wait_for_single_shared(
+    state: &Arc<ServicesState>,
+    teb: u64,
+    handle: u64,
+    timeout: u32,
+) -> Result<u64, ExitReason> {
+    if !state.direct_bodies() {
+        return Err(ExitReason::MemoryFault(
+            crate::memory::MemoryError::PermissionViolation {
+                address: handle,
+                required: "dense-shared",
+            },
+        ));
+    }
+    if let Some(result) = resume_wait(state, teb) {
+        return result;
+    }
+    trace_polled_object(state, handle, teb, timeout);
+    if handle_trace_wanted(handle) {
+        trace_wait_target(state, handle, teb, timeout);
+    }
+    if timeout != 0 {
+        if let Err(_error) = state
+            .graphics
+            .lock()
+            .expect("guest graphics state")
+            .wait_for_native_fence_event(
+                handle,
+                std::time::Duration::from_millis(u64::from(timeout.min(1_000))),
+            )
+        {
+            return state.fail(teb, ERROR_NOT_SUPPORTED, WAIT_FAILED);
+        }
+    }
+    wait_for_objects(state, teb, &[handle], false, timeout)
 }
 
 /// `SignalObjectAndWait`: signal one object and park on another atomically.
@@ -2479,6 +2578,45 @@ pub(super) fn release_semaphore_typed(
     Ok(1)
 }
 
+pub(super) fn release_semaphore_shared(
+    state: &Arc<ServicesState>,
+    memory: &crate::memory::SharedMemory<'_>,
+    teb: u64,
+    handle: u64,
+    amount: i32,
+    output: u64,
+) -> Result<u64, ExitReason> {
+    if amount <= 0 {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+    }
+    let objects = state.objects.lock().expect("guest object state");
+    let Some(GuestObject::Waitable {
+        state: waitable,
+        access,
+    }) = objects.handles.get(&handle)
+    else {
+        return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+    };
+    let waitable_object = Arc::clone(waitable);
+    let mut waitable = waitable.lock().expect("guest waitable state");
+    let Waitable::Semaphore { count, maximum, .. } = &mut *waitable else {
+        return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+    };
+    if access & SEMAPHORE_MODIFY_STATE == 0 {
+        return state.fail(teb, ERROR_ACCESS_DENIED, 0);
+    }
+    if amount > *maximum - *count {
+        return state.fail(teb, ERROR_TOO_MANY_POSTS, 0);
+    }
+    if output != 0 && memory.write_u32(output, *count as u32).is_err() {
+        return state.fail(teb, ERROR_NOACCESS, 0);
+    }
+    *count += amount;
+    notify_object_wake(&waitable_object);
+    wake_object_waiters(state);
+    Ok(1)
+}
+
 /// Stall-breaker token injection for a futex-style semaphore waiter
 /// (see `threads::force_semaphore_token_for_id`): adds one count to a
 /// `maximum > 1` semaphore sitting at zero and wakes its waiters. The
@@ -2869,6 +3007,12 @@ pub(super) fn signal_event_handle(state: &ServicesState, handle: u64) -> bool {
     }
     // Sampled signal trace: first 200 per kind, then every 10,000th.
     // Host-side landing (graphics fence poll): no guest signaler TEB.
+    trace_handle_transition(
+        "signal_handle_host",
+        handle,
+        0,
+        &format!("ptr={event_ptr:p} gen={}", state.hooks.wake_generation()),
+    );
     if event_trace_wanted(EVENT_TRACE_SIGNAL_HANDLE, 0, || vec![event_ptr as u64]) {
         eprintln!(
             "[event-trace] signal_handle handle={handle:#x} ptr={event_ptr:p} signaler=host gen={}",

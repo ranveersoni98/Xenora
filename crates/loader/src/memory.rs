@@ -425,7 +425,7 @@ const FRONT_SCAN: usize = 4;
 /// guest page, so the alternating code/stack/heap pages of an executing
 /// guest do not evict each other from a single entry; a collision only
 /// costs the binary search below, never correctness.
-const REGION_HIT_SLOTS: usize = 64;
+const REGION_HIT_SLOTS: usize = 256;
 
 /// One cached candidate resolution: a region-table index plus the
 /// fingerprint `(base, end, regions_len)` it was resolved under. This is a
@@ -457,11 +457,16 @@ impl Default for RegionHitSlot {
     }
 }
 
-struct RegionHits([RegionHitSlot; REGION_HIT_SLOTS]);
+// Keep the larger hint table off the executor's stack.
+struct RegionHits(Box<[RegionHitSlot]>);
 
 impl Default for RegionHits {
     fn default() -> Self {
-        Self(std::array::from_fn(|_| RegionHitSlot::default()))
+        Self(
+            std::iter::repeat_with(RegionHitSlot::default)
+                .take(REGION_HIT_SLOTS)
+                .collect(),
+        )
     }
 }
 

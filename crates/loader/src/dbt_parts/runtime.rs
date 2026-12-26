@@ -696,6 +696,36 @@ fn shared_backing_refused(error: &MemoryError) -> bool {
     )
 }
 
+/// Whether a shared-memory access error means the instruction must be
+/// retried under an exclusive window: writes touching non-dense backing and
+/// guard-page faults (which consume the guard marker) both mutate state the
+/// shared view does not own.
+fn shared_access_needs_exclusive(error: &MemoryError) -> bool {
+    matches!(
+        error,
+        MemoryError::PermissionViolation {
+            required: "dense-shared" | "guard",
+            ..
+        }
+    )
+}
+
+/// Fallback forms the shared view cannot run in place: the deterministic TSC
+/// and FXSAVE/FXRSTOR need the exclusive handle, and repeated string
+/// operations need the bulk path (one-element steps leaving RIP on the
+/// instruction cannot continue inside the current translated block).
+fn shared_execution_exclusive_only(insn: &Insn) -> bool {
+    // Any LOCK-prefixed form that reaches the shared semantics is one not
+    // lowered natively; its read-modify-write pair must not run torn.
+    insn.lock
+        || matches!(insn.op, Op::Rdtsc | Op::Rdtscp | Op::Fxsave | Op::Fxrstor)
+        || (insn.rep
+            && matches!(
+                insn.op,
+                Op::Movs | Op::Stos | Op::Lods | Op::Scas | Op::Cmps
+            ))
+}
+
 /// Report a failed helper write: a non-dense shared refusal stops the block
 /// for an exclusive retry (`BlockContext::pending_exclusive`); anything else
 /// is the guest fault it is.
@@ -1517,13 +1547,35 @@ extern "C" fn execute_helper<const PRESERVE_EPOCH: bool>(
         // fallback scope keeps the PC watch at DBT block-entry granularity
         // for instructions run here (see `IN_DBT_FALLBACK`).
         if (*ctx).shared != 0 {
-            // A shared slice cannot take an exclusive window mid-block. Stop
-            // the block with a pending retry: the dispatcher re-executes this
-            // instruction under an exclusive window at the next block
-            // boundary (see `BlockContext::pending_exclusive`), where the
-            // quiescence gate can hold every other slice out of its blocks.
-            (*ctx).pending_exclusive = 1;
-            fault(ctx, ExitReason::GuestYield);
+            // Shared slices run fallback instructions in place through the
+            // per-region-locked shared memory view, so a fallback no longer
+            // serializes every direct/concurrent thread through a global
+            // exclusive window. Only forms that need the exclusive handle or
+            // the bulk repeat path stop the block with `pending_exclusive`,
+            // and the dispatcher retries them under an exclusive window.
+            if shared_execution_exclusive_only(&*insn) {
+                (*ctx).pending_exclusive = 1;
+                fault(ctx, ExitReason::GuestYield);
+                return;
+            }
+            let outcome = {
+                let _fallback = DbtFallbackScope::enter();
+                let mut memory = crate::memory::SharedExecMemory::new(&*(*ctx).memory_ptr);
+                x86_exec::execute(&mut *cpu, &mut memory, &*insn)
+            };
+            match outcome {
+                Ok(None) => {
+                    if matches!((*insn).op, Op::Pause | Op::Mwaitx) {
+                        (*ctx).wait_hint = 1;
+                    }
+                }
+                Ok(Some(reason)) => record_exit(ctx, reason),
+                Err(ExitReason::MemoryFault(ref error)) if shared_access_needs_exclusive(error) => {
+                    (*ctx).pending_exclusive = 1;
+                    fault(ctx, ExitReason::GuestYield);
+                }
+                Err(reason) => fault(ctx, reason),
+            }
             return;
         }
         let guest_rip = (*cpu).rip;

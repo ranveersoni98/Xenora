@@ -3708,13 +3708,39 @@ extern "C" fn locked_rmw_helper(
             return 0;
         }
         if (*ctx).shared != 0 {
-            // A read-modify-write must be one atomic step, and a shared
-            // slice's per-access region locks cannot make the pair atomic.
-            // Stop the block before touching memory; the dispatcher runs the
-            // whole instruction under an exclusive window instead.
-            (*ctx).pending_exclusive = 1;
-            fault(ctx, ExitReason::GuestYield);
-            return 0;
+            // A read-modify-write must be one atomic step: perform read,
+            // compute and write under the single dense region's own write
+            // lock. A span that cannot be served that way (non-dense backing
+            // or split across regions) is refused and retried exclusively.
+            let size_usize = usize::from(size);
+            let shared = SharedMemory::new(&*(*ctx).memory_ptr);
+            note_store(ctx, address, u64::from(size));
+            let outcome = shared.atomic_rmw(address, size_usize, |bytes| {
+                let mut old_buf = [0u8; 8];
+                old_buf[..size_usize].copy_from_slice(bytes);
+                let old = u64::from_le_bytes(old_buf);
+                let value = locked_rmw_result(opcode, old, src, extra, size);
+                bytes.copy_from_slice(&value.to_le_bytes()[..size_usize]);
+                (old, true)
+            });
+            return match outcome {
+                Ok(old) => {
+                    let old_bytes = old.to_le_bytes();
+                    watch_access("load", address, &old_bytes[..size_usize]);
+                    let value = locked_rmw_result(opcode, old, src, extra, size);
+                    watch_access("store", address, &value.to_le_bytes()[..size_usize]);
+                    old
+                }
+                Err(error) if shared_backing_refused(&error) => {
+                    (*ctx).pending_exclusive = 1;
+                    fault(ctx, ExitReason::GuestYield);
+                    0
+                }
+                Err(error) => {
+                    fault(ctx, ExitReason::MemoryFault(error));
+                    0
+                }
+            };
         }
         let mem = &mut *(*ctx).memory_ptr;
         let old = match size {

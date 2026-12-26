@@ -256,6 +256,32 @@ impl GraphicsContext {
                 remaining_completions.push(entry);
             }
         }
+        if !remaining_completions.is_empty()
+            && std::env::var_os("XENORA_QUEUE_TOKEN_TRACE").is_some()
+        {
+            static POLLS: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(0);
+            let polls = POLLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if polls <= 10 || polls % 5000 == 0 {
+                for entry in &remaining_completions {
+                    if let Some(q) = self.queues.get(&entry.queue) {
+                        eprintln!(
+                            "[queue-token-trace] poll-pending queue={:?} event={:#x} target={} retired={} submitted={} inflight={} v33_jobs={} v36_jobs={} v33_failed={} v36_failed={} polls={polls}",
+                            entry.queue,
+                            entry.event,
+                            entry.target,
+                            q.retired_submissions,
+                            q.submitted_submissions,
+                            q.in_flight.len(),
+                            q.phoenix_v33_jobs.len(),
+                            q.phoenix_v36_jobs.len(),
+                            q.phoenix_v33_failed,
+                            q.phoenix_v36_failed
+                        );
+                    }
+                }
+            }
+        }
         self.queue_completion_events = remaining_completions;
         if let Some(error) = deferred_error {
             // The caller discards a poll's ready list when it errors, so
@@ -303,6 +329,35 @@ impl GraphicsContext {
                 last_completed_ns: q.last_completed_ns,
             })
             .ok_or(GraphicsError::InvalidQueueHandle)
+    }
+
+    /// Env-gated diagnostic detail for the V36.3 execute token trace.
+    pub fn queue_token_trace_detail(&self, queue: GraphicsHandle, event: u64) -> Option<String> {
+        let q = self.queues.get(&queue)?;
+        let pending: Vec<String> = self
+            .queue_completion_events
+            .iter()
+            .filter(|entry| entry.queue == queue)
+            .map(|entry| {
+                format!(
+                    "event={:#x} target={} retired={}",
+                    entry.event, entry.target, q.retired_submissions
+                )
+            })
+            .collect();
+        Some(format!(
+            "event={event:#x} submitted={} retired={} gpu_completed={} inflight={} v33_jobs={} v36_jobs={} v33_failed={} v36_failed={} pending_signals={} queue_completions=[{}]",
+            q.submitted_submissions,
+            q.retired_submissions,
+            q.gpu_completed_submissions,
+            q.in_flight.len(),
+            q.phoenix_v33_jobs.len(),
+            q.phoenix_v36_jobs.len(),
+            q.phoenix_v33_failed,
+            q.phoenix_v36_failed,
+            q.pending_signals.len(),
+            pending.join(",")
+        ))
     }
 
     /// Whether `fence`'s timeline is backed by a native (GPU) event that

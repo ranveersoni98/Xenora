@@ -342,9 +342,29 @@ impl ImportRegistry {
             && !self.is_context_service(index)
         {
             let memory = access.shared_memory();
-            return Some(self.dispatch_shared(index, cpu, &memory));
+            let result = self.dispatch_shared(index, cpu, &memory);
+            if matches!(
+                result,
+                Err(ExitReason::MemoryFault(
+                    MemoryError::PermissionViolation {
+                        required: "dense-shared",
+                        ..
+                    }
+                ))
+            ) {
+                return access.with_exclusive(|memory| self.dispatch(rip, cpu, memory));
+            }
+            return Some(result);
         }
         access.with_exclusive(|memory| self.dispatch(rip, cpu, memory))
+    }
+
+    /// Human-readable `module!symbol` for a RIP on a service trampoline,
+    /// for diagnostics that sample a parked or spinning thread's RIP.
+    pub(crate) fn trampoline_label(&self, rip: u64) -> Option<String> {
+        let index = self.trampoline_index(rip)?;
+        let descriptor = self.handlers.get(index)?;
+        Some(format!("{}!{}", descriptor.module, descriptor.symbol))
     }
 
     /// Resolve a RIP in the trampoline range to its service index, without

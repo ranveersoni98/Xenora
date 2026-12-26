@@ -8,6 +8,19 @@ exact revision and known limitations.
 
 ### Added
 
+- `XENORA_CXI_IO_TRACE` reports failed `ReadFile` requests with the guest error and offset. Streamed assets now accept offset reads up to 32 MiB without a completion port. Writes and pipes retain their 1 MiB limit.
+
+- The executor gate now wakes waiting readers when queued writers finish,
+  with a separate wakeup for writers recovering from a timeout.
+
+- The experimental direct executor runs guest workers on dedicated host threads.
+  Workers run DLL thread notifications, park
+  on pending waits and signal completed thread handles during execution.
+  The executor services queued callbacks and audio during main-thread waits and reports
+  graphics pump errors and worker stop reasons. The controller checks for
+  the guest's menu listener even when tracing is off. Account-picker rendering
+  remains unverified.
+
 - DLL thread notifications now count in-flight sequences instead of holding one boolean, so an overlapping attach cannot clear another sequence's exclusion, and `begin_thread_notification_overlapping` can start a second attach after a bounded retry. The ordinary start still refuses a second notification; the scheduler half that waits before using the overlap is not applied because `scheduler.rs` is owned by another change. Verified by the module notification tests (5 passed); no PE or GPU run.
 
 - ttdb file-open diagnostics: `[file-path]` now logs every `ttdb` path the file entrances read, and a capped `[ttdb-open]` trace records each `CreateFile` attempt on the text database set with its access/share/disposition/flags, the resolved drive key, admission refusals and the opened handle (`crates/loader/src/services/files_parts/{paths,create_file}.rs`). Verified by the drive-letter tests (4 passed) and three bounded title runs (180 s, 300 s, 600 s, each killed and its process group verified gone) in which no ttdb path was ever requested; the runs made no GPU work claim.
@@ -126,6 +139,8 @@ exact revision and known limitations.
 
 ### Changed
 
+- Expanded the guest memory region cache and changed address hashing to reduce collisions between regularly spaced allocations. Local lookup benchmarks improved for small working sets and regressed for 4,096 adjacent allocations. Startup performance remains unverified.
+
 - The persistent translation cache is now shared by every engine of a thread family (`Arc<PersistentTranslationCache>` plus the identity in `sibling()`) instead of staying per engine. Before, only the main engine ever consulted the on-disk cache, so the per-thread engines re-translated blocks the main engine had already stored. Verified by `sibling_shares_the_persistent_translation_cache` (Arc identity, identity clone, and detach isolation). It stays opt-in (`XENORA_DBT_CACHE_DIR`): the recorded microbenchmark measured a warm verified hit at about 1,778 ns, slower than plain translation, so defaulting it on needs a cold-versus-warm title measurement first.
 
 - Concurrent execution now sizes the shared JIT code arena to a 1 GiB family default instead of a hard 256 MiB floor, and `XENORA_JIT_CACHE_MIB` accepts 1-1024 (it was clamped to 256, so the override could never exceed the floor). A long title run exhausted the 256 MiB arena (`JitCacheExhausted`) at about 5.1B steps; for scale, the reference native runtime ahead-of-time lifts the same title into roughly 3 GiB of translated code. Verified by the override-range unit test; a title run with the larger arena has been started but not yet reported.
@@ -163,6 +178,9 @@ exact revision and known limitations.
 - Prepared-pipeline recency stamps now live on the cached pipeline itself instead of a global side table, so a cache hit refreshes recency with one relaxed atomic store: the hit path no longer acquires a second mutex or re-hashes the full key right after the cache lookup hashed it. Eviction still chooses the least-recently-used entry, now by scanning the live cache under its lock, so stale side entries cannot exist. A randomized test drives 2,000 mixed insert/hit/evict steps against the previous stamp-map model and asserts the same victim at every eviction; the prepared-cache tests pass (8 passed, 1 ignored). A component microbenchmark of 1,000,000 refreshes over 8,192 keys measured 186.5 → 2.8 ns/touch (66.7×) in a release build and 1430.1 → 15.6 ns/touch (91.7×) in a debug build. Component cost only; no end-to-end frame-rate claim.
 
 ### Fixed
+
+- Menu detection reads the 32-bit event bucket count so adjacent data
+  cannot hide a registered account-picker callback.
 
 - The experimental physical memory reservation path selects its page count alongside the guest memory budget: 63,632 for Series S and 99,776 for Series X. The reservation stays sparse until the guest maps pages.
 

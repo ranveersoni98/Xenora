@@ -3494,9 +3494,9 @@ fn register_cmpxchg_widths_aliases_and_high_bytes_are_native() {
 
 /// `xchg [rax], rax` names its own destination through the register it
 /// replaces: the memory address is RAX's old value, the memory receives the
-/// old RAX, and RAX receives the old memory word. The plain memory form is not
-/// natively lowered (only the LOCK-prefixed RMW is), so the DBT runs it
-/// through the shared semantics.
+/// old RAX, and RAX receives the old memory word. The plain memory form is
+/// implicitly atomic on x86 and lowers through the locked-RMW path like the
+/// LOCK-prefixed form.
 #[test]
 fn xchg_memory_with_its_own_address_register_uses_the_old_address() {
     let code = [0x48, 0x87, 0x00, 0xF4]; // xchg qword ptr [rax], rax; hlt
@@ -3509,7 +3509,7 @@ fn xchg_memory_with_its_own_address_register_uses_the_old_address() {
     native_memory.write_u64(0x2000, word).unwrap();
     let translated = engine.run(&mut native, &mut native_memory, 16);
     assert_eq!(translated.exit_reason, ExitReason::Halt);
-    assert_eq!(engine.metrics.interpreter_fallbacks, 1);
+    assert_eq!(engine.metrics.interpreter_fallbacks, 0);
 
     let (_, mut interpreted, mut memory) = fixture(&code);
     memory

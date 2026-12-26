@@ -476,6 +476,10 @@ pub struct Scheduler {
     parallel_slices: std::sync::atomic::AtomicUsize,
     /// Latched `XENORA_THREADS=concurrent` for this scheduler.
     concurrent: bool,
+    /// Latched `XENORA_THREADS=direct` for this scheduler: each guest thread
+    /// runs continuously on its own host OS thread with no wave-boundary joins
+    /// or cooperative ready queue.
+    direct: bool,
     /// Latched preemptive host waits (concurrent executor only; on by
     /// default, `XENORA_PREEMPTIVE_WAITS=0` is the A/B kill switch for
     /// guest-lock waits). A blocked wave slice whose wait is a kernel object
@@ -1474,6 +1478,58 @@ fn park_lock_trace_enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var_os("XENORA_PARK_LOCK_TRACE").is_some())
 }
 
+/// Env-gated (`XENORA_BLOCK_TRACE=1`) block-site trace: logs the guest
+/// register and stack context the first time each thread parks at a given
+/// site, including the concurrent wave `Parked` path that bypasses the
+/// serial post-slice fold and therefore the `phoenix-cx-wait` probe.
+static BLOCK_TRACE_SITES: std::sync::Mutex<std::collections::BTreeSet<(u32, u64, u64, u64)>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+fn block_trace_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("XENORA_BLOCK_TRACE").is_some())
+}
+
+fn trace_guest_block(memory: &GuestMemory, id: u32, cpu: &CpuState, word: Option<&WordPark>) {
+    if !block_trace_enabled() {
+        return;
+    }
+    let rsp = cpu.get(Register::Rsp);
+    let caller = memory.read_u64(rsp).ok();
+    let key = (id, cpu.rip, caller.unwrap_or(0), cpu.get(Register::Rcx));
+    let mut sites = match BLOCK_TRACE_SITES.lock() {
+        Ok(s) => s,
+        Err(_) => return,
+    };
+    if sites.len() >= 512 || !sites.insert(key) {
+        return;
+    }
+    let stack: Vec<Option<u64>> = (0..48u64)
+        .map(|i| rsp.checked_add(i * 8).and_then(|p| memory.read_u64(p).ok()))
+        .collect();
+    let word = word.map(|w| (w.address, w.expected));
+    eprintln!(
+        "[block-trace] id={id} teb={:#x} rip={:#x} rsp={rsp:#x} caller={:#x} rax={:#x} rbx={:#x} rcx={:#x} rdx={:#x} rsi={:#x} rdi={:#x} rbp={:#x} r8={:#x} r9={:#x} r10={:#x} r11={:#x} r12={:#x} r13={:#x} r14={:#x} r15={:#x} word={word:?} stack={stack:x?}",
+        cpu.gs_base,
+        cpu.rip,
+        caller.unwrap_or(0),
+        cpu.get(Register::Rax),
+        cpu.get(Register::Rbx),
+        cpu.get(Register::Rcx),
+        cpu.get(Register::Rdx),
+        cpu.get(Register::Rsi),
+        cpu.get(Register::Rdi),
+        cpu.get(Register::Rbp),
+        cpu.get(Register::R8),
+        cpu.get(Register::R9),
+        cpu.get(Register::R10),
+        cpu.get(Register::R11),
+        cpu.get(Register::R12),
+        cpu.get(Register::R13),
+        cpu.get(Register::R14),
+        cpu.get(Register::R15),
+    );
+}
+
 /// Locks a guest thread still owns when it parks (diagnostic, logged as
 /// `[park-holding-lock]`): scans the general registers and a bounded window of
 /// the parked stack for addresses whose lock word is owned by this thread.
@@ -1688,10 +1744,15 @@ fn threads_are_hosted() -> bool {
 /// qpc ~0.49e9) and reported by the paired stress workload at round 220. It
 /// is the default because the 1:1 all-cores configuration was explicitly
 /// requested; the origin is still open.
+fn threads_are_direct() -> bool {
+    static DIRECT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DIRECT.get_or_init(|| std::env::var_os("XENORA_THREADS").is_none_or(|v| v == "direct"))
+}
+
 fn threads_are_concurrent() -> bool {
     static CONCURRENT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *CONCURRENT.get_or_init(|| {
-        std::env::var_os("XENORA_THREADS").is_none_or(|v| v == "concurrent")
+        std::env::var_os("XENORA_THREADS").is_none_or(|v| v == "concurrent" || v == "direct")
     })
 }
 
@@ -2100,6 +2161,7 @@ impl SliceWorker {
                                 None
                             };
                             if host_parkable || word.is_some() {
+                                trace_guest_block(memory, job.id, &cpu, word.as_ref());
                                 if word.is_some() {
                                     job.word_parked
                                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2944,6 +3006,7 @@ impl Scheduler {
         // The concurrent executor keeps that parking too: a guest thread
         // parked on a host object must not sleep-poll while another thread
         // runs on its own engine.
+        let direct = threads_are_direct();
         let concurrent = threads_are_concurrent();
         if threads_are_hosted() || concurrent {
             state.hooks.attach_parker();
@@ -3002,6 +3065,7 @@ impl Scheduler {
             wave_pool: Mutex::new(SlicePool::default()),
             thread_engines: Mutex::new(std::collections::BTreeMap::new()),
             concurrent,
+            direct,
             // Concurrent executor only (the park path needs the wave pool:
             // a blocked slice's worker stays parked while other workers
             // run). On by default; `XENORA_PREEMPTIVE_WAITS=0` restores the
@@ -3111,6 +3175,559 @@ impl Scheduler {
         )
     }
 
+    /// Run the guest in 1:1 direct thread mode (`XENORA_THREADS=direct`):
+    /// every created guest thread owns its own host OS thread, `DbtEngine`
+    /// sibling and `CpuState`, running continuously without wave-boundary
+    /// joins or the cooperative ready queue. Blocked slices park directly on
+    /// [`park_blocked_slice`], and all direct threads are joined at shutdown.
+    fn run_direct_with_engine(
+        &self,
+        main_engine: &mut DbtEngine,
+        memory: &mut GuestMemory,
+        main_id: u32,
+        main: &CpuState,
+        budget: usize,
+    ) -> Result<ScheduleReport, ExitReason> {
+        use std::collections::BTreeSet;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct DirectBodiesGuard<'a>(&'a ServicesState);
+        impl Drop for DirectBodiesGuard<'_> {
+            fn drop(&mut self) {
+                self.0.set_direct_bodies(false);
+            }
+        }
+        self.state.set_direct_bodies(true);
+        let _direct_guard = DirectBodiesGuard(&self.state);
+
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let total_instructions = Arc::new(AtomicUsize::new(0));
+        let peak_threads = Arc::new(AtomicUsize::new(1));
+        let spawned_ids = Arc::new(Mutex::new(BTreeSet::new()));
+        let spawned_handles: Arc<Mutex<Vec<std::thread::JoinHandle<()>>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let exited: Arc<Mutex<Vec<(u32, u32, CpuState)>>> = Arc::new(Mutex::new(Vec::new()));
+        let direct_rips: Arc<Mutex<std::collections::BTreeMap<u32, std::sync::Arc<AtomicUsize>>>> =
+            Arc::new(Mutex::new(std::collections::BTreeMap::new()));
+        let mem_addr = memory as *const GuestMemory as usize;
+        let quantum = self.quantum.max(65_536);
+
+        let mut main_cpu = main.clone();
+        let mut outcome = Outcome::BudgetExhausted;
+        let mut turns = 0usize;
+        let mut first_error: Option<ExitReason> = None;
+        let worker_stop = Arc::new(Mutex::new(None));
+
+        // Shared spawner closure invoked whenever a new direct guest thread is
+        // observed in `table.direct_ids()` with a ready `CpuState`.
+        let spawn_pending = |engine_src: &mut DbtEngine,
+                             state: &Arc<ServicesState>,
+                             shutdown: &Arc<AtomicBool>,
+                             total_instructions: &Arc<AtomicUsize>,
+                             peak_threads: &Arc<AtomicUsize>,
+                             spawned_ids: &Arc<Mutex<BTreeSet<u32>>>,
+                             spawned_handles: &Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>,
+                             exited: &Arc<Mutex<Vec<(u32, u32, CpuState)>>>| {
+            let candidates: Vec<(u32, CpuState, Option<u64>)> = {
+                let mut table = state.threads.lock().expect("guest thread table");
+                let mut spawned = spawned_ids.lock().expect("direct spawned ids");
+                let ids: Vec<u32> = table.direct_ids().collect();
+                let mut ready = Vec::new();
+                for id in ids {
+                    if id == main_id || spawned.contains(&id) {
+                        continue;
+                    }
+                    let Some(thread) = table.threads.get_mut(&id) else {
+                        continue;
+                    };
+                    if thread.exit.is_some()
+                        || thread.suspend != 0
+                        || !matches!(thread.run, RunState::Ready)
+                    {
+                        continue;
+                    }
+                    let Some(cpu) = thread.cpu.take() else {
+                        continue;
+                    };
+                    spawned.insert(id);
+                    ready.push((id, cpu, thread.attach_cutoff.take()));
+                }
+                if !ready.is_empty() {
+                    let active = table.threads.len();
+                    peak_threads.fetch_max(active, Ordering::Relaxed);
+                }
+                ready
+            };
+            for (id, mut cpu, mut cutoff) in candidates {
+                let rip_slot = std::sync::Arc::new(AtomicUsize::new(cpu.rip as usize));
+                direct_rips
+                    .lock()
+                    .expect("direct rip samples")
+                    .insert(id, std::sync::Arc::clone(&rip_slot));
+                let child_engine = engine_src.sibling();
+                let state = Arc::clone(state);
+                let shutdown = Arc::clone(shutdown);
+                let total_instructions = Arc::clone(total_instructions);
+                let exited = Arc::clone(exited);
+                let worker_stop = Arc::clone(&worker_stop);
+                let builder = std::thread::Builder::new()
+                    .name(format!("xenora-direct-{id}"))
+                    .stack_size(2 * 1024 * 1024);
+                let handle = builder
+                    .spawn(move || {
+                        let mut engine = child_engine;
+                        let catalog = engine.import_registry.as_ref().map(|r| r.module_catalog.clone());
+                        let modules = catalog.as_ref().and_then(|c| c.get());
+                        let mut notification: Option<ThreadNotification> = None;
+                        let mut detaching = false;
+                        let mut exit_code = 0u32;
+                        loop {
+                            if shutdown.load(Ordering::Acquire) {
+                                break;
+                            }
+                            let done = total_instructions.load(Ordering::Relaxed);
+                            if done >= budget {
+                                shutdown.store(true, Ordering::Release);
+                                crate::host_threads::notify_wait_park();
+                                break;
+                            }
+                            rip_slot.store(cpu.rip as usize, Ordering::Relaxed);
+                            let (terminated, suspended) = {
+                                let table = state.threads.lock().expect("guest thread table");
+                                match table.threads.get(&id) {
+                                    Some(t) => (t.exit, t.suspend != 0),
+                                    None => (Some(0), false),
+                                }
+                            };
+                            if let Some(code) = terminated {
+                                exit_code = code;
+                                break;
+                            }
+                            if suspended {
+                                let generation = crate::host_threads::wait_park_generation();
+                                crate::host_threads::park_wait(
+                                    generation,
+                                    Some(std::time::Duration::from_millis(5)),
+                                );
+                                continue;
+                            }
+                            let slice_limit = quantum.min(budget.saturating_sub(done).max(1));
+                            let mem_ref = unsafe { &*(mem_addr as *const GuestMemory) };
+                            // Thread notices run on the worker's own stack. Only
+                            // callback frame setup needs exclusive memory access.
+                            if detaching && modules.is_none() {
+                                break;
+                            }
+                            if let Some(modules) = modules
+                                && (cutoff.is_some()
+                                    || (detaching && notification.is_none())
+                                    || (notification.is_some() && cpu.rip == crate::tls::TLS_CALLBACK_RETURN))
+                            {
+                                let Ok(mut access) = crate::dbt::GuestAccess::shared(mem_ref) else {
+                                    std::thread::yield_now();
+                                    continue;
+                                };
+                                let step = access.with_exclusive(|memory| {
+                                    if notification.is_none() {
+                                        let calls = modules.begin_thread_notification_overlapping(cutoff.take())?;
+                                        if !calls.is_empty() {
+                                            match notification_from_calls(calls, &mut cpu, memory, None) {
+                                                Ok(sequence) => notification = sequence,
+                                                Err(reason) => {
+                                                    modules.end_thread_notification();
+                                                    return Err(reason);
+                                                }
+                                            }
+                                        }
+                                    } else if let Some(sequence) = notification.as_mut() {
+                                        if !sequence.valid_return(&cpu) {
+                                            return Err(ExitReason::ServiceAbiViolation);
+                                        }
+                                        if !sequence.next(&mut cpu, memory)? {
+                                            modules.end_thread_notification();
+                                            notification = None;
+                                        }
+                                    }
+                                    Ok(())
+                                });
+                                if detaching && notification.is_none() && matches!(step, Some(Ok(()))) {
+                                    break;
+                                }
+                                if let Some(Err(reason)) = step {
+                                    worker_stop.lock().expect("direct worker stop").get_or_insert(
+                                        Outcome::Fault { thread: id, reason, rip: cpu.rip },
+                                    );
+                                    shutdown.store(true, Ordering::Release);
+                                    crate::host_threads::notify_wait_park();
+                                    break;
+                                }
+                                continue;
+                            }
+                            let result = match crate::dbt::GuestAccess::shared(mem_ref) {
+                                Ok(access) => engine.run_slice(&mut cpu, access, slice_limit),
+                                Err(_retry) => ExecutionResult {
+                                    instructions_executed: 0,
+                                    final_state: cpu.clone(),
+                                    exit_reason: ExitReason::GuestYield,
+                                },
+                            };
+                            cpu = result.final_state;
+                            rip_slot.store(cpu.rip as usize, Ordering::Relaxed);
+                            total_instructions
+                                .fetch_add(result.instructions_executed, Ordering::Relaxed);
+                            if notification.is_some() && cpu.rip == crate::tls::TLS_CALLBACK_RETURN {
+                                continue;
+                            }
+                            if cpu.rip == THREAD_RETURN && notification.is_none() {
+                                let code = cpu.get(Register::Rax) as u32;
+                                if !state.has_thread_fls_callbacks(cpu.gs_base) {
+                                    exit_code = code;
+                                    detaching = true;
+                                    continue;
+                                }
+                                let Ok(mut access) = crate::dbt::GuestAccess::shared(mem_ref) else {
+                                    continue;
+                                };
+                                if let Some(Err(reason)) = access.with_exclusive(|memory| {
+                                    prepare_worker_exit(engine.import_registry.as_deref(), &mut cpu, memory, code)
+                                }) {
+                                    worker_stop.lock().expect("direct worker stop").get_or_insert(
+                                        Outcome::Fault { thread: id, reason, rip: cpu.rip },
+                                    );
+                                    shutdown.store(true, Ordering::Release);
+                                    crate::host_threads::notify_wait_park();
+                                    break;
+                                }
+                                continue;
+                            }
+                            match result.exit_reason {
+                                ExitReason::GuestYield | ExitReason::StepLimitExceeded => {
+                                    if result.instructions_executed == 0 {
+                                        std::thread::yield_now();
+                                    }
+                                }
+                                ExitReason::GuestBlocked => {
+                                    if park_lock_trace_enabled() {
+                                        let locks = park_held_locks(mem_ref, &cpu);
+                                        log_park_held_locks(mem_ref, id, &cpu, &locks);
+                                    }
+                                    set_direct_blocked(&state, id, true);
+                                    let word = {
+                                        let table =
+                                            state.threads.lock().expect("guest thread table");
+                                        address_park_word(mem_ref, &table, id)
+                                    };
+                                    park_blocked_slice_with_backstop(
+                                        &state, id, &shutdown, None, word,
+                                        std::time::Duration::from_millis(8),
+                                    );
+                                    set_direct_blocked(&state, id, false);
+                                }
+                                ExitReason::GuestThreadExited if notification.is_none() => {
+                                    let mut table = state.threads.lock().expect("guest thread table");
+                                    let Some(thread) = table.threads.get_mut(&id) else { break };
+                                    exit_code = thread.exit.take().unwrap_or(0);
+                                    detaching = thread.clean_exit;
+                                    if !detaching {
+                                        break;
+                                    }
+                                }
+                                ExitReason::Halt => break,
+                                reason => {
+                                    if let ExitReason::ProcessExit(code) = &reason {
+                                        exit_code = *code;
+                                    }
+                                    worker_stop
+                                        .lock()
+                                        .expect("direct worker stop")
+                                        .get_or_insert(Outcome::Fault {
+                                            thread: id,
+                                            reason,
+                                            rip: cpu.rip,
+                                        });
+                                    shutdown.store(true, Ordering::Release);
+                                    crate::host_threads::notify_wait_park();
+                                    break;
+                                }
+                            }
+                        }
+                        if notification.is_some() && let Some(modules) = modules {
+                            modules.end_thread_notification();
+                        }
+                        exited.lock().expect("direct exited").push((id, exit_code, cpu));
+                    })
+                    .expect("spawn direct guest thread");
+                spawned_handles.lock().expect("direct handles").push(handle);
+            }
+        };
+
+        let watchdog_va = self
+            .watchdog_feeding
+            .then(|| watchdog_heartbeat_va(memory))
+            .flatten();
+        if self.cix_trace {
+            eprintln!(
+                "[phoenix-direct] watchdog_feeding={} watchdog_va={watchdog_va:x?} step_limit={}",
+                self.watchdog_feeding,
+                if budget == usize::MAX {
+                    "none".to_owned()
+                } else {
+                    budget.to_string()
+                }
+            );
+        }
+        let mut last_direct_hb = std::time::Instant::now();
+        let mut last_direct_stack_dump = std::time::Instant::now();
+        let mut last_direct_pump = std::time::Instant::now();
+        let completed = std::cell::Cell::new(0usize);
+        let build_hash = engagement_build_hash(&self.state, std::env::var("XENORA_BUILD_HASH").ok());
+        self.state.set_engagement(false);
+        let mut pump = |memory: &mut GuestMemory, engine: &DbtEngine, teb: u64| {
+            if last_direct_pump.elapsed() < std::time::Duration::from_millis(8) {
+                return Ok(());
+            }
+            let Some(_window) = crate::dbt::ExclusiveWindow::enter() else {
+                return Ok(());
+            };
+            last_direct_pump = std::time::Instant::now();
+            // Publish completed thread handles while their joiners can still run.
+            let finished = std::mem::take(&mut *exited.lock().expect("direct exited"));
+            completed.set(completed.get() + finished.len());
+            for (id, code, _) in finished {
+                self.state.end_direct_thread(id, code, memory);
+            }
+            crate::cpu::drain_bink_writeback_spans(&self.state.graphics, memory);
+            if watchdog_va.is_some() {
+                self.feed_watchdog(memory, watchdog_va, std::time::Duration::from_secs(1));
+            }
+            // Defer callback thread creation during DLL notifications, as in turn().
+            if !engine
+                .import_registry
+                .as_deref()
+                .and_then(|registry| registry.module_catalog.get())
+                .is_some_and(|modules| modules.notifying())
+            {
+                let now = self.state.clock.performance_count();
+                crate::services::gdk_queue::pump_serialized_callback_at(
+                    &self.state, teb, memory, now,
+                )?;
+                crate::services::threadpool::pump_legacy_at(&self.state, teb, memory, now)?;
+                self.state.schedule_audio_pump(memory, now)?;
+            }
+            self.pump_graphics(memory)?;
+            // The direct executor never enters the periodic scheduler snapshot.
+            // Keep the controller's menu gate current even with tracing disabled.
+            let engaged = engagement_engaged(
+                memory,
+                memory.main_image.map(|image| image.base),
+                build_hash.as_deref(),
+            )
+            .unwrap_or(false);
+            if engaged != self.state.engagement() {
+                self.state.set_engagement(engaged);
+                if self.cix_trace {
+                    eprintln!("[phoenix-direct] engagement={engaged}");
+                }
+            }
+            Ok(())
+        };
+        loop {
+            spawn_pending(
+                main_engine,
+                &self.state,
+                &shutdown,
+                &total_instructions,
+                &peak_threads,
+                &spawned_ids,
+                &spawned_handles,
+                &exited,
+            );
+            if let Err(reason) = pump(memory, main_engine, main_cpu.gs_base) {
+                first_error = Some(reason);
+                break;
+            }
+            if self.cix_trace && last_direct_hb.elapsed().as_secs() >= 1 {
+                let done = total_instructions.load(Ordering::Relaxed);
+                let spawned = spawned_ids.lock().expect("direct spawned ids").len();
+                let fin = completed.get();
+                let (live, main_state) = {
+                    let table = self.state.threads.lock().expect("guest thread table");
+                    let st = table
+                        .threads
+                        .get(&main_id)
+                        .map(|t| format!("{:?}", t.run))
+                        .unwrap_or_else(|| "gone".to_owned());
+                    (table.threads.len(), st)
+                };
+                let main_import = main_engine
+                    .import_registry
+                    .as_deref()
+                    .and_then(|registry| registry.trampoline_label(main_cpu.rip))
+                    .unwrap_or_default();
+                eprintln!(
+                    "[phoenix-direct] steps={done} turns={turns} live={live} spawned={spawned} exited={fin} main_rip={:#x} main_teb={:#x} main_import={main_import} main_state={main_state}",
+                    main_cpu.rip, main_cpu.gs_base
+                );
+                if park_lock_trace_enabled()
+                    && let Some(image) = memory.main_image
+                {
+                    let addr = image.base.wrapping_add(0x78f5e00);
+                    if let Ok(word) = memory.read_u64(addr) {
+                        let owner = (word >> 32) as u32;
+                        let depth = memory.read_u32(addr.wrapping_add(0x10)).unwrap_or(0);
+                        let futex = memory.read_u64(addr.wrapping_add(8)).unwrap_or(0);
+                        let owner_rip = direct_rips
+                            .lock()
+                            .expect("direct rip samples")
+                            .get(&owner)
+                            .map(|slot| slot.load(Ordering::Relaxed))
+                            .unwrap_or(0);
+                        let (owner_teb, owner_state) = {
+                            let table = self.state.threads.lock().expect("guest thread table");
+                            table
+                                .threads
+                                .get(&owner)
+                                .map(|t| (t.teb, format!("{:?}", t.run)))
+                                .unwrap_or((0, "none".to_owned()))
+                        };
+                        eprintln!(
+                            "[phoenix-direct-lock] addr={addr:#x} word={word:#x} owner={owner:#x} depth={depth} futex={futex:#x} owner_teb={owner_teb:#x} owner_state={owner_state} owner_rip={owner_rip:#x}"
+                        );
+                    }
+                }
+                if std::env::var_os("XENORA_DIRECT_THREAD_DUMP").is_some() {
+                    let samples = direct_rips.lock().expect("direct rip samples").clone();
+                    let registry = main_engine.import_registry.as_deref();
+                    let lines: Vec<String> = {
+                        let table = self.state.threads.lock().expect("guest thread table");
+                        table
+                            .threads
+                            .iter()
+                            .map(|(&id, thread)| {
+                                let rip = if id == main_id {
+                                    main_cpu.rip
+                                } else {
+                                    samples
+                                        .get(&id)
+                                        .map(|slot| slot.load(Ordering::Relaxed) as u64)
+                                        .unwrap_or(0)
+                                };
+                                let import = registry
+                                    .and_then(|r| r.trampoline_label(rip))
+                                    .unwrap_or_default();
+                                format!(
+                                    "{id}:{rip:#x}:{import}:{:?}:suspend={}",
+                                    thread.run, thread.suspend
+                                )
+                            })
+                            .collect()
+                    };
+                    eprintln!("[phoenix-direct-threads] {}", lines.join(" | "));
+                }
+                if std::env::var_os("XENORA_DIRECT_STACK_DUMP").is_some()
+                    && last_direct_stack_dump.elapsed().as_secs() >= 4
+                {
+                    crate::stack_walk::dump_context(&*memory, &main_cpu, "main");
+                    last_direct_stack_dump = std::time::Instant::now();
+                }
+                last_direct_hb = std::time::Instant::now();
+            }
+            let done = total_instructions.load(Ordering::Relaxed);
+            if done >= budget || shutdown.load(Ordering::Acquire) {
+                break;
+            }
+            let main_suspended = {
+                let table = self.state.threads.lock().expect("guest thread table");
+                table
+                    .threads
+                    .get(&main_id)
+                    .is_some_and(|thread| thread.suspend != 0)
+            };
+            if main_suspended {
+                let generation = crate::host_threads::wait_park_generation();
+                crate::host_threads::park_wait(
+                    generation,
+                    Some(std::time::Duration::from_millis(5)),
+                );
+                continue;
+            }
+            let slice_limit = quantum.min(budget.saturating_sub(done).max(1));
+            let result = match crate::dbt::GuestAccess::shared(memory) {
+                Ok(access) => main_engine.run_slice(&mut main_cpu, access, slice_limit),
+                Err(_retry) => ExecutionResult {
+                    instructions_executed: 0,
+                    final_state: main_cpu.clone(),
+                    exit_reason: ExitReason::GuestYield,
+                },
+            };
+            main_cpu = result.final_state;
+            total_instructions.fetch_add(result.instructions_executed, Ordering::Relaxed);
+            turns = turns.saturating_add(1);
+            match result.exit_reason {
+                ExitReason::GuestYield | ExitReason::StepLimitExceeded => {
+                    if result.instructions_executed == 0 {
+                        std::thread::yield_now();
+                    }
+                }
+                ExitReason::GuestBlocked => {
+                    // Keep servicing callbacks while waiting. The guest import
+                    // rechecks the pending wait against its original deadline.
+                    set_direct_blocked(&self.state, main_id, true);
+                    let word = {
+                        let table = self.state.threads.lock().expect("guest thread table");
+                        address_park_word(memory, &table, main_id)
+                    };
+                    park_blocked_slice_with_backstop(
+                        &self.state,
+                        main_id,
+                        &shutdown,
+                        None,
+                        word,
+                        std::time::Duration::from_millis(2),
+                    );
+                    set_direct_blocked(&self.state, main_id, false);
+                }
+                ExitReason::Halt => {
+                    outcome = Outcome::Halted;
+                    break;
+                }
+                ExitReason::GuestThreadExited => {
+                    outcome = Outcome::AllThreadsExited;
+                    break;
+                }
+                other => {
+                    first_error = Some(other);
+                    break;
+                }
+            }
+        }
+
+        shutdown.store(true, Ordering::Release);
+        crate::host_threads::notify_wait_park();
+        let handles = std::mem::take(&mut *spawned_handles.lock().expect("direct handles"));
+        for handle in handles {
+            let _ = handle.join();
+        }
+        let finished = std::mem::take(&mut *exited.lock().expect("direct exited"));
+        for (id, code, _cpu) in finished {
+            let _ = self.state.end_direct_thread(id, code, memory);
+        }
+
+        if let Some(err) = first_error {
+            return Err(err);
+        }
+        if let Some(stop) = worker_stop.lock().expect("direct worker stop").take() {
+            outcome = stop;
+        }
+        Ok(ScheduleReport {
+            outcome,
+            instructions: total_instructions.load(Ordering::Relaxed),
+            turns,
+            peak_threads: peak_threads.load(Ordering::Relaxed),
+            main: main_cpu,
+        })
+    }
+
     fn run_with_engine(
         &self,
         engine: &mut SliceEngine<'_>,
@@ -3128,6 +3745,17 @@ impl Scheduler {
             && let SliceEngine::Dbt(engine) = engine
         {
             engine.disable_shared_jit_reclamation();
+        }
+        if self.direct
+            && let SliceEngine::Dbt(dbt) = engine
+        {
+            let result = self.run_direct_with_engine(dbt, memory, main_id, main, budget);
+            let continued = result.as_ref().ok()
+                .filter(|report| report.outcome == Outcome::BudgetExhausted)
+                .map(|report| &report.main);
+            self.state.detach_scheduler(memory, continued);
+            self.state.detach_audio_pump(continued.is_some());
+            return result;
         }
         let mut report = ScheduleReport {
             outcome: Outcome::BudgetExhausted,
@@ -4504,85 +5132,126 @@ impl Scheduler {
                         } else {
                             0
                         };
-                        // Executor pool object (ptr stored at +0xb8;
-                        // slot-run PE 0x144e53ef0 scans claimed range
-                        // +0x1a90..+0x1a92 with count +0x1a94, enqueue
-                        // PE 0x14003f470 appends slot ids (i16) to the
-                        // queue at +0x1868 (cap +0x1860, count +0x1864)
-                        // and sets state word +0x1850): name whether
-                        // slot work is stuck queued/claimed. Also dump
-                        // the wait-helper task ptr at +0x618 head fields
-                        // (state +0xe0, word +0xf0, slot +0xce, flags
-                        // +0xf4/+0xf8) that main waits on.
-                        let poolobj = memory.read_u64(owner + 0xb8).unwrap_or(0);
-                        let pool_dump2 = if poolobj != 0 {
-                            let st1850 = memory.read_u16(poolobj + 0x1850).unwrap_or(0xffff);
-                            let cap1860 = memory.read_u32(poolobj + 0x1860).unwrap_or(0);
-                            let cnt1864 = memory.read_u32(poolobj + 0x1864).unwrap_or(0);
-                            let qptr = memory.read_u64(poolobj + 0x1868).unwrap_or(0);
-                            let queue: Vec<String> = if qptr != 0 {
-                                (0..8_u64)
+                        // Executor context (owner+0xb8) holds the actual
+                        // pool pointer at +0xa90. The pool's dispatch pump
+                        // (PE 0x144e53470) takes work from the ctx dispatch
+                        // array (+0x880, count +0x87c), sets claimed bits at
+                        // pool+0x1870 and queues slots through PE 0x14003f470
+                        // at pool+0x1868 (cap +0x1860, count +0x1864); the
+                        // slot-run worker (PE 0x144e53ef0) claims slots
+                        // between +0x1a90..+0x1a92 (count +0x1a94), matches
+                        // them against node pointers at pool+0x1ab0 and
+                        // metadata masks at pool+0x1aa0 (stride 0x220), and
+                        // releases them through the free bitmap at +0x11f0.
+                        // The node's flag byte +0xf4 and queued byte +0xf8
+                        // gate every enqueue path. Also dump the wait-helper
+                        // task ptr at +0x618 head fields (state +0xe0, word
+                        // +0xf0, slot +0xce, flags +0xf4/+0xf8) that main
+                        // waits on.
+                        let ctxobj = memory.read_u64(owner + 0xb8).unwrap_or(0);
+                        let pool_dump2 = if ctxobj != 0 {
+                            let dep_count = memory.read_u32(ctxobj + 0x4).unwrap_or(0);
+                            let dep_array = memory.read_u64(ctxobj + 0x8).unwrap_or(0);
+                            let dispatch_count = memory.read_u32(ctxobj + 0x87c).unwrap_or(0);
+                            let dispatch_array = memory.read_u64(ctxobj + 0x880).unwrap_or(0);
+                            let dispatch: Vec<String> = if dispatch_array != 0 {
+                                (0..u64::from(dispatch_count.min(64)))
                                     .map(|i| {
-                                        memory
-                                            .read_u16(qptr + i * 2)
-                                            .map_or_else(|_| "?".to_owned(), |w| format!("{w}"))
+                                        let node = memory
+                                            .read_u64(dispatch_array + i * 8)
+                                            .unwrap_or(0);
+                                        if node == 0 {
+                                            return format!("{i}:null");
+                                        }
+                                        format!(
+                                            "{i}:{node:#x}:e0={}:f0={:#x}:ce={:#x}:f4={}:f8={}",
+                                            memory.read_u8(node + 0xe0).unwrap_or(0xff),
+                                            memory.read_u32(node + 0xf0).unwrap_or(u32::MAX),
+                                            memory.read_u16(node + 0xce).unwrap_or(0xffff),
+                                            memory.read_u8(node + 0xf4).unwrap_or(0xff),
+                                            memory.read_u8(node + 0xf8).unwrap_or(0xff),
+                                        )
                                     })
                                     .collect()
                             } else {
                                 Vec::new()
                             };
-                            let claimed: Vec<String> = (0..4_u64)
-                                .map(|i| {
-                                    memory.read_u64(poolobj + 0x1870 + i * 8).map_or_else(
-                                        |_| "?".to_owned(),
-                                        |w| format!("{w:#x}"),
-                                    )
-                                })
-                                .collect();
-                            let freebm: Vec<String> = (0..4_u64)
-                                .map(|i| {
-                                    memory.read_u64(poolobj + 0x11f0 + i * 8).map_or_else(
-                                        |_| "?".to_owned(),
-                                        |w| format!("{w:#x}"),
-                                    )
-                                })
-                                .collect();
-                            let lo = memory.read_u16(poolobj + 0x1a90).unwrap_or(0xffff);
-                            let hi = memory.read_u16(poolobj + 0x1a92).unwrap_or(0xffff);
-                            let cn = memory.read_u16(poolobj + 0x1a94).unwrap_or(0xffff);
-                            // Slot objects array at +0x1ab0 (slot-run
-                            // PE 0x144e53ef0 loads slot ptrs from
-                            // [poolobj+0x1ab0 + slot*8]): dump first 8
-                            // slot head fields (state +0xe0, word +0xf0,
-                            // slot id +0xce, queued +0xf8, flags +0xd8).
-                            let slots_ptr = memory.read_u64(poolobj + 0x1ab0).unwrap_or(0);
-                            let slots_dump = if slots_ptr != 0 {
-                                (0..8_u64)
-                                    .map(|i| {
-                                        let slot =
-                                            memory.read_u64(slots_ptr + i * 8).unwrap_or(0);
-                                        if slot == 0 {
-                                            return format!("{i}:null");
-                                        }
-                                        format!(
-                                            "{i}:{slot:#x}:e0={}:f0={:#x}:ce={:#x}:f8={}:d8={:#x}",
-                                            memory.read_u8(slot + 0xe0).unwrap_or(0xff),
-                                            memory.read_u32(slot + 0xf0).unwrap_or(u32::MAX),
-                                            memory.read_u16(slot + 0xce).unwrap_or(0xffff),
-                                            memory.read_u8(slot + 0xf8).unwrap_or(0xff),
-                                            memory.read_u32(slot + 0xd8).unwrap_or(u32::MAX),
-                                        )
-                                    })
-                                    .collect::<Vec<_>>()
-                                    .join(",")
+                            let pool= memory.read_u64(ctxobj + 0xa90).unwrap_or(0);
+                            let pool_body = if pool != 0 {
+                                let st1850 = memory.read_u8(pool + 0x1850).unwrap_or(0xff);
+                                let st1851 = memory.read_u8(pool + 0x1851).unwrap_or(0xff);
+                                let cap1860 = memory.read_u32(pool + 0x1860).unwrap_or(0);
+                                let cnt1864 = memory.read_u32(pool + 0x1864).unwrap_or(0);
+                                let qptr = memory.read_u64(pool + 0x1868).unwrap_or(0);
+                                let queue: Vec<String> = if qptr != 0 {
+                                    (0..u64::from(cnt1864.min(32)))
+                                        .map(|i| {
+                                            memory
+                                                .read_u16(qptr + i * 2)
+                                                .map_or_else(|_| "?".to_owned(), |w| format!("{w}"))
+                                        })
+                                        .collect()
+                                } else {
+                                    Vec::new()
+                                };
+                                let bitset = |base: u64| -> Vec<String> {
+                                    (0..8_u64)
+                                        .map(|i| {
+                                            memory.read_u64(pool + base + i * 8).map_or_else(
+                                                |_| "?".to_owned(),
+                                                |w| format!("{w:#x}"),
+                                            )
+                                        })
+                                        .collect()
+                                };
+                                let claimed = bitset(0x1870);
+                                let freebm = bitset(0x11f0);
+                                let lo = memory.read_u16(pool + 0x1a90).unwrap_or(0xffff);
+                                let hi = memory.read_u16(pool + 0x1a92).unwrap_or(0xffff);
+                                let cn = memory.read_u16(pool + 0x1a94).unwrap_or(0xffff);
+                                let nodes_ptr = memory.read_u64(pool + 0x1ab0).unwrap_or(0);
+                                let meta_ptr = memory.read_u64(pool + 0x1aa0).unwrap_or(0);
+                                // Every non-null slot pointer in the pool's
+                                // +0x1ab0 array (slot ids are node+0xce; cap
+                                // bounded by the free bitmap's 248 slots and
+                                // a 256-entry read limit).
+                                let slots_dump = if nodes_ptr != 0 {
+                                    (0..248_u64)
+                                        .filter_map(|i| {
+                                            let slot =
+                                                memory.read_u64(nodes_ptr + i * 8).ok()?;
+                                            if slot == 0 {
+                                                return None;
+                                            }
+                                            Some(format!(
+                                                "{i}:{slot:#x}:e0={}:f0={:#x}:ce={:#x}:f4={}:f8={}:d8={:#x}:fn50={:#x}",
+                                                memory.read_u8(slot + 0xe0).unwrap_or(0xff),
+                                                memory.read_u32(slot + 0xf0).unwrap_or(u32::MAX),
+                                                memory.read_u16(slot + 0xce).unwrap_or(0xffff),
+                                                memory.read_u8(slot + 0xf4).unwrap_or(0xff),
+                                                memory.read_u8(slot + 0xf8).unwrap_or(0xff),
+                                                memory.read_u32(slot + 0xd8).unwrap_or(u32::MAX),
+                                                memory.read_u64(slot + 0x50).unwrap_or(0),
+                                            ))
+                                        })
+                                        .take(64)
+                                        .collect::<Vec<_>>()
+                                        .join(",")
+                                } else {
+                                    String::new()
+                                };
+                                format!(
+                                    "pool={pool:#x} st1850={st1850:#x}/{st1851:#x} qcap={cap1860} qcnt={cnt1864} q=[{}] claimed=[{}] freebm=[{}] range={lo}..{hi} claimed_cnt={cn} meta={meta_ptr:#x} nodes={nodes_ptr:#x} slots=[{slots_dump}]",
+                                    queue.join(","),
+                                    claimed.join(","),
+                                    freebm.join(",")
+                                )
                             } else {
-                                String::new()
+                                "pool=null".to_owned()
                             };
                             format!(
-                                "poolobj={poolobj:#x} st1850={st1850:#x} qcap={cap1860} qcnt={cnt1864} q=[{}] claimed=[{}] freebm=[{}] range={lo}..{hi} claimed_cnt={cn} slots=[{slots_dump}]",
-                                queue.join(","),
-                                claimed.join(","),
-                                freebm.join(",")
+                                "ctx={ctxobj:#x} depcnt={dep_count} deparr={dep_array:#x} dispcnt={dispatch_count} disarr={dispatch_array:#x} disp=[{}] {pool_body}",
+                                dispatch.join(",")
                             )
                         } else {
                             String::new()
@@ -8300,6 +8969,9 @@ impl Scheduler {
             }
         }
         self.note_signal_if_requested();
+        if result.exit_reason == ExitReason::GuestBlocked {
+            trace_guest_block(memory, id, &cpu, None);
+        }
         if self.cx_wait_trace && result.exit_reason == ExitReason::GuestBlocked {
             let rsp = cpu.get(Register::Rsp);
             let caller = memory.read_u64(rsp).ok();
@@ -8430,6 +9102,9 @@ impl Scheduler {
         // Sample before the exit-reason match consumes the flag: any signal
         // this slice made may complete another thread's wait next turn.
         self.note_signal_if_requested();
+        if result.exit_reason == ExitReason::GuestBlocked {
+            trace_guest_block(memory, id, &cpu, None);
+        }
         if self.cx_wait_trace && result.exit_reason == ExitReason::GuestBlocked {
             let rsp = cpu.get(Register::Rsp);
             let caller = memory.read_u64(rsp).ok();
@@ -9540,6 +10215,20 @@ fn park_blocked_slice(
     park_blocked_slice_with_backstop(state, id, shutdown, held_lock, word, HOST_PARK_BACKSTOP);
 }
 
+fn set_direct_blocked(state: &ServicesState, id: u32, blocked: bool) {
+    let mut table = state.threads.lock().expect("guest thread table");
+    let ticket = blocked.then(|| table.ticket());
+    if let Some(thread) = table.threads.get_mut(&id)
+        && thread.exit.is_none()
+    {
+        match (ticket, &thread.run) {
+            (Some(ticket), RunState::Ready) => thread.run = RunState::Blocked(ticket),
+            (None, RunState::Blocked(_)) => thread.run = RunState::Ready,
+            _ => {}
+        }
+    }
+}
+
 /// [`park_blocked_slice`] with an injectable backstop, so the rescue can be
 /// tested without waiting a real second.
 pub(crate) fn park_blocked_slice_with_backstop(
@@ -9607,17 +10296,14 @@ pub(crate) fn park_blocked_slice_with_backstop(
         if ready {
             return;
         }
+        // Never sleep past the wait's own deadline: an expired timed wait is
+        // completion (WAIT_TIMEOUT) and the next probe reports it Ready.
+        let timeout = deadline.map_or(backstop, |deadline| {
+            std::time::Duration::from_nanos(deadline.saturating_sub(now).saturating_mul(100))
+                .min(backstop)
+        });
         match &word {
             Some(word) => {
-                // Never sleep past the wait's own deadline: an expired
-                // timed wait is completion (WAIT_TIMEOUT) and the next
-                // probe reports it Ready.
-                let timeout = deadline.map_or(backstop, |deadline| {
-                    std::time::Duration::from_nanos(
-                        deadline.saturating_sub(now).saturating_mul(100),
-                    )
-                    .min(backstop)
-                });
                 if crate::host_threads::park_on_word(
                     word.watch,
                     word.address,
@@ -9635,10 +10321,15 @@ pub(crate) fn park_blocked_slice_with_backstop(
                 // the signal path notifies under the object lock, so a release
                 // reaches this worker without a scheduler turn. Other wait
                 // shapes keep the process-wide park.
-                if !crate::services::park_on_object_wait(state, id, shutdown, backstop) {
-                    generation = crate::host_threads::park_wait(generation, Some(backstop));
+                if !crate::services::park_on_object_wait(state, id, shutdown, timeout) {
+                    generation = crate::host_threads::park_wait(generation, Some(timeout));
                 }
             }
+        }
+        // A direct body owns the retry itself. Return after one bounded park
+        // so the main body can pump services even for an infinite wait.
+        if state.direct_bodies() {
+            return;
         }
         // Owner rescue, once per backstop: the slice itself parked owning a
         // guest lock, or it waits behind a lock owner the existing probes can

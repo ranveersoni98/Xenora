@@ -832,7 +832,9 @@ fn locked_rmw_native(insn: &Insn) -> bool {
         Op::Inc | Op::Dec | Op::Neg | Op::Not => insn.lock && insn.encoding == Encoding::Rm,
         Op::Bts | Op::Btr | Op::Btc => insn.lock && insn.encoding == Encoding::RmImm,
         Op::Xadd | Op::Cmpxchg => insn.encoding == Encoding::RmReg,
-        Op::Xchg => insn.lock && insn.encoding == Encoding::RmReg,
+        // Memory XCHG is implicitly atomic on x86, so both prefixed and
+        // unprefixed RmReg forms take the locked-RMW path.
+        Op::Xchg => insn.encoding == Encoding::RmReg,
         _ => false,
     }
 }
@@ -1285,8 +1287,10 @@ mod lock_spin_polling_tests {
             // lock xadd [rcx], edx (lock optional for the RMW path)
             (&[0xF0, 0x0F, 0xC1, 0x11, 0xF4][..], true),
             (&[0x0F, 0xC1, 0x11, 0xF4][..], true),
-            // lock xchg [rcx], edx
+            // lock xchg [rcx], edx; and the unprefixed form, which is
+            // implicitly atomic on x86 and lowers through the same path.
             (&[0xF0, 0x87, 0x11, 0xF4][..], true),
+            (&[0x87, 0x11, 0xF4][..], true),
             // lock neg / not dword [rcx]
             (&[0xF0, 0xF7, 0x19, 0xF4][..], true),
             (&[0xF0, 0xF7, 0x11, 0xF4][..], true),

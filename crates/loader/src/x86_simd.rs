@@ -7,11 +7,10 @@
 //! [`crate::x86_float`], the string compares are in [`crate::x86_strings`].
 
 use crate::cpu::{CpuState, ExitReason, Mxcsr, RFlags};
-use crate::memory::GuestMemory;
 use crate::x86_avx;
 use crate::x86_decode::{Encoding, Insn, RegOperand, RmOperand};
 use crate::x86_exec::{
-    address, canonical_access, read_mem, read_reg, rm_operand, write_mem, write_reg,
+    ExecMemory, address, canonical_access, read_mem, read_reg, rm_operand, write_mem, write_reg,
 };
 use crate::x86_float;
 use crate::x86_strings;
@@ -603,9 +602,9 @@ pub(crate) fn shift_by(op: Op, value: u128, count: u64) -> u128 {
 
 /// `old` with the lane that the immediate selects, modulo their number, taken from a
 /// general register or memory.
-pub(crate) fn insert_general(
+pub(crate) fn insert_general<M: ExecMemory>(
     cpu: &CpuState,
-    memory: &mut GuestMemory,
+    memory: &mut M,
     insn: &Insn,
     old: u128,
 ) -> Result<u128, ExitReason> {
@@ -641,7 +640,7 @@ fn aligned_address(cpu: &CpuState, insn: &Insn) -> Result<Option<u64>, ExitReaso
     Ok(Some(address))
 }
 
-fn read_vector(memory: &mut GuestMemory, address: u64, size: u8) -> Result<u128, ExitReason> {
+fn read_vector<M: ExecMemory>(memory: &mut M, address: u64, size: u8) -> Result<u128, ExitReason> {
     if size < 16 {
         return read_mem(memory, address, size).map(u128::from);
     }
@@ -655,8 +654,8 @@ fn read_vector(memory: &mut GuestMemory, address: u64, size: u8) -> Result<u128,
     Ok(u128::from_le_bytes(bytes))
 }
 
-fn write_vector(
-    memory: &mut GuestMemory,
+fn write_vector<M: ExecMemory>(
+    memory: &mut M,
     address: u64,
     size: u8,
     value: u128,
@@ -677,9 +676,9 @@ fn xmm(reg: RegOperand) -> usize {
 }
 
 /// Full XMM register, or zero-extended memory, named by ModRM `rm`.
-pub(crate) fn read_rm(
+pub(crate) fn read_rm<M: ExecMemory>(
     cpu: &CpuState,
-    memory: &mut GuestMemory,
+    memory: &mut M,
     insn: &Insn,
 ) -> Result<u128, ExitReason> {
     match (aligned_address(cpu, insn)?, rm_operand(insn)?) {
@@ -699,9 +698,9 @@ pub(crate) fn lane_immediate(insn: &Insn) -> u64 {
 }
 
 /// Execute a vector instruction. RIP is advanced by the caller.
-pub(crate) fn execute(
+pub(crate) fn execute<M: ExecMemory>(
     cpu: &mut CpuState,
-    memory: &mut GuestMemory,
+    memory: &mut M,
     insn: &Insn,
 ) -> Result<(), ExitReason> {
     match insn.vex {
@@ -711,9 +710,9 @@ pub(crate) fn execute(
 }
 
 /// Execute a legacy instruction, or a VEX-encoded one whose result is not a vector.
-pub(crate) fn execute_legacy(
+pub(crate) fn execute_legacy<M: ExecMemory>(
     cpu: &mut CpuState,
-    memory: &mut GuestMemory,
+    memory: &mut M,
     insn: &Insn,
 ) -> Result<(), ExitReason> {
     if x86_float::execute(cpu, memory, insn)? {

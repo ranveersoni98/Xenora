@@ -171,7 +171,7 @@ fn walk(words: &impl GuestWords, target: EngagementTarget) -> Option<bool> {
         return None;
     }
     let buckets = words.read_u64(field(hub, 0x20)?)?;
-    let count = u32::try_from(words.read_u64(field(hub, 0x28)?)?).ok()?;
+    let count = words.read_u32(field(hub, 0x28)?)?;
     if buckets == 0 || count == 0 {
         return None;
     }
@@ -339,6 +339,15 @@ mod tests {
         assert!(detect(&fake, DEFAULT_IMAGE_BASE, "b99f876b74d4a77f"));
         // ...and never walked for an unknown one.
         assert!(!detect(&fake, DEFAULT_IMAGE_BASE, "0000000000000000"));
+    }
+
+    #[test]
+    fn bucket_count_excludes_the_adjacent_word() {
+        let mut fake = Fake::default();
+        let target = target();
+        build_hub(&mut fake, target, target.event, &[target.callback]);
+        fake.u32(target.hub + 0x100 + 0x2c, 1);
+        assert_eq!(walk(&fake, target), Some(true));
     }
 
     #[test]

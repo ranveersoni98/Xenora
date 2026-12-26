@@ -14,10 +14,139 @@ use std::ops::{Deref, DerefMut};
 
 use crate::cpu::xstate::PointerFormat;
 use crate::cpu::{CpuState, ExitReason, MonitorState, RFlags, Register, cpuid};
-use crate::memory::GuestMemory;
+use crate::memory::{GuestMemory, MemoryError};
 use crate::x86_decode::{Encoding, Insn, MemOperand, RegOperand, RmOperand, Segment};
 use crate::x86_simd;
 use crate::x86_table::Op;
+
+/// Guest-memory surface used by the shared instruction semantics.
+///
+/// The exclusive executor passes [`GuestMemory`] directly. A shared slice of
+/// the direct/concurrent executor passes a view whose reads and writes go
+/// through each region's own lock, so a fallback instruction runs without a
+/// global exclusive window.
+pub(crate) trait ExecMemory {
+    fn guest_read_bytes(&mut self, address: u64, dst: &mut [u8]) -> Result<(), MemoryError>;
+    fn guest_write_bytes(&mut self, address: u64, src: &[u8]) -> Result<(), MemoryError>;
+
+    fn guest_read_u8(&mut self, address: u64) -> Result<u8, MemoryError> {
+        let mut buf = [0u8; 1];
+        self.guest_read_bytes(address, &mut buf)?;
+        Ok(buf[0])
+    }
+
+    fn guest_read_u16(&mut self, address: u64) -> Result<u16, MemoryError> {
+        let mut buf = [0u8; 2];
+        self.guest_read_bytes(address, &mut buf)?;
+        Ok(u16::from_le_bytes(buf))
+    }
+
+    fn guest_read_u32(&mut self, address: u64) -> Result<u32, MemoryError> {
+        let mut buf = [0u8; 4];
+        self.guest_read_bytes(address, &mut buf)?;
+        Ok(u32::from_le_bytes(buf))
+    }
+
+    fn guest_read_u64(&mut self, address: u64) -> Result<u64, MemoryError> {
+        let mut buf = [0u8; 8];
+        self.guest_read_bytes(address, &mut buf)?;
+        Ok(u64::from_le_bytes(buf))
+    }
+
+    fn guest_write_u8(&mut self, address: u64, value: u8) -> Result<(), MemoryError> {
+        self.guest_write_bytes(address, &[value])
+    }
+
+    fn guest_write_u16(&mut self, address: u64, value: u16) -> Result<(), MemoryError> {
+        self.guest_write_bytes(address, &value.to_le_bytes())
+    }
+
+    fn guest_write_u32(&mut self, address: u64, value: u32) -> Result<(), MemoryError> {
+        self.guest_write_bytes(address, &value.to_le_bytes())
+    }
+
+    fn guest_write_u64(&mut self, address: u64, value: u64) -> Result<(), MemoryError> {
+        self.guest_write_bytes(address, &value.to_le_bytes())
+    }
+
+    /// Exchange `new.len()` bytes at `address` with `new`, returning the
+    /// previous bytes in `old`. The exchange is atomic on shared backings
+    /// (memory-operand XCHG has an implicit LOCK); the default for the
+    /// exclusive executor is the ordinary read-then-write sequence.
+    fn guest_xchg(
+        &mut self,
+        address: u64,
+        new: &[u8],
+        old: &mut [u8],
+    ) -> Result<(), MemoryError> {
+        self.guest_read_bytes(address, old)?;
+        self.guest_write_bytes(address, new)
+    }
+
+    fn can_write(&self, address: u64, len: usize) -> bool;
+
+    /// Deterministic guest TSC, or `None` when a shared view cannot mutate
+    /// the counter and the dispatcher must retry under an exclusive window.
+    fn read_time_stamp_counter(&mut self) -> Option<u64>;
+
+    /// Exclusive guest memory, or `None` for a shared view (FXSAVE/FXRSTOR
+    /// fall back to an exclusive retry).
+    fn as_guest_memory_mut(&mut self) -> Option<&mut GuestMemory>;
+}
+
+impl ExecMemory for GuestMemory {
+    fn guest_read_bytes(&mut self, address: u64, dst: &mut [u8]) -> Result<(), MemoryError> {
+        GuestMemory::guest_read_bytes(self, address, dst)
+    }
+
+    fn guest_write_bytes(&mut self, address: u64, src: &[u8]) -> Result<(), MemoryError> {
+        GuestMemory::guest_write_bytes(self, address, src)
+    }
+
+    fn guest_read_u8(&mut self, address: u64) -> Result<u8, MemoryError> {
+        GuestMemory::guest_read_u8(self, address)
+    }
+
+    fn guest_read_u16(&mut self, address: u64) -> Result<u16, MemoryError> {
+        GuestMemory::guest_read_u16(self, address)
+    }
+
+    fn guest_read_u32(&mut self, address: u64) -> Result<u32, MemoryError> {
+        GuestMemory::guest_read_u32(self, address)
+    }
+
+    fn guest_read_u64(&mut self, address: u64) -> Result<u64, MemoryError> {
+        GuestMemory::guest_read_u64(self, address)
+    }
+
+    fn guest_write_u8(&mut self, address: u64, value: u8) -> Result<(), MemoryError> {
+        GuestMemory::guest_write_u8(self, address, value)
+    }
+
+    fn guest_write_u16(&mut self, address: u64, value: u16) -> Result<(), MemoryError> {
+        GuestMemory::guest_write_u16(self, address, value)
+    }
+
+    fn guest_write_u32(&mut self, address: u64, value: u32) -> Result<(), MemoryError> {
+        GuestMemory::guest_write_u32(self, address, value)
+    }
+
+    fn guest_write_u64(&mut self, address: u64, value: u64) -> Result<(), MemoryError> {
+        GuestMemory::guest_write_u64(self, address, value)
+    }
+
+    fn can_write(&self, address: u64, len: usize) -> bool {
+        GuestMemory::can_write(self, address, len)
+    }
+
+    fn read_time_stamp_counter(&mut self) -> Option<u64> {
+        Some(GuestMemory::read_time_stamp_counter(self))
+    }
+
+    fn as_guest_memory_mut(&mut self) -> Option<&mut GuestMemory> {
+        Some(self)
+    }
+}
 
 const RAX: usize = Register::Rax as usize;
 const RCX: usize = Register::Rcx as usize;
@@ -108,8 +237,8 @@ pub(crate) fn write_reg(cpu: &mut CpuState, reg: RegOperand, size: u8, value: u6
     };
 }
 
-pub(crate) fn read_mem(
-    memory: &mut GuestMemory,
+pub(crate) fn read_mem<M: ExecMemory>(
+    memory: &mut M,
     address: u64,
     size: u8,
 ) -> Result<u64, ExitReason> {
@@ -125,8 +254,8 @@ pub(crate) fn read_mem(
     .map_err(ExitReason::MemoryFault)
 }
 
-pub(crate) fn write_mem(
-    memory: &mut GuestMemory,
+pub(crate) fn write_mem<M: ExecMemory>(
+    memory: &mut M,
     address: u64,
     size: u8,
     value: u64,
@@ -148,16 +277,16 @@ pub(crate) fn rm_operand(insn: &Insn) -> Result<RmOperand, ExitReason> {
     insn.rm.ok_or(ExitReason::IllegalInstruction(0))
 }
 
-fn read_rm(cpu: &CpuState, memory: &mut GuestMemory, insn: &Insn) -> Result<u64, ExitReason> {
+fn read_rm<M: ExecMemory>(cpu: &CpuState, memory: &mut M, insn: &Insn) -> Result<u64, ExitReason> {
     match rm_operand(insn)? {
         RmOperand::Reg(reg) => Ok(read_reg(cpu, reg, insn.rm_size)),
         RmOperand::Mem(operand) => read_mem(memory, address(cpu, &operand), insn.rm_size),
     }
 }
 
-fn write_rm(
+fn write_rm<M: ExecMemory>(
     cpu: &mut CpuState,
-    memory: &mut GuestMemory,
+    memory: &mut M,
     insn: &Insn,
     value: u64,
 ) -> Result<(), ExitReason> {
@@ -171,9 +300,9 @@ fn write_rm(
 }
 
 /// First (destination) and second operand values of a two-operand form.
-fn operands(
+fn operands<M: ExecMemory>(
     cpu: &CpuState,
-    memory: &mut GuestMemory,
+    memory: &mut M,
     insn: &Insn,
 ) -> Result<(u64, u64), ExitReason> {
     let imm = insn.imm & mask(insn.size);
@@ -196,9 +325,9 @@ fn operands(
 }
 
 /// Store a result in the destination that [`operands`] read first.
-fn write_dst(
+fn write_dst<M: ExecMemory>(
     cpu: &mut CpuState,
-    memory: &mut GuestMemory,
+    memory: &mut M,
     insn: &Insn,
     value: u64,
 ) -> Result<(), ExitReason> {
@@ -425,7 +554,7 @@ fn crc32c(crc: u32, byte: u8) -> u32 {
     })
 }
 
-fn push(cpu: &mut CpuState, memory: &mut GuestMemory, value: u64) -> Result<(), ExitReason> {
+fn push<M: ExecMemory>(cpu: &mut CpuState, memory: &mut M, value: u64) -> Result<(), ExitReason> {
     let sp = cpu.gpr[RSP]
         .checked_sub(8)
         .ok_or(ExitReason::StackUnderflow)?;
@@ -445,9 +574,9 @@ fn push(cpu: &mut CpuState, memory: &mut GuestMemory, value: u64) -> Result<(), 
 /// done are architectural, and a fault in `CMPS`/`SCAS` under a repeat
 /// restores the flags the repeat began with (Intel SDM Vol. 2B,
 /// REP/REPE/REPZ/REPNE/REPNZ), which the fault path itself does exactly.
-pub fn execute(
+pub fn execute<M: ExecMemory>(
     cpu: &mut CpuState,
-    memory: &mut GuestMemory,
+    memory: &mut M,
     insn: &Insn,
 ) -> Result<Option<ExitReason>, ExitReason> {
     let restartable = !(insn.rep && matches!(insn.op, Op::Cmps | Op::Scas));
@@ -563,9 +692,9 @@ impl DerefMut for CpuTransaction<'_> {
 }
 
 /// [`execute`]'s instruction dispatch, without the fault rollback.
-fn execute_inner(
+fn execute_inner<M: ExecMemory>(
     cpu: &mut CpuTransaction<'_>,
-    memory: &mut GuestMemory,
+    memory: &mut M,
     insn: &Insn,
 ) -> Result<Option<ExitReason>, ExitReason> {
     let _watch = crate::dbt::watch_instruction(insn.rip);
@@ -675,9 +804,28 @@ fn execute_inner(
             write_reg(cpu, insn.reg, size, a);
         }
         Op::Xchg => {
-            let (a, b) = operands(cpu, memory, insn)?;
-            write_rm(cpu, memory, insn, b)?;
-            write_reg(cpu, insn.reg, size, a);
+            match rm_operand(insn)? {
+                RmOperand::Mem(operand) => {
+                    // Memory XCHG is implicitly atomic on x86.
+                    let at = address(cpu, &operand);
+                    if !canonical_access(at, size) {
+                        return Err(ExitReason::GeneralProtection);
+                    }
+                    let b = read_reg(cpu, insn.reg, size);
+                    let mut old = [0u8; 8];
+                    memory
+                        .guest_xchg(at, &b.to_le_bytes()[..usize::from(size)], &mut old[..usize::from(size)])
+                        .map_err(ExitReason::MemoryFault)?;
+                    let mut value = [0u8; 8];
+                    value[..usize::from(size)].copy_from_slice(&old[..usize::from(size)]);
+                    write_reg(cpu, insn.reg, size, u64::from_le_bytes(value));
+                }
+                RmOperand::Reg(_) => {
+                    let (a, b) = operands(cpu, memory, insn)?;
+                    write_rm(cpu, memory, insn, b)?;
+                    write_reg(cpu, insn.reg, size, a);
+                }
+            }
         }
         Op::Xadd => {
             let (a, b) = operands(cpu, memory, insn)?;
@@ -1299,10 +1447,13 @@ fn execute_inner(
                 PointerFormat::Legacy32
             };
             let mut state = cpu.extended_state();
+            let exclusive = memory
+                .as_guest_memory_mut()
+                .ok_or(ExitReason::GuestYield)?;
             if insn.op == Op::Fxsave {
-                state.fxsave_guest(memory, location, format)?;
+                state.fxsave_guest(exclusive, location, format)?;
             } else {
-                state.fxrstor_guest(memory, location, format)?;
+                state.fxrstor_guest(exclusive, location, format)?;
                 cpu.restore_extended_state(state);
             }
         }
@@ -1321,7 +1472,9 @@ fn execute_inner(
             // guest's own (`GuestMemory::time_stamp_counter`), never a host
             // timer, so both engines read the same sequence. CR4.TSD is not
             // modelled; both instructions behave as with that flag clear.
-            let value = memory.read_time_stamp_counter();
+            let value = memory
+                .read_time_stamp_counter()
+                .ok_or(ExitReason::GuestYield)?;
             cpu.gpr[RAX] = value & 0xFFFF_FFFF;
             cpu.gpr[RDX] = value >> 32;
             if insn.op == Op::Rdtscp {
@@ -1464,9 +1617,9 @@ pub(crate) fn rdpru_count(selector: u32) -> u64 {
 /// size. It is compared with rDX:rAX and replaced by rCX:rBX when they match;
 /// otherwise its halves are loaded into rDX:rAX, which a 32-bit write
 /// zero-extends. ZF says whether they matched and no other flag changes.
-fn compare_exchange_pair(
+fn compare_exchange_pair<M: ExecMemory>(
     cpu: &mut CpuState,
-    memory: &mut GuestMemory,
+    memory: &mut M,
     insn: &Insn,
 ) -> Result<(), ExitReason> {
     // The form is memory-only, so the decoder never supplies a register.
@@ -1517,7 +1670,7 @@ fn accumulator(index: usize) -> RegOperand {
     }
 }
 
-fn branch_target(cpu: &CpuState, memory: &mut GuestMemory, insn: &Insn) -> Result<u64, ExitReason> {
+fn branch_target<M: ExecMemory>(cpu: &CpuState, memory: &mut M, insn: &Insn) -> Result<u64, ExitReason> {
     if insn.encoding == Encoding::Rel {
         Ok(insn.imm)
     } else {
@@ -1526,7 +1679,7 @@ fn branch_target(cpu: &CpuState, memory: &mut GuestMemory, insn: &Insn) -> Resul
 }
 
 /// DIV and IDIV. A zero divisor or a quotient that does not fit raises #DE.
-fn divide(cpu: &mut CpuState, memory: &mut GuestMemory, insn: &Insn) -> Result<(), ExitReason> {
+fn divide<M: ExecMemory>(cpu: &mut CpuState, memory: &mut M, insn: &Insn) -> Result<(), ExitReason> {
     let size = insn.size;
     let divisor = read_rm(cpu, memory, insn)?;
     if divisor == 0 {

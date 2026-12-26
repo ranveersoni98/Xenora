@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 /// What follows a one-letter drive prefix (`g:` in `g:\name` or
 /// `g:name`). Every drive letter names the one synthetic volume here -
 /// the package drive `G:` a title opens beside its executable spells
@@ -11,10 +13,11 @@ fn drive_letter_rest(path: &str) -> Option<&str> {
 /// The rooted form a drive prefix canonicalises to: `g:\name` anchors
 /// at the volume root exactly as `\name` does, while a drive-relative
 /// `g:name` keeps its prefix for the working-directory resolution.
-fn rooted_drive_name(path: &str) -> String {
+/// Both answers are slices of `path`, so nothing is copied.
+fn rooted_drive_name(path: &str) -> Cow<'_, str> {
     match drive_letter_rest(path) {
-        Some(rest) if rest.starts_with('\\') => rest.to_owned(),
-        _ => path.to_owned(),
+        Some(rest) if rest.starts_with('\\') => Cow::Borrowed(rest),
+        _ => Cow::Borrowed(path),
     }
 }
 
@@ -51,8 +54,12 @@ fn scheme_rest(path: &str) -> Option<&str> {
     })
 }
 
-fn scheme_rooted(path: &str) -> String {
-    let rest = scheme_rest(path).unwrap_or(path).replace('/', "\\");
+/// Root what follows a scheme prefix: fold the separators, then collapse
+/// the leading and trailing ones into the single root anchor. Taking the
+/// remainder rather than the whole path keeps the scheme parse with the
+/// caller that already did it.
+fn root_scheme_rest(rest: &str) -> String {
+    let rest = rest.replace('/', "\\");
     let rest = rest.trim_start_matches('\\').trim_end_matches('\\');
     if rest.is_empty() {
         "\\".to_owned()
@@ -61,20 +68,32 @@ fn scheme_rooted(path: &str) -> String {
     }
 }
 
-fn rooted_scheme_name(path: &str) -> String {
-    if scheme_rest(path).is_some() {
-        scheme_rooted(path)
-    } else {
-        rooted_drive_name(path)
+fn scheme_rooted(path: &str) -> String {
+    root_scheme_rest(scheme_rest(path).unwrap_or(path))
+}
+
+fn rooted_scheme_name(path: &str) -> Cow<'_, str> {
+    match scheme_rest(path) {
+        Some(rest) => Cow::Owned(root_scheme_rest(rest)),
+        None => rooted_drive_name(path),
     }
+}
+
+/// Whether a path names the title's text database set (`ttdb`). Both the
+/// UI database (`ttdb_ui.ttpf`) and its siblings (`props`, `lighting`,
+/// `vfx`, `platform`) carry the fragment, so a run that opens the family
+/// but never the UI member is distinguishable from one that opens none.
+fn is_ttdb_path(path: &str) -> bool {
+    path.contains("ttdb")
 }
 
 /// Opt-in diagnostic: `XENORA_FILE_PATH_TRACE=1` logs every guest path the
 /// file entrances read - after separator folding and case folding, before
 /// root anchoring - with the key it anchors to. Bounded: the first 64
 /// reads, then every 256th, plus every read whose path names a splash (the
-/// boot flow's `xg:/xbs_splash.png` lookup is what this exists for). Off by
-/// default; the disabled path is one atomic load per read.
+/// boot flow's `xg:/xbs_splash.png` lookup is what this exists for) or a
+/// `ttdb` database (see [`is_ttdb_path`]). Off by default; the disabled
+/// path is one atomic load per read.
 fn trace_guest_path(path: &str, rooted: &str) {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     static ENABLED: AtomicBool = AtomicBool::new(false);
@@ -95,8 +114,26 @@ fn trace_guest_path(path: &str, rooted: &str) {
         ENABLED.store(true, Ordering::Relaxed);
     }
     let total = SEEN.fetch_add(1, Ordering::Relaxed) + 1;
-    if total <= 64 || total % 256 == 0 || path.contains("splash") {
+    if total <= 64 || total % 256 == 0 || path.contains("splash") || is_ttdb_path(path) {
         eprintln!("[file-path] n={total} raw={path:?} rooted={rooted:?}");
+    }
+}
+
+/// Capped ttdb open trace, filtered on [`is_ttdb_path`]: one line per stage
+/// of a `CreateFile` attempt on the text database set (attempt with the
+/// access/share/disposition/flags, resolved key, admission refusal or
+/// opened handle). An `attempt` line with no terminal line is an open that
+/// failed at a gate this trace does not name, exactly the `[bink-file]`
+/// convention. The first 512 lines print, then every 16th.
+fn trace_ttdb_open(path: &str, stage: &str, detail: &str) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static SEEN: AtomicUsize = AtomicUsize::new(0);
+    if !is_ttdb_path(path) {
+        return;
+    }
+    let n = SEEN.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 512 || n % 16 == 0 {
+        eprintln!("[ttdb-open] n={n} stage={stage} path={path:?} {detail}");
     }
 }
 
@@ -239,7 +276,7 @@ fn read_guest_path(memory: &GuestMemory, address: u64) -> Result<Option<String>,
             // the moment the process leaves its start directory (#1342).
             let rooted = rooted_scheme_name(&path);
             trace_guest_path(&path, &rooted);
-            return Ok(Some(rooted));
+            return Ok(Some(rooted.into_owned()));
         }
         units.push(unit);
     }
@@ -316,8 +353,7 @@ fn valid_key(name: &str) -> bool {
 /// is the volume root. `None` when any component is not a name the drive
 /// accepts.
 fn resolve_bare_path(state: &ServicesState, name: &str) -> Option<String> {
-    let cwd = state.crt_streams().working_directory();
-    resolve_bare_path_from(&cwd, name)
+    resolve_bare_path_from(state.crt_streams().working_directory_ref(), name)
 }
 
 fn resolve_bare_path_from(cwd: &str, name: &str) -> Option<String> {
@@ -329,13 +365,16 @@ fn resolve_bare_path_from(cwd: &str, name: &str) -> Option<String> {
     // drive, whatever the working directory is; the rooted form keeps
     // the shape validation below (interior double separators and the
     // like stay rejected) while the scheme's own leading and trailing
-    // separators collapse in `scheme_rooted`.
+    // separators collapse in `root_scheme_rest`.
     let scheme_owned;
-    let body: &str = if scheme_rest(&stripped).is_some() {
-        scheme_owned = scheme_rooted(&stripped);
-        &scheme_owned
-    } else {
-        drive_letter_rest(&stripped).unwrap_or(&stripped)
+    let body: &str = match scheme_rest(&stripped) {
+        // The scheme is parsed once: its remainder goes straight to the
+        // root folding rather than through `scheme_rooted`'s second parse.
+        Some(rest) => {
+            scheme_owned = root_scheme_rest(rest);
+            &scheme_owned
+        }
+        None => drive_letter_rest(&stripped).unwrap_or(&stripped),
     };
     // `resolve_directory` deliberately drops empty segments while resolving
     // dot components against the working directory. Validate the raw shape
@@ -356,7 +395,7 @@ fn resolve_bare_path_from(cwd: &str, name: &str) -> Option<String> {
     if !shape_ok {
         return None;
     }
-    let resolved = super::crt::resolve_directory(cwd, body);
+    let resolved = super::crt::resolve_directory_folded(cwd, body);
     if resolved
         .split('\\')
         .all(|part| part.is_empty() || valid_component(part))
@@ -422,7 +461,7 @@ fn read_guest_path_a(memory: &GuestMemory, address: u64) -> Result<Option<String
             // the moment the process leaves its start directory (#1342).
             let rooted = rooted_scheme_name(&path);
             trace_guest_path(&path, &rooted);
-            return Ok(Some(rooted));
+            return Ok(Some(rooted.into_owned()));
         }
         bytes.push(byte);
     }

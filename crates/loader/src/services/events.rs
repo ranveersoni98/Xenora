@@ -3,13 +3,22 @@
 //! Event, semaphore and mutex objects and waits. A wait that cannot
 //! resolve at once blocks the guest thread if a scheduler is attached, and is
 //! unsupported otherwise.
+//!
+//! A futex-word change is only a recheck hint, never a signal. For the
+//! futex-manager shape -- a single-object park on a slot semaphore -- the
+//! scheduler must transfer a real permit (a `ReleaseSemaphore` post) before the
+//! wait may complete. Completing it from the word alone would free a slot the
+//! futex word still names, because the guest's wait wrapper unregisters its
+//! slot as soon as the wait returns. A mutex wait is likewise completed only by
+//! a real ownership transfer. Event waits may use the hint, since the guest
+//! re-reads the latch and re-parks harmlessly.
 
 use super::threads::{Pending, PendingWait, ThreadTable, WaitProbe};
 use super::{
     ERROR_ACCESS_DENIED, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_NOACCESS,
     ERROR_NOT_ENOUGH_MEMORY, ERROR_NOT_SUPPORTED, GuestObject, ObjectState, ServicesState,
 };
-use crate::cpu::ExitReason;
+use crate::cpu::{CpuState, ExitReason, Register};
 use crate::imports::CallbackStart;
 use crate::memory::{GuestMemory, MemoryError};
 use std::collections::BTreeMap;
@@ -211,6 +220,57 @@ fn trace_polled_object(state: &ServicesState, handle: u64, teb: u64, timeout: u3
         None => "unknown-handle".to_string(),
     };
     eprintln!("[poll-trace] handle={handle:#x} teb={teb:#x} polls={count} {described}");
+}
+
+static WAIT_TRACE_ENABLED: AtomicU8 = AtomicU8::new(0);
+static WAIT_TRACE_COUNTS: [AtomicU64; 1024] = [const { AtomicU64::new(0) }; 1024];
+
+fn wait_trace_enabled() -> bool {
+    match WAIT_TRACE_ENABLED.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let enabled = std::env::var_os("XENORA_WAIT_TRACE").is_some_and(|value| value == "1");
+            WAIT_TRACE_ENABLED.store(if enabled { 2 } else { 1 }, Ordering::Relaxed);
+            enabled
+        }
+    }
+}
+
+/// `XENORA_WAIT_TRACE=1`: name each waited object plus the guest call site
+/// (return address at `rsp`) and timeout, sampled per handle. Diagnoses a
+/// main thread that keeps blocking on an object nothing signals.
+pub(super) fn trace_shared_wait(
+    state: &ServicesState,
+    cpu: &CpuState,
+    memory: &crate::memory::SharedMemory<'_>,
+    handle: u64,
+    timeout: u32,
+) {
+    if !wait_trace_enabled() {
+        return;
+    }
+    let count = poll_trace_next_count(&WAIT_TRACE_COUNTS, handle);
+    if !poll_trace_due(count) {
+        return;
+    }
+    let rsp = cpu.get(Register::Rsp);
+    let caller = memory.read_u64(rsp).unwrap_or(0);
+    let objects = state.objects.lock().expect("guest object state");
+    let described = match objects.handles.get(&handle) {
+        Some(GuestObject::Waitable { state: waitable, .. }) => waitable
+            .lock()
+            .expect("guest waitable state")
+            .describe(),
+        Some(GuestObject::Thread(access)) => format!("thread-handle access={access:#x}"),
+        Some(GuestObject::Process) => "process".to_owned(),
+        Some(_) => "non-waitable-object".to_owned(),
+        None => "unknown-handle".to_owned(),
+    };
+    eprintln!(
+        "[wait-trace] handle={handle:#x} teb={:#x} timeout={timeout} caller={caller:#x} rsp={rsp:#x} calls={count} {described}",
+        cpu.gs_base
+    );
 }
 
 impl Waitable {
@@ -426,13 +486,19 @@ fn event_trace_filtered_budget() -> bool {
 /// boot sequence (the graph latch event is `0xa78` in wr47/wr48), while
 /// inner Arc pointers vary per run, so handle matching survives runs
 /// where the pointer filter cannot be preset.
-fn event_trace_handle_filter() -> Option<u64> {
-    static FILTER: OnceLock<Option<u64>> = OnceLock::new();
-    *FILTER.get_or_init(|| {
-        std::env::var("XENORA_EVENT_TRACE_HANDLE")
-            .ok()
-            .and_then(|raw| parse_event_trace_id(&raw))
-    })
+fn event_trace_handle_filter() -> Vec<u64> {
+    static FILTER: OnceLock<Vec<u64>> = OnceLock::new();
+    FILTER
+        .get_or_init(|| {
+            std::env::var("XENORA_EVENT_TRACE_HANDLE")
+                .map(|raw| {
+                    raw.split(|c: char| c == ',' || c.is_whitespace())
+                        .filter_map(|part| parse_event_trace_id(part.trim()))
+                        .collect()
+                })
+                .unwrap_or_default()
+        })
+        .clone()
 }
 
 /// Log one transition of the handle-filtered waitable (own 100k budget:
@@ -441,7 +507,7 @@ fn event_trace_handle_filter() -> Option<u64> {
 /// No-op unless the filter names `handle`.
 fn trace_handle_transition(tag: &str, handle: u64, teb: u64, detail: &str) {
     static LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    if event_trace_handle_filter() == Some(handle) {
+    if event_trace_handle_filter().contains(&handle) {
         let count = LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         if count <= 100_000 {
             eprintln!("[event-trace-handle] {tag} handle={handle:#x} teb={teb:#x} {detail}");
@@ -802,7 +868,7 @@ pub(super) fn wait_for_single(
     // The trace details are formatted only when a trace filter names
     // this handle: formatting first (the previous shape) allocated a
     // String on every poll, including the settled-off busy-poll path.
-    if event_trace_handle_filter() == Some(handle) {
+    if event_trace_handle_filter().contains(&handle) {
         trace_handle_transition(
             "wait_single_entry",
             handle,
@@ -832,6 +898,48 @@ pub(super) fn wait_for_single(
         }
     }
     wait_for_objects(state, teb, &[handle], false, timeout).map(|value| value as u32)
+}
+
+/// Shared fast path for `WaitForSingleObject`: avoids `ExclusiveWindow::enter()`
+/// when running under direct 1:1 host threads (where child threads already run
+/// on their own OS threads and do not need `run_pending_children_for_wait`).
+/// Outside direct mode it returns `PermissionViolation { required: "dense-shared" }`
+/// so `dispatch_with_access` retries on the exclusive path.
+pub(super) fn wait_for_single_shared(
+    state: &Arc<ServicesState>,
+    teb: u64,
+    handle: u64,
+    timeout: u32,
+) -> Result<u64, ExitReason> {
+    if !state.direct_bodies() {
+        return Err(ExitReason::MemoryFault(
+            crate::memory::MemoryError::PermissionViolation {
+                address: handle,
+                required: "dense-shared",
+            },
+        ));
+    }
+    if let Some(result) = resume_wait(state, teb) {
+        return result;
+    }
+    trace_polled_object(state, handle, teb, timeout);
+    if handle_trace_wanted(handle) {
+        trace_wait_target(state, handle, teb, timeout);
+    }
+    if timeout != 0 {
+        if let Err(_error) = state
+            .graphics
+            .lock()
+            .expect("guest graphics state")
+            .wait_for_native_fence_event(
+                handle,
+                std::time::Duration::from_millis(u64::from(timeout.min(1_000))),
+            )
+        {
+            return state.fail(teb, ERROR_NOT_SUPPORTED, WAIT_FAILED);
+        }
+    }
+    wait_for_objects(state, teb, &[handle], false, timeout)
 }
 
 /// `SignalObjectAndWait`: signal one object and park on another atomically.
@@ -1058,6 +1166,17 @@ pub(super) fn waitable_for_handle(
 fn wake_object_waiters(state: &ServicesState) {
     state.hooks.signal();
     state.hooks.bump_wake_generation();
+}
+
+/// Publish the wake for a thread object whose exit code was just set
+/// outside the ordinary signal path (thread exit and process shutdown):
+/// the object's own condition first, then the scheduler's generation, the
+/// same pairing a signal makes. Without it a thread parked in
+/// `WaitForSingleObject(thread handle)` only wakes on the bounded backstop
+/// instead of exactly when the thread ends.
+pub(super) fn notify_thread_object_exit(state: &ServicesState, object: &Arc<Mutex<Waitable>>) {
+    notify_object_wake(object);
+    wake_object_waiters(state);
 }
 
 /// One blocked wait's notification channel, registered on every object the
@@ -1797,6 +1916,12 @@ fn resume_parked_wait_reserved_locked(
     let Some(Pending::Objects(pending)) = table.waits.get(&teb) else {
         return None;
     };
+    // Consume the word-wake hint for this TEB now, whatever this wait's
+    // shape and whatever the outcome below. A hint noted while a
+    // multi-object or wait-all park was in place is never used to complete
+    // that park, so leaving it set would let it complete a later
+    // single-object wait with no signal behind it.
+    let word_woken = state.take_word_woken(teb);
     let expired = pending
         .deadline
         .is_some_and(|deadline| state.clock.performance_count() >= deadline);
@@ -1833,7 +1958,8 @@ fn resume_parked_wait_reserved_locked(
     // Hybrid word wake: a host helper observed the parked futex word
     // change, or the scheduler's bounded futex recheck
     // (XENORA_FUTEX_RECHECK=1) decided the waiter has waited long enough.
-    let word_woken = !pending.all && pending.objects.len() == 1 && state.take_word_woken(teb);
+    // The hint itself was taken unconditionally above; whether it may
+    // complete this wait is decided below.
     // A word wake is a hint to recheck, never a signal. It may complete an
     // event wait (the guest re-reads the latch and re-parks harmlessly),
     // but not a wait whose success has to correspond to a real state change:
@@ -1858,7 +1984,8 @@ fn resume_parked_wait_reserved_locked(
     // Only a genuine release/post completes these waits; the release path
     // already bumps the wake generation, so a real signal retries the
     // waiter through `satisfied`.
-    let word_wake_completes = pending.objects.len() == 1
+    let word_wake_completes = !pending.all
+        && pending.objects.len() == 1
         && !matches!(
             &*pending.objects[0].lock().expect("guest waitable state"),
             Waitable::Semaphore { .. } | Waitable::Mutex { .. }
@@ -2370,6 +2497,17 @@ fn trace_wait_target(state: &Arc<ServicesState>, handle: u64, teb: u64, timeout:
     trace_handle_range("wait", handle, teb, &detail);
 }
 
+/// Whether a handle-range event with per-handle sequence `n` is printed.
+///
+/// Waits repeat by the thousand (a poll loop), so they are sampled. Inserts
+/// and releases are rare state changes and are exactly the events a
+/// handshake trace is read for: dropping a release because the same handle
+/// had already been waited on 12,000 times makes a completed C->D handshake
+/// look like "D was never posted". They are therefore never sampled out.
+fn handle_trace_sampled(kind: &str, n: u64) -> bool {
+    kind != "wait" || n <= 200 || n % 1000 == 0
+}
+
 fn trace_handle_range(kind: &str, handle: u64, teb: u64, detail: &str) {
     if !handle_trace_wanted(handle) {
         return;
@@ -2380,7 +2518,7 @@ fn trace_handle_range(kind: &str, handle: u64, teb: u64, detail: &str) {
         let mut counts = counts.lock().expect("handle trace counts");
         *counts.entry(handle).and_modify(|c| *c += 1).or_insert(1)
     };
-    if n <= 200 || n % 1000 == 0 {
+    if handle_trace_sampled(kind, n) {
         eprintln!("[handle-trace] {kind} handle={handle:#x} teb={teb:#x} n={n} {detail}");
     }
 }
@@ -2435,6 +2573,45 @@ pub(super) fn release_semaphore_typed(
     }
     // Still under the semaphore lock: release its own blocked waits on the
     // object condition before the process-wide generation.
+    notify_object_wake(&waitable_object);
+    wake_object_waiters(state);
+    Ok(1)
+}
+
+pub(super) fn release_semaphore_shared(
+    state: &Arc<ServicesState>,
+    memory: &crate::memory::SharedMemory<'_>,
+    teb: u64,
+    handle: u64,
+    amount: i32,
+    output: u64,
+) -> Result<u64, ExitReason> {
+    if amount <= 0 {
+        return state.fail(teb, ERROR_INVALID_PARAMETER, 0);
+    }
+    let objects = state.objects.lock().expect("guest object state");
+    let Some(GuestObject::Waitable {
+        state: waitable,
+        access,
+    }) = objects.handles.get(&handle)
+    else {
+        return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+    };
+    let waitable_object = Arc::clone(waitable);
+    let mut waitable = waitable.lock().expect("guest waitable state");
+    let Waitable::Semaphore { count, maximum, .. } = &mut *waitable else {
+        return state.fail(teb, ERROR_INVALID_HANDLE, 0);
+    };
+    if access & SEMAPHORE_MODIFY_STATE == 0 {
+        return state.fail(teb, ERROR_ACCESS_DENIED, 0);
+    }
+    if amount > *maximum - *count {
+        return state.fail(teb, ERROR_TOO_MANY_POSTS, 0);
+    }
+    if output != 0 && memory.write_u32(output, *count as u32).is_err() {
+        return state.fail(teb, ERROR_NOACCESS, 0);
+    }
+    *count += amount;
     notify_object_wake(&waitable_object);
     wake_object_waiters(state);
     Ok(1)
@@ -2830,6 +3007,12 @@ pub(super) fn signal_event_handle(state: &ServicesState, handle: u64) -> bool {
     }
     // Sampled signal trace: first 200 per kind, then every 10,000th.
     // Host-side landing (graphics fence poll): no guest signaler TEB.
+    trace_handle_transition(
+        "signal_handle_host",
+        handle,
+        0,
+        &format!("ptr={event_ptr:p} gen={}", state.hooks.wake_generation()),
+    );
     if event_trace_wanted(EVENT_TRACE_SIGNAL_HANDLE, 0, || vec![event_ptr as u64]) {
         eprintln!(
             "[event-trace] signal_handle handle={handle:#x} ptr={event_ptr:p} signaler=host gen={}",
@@ -3501,6 +3684,30 @@ mod tests {
         }
     }
 
+    /// A release or insert is a one-off state change and must always be
+    /// printed, however many waits the same handle accumulated first. The
+    /// C->D phase handshake in a long boot polls D thousands of times, so a
+    /// release sampled by the shared per-handle counter was invisible and the
+    /// completed handshake read as "D was never posted".
+    #[test]
+    fn handle_trace_keeps_every_release_and_insert_past_the_wait_sample() {
+        assert!(handle_trace_sampled("wait", 1));
+        assert!(handle_trace_sampled("wait", 200));
+        assert!(!handle_trace_sampled("wait", 201));
+        assert!(!handle_trace_sampled("wait", 12_001));
+        assert!(handle_trace_sampled("wait", 13_000));
+        for n in [1, 201, 1_001, 12_001, 999_999] {
+            assert!(
+                handle_trace_sampled("release", n),
+                "a release at sequence {n} was sampled out"
+            );
+            assert!(
+                handle_trace_sampled("insert", n),
+                "an insert at sequence {n} was sampled out"
+            );
+        }
+    }
+
     #[test]
     fn release_semaphore_fails_whole_beyond_the_maximum() {
         let (state, mut memory) = test_state();
@@ -4007,6 +4214,101 @@ mod tests {
             Waitable::Semaphore { count, .. } => assert_eq!(*count, 0),
             _ => panic!("expected a semaphore"),
         }
+    }
+
+    /// The boundary of the word-wake rule: a word change is a recheck hint
+    /// that may complete an event wait (the guest re-reads the latch and
+    /// re-parks harmlessly), but a semaphore wait is a counting permit and
+    /// completes only when a real post transfers one.
+    #[test]
+    fn word_wake_hint_completes_an_event_but_never_a_semaphore_permit() {
+        let (state, mut memory) = test_state();
+
+        let event = create_event_typed(&state, TEST_TEB, 0, 0, 0, 0).unwrap();
+        let event_state = waitable_arc(&state, event);
+        let event_waiter = TEST_TEB + 0x1000;
+        park_wait(&state, event_waiter, vec![Arc::clone(&event_state)], false);
+        assert!(matches!(
+            resume_wait(&state, event_waiter),
+            Some(Err(ExitReason::GuestBlocked))
+        ));
+        state.note_word_woken(event_waiter);
+        assert_eq!(
+            resume_wait(&state, event_waiter),
+            Some(Ok(WAIT_OBJECT_0)),
+            "an event wait may use the word wake as a recheck hint"
+        );
+
+        let semaphore =
+            create_semaphore_typed(&state, &memory, TEST_TEB, 0, 0, 1, 0, true).unwrap();
+        let semaphore_state = waitable_arc(&state, semaphore);
+        let semaphore_waiter = TEST_TEB + 0x2000;
+        park_wait(
+            &state,
+            semaphore_waiter,
+            vec![Arc::clone(&semaphore_state)],
+            false,
+        );
+        assert!(matches!(
+            resume_wait(&state, semaphore_waiter),
+            Some(Err(ExitReason::GuestBlocked))
+        ));
+        // The futex-manager shape: a word change with no permit behind it.
+        state.note_word_woken(semaphore_waiter);
+        assert!(
+            matches!(
+                resume_wait(&state, semaphore_waiter),
+                Some(Err(ExitReason::GuestBlocked))
+            ),
+            "a word wake must not stand in for a semaphore permit"
+        );
+        match &*semaphore_state.lock().unwrap() {
+            Waitable::Semaphore { count, .. } => assert_eq!(*count, 0),
+            _ => panic!("expected a semaphore"),
+        }
+        // A real post is the only thing that completes it, and the permit is
+        // consumed by the waiter.
+        assert_eq!(
+            release_semaphore_typed(&state, &mut memory, TEST_TEB, semaphore, 1, 0).unwrap(),
+            1
+        );
+        assert_eq!(
+            resume_wait(&state, semaphore_waiter),
+            Some(Ok(WAIT_OBJECT_0))
+        );
+        match &*semaphore_state.lock().unwrap() {
+            Waitable::Semaphore { count, .. } => assert_eq!(*count, 0),
+            _ => panic!("expected a semaphore"),
+        }
+    }
+
+    #[test]
+    fn stale_word_wake_from_a_multi_object_wait_does_not_complete_a_later_wait() {
+        let (state, _memory) = test_state();
+        let teb = TEST_TEB + 0x1000;
+        let first = create_event_typed(&state, TEST_TEB, 0, 0, 0, 0).unwrap();
+        let second = create_event_typed(&state, TEST_TEB, 0, 0, 0, 0).unwrap();
+        // Park a multi-object wait and note a word wake. That hint is never
+        // used to complete a multi-object park, so it must not survive it.
+        park_wait(
+            &state,
+            teb,
+            vec![waitable_arc(&state, first), waitable_arc(&state, second)],
+            false,
+        );
+        state.note_word_woken(teb);
+        assert!(matches!(
+            resume_wait(&state, teb),
+            Some(Err(ExitReason::GuestBlocked))
+        ));
+        // The same TEB now parks on one event. Nothing signaled it, so the
+        // stale hint must not complete this wait.
+        let event = create_event_typed(&state, TEST_TEB, 0, 0, 0, 0).unwrap();
+        park_wait(&state, teb, vec![waitable_arc(&state, event)], false);
+        assert!(
+            matches!(resume_wait(&state, teb), Some(Err(ExitReason::GuestBlocked))),
+            "a word wake noted for an earlier multi-object wait completed a later wait"
+        );
     }
 
     #[test]

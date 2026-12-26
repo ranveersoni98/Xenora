@@ -358,11 +358,78 @@ fn function_cache_stats() -> FunctionCacheStats {
 /// Identity of a cached compute pipeline: the same triple
 /// [`NativeCompute::prepare_compute_pipeline`] has always matched on
 /// (`CachedPipeline`'s fields). Full source and entry text, never a hash.
+/// This is the singleflight key; the pipeline cache additionally stores a
+/// content id so it can reject mismatches before comparing the text.
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct ComputePipelineKey {
     source: Box<str>,
     entry: Box<str>,
     shader_validation: bool,
+}
+
+/// Bounded least-recently-used cache whose lookup checks a stored content id
+/// before the full key comparison.
+///
+/// The compute-pipeline cache matches on whole MSL source text (up to 64 KiB
+/// per entry), so comparing that text against every cached entry on every
+/// dispatch is the expensive part of a lookup. Each entry therefore also
+/// stores a content id derived from the same bytes: a lookup rejects an entry
+/// with one integer compare when the id differs, and only an id match runs the
+/// caller's full equality check. A hash collision costs one extra full
+/// compare, never a wrong hit.
+struct ContentIdLru<T> {
+    /// Least recently used first.
+    entries: VecDeque<(u64, T)>,
+    capacity: usize,
+}
+
+impl<T> ContentIdLru<T> {
+    fn new(capacity: usize) -> Self {
+        debug_assert!(capacity > 0, "an LRU needs room for at least one entry");
+        Self {
+            entries: VecDeque::new(),
+            capacity,
+        }
+    }
+
+    /// Look up an entry by content id and full match, moving a hit to the
+    /// most-recently-used end. The id alone is never trusted: `matches` runs
+    /// after it and decides the hit.
+    fn get<M>(&mut self, content_id: u64, matches: M) -> Option<&T>
+    where
+        M: Fn(&T) -> bool,
+    {
+        let index = self
+            .entries
+            .iter()
+            .position(|(stored_id, value)| *stored_id == content_id && matches(value))?;
+        let hit = self.entries.remove(index)?;
+        self.entries.push_back(hit);
+        self.entries.back().map(|(_, value)| value)
+    }
+
+    /// Insert at the most-recently-used end, evicting the least recently used
+    /// entry first when already at capacity.
+    fn insert(&mut self, content_id: u64, value: T) {
+        if self.entries.len() >= self.capacity {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((content_id, value));
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+/// Content id of a compute-pipeline identity: a fast non-cryptographic hash
+/// of the source, entry and validation flag, stored beside each cached
+/// pipeline so lookups can reject mismatches before comparing MSL text (see
+/// [`ContentIdLru`]).
+fn compute_pipeline_content_id(source: &str, entry: &str, shader_validation: bool) -> u64 {
+    let validation = [u8::from(shader_validation)];
+    crate::archive::fnv1a_64(&[source.as_bytes(), entry.as_bytes(), &validation])
 }
 
 /// Library content id for `source` under `options`: `precomputed` when the
@@ -446,10 +513,9 @@ impl NativeCompute {
         host_start: Instant,
     ) -> Result<Submission<'_>, MetalError> {
         self.submissions().check_capacity()?;
-        let (pipeline, library_seconds, pipeline_seconds) =
-            self.prepare_compute_pipeline(source, entry)?;
+        let (pipeline, limit, library_seconds, pipeline_seconds) =
+            self.prepare_compute_pipeline_with_limit(source, entry)?;
 
-        let limit = self.pipeline_group_width_limit(&pipeline);
         let width = match group_width {
             Some(width) if (1..=limit).contains(&width) => width,
             Some(width) => {
@@ -1103,7 +1169,22 @@ impl NativeCompute {
         source: &str,
         entry: &str,
     ) -> Result<(ComputePipeline, f64, f64), MetalError> {
+        let (pipeline, _group_width_limit, library_seconds, pipeline_seconds) =
+            self.prepare_compute_pipeline_with_limit(source, entry)?;
+        Ok((pipeline, library_seconds, pipeline_seconds))
+    }
+
+    /// [`Self::prepare_compute_pipeline`], also returning the pipeline's
+    /// threadgroup width limit. The limit is queried once when a pipeline is
+    /// built and stored with it, so a dispatch (cache hit or singleflight
+    /// follower) never re-queries the device and pipeline.
+    pub(crate) fn prepare_compute_pipeline_with_limit(
+        &self,
+        source: &str,
+        entry: &str,
+    ) -> Result<(ComputePipeline, usize, f64, f64), MetalError> {
         let shader_validation = crate::archive::current_shader_validation();
+        let content_id = compute_pipeline_content_id(source, entry, shader_validation);
         // Device identity is fixed by this context. All misses use the same
         // compile options (safe math, precise functions, default language,
         // no macros) and unspecialized functions. Any configurable options
@@ -1120,15 +1201,19 @@ impl NativeCompute {
                 .compute_pipelines
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            if let Some(index) = cache.iter().position(|cached| {
+            // The content id rejects most entries with one integer compare;
+            // only an id match pays for the full MSL-text comparison.
+            if let Some(cached) = cache.get(content_id, |cached| {
                 cached.source.as_ref() == source
                     && cached.entry.as_ref() == entry
                     && cached.shader_validation == shader_validation
             }) {
-                let cached = cache.remove(index).expect("position in the locked cache");
-                let pipeline = cached.pipeline.clone();
-                cache.push_back(cached);
-                return Ok((pipeline, 0.0, 0.0));
+                return Ok((
+                    cached.pipeline.clone(),
+                    cached.group_width_limit,
+                    0.0,
+                    0.0,
+                ));
             }
         }
 
@@ -1137,10 +1222,10 @@ impl NativeCompute {
             entry: entry.into(),
             shader_validation,
         };
-        let ((pipeline, library_seconds, pipeline_seconds), leader) = singleflight(
+        let ((pipeline, group_width_limit, library_seconds, pipeline_seconds), leader) = singleflight(
             &self.compute_pipeline_in_flight,
             key,
-            || -> Result<(ComputePipeline, f64, f64), MetalError> {
+            || -> Result<(ComputePipeline, usize, f64, f64), MetalError> {
                 let options = compile_options()?;
                 let library_start = Instant::now();
                 // Hash the source once and derive the library content id from
@@ -1243,6 +1328,10 @@ impl NativeCompute {
                 if shader_validation {
                     verify_shader_validation(&pipeline)?;
                 }
+                // Query the limits once for this immutable pipeline and keep
+                // the result with the cache entry, so every later dispatch
+                // reuses it.
+                let group_width_limit = self.pipeline_group_width_limit(&pipeline);
 
                 // Bound owned key text to 1 MiB. A valid oversized key can run
                 // uncached, so this budget does not alter source or entry validation.
@@ -1253,29 +1342,33 @@ impl NativeCompute {
                         .compute_pipelines
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner);
-                    if cache.len() == MAX_CACHED_PIPELINES {
-                        cache.pop_front();
-                    }
-                    cache.push_back(CachedPipeline {
-                        source: source.into(),
-                        entry: entry.into(),
-                        shader_validation,
-                        pipeline: pipeline.clone(),
-                    });
+                    cache.insert(
+                        content_id,
+                        CachedPipeline {
+                            source: source.into(),
+                            entry: entry.into(),
+                            shader_validation,
+                            group_width_limit,
+                            pipeline: pipeline.clone(),
+                        },
+                    );
                 }
-                Ok((pipeline, library_seconds, pipeline_seconds))
+                Ok((pipeline, group_width_limit, library_seconds, pipeline_seconds))
             },
             SingleflightPoison::Recover,
         )?;
         // Followers reuse the leader's pipeline exactly like a cache hit
         // under the old serialized lock, including zeroed stage timings.
         Ok(if leader {
-            (pipeline, library_seconds, pipeline_seconds)
+            (pipeline, group_width_limit, library_seconds, pipeline_seconds)
         } else {
-            (pipeline, 0.0, 0.0)
+            (pipeline, group_width_limit, 0.0, 0.0)
         })
     }
 
+    /// Threadgroup width limit for `pipeline`. Callers that already went
+    /// through [`Self::prepare_compute_pipeline_with_limit`] use the limit it
+    /// returns; this remains for callers that only hold the pipeline.
     fn pipeline_group_width_limit(
         &self,
         pipeline: &ProtocolObject<dyn MTLComputePipelineState>,
@@ -1311,8 +1404,8 @@ impl NativeCompute {
                 "resident input or output buffer is smaller than the dispatched word count",
             ));
         }
-        let (pipeline, _, _) = self.prepare_compute_pipeline(source, entry)?;
-        let width_limit = self.pipeline_group_width_limit(&pipeline);
+        let (pipeline, width_limit, _, _) =
+            self.prepare_compute_pipeline_with_limit(source, entry)?;
         let group_width = word_count
             .min(MAX_THREADS_PER_GROUP)
             .min(width_limit)
@@ -2053,5 +2146,91 @@ mod library_id_tests {
             2,
             "a cold id is derived exactly once per request"
         );
+    }
+}
+
+#[cfg(test)]
+mod content_id_lru_tests {
+    use super::*;
+
+    #[derive(Debug)]
+    struct Entry {
+        text: String,
+        value: usize,
+    }
+
+    fn entry(text: impl Into<String>, value: usize) -> Entry {
+        Entry {
+            text: text.into(),
+            value,
+        }
+    }
+
+    /// A frame can request more distinct compute pipelines than the old bound
+    /// of 16. With the frame-sized bound all of them stay resident, so a
+    /// repeat request is a hit instead of an eviction and rebuild.
+    #[test]
+    fn frame_sized_capacity_keeps_pipelines_past_the_old_bound_resident() {
+        assert!(
+            MAX_CACHED_PIPELINES > 16,
+            "the bound must exceed the old 16-entry LRU"
+        );
+        let mut cache = ContentIdLru::new(MAX_CACHED_PIPELINES);
+        let entries: Vec<(u64, Entry)> = (0..17)
+            .map(|i| (i as u64, entry(format!("kernel {i}"), i)))
+            .collect();
+        for (id, value) in &entries {
+            cache.insert(*id, entry(value.text.clone(), value.value));
+        }
+        assert_eq!(cache.len(), 17, "nothing is evicted below the new bound");
+        // Repeat the very first pipeline: a 16-entry LRU evicted it after
+        // inserting the seventeenth.
+        let first = cache
+            .get(0, |cached| cached.text == "kernel 0")
+            .expect("the first pipeline is still resident");
+        assert_eq!(first.value, 0);
+        // Every request is a hit.
+        for (id, value) in &entries {
+            let hit = cache
+                .get(*id, |cached| cached.text == value.text)
+                .expect("resident");
+            assert_eq!(hit.value, value.value);
+        }
+    }
+
+    /// The content id only filters: a colliding id still runs the full match,
+    /// and a true hit refreshes recency so the next insert evicts the actual
+    /// least recently used entry.
+    #[test]
+    fn content_id_never_replaces_the_full_match_and_hits_refresh_recency() {
+        let mut cache = ContentIdLru::new(2);
+        cache.insert(7, entry("alpha", 1));
+        cache.insert(8, entry("beta", 2));
+        assert!(
+            cache.get(7, |cached| cached.text == "beta").is_none(),
+            "same id but different text must not hit"
+        );
+        assert!(
+            cache.get(9, |cached| cached.text == "alpha").is_none(),
+            "same text but different id must not hit"
+        );
+        // Touch alpha so beta becomes the least recently used entry.
+        assert_eq!(
+            cache
+                .get(7, |cached| cached.text == "alpha")
+                .map(|cached| cached.value),
+            Some(1)
+        );
+        cache.insert(9, entry("gamma", 3));
+        assert_eq!(cache.len(), 2);
+        assert!(
+            cache.get(8, |cached| cached.text == "beta").is_none(),
+            "beta was the least recently used entry and was evicted"
+        );
+        assert!(
+            cache.get(7, |cached| cached.text == "alpha").is_some(),
+            "touched alpha survived"
+        );
+        assert!(cache.get(9, |cached| cached.text == "gamma").is_some());
     }
 }

@@ -193,8 +193,10 @@ impl GuestMemory {
         // and, on first nonzero write, by that pool's resident cap.
         // Dense gaps keep the exact preallocated-zero path below, still
         // bounded by the shared Virtual/XMem dense budget (`dynamic_bytes`
-        // counts only dense Virtual/XMem regions).
-        const DENSE_DIRECT_MAX: u64 = 4 << 20;
+        // counts only dense Virtual/XMem regions). The threshold is one
+        // 64 KiB allocation granule so ordinary commits take the demand
+        // path instead of eagerly allocating dense backing.
+        const DENSE_DIRECT_MAX: u64 = 64 << 10;
         let dense_remaining = clxviii_dynamic_budget(AllocationKind::Virtual)
             .saturating_sub(self.dynamic_bytes(AllocationKind::Virtual))
             as u64;
@@ -422,12 +424,12 @@ impl GuestMemory {
                 .ok_or(VirtualError::InvalidParameter)?;
             end - base
         };
-        // Small spans keep the dense-budget gate. Spans above the sparse
+        // Small spans keep the dense-budget gate. Spans above the 64 KiB
         // threshold in `virtual_commit` commit no host bytes up front, so
         // gate them on the Wave50 logical pool instead of the dense
         // budget; `virtual_commit` rechecks per gap, and its failure
         // still rolls the reservation back below.
-        const DENSE_DIRECT_MAX: u64 = 4 << 20;
+        const DENSE_DIRECT_MAX: u64 = 64 << 10;
         if span <= DENSE_DIRECT_MAX {
             let remaining = clxviii_dynamic_budget(AllocationKind::Virtual)
                 .saturating_sub(self.dynamic_bytes(AllocationKind::Virtual))
@@ -794,5 +796,68 @@ impl GuestMemory {
             }
             None
         })
+    }
+}
+
+#[cfg(test)]
+mod virtual_demand_tests {
+    use super::*;
+
+    /// A 4 MiB commit is above the 64 KiB dense threshold, so it must be
+    /// demand-backed (no eager host bytes) while ordinary reads and writes,
+    /// including at the far end, still work through the sparse path.
+    #[test]
+    fn four_mib_virtual_commit_is_demand_backed_and_read_write() {
+        const FOUR_MIB: u64 = 4 << 20;
+        let mut memory = GuestMemory::new();
+        let base = memory
+            .virtual_reserve(0, FOUR_MIB, 0x04, None)
+            .expect("reserve 4 MiB");
+        assert_eq!(
+            memory.virtual_commit(base, FOUR_MIB, MemoryPermissions::READ_WRITE, false),
+            Ok(base)
+        );
+
+        let region = memory
+            .regions
+            .iter()
+            .find(|region| region.base == base)
+            .expect("committed region");
+        match &region.data {
+            RegionData::Wave49 { len, pages } => {
+                assert_eq!(*len, FOUR_MIB as usize);
+                assert!(pages.is_empty(), "4 MiB commit must not allocate pages");
+            }
+            _ => panic!("4 MiB commit must be demand-backed"),
+        }
+
+        assert_eq!(memory.read_u8(base), Ok(0));
+        assert_eq!(memory.read_u8(base + FOUR_MIB - 1), Ok(0));
+        memory.write_u8(base, 0x5a).unwrap();
+        memory
+            .write_u64(base + SPARSE_PAGE_SIZE as u64 - 8, 0x1122_3344_5566_7788)
+            .unwrap();
+        memory.write_u8(base + FOUR_MIB - 1, 0xa5).unwrap();
+        assert_eq!(memory.read_u8(base), Ok(0x5a));
+        assert_eq!(
+            memory.read_u64(base + SPARSE_PAGE_SIZE as u64 - 8),
+            Ok(0x1122_3344_5566_7788)
+        );
+        assert_eq!(memory.read_u8(base + FOUR_MIB - 1), Ok(0xa5));
+
+        let region = memory
+            .regions
+            .iter()
+            .find(|region| region.base == base)
+            .expect("committed region");
+        match &region.data {
+            RegionData::Wave49 { pages, .. } => {
+                assert_eq!(pages.len(), 2, "only touched pages materialize");
+            }
+            _ => panic!("written 4 MiB region must stay demand-backed"),
+        }
+
+        memory.virtual_release(base, 0).unwrap();
+        assert!(memory.read_u8(base).is_err());
     }
 }

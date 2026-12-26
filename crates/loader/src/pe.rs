@@ -242,6 +242,11 @@ fn map_plan(
 
 /// Committed image-header and section intervals used to decide whether an
 /// RVA range is image-backed rather than merely inside `SizeOfImage`.
+///
+/// Intervals are merged at construction, so they are disjoint, non-touching
+/// and ordered by start address. That makes a lookup a single binary search
+/// instead of a scan, and lets one table be built per image and reused for
+/// every import slot in that image.
 pub(crate) struct MappedImageBacking {
     intervals: Vec<(u64, u64)>,
 }
@@ -263,14 +268,29 @@ impl MappedImageBacking {
             }
         }
         intervals.sort_unstable();
-        Self { intervals }
+        // Merge overlapping or touching intervals. Coverage is unchanged:
+        // `covers` only ever asked whether the union was continuous, and the
+        // merged table is searchable by start address.
+        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(intervals.len());
+        for (start, end) in intervals {
+            match merged.last_mut() {
+                Some(last) if start <= last.1 => last.1 = last.1.max(end),
+                _ => merged.push((start, end)),
+            }
+        }
+        Self { intervals: merged }
     }
 
     /// Whether `[rva, rva + len)` is continuously covered. The header interval
     /// includes the zero-filled remainder of its final mapping page. A section
     /// interval covers the larger of virtual and raw size because the smaller
     /// side is zero-filled in the same mapping. Adjacent intervals may jointly
-    /// cover a crossing range.
+    /// cover a crossing range, and are merged into one interval at construction.
+    ///
+    /// A range that starts outside every header and section interval, or that
+    /// crosses a gap between them, is not covered. This matches the original
+    /// per-slot scan: an import slot outside every section reported
+    /// `SlotImageBackingMissing` rather than being treated as backed.
     pub(crate) fn covers(&self, rva: u32, len: u64) -> bool {
         let start = u64::from(rva);
         let Some(end) = start.checked_add(len) else {
@@ -279,21 +299,14 @@ impl MappedImageBacking {
         if start == end {
             return true;
         }
-
-        let mut covered = start;
-        for &(interval_start, interval_end) in &self.intervals {
-            if interval_end <= covered {
-                continue;
-            }
-            if interval_start > covered {
-                return false;
-            }
-            if interval_end >= end {
-                return true;
-            }
-            covered = interval_end;
-        }
-        false
+        let next = self
+            .intervals
+            .partition_point(|&(interval_start, _)| interval_start <= start);
+        let Some(&(_, interval_end)) = next.checked_sub(1).map(|index| &self.intervals[index])
+        else {
+            return false;
+        };
+        interval_end >= end
     }
 }
 
@@ -546,12 +559,6 @@ impl ParsedPe {
             return Err(PeError::InvalidHeaderSize);
         }
         Ok((len, mapped, image_base))
-    }
-
-    /// Whether the half-open RVA range is continuously backed by the bytes
-    /// this image would commit as headers or sections.
-    pub(crate) fn mapped_rva_range_is_backed(&self, rva: u32, len: u64) -> bool {
-        MappedImageBacking::new(self).covers(rva, len)
     }
 
     /// Validate the input and arithmetic of a mapping without changing memory.

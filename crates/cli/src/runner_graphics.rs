@@ -173,7 +173,14 @@ type PendingTextureSlot = Arc<Mutex<HashMap<GraphicsHandle, PendingTextureFrame>
 /// lives in `present_window.rs`, which this change did not touch. This
 /// fixed capacity is the bounded-ring target for that design; slots are
 /// materialized lazily so only used slots cost texture memory.
-const PRESENT_RESOLVE_DST_RING: usize = 6;
+///
+/// The depth must exceed the present pipeline it feeds - the mailbox holds
+/// up to six queued packets and three more can be in flight - or a slot is
+/// still sampled by a queued present when a frame needs it, which the live
+/// run showed as a permanent readback fallback after the first few presents.
+/// Twelve leaves margin without materializing more than a few slots in
+/// practice (slots are lazy, and each is one present-sized plane).
+const PRESENT_RESOLVE_DST_RING: usize = 12;
 
 /// A committed resolve/copy command buffer whose completion has not
 /// been checked yet. Retained per ring slot by the present-resolve
@@ -2212,6 +2219,7 @@ fn install_metal_backend(
             gpu.trim_binary_archives(true);
         }
         xenora_metal::resources::relieve_idle_heap_residency();
+        xenora_metal::resources::purge_staging_pool();
     }));
     let sampled_gpu = Arc::clone(&gpu);
     let sampled_profile = profile.clone();
@@ -2547,6 +2555,13 @@ fn install_metal_backend(
         })
     },move |draw| {
         let desc = draw.prepared_desc.ok_or(GraphicsError::NativeMetalRequired)?;
+        if std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
+            static MSL_DUMP: std::sync::atomic::AtomicUsize =
+                std::sync::atomic::AtomicUsize::new(0);
+            if MSL_DUMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 2 {
+                eprintln!("[PHOENIX-V44-MSL-BEGIN]\n{}\n[PHOENIX-V44-MSL-END]", desc.msl);
+            }
+        }
         let (expected_t, expected_s) = desc.expected_fragment_slots.as_ref()
             .ok_or(GraphicsError::InvalidDescriptor)?;
         let pipeline = cached_prepare_render_pipeline(&v44_reprepare_cache, &v44_render_gpu, desc)?;

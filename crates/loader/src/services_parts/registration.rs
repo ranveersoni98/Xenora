@@ -506,6 +506,117 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
             Ok(1)
         },
     );
+    let s = state.clone();
+    registry.set_shared_handler(
+        KERNEL32,
+        "QueryPerformanceCounter",
+        move |args, cpu, mem| {
+            let ptr = args.rcx;
+            if ptr == 0 || mem.write_u64(ptr, s.clock.performance_count()).is_err() {
+                return s.fail(cpu.gs_base, ERROR_NOACCESS, 0);
+            }
+            Ok(1)
+        },
+    );
+
+    let s = state.clone();
+    registry.set_shared_handler(KERNEL32, "GetCurrentThreadId", move |_, cpu, mem| {
+        Ok(u64::from(s.thread_id_shared(cpu.gs_base, mem)))
+    });
+
+    let s = state.clone();
+    registry.set_shared_handler(KERNEL32, "ReleaseSemaphore", move |args, cpu, mem| {
+        events::release_semaphore_shared(&s, mem, cpu.gs_base, args.rcx, args.rdx as i32, args.r8)
+    });
+    let s = state.clone();
+    registry.set_shared_handler(KERNEL32, "WaitForSingleObject", move |args, cpu, mem| {
+        events::trace_shared_wait(&s, cpu, mem, args.rcx, args.rdx as u32);
+        events::wait_for_single_shared(&s, cpu.gs_base, args.rcx, args.rdx as u32)
+    });
+
+    let s = state.clone();
+    registry.set_shared_handler(
+        KERNEL32,
+        "WakeAllConditionVariable",
+        move |args, _, mem| {
+            synch::wake_all_condition_variable_shared(&s, mem, args.rcx)?;
+            Ok(0)
+        },
+    );
+
+    let s = state.clone();
+    registry.set_shared_handler(KERNEL32, "EnterCriticalSection", move |args, cpu, mem| {
+        synch::enter_critical_section_shared(&s, mem, cpu.gs_base, args.rcx)?;
+        Ok(0)
+    });
+
+    let s = state.clone();
+    registry.set_shared_handler(KERNEL32, "LeaveCriticalSection", move |args, cpu, mem| {
+        synch::leave_critical_section_shared(&s, mem, cpu.gs_base, args.rcx)?;
+        Ok(0)
+    });
+
+    let s = state.clone();
+    registry.set_shared_handler(KERNEL32, "Sleep", move |args, cpu, _| {
+        sysinfo::sleep_typed(&s, cpu.gs_base, args.rcx as u32)
+    });
+
+    let s = state.clone();
+    registry.set_shared_handler(
+        KERNEL32,
+        "SleepConditionVariableCS",
+        move |args, cpu, mem| {
+            synch::sleep_condition_variable_cs_shared(
+                &s,
+                mem,
+                cpu.gs_base,
+                args.rcx,
+                args.rdx,
+                args.r8 as u32,
+            )
+        },
+    );
+
+    registry.set_shared_handler("ucrtbase.dll", "sinf", |_, cpu, _| {
+        let x = crate::runtime::Float32(cpu.xmm[0] as u32);
+        let result = crt_math::result32(&[x], crt_math::value32(x).sin());
+        Ok(crate::runtime::Return::place(result, cpu))
+    });
+    registry.set_shared_handler("ucrtbase.dll", "cosf", |_, cpu, _| {
+        let x = crate::runtime::Float32(cpu.xmm[0] as u32);
+        let result = crt_math::result32(&[x], crt_math::value32(x).cos());
+        Ok(crate::runtime::Return::place(result, cpu))
+    });
+    registry.set_shared_handler("ucrtbase.dll", "tanf", |_, cpu, _| {
+        let x = crate::runtime::Float32(cpu.xmm[0] as u32);
+        let result = crt_math::result32(&[x], crt_math::value32(x).tan());
+        Ok(crate::runtime::Return::place(result, cpu))
+    });
+    registry.set_shared_handler("ucrtbase.dll", "atan2f", |_, cpu, _| {
+        let x = crate::runtime::Float32(cpu.xmm[0] as u32);
+        let y = crate::runtime::Float32(cpu.xmm[1] as u32);
+        let result = crt_math::result32(&[x, y], crt_math::value32(x).atan2(crt_math::value32(y)));
+        Ok(crate::runtime::Return::place(result, cpu))
+    });
+
+    registry.set_shared_handler("ucrtbase.dll", "strlen", |args, _, mem| {
+        crt::crt_strlen_shared(mem, args.rcx)
+    });
+    registry.set_shared_handler("ucrtbase.dll", "strcmp", |args, _, mem| {
+        crt::crt_strcmp_shared(mem, args.rcx, args.rdx)
+    });
+    registry.set_shared_handler("ucrtbase.dll", "_strnicmp", |args, _, mem| {
+        crt::crt_strnicmp_shared(mem, args.rcx, args.rdx, args.r8)
+    });
+    registry.set_shared_handler("ucrtbase.dll", "memset", |args, _, mem| {
+        crt::crt_memset_shared(mem, args.rcx, args.rdx, args.r8)
+    });
+    registry.set_shared_handler("ucrtbase.dll", "memcpy", |args, _, mem| {
+        crt::crt_memcpy_shared(mem, args.rcx, args.rdx, args.r8)
+    });
+    registry.set_shared_handler("ucrtbase.dll", "memmove", |args, _, mem| {
+        crt::crt_memcpy_shared(mem, args.rcx, args.rdx, args.r8)
+    });
 
     let s = state.clone();
     registry.register(
@@ -694,12 +805,9 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     // range counted as standard, selected by `XENORA_CONSOLE=series-s`.
     // These are modelled guest-visible budgets, not host commitments: the
     // dense XMem arena stays bounded by the dynamic budget in budgets.rs.
-    let (xmem_gpu_optimal, xmem_standard): (u64, u64) =
-        if std::env::var_os("XENORA_CONSOLE").is_some_and(|v| v == "series-s") {
-            (0, 7_776 << 20)
-        } else {
-            (10 * (1 << 30), 7 * (1 << 30) / 2)
-        };
+    let console_profile = crate::console_profile::ConsoleProfile::from_env();
+    let (xmem_gpu_optimal, xmem_standard) = console_profile.title_memory_budgets();
+    let reservation_size = console_profile.reservation_size();
     // Cumulative title-to-system transfer, shared only by the working-set
     // and transfer handlers of this registration. Per-registration (not
     // process-static) so independent registries in one host process do not
@@ -911,7 +1019,7 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
         "xmem.dll",
         "XMemVirtualAlloc",
         ServiceStatus::Partial,
-        |a, _, m| {
+        move |a, _, m| {
             // The fifth argument (protection) rides on the guest stack. If
             // it cannot be read, this allocation has failed: answer null,
             // which the guest checks and falls back on, instead of faulting
@@ -994,7 +1102,7 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
                 fifth,
                 std::env::var_os(
                     "XENORA_CLXXXV_PHYSICAL_RESERVE"
-                ).is_some_and(|v| v == "1"),
+                ).is_some_and(|v| v == "1").then_some(reservation_size),
             ) {
                 let (logical, resident) =
                     m.wave50_xmem_usage();
@@ -1914,12 +2022,8 @@ mod xmem_tests {
     fn xmem_working_set_and_transfer_report_modelled_figures() {
         let registry = xmem_registry();
         let mut mem = GuestMemory::new();
-        let (gpu_optimal, standard): (u64, u64) =
-            if std::env::var_os("XENORA_CONSOLE").is_some_and(|v| v == "series-s") {
-                (0, 7_776 << 20)
-            } else {
-                (10 * (1 << 30), 7 * (1 << 30) / 2)
-            };
+        let (gpu_optimal, standard) =
+            crate::console_profile::ConsoleProfile::from_env().title_memory_budgets();
         // The output record lives in its own 100-byte XMem allocation,
         // page-rounded to one page: the only guest region, so the
         // reported title-used bytes are exactly that page.

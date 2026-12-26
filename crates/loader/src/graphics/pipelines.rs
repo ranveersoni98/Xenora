@@ -16,6 +16,41 @@ thread_local! {
 /// Cap on pooled seed buffers (two maximal 8-attachment MRT draws).
 const MRT_SEED_POOL_MAX: usize = 16;
 
+// Retained root-signature scratch for the V36 vertex-pulling draw. Every draw
+// reads a prefix of the live root SRV into a temporary buffer; keeping that
+// allocation on the thread avoids a fresh zeroed allocation per draw. The
+// buffer is only scratch: the read fills every byte before it is observed, so
+// reuse never exposes stale data. Reentrancy is safe because the buffer is
+// taken out of the thread-local for the duration of the read, so a nested draw
+// on the same thread allocates its own.
+thread_local! {
+    static ROOT_SCRATCH: std::cell::RefCell<Vec<u8>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Largest root scratch retained between draws. The common prefix read is
+/// 256 KiB; a full-extent fallback read can be much larger and is dropped
+/// instead of pinned for the life of the thread.
+const MAX_RETAINED_ROOT_SCRATCH: usize = 1024 * 1024;
+
+/// Run `f` with the retained root scratch, then return it for reuse unless a
+/// nested draw already retained one or it exceeds the retention cap.
+fn with_root_scratch<R>(f: impl FnOnce(&mut Vec<u8>) -> R) -> R {
+    let mut scratch = ROOT_SCRATCH.with_borrow_mut(std::mem::take);
+    scratch.clear();
+    let result = f(&mut scratch);
+    scratch.clear();
+    ROOT_SCRATCH.with_borrow_mut(|slot| {
+        if slot.is_empty()
+            && slot.capacity() == 0
+            && scratch.capacity() <= MAX_RETAINED_ROOT_SCRATCH
+        {
+            *slot = scratch;
+        }
+    });
+    result
+}
+
 /// Take a seed buffer of `size` bytes, preferring the smallest pooled buffer
 /// that already fits; otherwise allocate.
 fn mrt_seed_take(size: usize) -> Vec<u8> {
@@ -2577,6 +2612,38 @@ impl GraphicsContext {
         Ok(handle)
     }
 
+    /// Read the live root SRV into `scratch` and validate the dynamic access
+    /// extent against it.
+    ///
+    /// Only a capped prefix is read first: most roots touch a small prefix
+    /// (scalar offsets and dynamic loads near the base), and copying a
+    /// multi-megabyte remainder per draw dominated the frame loop. The full
+    /// extent is read only when the prefix fails validation. Validation is
+    /// deterministic and side-effect free for the same bytes, so the first
+    /// result is kept and only a fallback re-read is validated again.
+    fn read_and_validate_root(
+        scratch: &mut Vec<u8>,
+        extent: usize,
+        mut read: impl FnMut(&mut Vec<u8>, usize) -> Result<(), GraphicsError>,
+        validate: impl Fn(&[u8]) -> Result<(), String>,
+    ) -> Result<(), GraphicsError> {
+        const ROOT_PREFIX_CAP: usize = 256 * 1024;
+        read(scratch, extent.min(ROOT_PREFIX_CAP))?;
+        match validate(scratch) {
+            Ok(()) => return Ok(()),
+            // No more bytes exist: the prefix result is final.
+            Err(first) if scratch.len() >= extent => {
+                return Err(GraphicsError::BackendError(format!(
+                    "V36 live root extent: {first}"
+                )));
+            }
+            Err(_) => {}
+        }
+        read(scratch, extent)?;
+        validate(scratch)
+            .map_err(|e| GraphicsError::BackendError(format!("V36 live root extent: {e}")))
+    }
+
     /// Resolve the exact live root SRV, preserving the real mapped extent.
     /// Native indexed draws use adjusted guest indices, not gathered CPU positions.
     fn phoenix_v36_draw_pulling(
@@ -2745,61 +2812,60 @@ impl GraphicsContext {
         } else {
             (count, base_vertex)
         };
-        // Read only a capped prefix first: most roots touch a small prefix
-        // (scalar offsets + dynamic loads near the base), and copying a
-        // multi-megabyte remainder per draw dominated the frame loop. If
-        // validation fails on the prefix, fall back to the full extent.
-        const ROOT_PREFIX_CAP: usize = 256 * 1024;
-        let read_extent = |n: usize| -> Result<Vec<u8>, GraphicsError> {
-            let mut buf = Vec::new();
-            buf.try_reserve_exact(n)
-                .map_err(|_| GraphicsError::InvalidDescriptor)?;
-            buf.resize(n, 0);
-            Self::read_resource(source, memory, offset, &mut buf)?;
-            Ok(buf)
-        };
-        let mut bytes = read_extent(extent.min(ROOT_PREFIX_CAP))?;
-        // Cached per process (submit_sync.rs census pattern): this runs on
-        // every draw, and a per-draw `var_os` locks the environment.
-        static DIAG_DRAW_PACKET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let diag_draw_packet = *DIAG_DRAW_PACKET
-            .get_or_init(|| std::env::var_os("XENORA_DIAG_DRAW_PACKET").is_some_and(|v| v == "1"));
-        if diag_draw_packet {
-            static DIAG_PKT_N: std::sync::atomic::AtomicUsize =
-                std::sync::atomic::AtomicUsize::new(0);
-            let n = DIAG_PKT_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if n < 3 || n == 300 {
-                eprintln!(
-                    "[PHOENIX-DIAG-DRAW-PACKET] n={n} address={address:#x} source={handle:?} offset={offset} extent={extent} read={} prefix={:02x?}",
-                    bytes.len(),
-                    &bytes[..bytes.len().min(128)]
-                );
+        let packet = with_root_scratch(|scratch| -> Result<Vec<u8>, GraphicsError> {
+            Self::read_and_validate_root(
+                scratch,
+                extent,
+                |buf, n| {
+                    buf.clear();
+                    buf.try_reserve_exact(n)
+                        .map_err(|_| GraphicsError::InvalidDescriptor)?;
+                    // SAFETY: after `clear` and `try_reserve_exact` the vector
+                    // owns at least `n` writable spare slots exclusively, and
+                    // `read_resource` fills every byte on success (guest-backed
+                    // read or shadow copy) before the length is published.
+                    let spare = buf.spare_capacity_mut();
+                    debug_assert!(spare.len() >= n);
+                    let out = unsafe {
+                        std::slice::from_raw_parts_mut(spare.as_mut_ptr().cast::<u8>(), n)
+                    };
+                    Self::read_resource(source, memory, offset, out)?;
+                    // SAFETY: `read_resource` returned `Ok`, so all `n` bytes
+                    // are initialized.
+                    unsafe { buf.set_len(n) };
+                    Ok(())
+                },
+                |bytes| {
+                    v36::validate_extents_with_address(
+                        &plan.code,
+                        &plan.stage,
+                        bytes,
+                        validation_count,
+                        validation_base,
+                        Some(address),
+                    )
+                },
+            )?;
+            // Cached per process (submit_sync.rs census pattern): this runs on
+            // every draw, and a per-draw `var_os` locks the environment.
+            static DIAG_DRAW_PACKET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let diag_draw_packet = *DIAG_DRAW_PACKET.get_or_init(|| {
+                std::env::var_os("XENORA_DIAG_DRAW_PACKET").is_some_and(|v| v == "1")
+            });
+            if diag_draw_packet {
+                static DIAG_PKT_N: std::sync::atomic::AtomicUsize =
+                    std::sync::atomic::AtomicUsize::new(0);
+                let n = DIAG_PKT_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if n < 3 || n == 300 {
+                    eprintln!(
+                        "[PHOENIX-DIAG-DRAW-PACKET] n={n} address={address:#x} source={handle:?} offset={offset} extent={extent} read={} prefix={:02x?}",
+                        scratch.len(),
+                        &scratch[..scratch.len().min(128)]
+                    );
+                }
             }
-        }
-        if v36::validate_extents_with_address(
-            &plan.code,
-            &plan.stage,
-            &bytes,
-            validation_count,
-            validation_base,
-            Some(address),
-        )
-        .is_err()
-            && bytes.len() < extent
-        {
-            bytes = read_extent(extent)?;
-        }
-        v36::validate_extents_with_address(
-            &plan.code,
-            &plan.stage,
-            &bytes,
-            validation_count,
-            validation_base,
-            Some(address),
-        )
-        .map_err(|e| GraphicsError::BackendError(format!("V36 live root extent: {e}")))?;
-        let packet =
-            v36::root_packet(&bytes, base_vertex, address).map_err(GraphicsError::BackendError)?;
+            v36::root_packet(scratch, base_vertex, address).map_err(GraphicsError::BackendError)
+        })?;
         let target_handle = st
             .target_handle
             .ok_or(GraphicsError::InvalidResourceHandle)?;
@@ -4472,5 +4538,130 @@ mod mrt_guest_backing_tests {
             m.read_bytes(backings[i], &mut probe).unwrap();
             assert_eq!(probe, [expected; 16]);
         }
+    }
+}
+
+#[cfg(test)]
+mod root_scratch_tests {
+    use super::*;
+    use std::cell::Cell;
+    use xenora_shader::phoenix_v36_graphics as v36;
+
+    fn fill(buf: &mut Vec<u8>, n: usize) {
+        buf.clear();
+        buf.extend((0..n).map(|i| (i.wrapping_mul(37) % 251) as u8));
+    }
+
+    #[test]
+    fn prefix_fitting_root_reads_and_validates_once() {
+        const EXTENT: usize = 512 * 1024;
+        const PREFIX: usize = 256 * 1024;
+        let reads = Cell::new(0);
+        let validates = Cell::new(0);
+        let mut scratch = Vec::new();
+        GraphicsContext::read_and_validate_root(
+            &mut scratch,
+            EXTENT,
+            |buf, n| {
+                reads.set(reads.get() + 1);
+                fill(buf, n);
+                Ok(())
+            },
+            |bytes| {
+                validates.set(validates.get() + 1);
+                assert_eq!(bytes.len(), PREFIX);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(reads.get(), 1, "the prefix read must not be repeated");
+        assert_eq!(
+            validates.get(),
+            1,
+            "a passing prefix must not be revalidated"
+        );
+        assert_eq!(scratch.len(), PREFIX);
+    }
+
+    #[test]
+    fn failing_prefix_rereads_full_extent_and_revalidates_once() {
+        const EXTENT: usize = 512 * 1024;
+        let reads = Cell::new(0);
+        let validates = Cell::new(0);
+        let mut scratch = Vec::new();
+        GraphicsContext::read_and_validate_root(
+            &mut scratch,
+            EXTENT,
+            |buf, n| {
+                reads.set(reads.get() + 1);
+                fill(buf, n);
+                Ok(())
+            },
+            |bytes| {
+                validates.set(validates.get() + 1);
+                if bytes.len() < EXTENT {
+                    Err("prefix too short".into())
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(reads.get(), 2, "one prefix read and one full read");
+        assert_eq!(
+            validates.get(),
+            2,
+            "only the fallback re-read is revalidated"
+        );
+        assert_eq!(scratch.len(), EXTENT);
+    }
+
+    #[test]
+    fn final_prefix_failure_is_reported_without_a_second_validate() {
+        let validates = Cell::new(0);
+        let mut scratch = Vec::new();
+        let error = GraphicsContext::read_and_validate_root(
+            &mut scratch,
+            4096,
+            |buf, n| {
+                fill(buf, n);
+                Ok(())
+            },
+            |_| {
+                validates.set(validates.get() + 1);
+                Err("bad root".into())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(validates.get(), 1);
+        assert!(matches!(error, GraphicsError::BackendError(ref m) if m.contains("bad root")));
+    }
+
+    #[test]
+    fn retained_scratch_is_reused_with_identical_packet_bytes() {
+        let run = |previous_pointer: &Cell<usize>| {
+            with_root_scratch(|scratch| {
+                GraphicsContext::read_and_validate_root(
+                    scratch,
+                    4096,
+                    |buf, n| {
+                        fill(buf, n);
+                        Ok(())
+                    },
+                    |_| Ok(()),
+                )
+                .unwrap();
+                let pointer = scratch.as_ptr() as usize;
+                let previous = previous_pointer.replace(pointer);
+                if previous != 0 {
+                    assert_eq!(pointer, previous, "the same allocation must be reused");
+                }
+                v36::root_packet(scratch, 0, 0x1000).unwrap()
+            })
+        };
+        let pointer = Cell::new(0);
+        let first = run(&pointer);
+        let second = run(&pointer);
+        assert_eq!(first, second);
     }
 }

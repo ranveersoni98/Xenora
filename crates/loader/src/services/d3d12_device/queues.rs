@@ -36,6 +36,7 @@ const PHOENIX_V36_2_MAX_PER_GROUP: u32 = 1024;
 const PHOENIX_V36_2_TYPE_BUFFER: u32 = 0;
 const PHOENIX_V36_2_TYPE_TEXTURE: u32 = 1;
 const PHOENIX_V36_2_TYPE_GLOBAL: u32 = 2;
+const PHOENIX_V36_2_TYPE_EXTENDED_GLOBAL: u32 = 3;
 
 // Pre-enhanced single record: word0 == 2 and every following byte zero.
 // Read as a group header this is NumBarriers=2, Type=BUFFER, pBarriers=0,
@@ -92,8 +93,11 @@ fn phoenix_v36_2_parse_group_headers(
         let barrier_type = read32(bytes, at + 4);
         let ptr = read64(bytes, at + 8);
         match barrier_type {
-            PHOENIX_V36_2_TYPE_GLOBAL => {
+            PHOENIX_V36_2_TYPE_GLOBAL | PHOENIX_V36_2_TYPE_EXTENDED_GLOBAL => {
                 if num_barriers > PHOENIX_V36_2_MAX_PER_GROUP {
+                    eprintln!(
+                        "[PHOENIX-V36.2-BARRIER146] group={i} GLOBAL type={barrier_type} num_barriers={num_barriers} exceeds max={PHOENIX_V36_2_MAX_PER_GROUP}"
+                    );
                     return Err(FAULT);
                 }
             }
@@ -103,10 +107,18 @@ fn phoenix_v36_2_parse_group_headers(
                     || ptr == 0
                     || ptr & 7 != 0
                 {
+                    eprintln!(
+                        "[PHOENIX-V36.2-BARRIER146] group={i} bad header type={barrier_type} num_barriers={num_barriers} ptr={ptr:#x}"
+                    );
                     return Err(FAULT);
                 }
             }
-            _ => return Err(FAULT),
+            _ => {
+                eprintln!(
+                    "[PHOENIX-V36.2-BARRIER146] group={i} unknown barrier_type={barrier_type} num_barriers={num_barriers} ptr={ptr:#x}"
+                );
+                return Err(FAULT);
+            }
         }
         groups.push(PhoenixV362BarrierGroup {
             num_barriers,
@@ -139,6 +151,9 @@ fn phoenix_v36_2_parse_barrier_array(
     for j in 0..num_barriers as usize {
         let p = read64(bytes, j * PHOENIX_V36_2_BARRIER_LEN + offset);
         if p == 0 || p & 7 != 0 {
+            eprintln!(
+                "[PHOENIX-V36.2-BARRIER146] bad pResource type={barrier_type} barrier={j} offset={offset} p={p:#x}"
+            );
             return Err(FAULT);
         }
         resources.push(p);
@@ -159,6 +174,11 @@ fn phoenix_v36_2_barrier146(
         || a.r8 == 0
         || !m.can_read(a.r8, count * PHOENIX_V36_2_GROUP_HEADER_LEN)
     {
+        eprintln!(
+            "[PHOENIX-V36.2-BARRIER146] rejected entry count={count} r8={:#x} can_read={}",
+            a.r8,
+            a.r8 != 0 && m.can_read(a.r8, count * PHOENIX_V36_2_GROUP_HEADER_LEN)
+        );
         return Err(FAULT);
     }
     // Legacy and single TEXTURE shapes keep their exact 32-byte admission,
@@ -203,7 +223,7 @@ fn phoenix_v36_2_barrier146(
                 group.num_barriers, group.barrier_type, group.ptr
             );
             match group.barrier_type {
-                PHOENIX_V36_2_TYPE_GLOBAL => {}
+                PHOENIX_V36_2_TYPE_GLOBAL | PHOENIX_V36_2_TYPE_EXTENDED_GLOBAL => {}
                 PHOENIX_V36_2_TYPE_BUFFER | PHOENIX_V36_2_TYPE_TEXTURE => {
                     let len = group.num_barriers as usize * PHOENIX_V36_2_BARRIER_LEN;
                     if !m.can_read(group.ptr, len) {
@@ -263,7 +283,7 @@ fn phoenix_v36_2_barrier146(
                     && r.clxvi_backing.is_some()
                     && r.resource.as_ref().is_some_and(|i| {
                         i.device_ptr == device
-                            && i.flags == 0x00300005
+                            && display_texture_flags_supported(i.flags)
                             && i.dimension == ResourceDimension::Texture2D
                             && i.format == 28
                             && i.mip_levels == 1
@@ -434,7 +454,14 @@ fn phoenix_v36_3_execute_x(
         );
         return Err(FAULT);
     }
+    let token_trace = std::env::var_os("XENORA_QUEUE_TOKEN_TRACE").is_some();
     let mut token_queue = None;
+    if token_trace {
+        eprintln!(
+            "[queue-token-trace] execute-enter queue={:#x} count={} token={:#x} flags={flags:#x}",
+            a.rcx, a.rdx, a.r9
+        );
+    }
     if flags == 3 {
         // Only the observed DIRECT queue shape is admitted. Never force a
         // fence, bypass a pending wait, or fabricate completion.
@@ -516,6 +543,18 @@ fn phoenix_v36_3_execute_x(
         for event in ready {
             super::events::signal_event_handle(state, event);
         }
+    }
+    if token_trace && let Some(queue) = token_queue {
+        let detail = state
+            .graphics
+            .lock()
+            .ok()
+            .and_then(|g| g.queue_token_trace_detail(queue, a.r9));
+        eprintln!(
+            "[queue-token-trace] execute-exit queue={queue:?} token={:#x} result={result:?} detail={}",
+            a.r9,
+            detail.unwrap_or_else(|| "none".to_string())
+        );
     }
     result
 }

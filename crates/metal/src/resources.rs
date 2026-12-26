@@ -2076,6 +2076,18 @@ fn lock_global_staging_buffers() -> MutexGuard<'static, PhoenixStagingPool> {
         .unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Drop every idle buffer in the process-global staging-buffer pool,
+/// releasing its bytes against the process-global pooled-staging budget.
+/// Intended as a memory-pressure hook; it needs no [`PhoenixV16Msaa`]
+/// placement. Buffers checked out by an in-flight staging operation are
+/// not in the pool and are unaffected, and contents are rewritten before
+/// any reuse, so purging is semantics-preserving. Use
+/// [`PhoenixV16Msaa::purge_staging_pool`] to also purge one placement's
+/// own resolve-texture pool.
+pub fn purge_staging_pool() {
+    lock_global_staging_buffers().purge();
+}
+
 impl PhoenixStagingPool {
     /// Bytes currently held idle by this pool.
     fn pooled_bytes(&self) -> u64 {
@@ -2448,7 +2460,8 @@ impl PhoenixV16Msaa {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .purge();
-        lock_global_staging_buffers().purge();
+        // The free function is the process-global buffer pool's purge.
+        purge_staging_pool();
     }
 
     /// Idle pooled staging bytes attributable to this placement: its own
@@ -5537,8 +5550,21 @@ kernel void rd_depth(texture2d<float> t [[texture(0)]], texture2d<float, access:
 mod staging_readback_tests {
     use super::*;
 
+    /// Serializes the device tests that share the process-global staging
+    /// buffer pool: Cargo runs a module's tests on parallel threads, so a
+    /// purge in one test could otherwise empty the pool another test is
+    /// asserting reuse against. A poisoned lock still serializes.
+    static STAGING_POOL_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn lock_staging_pool_tests() -> MutexGuard<'static, ()> {
+        STAGING_POOL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
     #[test]
     fn resolve_rgba8_reads_cleared_msaa_into_uninitialized_capacity() {
+        let _guard = lock_staging_pool_tests();
         let gpu = NativeCompute::new().expect("native Metal device");
         let msaa = gpu
             .phoenix_v16_place_msaa(8, 8, 4, false, 4194304, None)
@@ -5560,6 +5586,7 @@ mod staging_readback_tests {
 
     #[test]
     fn staging_buffers_reuse_across_resources_at_different_extents() {
+        let _guard = lock_staging_pool_tests();
         let gpu = NativeCompute::new().expect("native Metal device");
         // Large readback first: its staging buffer returns to the
         // process-global pool sized 256*9 bytes.
@@ -5725,6 +5752,7 @@ mod staging_readback_tests {
 
     #[test]
     fn resolve_into_texture_matches_cpu_readback_without_readback() {
+        let _guard = lock_staging_pool_tests();
         let gpu = NativeCompute::new().expect("native Metal device");
         let msaa = gpu
             .phoenix_v16_place_msaa(8, 8, 4, false, 4194304, None)
@@ -5771,6 +5799,7 @@ mod staging_readback_tests {
 
     #[test]
     fn copy_color_to_texture_matches_cpu_readback_without_readback() {
+        let _guard = lock_staging_pool_tests();
         let gpu = NativeCompute::new().expect("native Metal device");
         let src = gpu
             .phoenix_v370_place_typed(17, 2, 1, false, 65536, None, 28, 1)
@@ -5802,6 +5831,56 @@ mod staging_readback_tests {
         assert!(
             gpu.phoenix_v370_copy_color_to_texture(&src, &short)
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn purge_staging_pool_drops_pooled_bytes_and_resolve_stays_exact() {
+        let _guard = lock_staging_pool_tests();
+        let gpu = NativeCompute::new().expect("native Metal device");
+        let msaa = gpu
+            .phoenix_v16_place_msaa(8, 8, 4, false, 4194304, None)
+            .expect("MSAA placement");
+        gpu.phoenix_v18_clear_msaa(&msaa, Some([64, 128, 192, 255]), None, None)
+            .expect("clear");
+        // The synchronous resolve returns its destination texture to the
+        // placement's resolve-texture pool.
+        let expected = gpu.phoenix_v368_resolve_rgba8(&msaa).expect("resolve");
+        // An upload/readback pair returns its staging buffer to the
+        // process-global buffer pool.
+        let single = gpu
+            .phoenix_v370_place_typed(8, 8, 1, false, 65536, None, 87, 1)
+            .expect("single-sample placement");
+        let pixels: Vec<u8> = (0..8)
+            .flat_map(|y| (0..8).flat_map(move |x| [x, y, 9, 255]))
+            .collect();
+        gpu.phoenix_v370_write_bgra(&single, &pixels)
+            .expect("upload");
+        assert_eq!(
+            gpu.phoenix_v370_read_color(&single).expect("read color"),
+            pixels
+        );
+        assert!(
+            global_pooled_staging_bytes() > 0,
+            "readback pools a staging buffer"
+        );
+        assert!(
+            msaa.staging_pool_bytes() > 0,
+            "resolve pools a resolve texture"
+        );
+        // The free purge needs no placement and empties the process-global
+        // buffer pool; the placement's purge delegates to it and also
+        // empties its own resolve-texture pool.
+        purge_staging_pool();
+        assert_eq!(global_pooled_staging_bytes(), 0, "global pooled bytes");
+        msaa.purge_staging_pool();
+        assert_eq!(msaa.staging_pool_bytes(), 0, "placement pooled bytes");
+        // Purging is semantics-preserving: the next resolve allocates
+        // fresh staging objects and returns byte-identical pixels.
+        assert_eq!(
+            gpu.phoenix_v368_resolve_rgba8(&msaa)
+                .expect("resolve after purge"),
+            expected
         );
     }
 }

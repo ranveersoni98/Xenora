@@ -58,8 +58,21 @@ impl MemoryProfile {
 
 /// The existing accepted range of the hosted JIT override in MiB.
 pub(crate) fn normalized_jit_override(value: &str) -> Option<usize> {
-    value.parse().ok().filter(|value| (1..=256).contains(value))
+    // The concurrent executor never reclaims its shared code arena, so the
+    // arena size is the whole JIT budget of a long title run and a
+    // multi-billion-step run exhausts 256 MiB (`JitCacheExhausted`). The
+    // ceiling is therefore 1 GiB, not the single-engine 256 MiB floor;
+    // values above it are still refused rather than silently clamped.
+    value
+        .parse()
+        .ok()
+        .filter(|value| (1..=MAX_JIT_OVERRIDE_MIB).contains(value))
 }
+
+/// Upper bound for `XENORA_JIT_CACHE_MIB`. Code memory is separate from the
+/// guest's XMem and is only committed as blocks are written, so a 1 GiB
+/// ceiling costs nothing until a title actually translates that much.
+pub(crate) const MAX_JIT_OVERRIDE_MIB: usize = 1024;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u8)]
@@ -399,5 +412,15 @@ mod tests {
     fn dbt_pressure_installs_one_native_observer() {
         assert!(watch_host_pressure());
         assert!(watch_host_pressure());
+    }
+
+    #[test]
+    fn jit_override_accepts_the_full_arena_ceiling_and_refuses_out_of_range() {
+        assert_eq!(normalized_jit_override("1"), Some(1));
+        assert_eq!(normalized_jit_override("256"), Some(256));
+        assert_eq!(normalized_jit_override("1024"), Some(1024));
+        for refused in ["0", "1025", "999999", "-1", "x", ""] {
+            assert_eq!(normalized_jit_override(refused), None, "{refused}");
+        }
     }
 }

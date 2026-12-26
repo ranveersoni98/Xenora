@@ -25,6 +25,25 @@ pub(super) fn create_file_typed(
     // attempt refused by the access/flags/share gates still prints the
     // exact combination that was refused (see `trace_bink_file_open`).
     trace_bink_file_open(state, memory, path_ptr, narrow, access, share, disposition, flags);
+    // ttdb attempt trace: the raw guest path before any gate, so a refused
+    // open still names the exact access/share/disposition/flags.
+    let ttdb_raw = {
+        let read = if narrow {
+            read_guest_path_a
+        } else {
+            read_guest_path
+        };
+        read(memory, path_ptr).ok().flatten()
+    };
+    if let Some(raw) = ttdb_raw.as_deref() {
+        trace_ttdb_open(
+            raw,
+            "attempt",
+            &format!(
+                "access={access:#010x} share={share} disposition={disposition} flags={flags:#010x} narrow={narrow}"
+            ),
+        );
+    }
     // SYNCHRONIZE (0x0010_0000, the wait right the event services use)
     // carries no enforceable meaning on a file object here - files are
     // not waitable objects in this model - so it is stripped instead of
@@ -86,6 +105,7 @@ pub(super) fn create_file_typed(
     }) else {
         return state.fail(teb, INVALID_NAME, INVALID_HANDLE);
     };
+    trace_ttdb_open(&path, "resolved", "");
     let mut objects = state.objects.lock().expect("guest object state");
     if is_nul_path(&path) {
         // The NUL device needs no directory behind it, exists under every
@@ -160,6 +180,7 @@ pub(super) fn create_file_typed(
     seed_guest_path_from_env(&mut objects, &path);
     let parent = parent(&path);
     if !parent.is_empty() && !objects.directories.contains(parent) {
+        trace_ttdb_open(&path, "admission", "result=parent-not-found");
         return state.fail(teb, PATH_NOT_FOUND, INVALID_HANDLE);
     }
     if objects.directories.contains(&path) {
@@ -209,6 +230,7 @@ pub(super) fn create_file_typed(
         return state.fail(teb, FILE_EXISTS, INVALID_HANDLE);
     }
     if !exists && matches!(disposition, 3 | 5) {
+        trace_ttdb_open(&path, "admission", "result=file-not-found");
         return state.fail(teb, FILE_NOT_FOUND, INVALID_HANDLE);
     }
     for object in objects.handles.values() {
@@ -216,6 +238,7 @@ pub(super) fn create_file_typed(
             && file.path == path
             && (share_mask(access) & !file.share != 0 || share_mask(file.open_access) & !share != 0)
         {
+            trace_ttdb_open(&path, "admission", "result=sharing-violation");
             return state.fail(teb, SHARING_VIOLATION, INVALID_HANDLE);
         }
     }
@@ -241,6 +264,7 @@ pub(super) fn create_file_typed(
     if matches!(disposition, 2 | 4) {
         state.fail(teb, if exists { ALREADY_EXISTS } else { 0 }, 0)?;
     }
+    trace_ttdb_open(&path, "opened", &format!("handle={handle:#x}"));
     objects.insert_handle(
         handle,
         GuestObject::File(OpenFile {

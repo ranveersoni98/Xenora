@@ -4996,6 +4996,68 @@ mod phoenix_v44_rect_e2e_tests {
         assert_expanded(&fx.captured, [slots[2], slots[1], slots[0]]);
     }
 
+    #[test]
+    fn v44_each_draw_resolves_active_pipeline_once() {
+        let mut fx = rect_fixture();
+        let verts = [
+            [0.0f32, 0.0, 10.0, 1.0],
+            [0.0, 1.0, 20.0, 1.0],
+            [1.0, 1.0, 30.0, 1.0],
+            [1.0, 0.0, 40.0, 1.0],
+        ];
+        let mut vb_bytes = Vec::new();
+        for v in verts {
+            vb_bytes.extend_from_slice(&vert4(v[0], v[1], v[2], v[3]));
+        }
+        let vb = buffer(
+            &mut fx.g,
+            fx.device,
+            256,
+            ResourceStates::VERTEX_AND_CONSTANT_BUFFER,
+            &vb_bytes,
+        );
+        let mut ib_bytes = Vec::new();
+        for idx in [2u16, 1, 0] {
+            ib_bytes.extend_from_slice(&idx.to_le_bytes());
+        }
+        let ib = buffer(
+            &mut fx.g,
+            fx.device,
+            64,
+            ResourceStates::INDEX_BUFFER,
+            &ib_bytes,
+        );
+
+        let alloc =
+            fx.g.create_command_allocator(fx.device, CommandListType::Direct)
+                .unwrap();
+        let list =
+            fx.g.create_command_list(fx.device, alloc, CommandListType::Direct)
+                .unwrap();
+        fx.g.cmd_set_graphics_root_signature(list, fx.root).unwrap();
+        fx.g.cmd_set_pipeline_state(list, fx.pipeline).unwrap();
+        fx.g.cmd_set_viewport(list, VIEWPORT, VIEWPORT).unwrap();
+        fx.g.cmd_set_render_targets(list, Some(fx.target), [0, 0, 0, 255])
+            .unwrap();
+        fx.g.cmd_set_vertex_buffer(list, vb, 0, 16).unwrap();
+        fx.g.cmd_draw_instanced(list, 3, 1, 0, 0).unwrap();
+        fx.g.cmd_set_index_buffer(list, ib, 0, 57).unwrap(); // R16_UINT
+        fx.g.cmd_draw_indexed_instanced(list, 3, 1, 0, 0, 0)
+            .unwrap();
+        fx.g.close_command_list(list).unwrap();
+
+        reset_active_pipeline_lookup_count();
+        let outcome =
+            fx.g.execute_command_list(fx.queue, list, &GuestMemory::new())
+                .unwrap();
+        assert_eq!(outcome.draw_count, 2);
+        assert_eq!(
+            active_pipeline_lookup_count(),
+            2,
+            "each draw arm must resolve its active pipeline exactly once"
+        );
+    }
+
     /// The account-picker UI shape: a texture and static sampler, root
     /// constants backing a vertex-stage CBV, and a table CBV for the pixel
     /// stage. The numeric entry used to refuse any ABI carrying these

@@ -321,6 +321,26 @@ fn mirror_section(
     memory.write_u64(address + CS_OWNER, owner).map_err(fault)
 }
 
+fn mirror_section_shared(
+    memory: &crate::memory::SharedMemory<'_>,
+    address: u64,
+    section: &CriticalSection,
+    thread_id: u32,
+) -> Result<(), ExitReason> {
+    let (lock_count, owner) = match section.owner {
+        Some(_) => (-2i32, u64::from(thread_id)),
+        None => (-1, 0),
+    };
+    let start = address
+        .checked_add(CS_LOCK_COUNT)
+        .ok_or_else(|| fault(MemoryError::Overflow))?;
+    let mut buf = [0u8; 16];
+    buf[0..4].copy_from_slice(&(lock_count as u32).to_le_bytes());
+    buf[4..8].copy_from_slice(&section.recursion.to_le_bytes());
+    buf[8..16].copy_from_slice(&owner.to_le_bytes());
+    memory.write_bytes(start, &buf).map_err(fault)
+}
+
 pub(super) fn initialize_section(
     state: &ServicesState,
     memory: &mut GuestMemory,
@@ -449,6 +469,68 @@ fn lazy_init_section(
     Ok(())
 }
 
+fn enter_section_locked_shared(
+    synch: &mut Synch,
+    memory: &crate::memory::SharedMemory<'_>,
+    address: u64,
+    teb: u64,
+    thread_id: u32,
+) -> Result<SectionEnter, ExitReason> {
+    if !synch.sections.contains_key(&address) {
+        lazy_init_section_shared(synch, memory, address)?;
+    }
+    let section = synch.section(address)?;
+    match section.owner {
+        Some(owner) if owner != teb => {
+            return Ok(SectionEnter::Contended { spin: section.spin });
+        }
+        Some(_) if section.recursion >= i32::MAX as u32 => return unsupported(),
+        _ => {}
+    }
+    let mirror = CriticalSection {
+        owner: Some(teb),
+        recursion: section.recursion + 1,
+        spin: section.spin,
+    };
+    mirror_section_shared(memory, address, &mirror, thread_id)?;
+    section.owner = Some(teb);
+    section.recursion += 1;
+    Ok(SectionEnter::Acquired)
+}
+
+fn lazy_init_section_shared(
+    synch: &mut Synch,
+    memory: &crate::memory::SharedMemory<'_>,
+    address: u64,
+) -> Result<(), ExitReason> {
+    let mut image = [0u8; CS_SIZE];
+    if memory.read_bytes(address, &mut image).is_err() {
+        return unsupported();
+    }
+    let lock_count = i32::from_le_bytes(
+        image[CS_LOCK_COUNT as usize..CS_RECURSION as usize]
+            .try_into()
+            .expect("lock-count field width"),
+    );
+    let static_shape = lock_count == -1
+        && image[..CS_LOCK_COUNT as usize]
+            .iter()
+            .all(|&byte| byte == 0)
+        && image[CS_RECURSION as usize..].iter().all(|&byte| byte == 0);
+    if !static_shape {
+        return unsupported();
+    }
+    synch.sections.insert(
+        address,
+        CriticalSection {
+            owner: None,
+            recursion: 0,
+            spin: 0,
+        },
+    );
+    Ok(())
+}
+
 /// Acquire for `teb`. Returns false when another guest thread owns it.
 pub(super) fn enter_section(
     state: &ServicesState,
@@ -527,6 +609,23 @@ fn release_section_entries_locked(
     Ok(recursion)
 }
 
+fn release_section_entries_locked_shared(
+    synch: &mut Synch,
+    memory: &crate::memory::SharedMemory<'_>,
+    address: u64,
+    teb: u64,
+) -> Result<u32, ExitReason> {
+    let section = synch.section(address)?;
+    if section.owner != Some(teb) || section.recursion == 0 {
+        return unsupported();
+    }
+    let recursion = section.recursion;
+    section.owner = None;
+    section.recursion = 0;
+    mirror_section_shared(memory, address, section, 0)?;
+    Ok(recursion)
+}
+
 #[allow(dead_code)]
 pub(super) fn delete_section(state: &ServicesState, address: u64) -> Result<(), ExitReason> {
     let mut synch = state.synch.lock().expect("guest synchronization state");
@@ -541,6 +640,18 @@ pub(super) fn delete_section(state: &ServicesState, address: u64) -> Result<(), 
 
 /// Check that a pointer-sized synchronization object is readable and writable.
 fn check_word(memory: &mut GuestMemory, address: u64) -> Result<u64, ExitReason> {
+    if address == 0 {
+        return Err(fault(MemoryError::UnmappedAddress(0)));
+    }
+    let value = memory.read_u64(address).map_err(fault)?;
+    memory.write_u64(address, value).map_err(fault)?;
+    Ok(value)
+}
+
+fn check_word_shared(
+    memory: &crate::memory::SharedMemory<'_>,
+    address: u64,
+) -> Result<u64, ExitReason> {
     if address == 0 {
         return Err(fault(MemoryError::UnmappedAddress(0)));
     }
@@ -1035,6 +1146,59 @@ pub(super) fn enter_critical_section(
     enter_section_blocking(state, memory, teb, address)
 }
 
+pub(super) fn enter_critical_section_shared(
+    state: &ServicesState,
+    memory: &crate::memory::SharedMemory<'_>,
+    teb: u64,
+    address: u64,
+) -> Result<(), ExitReason> {
+    let thread_id = state.thread_id_of(teb);
+    let outcome = {
+        let mut synch = state.synch.lock().expect("guest synchronization state");
+        match enter_section_locked_shared(&mut synch, memory, address, teb, thread_id)? {
+            SectionEnter::Acquired => {
+                synch.section_spins.remove(&(teb, address));
+                SectionEnter::Acquired
+            }
+            SectionEnter::Contended { spin } => {
+                let budget = spin.min(CS_MAX_COOPERATIVE_SPINS);
+                let spent = synch
+                    .section_spins
+                    .get(&(teb, address))
+                    .copied()
+                    .unwrap_or(0);
+                if state.hooks.is_attached() && u64::from(spent) < budget {
+                    synch.section_spins.insert((teb, address), spent + 1);
+                    SectionEnter::YieldTurn
+                } else {
+                    synch.section_spins.remove(&(teb, address));
+                    if state.hooks.is_attached() {
+                        let mut table = state.threads.lock().expect("guest thread table");
+                        table.waits.insert(teb, Pending::Section { lock: address });
+                    }
+                    SectionEnter::Contended { spin }
+                }
+            }
+            SectionEnter::YieldTurn => unreachable!("locked enter never yields a turn"),
+        }
+    };
+    match outcome {
+        SectionEnter::YieldTurn => {
+            state.hooks.yield_turn();
+            Err(ExitReason::GuestYield)
+        }
+        SectionEnter::Contended { .. } => blocked(state),
+        SectionEnter::Acquired => {
+            let mut table = state.threads.lock().expect("guest thread table");
+            if matches!(table.waits.get(&teb), Some(Pending::Section { lock }) if *lock == address)
+            {
+                table.waits.remove(&teb);
+            }
+            Ok(())
+        }
+    }
+}
+
 /// Whether `teb` could acquire the section at `address` right now (free, or
 /// already owned by `teb` recursively). Unknown sections report not-ready.
 pub(crate) fn section_owner_is_free(state: &ServicesState, address: u64, teb: u64) -> bool {
@@ -1100,6 +1264,36 @@ pub(super) fn leave_critical_section(
     address: u64,
 ) -> Result<(), ExitReason> {
     leave_section(state, memory, address, teb)
+}
+
+pub(super) fn leave_critical_section_shared(
+    state: &ServicesState,
+    memory: &crate::memory::SharedMemory<'_>,
+    teb: u64,
+    address: u64,
+) -> Result<(), ExitReason> {
+    let thread_id = state.thread_id_of(teb);
+    let mut synch = state.synch.lock().expect("guest synchronization state");
+    let section = synch.section(address)?;
+    if section.owner != Some(teb) {
+        return unsupported();
+    }
+    let next_recursion = section.recursion - 1;
+    let freed = next_recursion == 0;
+    let next_owner = if freed { None } else { section.owner };
+    let mirror = CriticalSection {
+        owner: next_owner,
+        recursion: next_recursion,
+        spin: section.spin,
+    };
+    mirror_section_shared(memory, address, &mirror, thread_id)?;
+    section.recursion = next_recursion;
+    section.owner = next_owner;
+    drop(synch);
+    if freed {
+        state.wake_blocked();
+    }
+    Ok(())
 }
 
 /// `DeleteCriticalSection`: drop the section state. Deleting a section that
@@ -1189,6 +1383,16 @@ pub(super) fn wake_condition_variable(
     Ok(())
 }
 
+pub(super) fn wake_all_condition_variable_shared(
+    state: &ServicesState,
+    memory: &crate::memory::SharedMemory<'_>,
+    address: u64,
+) -> Result<(), ExitReason> {
+    check_word_shared(memory, address)?;
+    state.wake_condition(address, true);
+    Ok(())
+}
+
 /// `SleepConditionVariableCS`: sleep on the variable, releasing every
 /// recursion entry of the caller's critical section and reacquiring the
 /// same count before returning, as the Win32 contract requires.
@@ -1209,6 +1413,115 @@ pub(super) fn sleep_condition_variable_cs(
     }
     let lock = SleepLock::Section(section);
     sleep_condition(state, memory, teb, variable, lock, timeout)
+}
+
+/// Shared fast path for `SleepConditionVariableCS`: avoids
+/// `ExclusiveWindow::enter()` when running under direct 1:1 host threads.
+pub(super) fn sleep_condition_variable_cs_shared(
+    state: &ServicesState,
+    memory: &crate::memory::SharedMemory<'_>,
+    teb: u64,
+    variable: u64,
+    section: u64,
+    timeout: u32,
+) -> Result<u64, ExitReason> {
+    if let Some(result) = resume_sleep_section_shared(state, memory, teb, variable) {
+        return result;
+    }
+    check_word_shared(memory, variable)?;
+    if section_recursion(state, section, teb).is_none() {
+        return unsupported();
+    }
+    if timeout == 0 {
+        return state.fail(teb, ERROR_TIMEOUT, 0);
+    }
+    if !state.hooks.is_attached() {
+        return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
+    }
+    let lock = SleepLock::Section(section);
+    let deadline = state.deadline(timeout);
+    {
+        let mut synch = state.synch.lock().expect("guest synchronization state");
+        let recursion = release_section_entries_locked_shared(&mut synch, memory, section, teb)?;
+        let mut table = state.threads.lock().expect("guest thread table");
+        let sleep = ConditionSleep {
+            variable,
+            lock,
+            recursion,
+            deadline,
+            phase: SleepPhase::Asleep,
+            ticket: table.ticket(),
+        };
+        table.waits.insert(teb, Pending::Condition(sleep));
+    }
+    state.wake_blocked();
+    Err(ExitReason::GuestBlocked)
+}
+
+fn resume_sleep_section_shared(
+    state: &ServicesState,
+    memory: &crate::memory::SharedMemory<'_>,
+    teb: u64,
+    variable: u64,
+) -> Option<Result<u64, ExitReason>> {
+    let sleep = {
+        let mut table = state.threads.lock().expect("guest thread table");
+        let Some(Pending::Condition(sleep)) = table.waits.get(&teb) else {
+            return None;
+        };
+        let mut sleep = *sleep;
+        if !matches!(sleep.lock, SleepLock::Section(_)) {
+            return Some(Err(ExitReason::MemoryFault(
+                MemoryError::PermissionViolation {
+                    address: variable,
+                    required: "dense-shared",
+                },
+            )));
+        }
+        if sleep.phase == SleepPhase::Asleep {
+            let now = state.clock.performance_count();
+            if sleep.deadline.is_none_or(|deadline| now < deadline) {
+                return Some(Err(ExitReason::GuestBlocked));
+            }
+            sleep.phase = SleepPhase::TimedOut;
+            sleep.ticket = table.end_sleep(teb, sleep.phase);
+        }
+        sleep
+    };
+    let SleepLock::Section(address) = sleep.lock else {
+        unreachable!("checked SleepLock::Section above");
+    };
+    let thread_id = state.thread_id_of(teb);
+    let taken = {
+        let mut synch = state.synch.lock().expect("guest synchronization state");
+        let mut taken = Ok(true);
+        for _ in 0..sleep.recursion.max(1) {
+            match enter_section_locked_shared(&mut synch, memory, address, teb, thread_id) {
+                Ok(SectionEnter::Acquired) => {}
+                Ok(SectionEnter::Contended { .. } | SectionEnter::YieldTurn) => {
+                    taken = Ok(false);
+                    break;
+                }
+                Err(reason) => {
+                    taken = Err(reason);
+                    break;
+                }
+            }
+        }
+        taken
+    };
+    match taken {
+        Err(reason) => return Some(Err(reason)),
+        Ok(false) => return Some(Err(ExitReason::GuestBlocked)),
+        Ok(true) => {}
+    }
+    let mut table = state.threads.lock().expect("guest thread table");
+    table.waits.remove(&teb);
+    drop(table);
+    Some(match sleep.phase {
+        SleepPhase::TimedOut => state.fail(teb, ERROR_TIMEOUT, 0),
+        SleepPhase::Asleep | SleepPhase::Woken => Ok(1),
+    })
 }
 
 /// `SleepConditionVariableSRW`: sleep on the variable, releasing the caller's
@@ -1522,6 +1835,15 @@ fn park_and_recheck_address(
         }
         let remaining =
             deadline.map(|deadline| deadline.saturating_sub(state.clock.performance_count()));
+        // Under the concurrent executor the wave worker hands this blocked
+        // slice back and parks on the word itself via `park_blocked_slice`
+        // (woken directly by the store/`WakeByAddress` path), instead of
+        // sleeping up to two 100 ms ULW slices inside the slice and stalling
+        // the whole wave. Non-concurrent runs keep the bounded in-slice wait
+        // below.
+        if persistent {
+            return Err(ExitReason::GuestBlocked);
+        }
         if remaining == Some(0) {
             let mut table = state.threads.lock().expect("guest thread table");
             table.waits.remove(&teb);
@@ -4419,6 +4741,57 @@ mod concurrent_sync_tests {
             assert_eq!(result, Err(ExitReason::GuestBlocked));
             waiter.join().unwrap();
         });
+        state.detach_scheduler(&mut memory, None);
+    }
+
+    /// Under the concurrent executor an unchanged-word wait with an infinite
+    /// timeout must hand the slice back at once (the wave worker parks on the
+    /// word itself), not sleep a 100 ms ULW slice inside the slice and stall
+    /// the whole wave. The pending entry survives the hand-back, so a signal
+    /// then completes the resumed wait.
+    #[test]
+    fn address_wait_hands_back_immediately_under_concurrent_execution() {
+        // Private words: the registry is process-global and keyed by guest
+        // address, so another test parking on the same word could wake us.
+        const IMMEDIATE_WORD: u64 = 0x12300;
+        const IMMEDIATE_COMPARE: u64 = 0x12308;
+        let (state, mut memory, main, _worker, _) = attached_two_thread_state();
+        memory.write_u32(IMMEDIATE_WORD, 0x11).unwrap();
+        memory.write_u32(IMMEDIATE_COMPARE, 0x11).unwrap();
+        let _concurrent = crate::scheduler::ConcurrentOverride::set(true);
+        let started = Instant::now();
+        assert_eq!(
+            wait_on_address(
+                &state,
+                &memory,
+                main,
+                IMMEDIATE_WORD,
+                IMMEDIATE_COMPARE,
+                4,
+                u32::MAX,
+            ),
+            Err(ExitReason::GuestBlocked)
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(20),
+            "the persistent wait slept a ULW slice instead of handing back: {elapsed:?}"
+        );
+        wake_by_address(&state, IMMEDIATE_WORD, false);
+        assert_eq!(
+            wait_on_address(
+                &state,
+                &memory,
+                main,
+                IMMEDIATE_WORD,
+                IMMEDIATE_COMPARE,
+                4,
+                u32::MAX,
+            ),
+            Ok(true),
+            "the signalled wait did not complete on resume"
+        );
+        assert!(state.threads.lock().unwrap().waits.is_empty());
         state.detach_scheduler(&mut memory, None);
     }
 }

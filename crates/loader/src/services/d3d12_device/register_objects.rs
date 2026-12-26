@@ -1580,6 +1580,7 @@ mod barrier146_larp_tests {
                 cxviii_queue_desc: None,
                 cxx_list_desc: None,
                 cxxviii_placed_desc: None,
+                generic_resource_budgeted: false,
                 clxxi_query_heap: None,
                 clxxix_signature: None,
                 clxxxvi_page_pools: ClxxxviPagePools::default(),
@@ -3301,7 +3302,7 @@ pub(super) fn register_objects(
                     o.0.get(&a.rcx)
                         .filter(|x| x.kind == Kind::List)
                         .ok_or(FAULT)?;
-                eprintln!(
+                trace_command!(
                     "[PHOENIX-V36.9-BLENDFACTOR] list={:#x} factor={factor:?}",
                     a.rcx
                 );
@@ -3396,7 +3397,7 @@ pub(super) fn register_objects(
                     o.0.get(&a.rcx)
                         .filter(|x| x.kind == Kind::List)
                         .ok_or(FAULT)?;
-                eprintln!(
+                trace_command!(
                     "[PHOENIX-V374-DEPTHBOUNDS] list={:#x} min={min:?} max={max:?}",
                     a.rcx
                 );
@@ -3622,7 +3623,7 @@ pub(super) fn register_objects(
                     if !o.0.get(&a.rcx).is_some_and(|v| v.kind == Kind::List) {
                         return Err(FAULT);
                     }
-                    eprintln!(
+                    trace_command!(
                         "[PHOENIX-V36.9-SLOT126] list={:#x} packed={:#x} block={:#x}",
                         a.rcx, a.rdx, a.r8
                     );
@@ -3644,7 +3645,7 @@ pub(super) fn register_objects(
                         if !o.0.get(&a.rcx).is_some_and(|v| v.kind == Kind::List) {
                             return Err(FAULT);
                         }
-                        eprintln!(
+                        trace_command!(
                             "[PHOENIX-V36.9-SLOT75] list={:#x} rdx={:#x} r8={:#x} r9={:#x}",
                             a.rcx, a.rdx, a.r8, a.r9
                         );
@@ -3685,7 +3686,7 @@ pub(super) fn register_objects(
                             .unwrap()
                             .phoenix_v373_record_quad_mask(handle, mask)
                             .map_err(|_| FAULT)?;
-                        eprintln!(
+                        trace_command!(
                             "[PHOENIX-V373-QUADMASK] list={:#x} mask={:#x}",
                             a.rcx, mask
                         );

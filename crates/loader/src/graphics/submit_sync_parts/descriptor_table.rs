@@ -1,3 +1,221 @@
+// Draw-time descriptor re-mirror scratch, reused across draws.
+//
+// The checked-slot set for a bound heap depends only on the heap id, the
+// sorted table-base indices bound into it and the heap length -- never on
+// the descriptor records themselves. A plain-store record update therefore
+// re-mirrors over the *same* set; rebuilding and re-sorting it every draw
+// was pure waste. The caches below are per thread (the re-mirror runs on the
+// thread executing the draw) and are keyed by the context identity plus the
+// inputs above, so a stale entry can only miss, never be reused wrongly.
+// Decoded table bases are additionally invalidated by `range_table_version`,
+// which advances on every descriptor-heap create/destroy.
+
+/// Slots checked at a heap head and at each bound-table base.
+const REMIRROR_HEAD_SLOTS: usize = 16;
+/// Hard cap on slots checked per heap per call.
+const REMIRROR_MAX_CHECKED_SLOTS: usize = 256;
+/// Tables one bindings set can hold (matches `TableBindings::tables`).
+const REMIRROR_MAX_TABLES: usize = 64;
+/// Candidate slots before dedup/cap: the head range plus one window per
+/// bound table.
+const REMIRROR_MAX_CANDIDATE_SLOTS: usize = REMIRROR_HEAD_SLOTS * (REMIRROR_MAX_TABLES + 1);
+/// Checked-slot entries kept. At most two heaps are bound per call; the
+/// extra entries keep alternating heaps from thrashing.
+const REMIRROR_CHECKED_CACHE_SLOTS: usize = 4;
+/// Decoded table-base entries kept.
+const REMIRROR_DECODE_CACHE_SLOTS: usize = 64;
+
+/// Cached checked-slot set for one bound heap, with the inputs it depends
+/// on so a changed bindings set misses instead of reusing a stale set.
+#[derive(Clone, Copy)]
+struct RemirrorCheckedSlots {
+    heap_id: u32,
+    heap_len: usize,
+    base_count: usize,
+    bases: [usize; REMIRROR_MAX_TABLES],
+    checked: [usize; REMIRROR_MAX_CHECKED_SLOTS],
+    checked_count: usize,
+}
+
+impl RemirrorCheckedSlots {
+    const EMPTY: Self = Self {
+        heap_id: 0,
+        heap_len: 0,
+        base_count: 0,
+        bases: [0; REMIRROR_MAX_TABLES],
+        checked: [0; REMIRROR_MAX_CHECKED_SLOTS],
+        checked_count: 0,
+    };
+
+    fn matches(&self, heap_id: u32, heap_len: usize, bases: &[usize]) -> bool {
+        self.heap_id == heap_id
+            && self.heap_len == heap_len
+            && bases.len() <= self.bases.len()
+            && self.base_count == bases.len()
+            && self.bases[..bases.len()].iter().eq(bases.iter())
+    }
+}
+
+/// One memoized GPU-handle decode: the table base addresses only heap slots,
+/// so the decode result is stable until the heap set changes.
+#[derive(Clone, Copy)]
+struct RemirrorDecodedBase {
+    gpu_handle: u64,
+    decoded: Option<(u32, usize)>,
+}
+
+/// Per-thread memo for one re-mirror thread. Bounded fixed arrays: no
+/// allocation on the per-draw path.
+struct RemirrorThreadCache {
+    identity: u64,
+    heap_version: u64,
+    decoded: [Option<RemirrorDecodedBase>; REMIRROR_DECODE_CACHE_SLOTS],
+    decoded_next: usize,
+    checked: [Option<RemirrorCheckedSlots>; REMIRROR_CHECKED_CACHE_SLOTS],
+    checked_next: usize,
+}
+
+impl RemirrorThreadCache {
+    const fn new() -> Self {
+        Self {
+            identity: 0,
+            heap_version: 0,
+            decoded: [None; REMIRROR_DECODE_CACHE_SLOTS],
+            decoded_next: 0,
+            checked: [None; REMIRROR_CHECKED_CACHE_SLOTS],
+            checked_next: 0,
+        }
+    }
+
+    /// Bind the memo to one context and heap-set version. A different
+    /// context starts clean; a changed heap set (create/destroy) drops the
+    /// decoded bases, which may now name different heaps.
+    fn enter(&mut self, identity: u64, heap_version: u64) {
+        if self.identity != identity {
+            *self = Self::new();
+            self.identity = identity;
+        }
+        if self.heap_version != heap_version {
+            self.decoded = [None; REMIRROR_DECODE_CACHE_SLOTS];
+            self.decoded_next = 0;
+            self.heap_version = heap_version;
+        }
+    }
+
+    /// Decode `gpu_handle` once per heap-set version. A miss is cached
+    /// round-robin; a negative result is cached too, since an invalid
+    /// handle stays invalid until the heap set changes.
+    fn decode_base(
+        &mut self,
+        gpu_handle: u64,
+        decode: impl FnOnce(u64) -> Option<(u32, usize)>,
+    ) -> Option<(u32, usize)> {
+        if let Some(entry) = self
+            .decoded
+            .iter()
+            .flatten()
+            .find(|entry| entry.gpu_handle == gpu_handle)
+        {
+            return entry.decoded;
+        }
+        #[cfg(test)]
+        REMIRROR_DECODES.with(|decodes| decodes.set(decodes.get() + 1));
+        let decoded = decode(gpu_handle);
+        let slot = self.decoded_next % REMIRROR_DECODE_CACHE_SLOTS;
+        self.decoded_next = slot + 1;
+        self.decoded[slot] = Some(RemirrorDecodedBase {
+            gpu_handle,
+            decoded,
+        });
+        decoded
+    }
+
+    /// The sorted, deduplicated, capped slot set for `heap_id`, written into
+    /// the prefix of `out` (which must hold at least
+    /// `REMIRROR_MAX_CANDIDATE_SLOTS`). Reuses the previous set when the
+    /// inputs are unchanged instead of rebuilding and re-sorting it.
+    fn checked_slots(
+        &mut self,
+        heap_id: u32,
+        heap_len: usize,
+        bases: &[usize],
+        out: &mut [std::mem::MaybeUninit<usize>],
+    ) -> usize {
+        if let Some(entry) = self
+            .checked
+            .iter()
+            .flatten()
+            .find(|entry| entry.matches(heap_id, heap_len, bases))
+        {
+            for (dst, src) in out.iter_mut().zip(&entry.checked[..entry.checked_count]) {
+                dst.write(*src);
+            }
+            return entry.checked_count;
+        }
+        let mut count = 0usize;
+        for slot in 0..heap_len.min(REMIRROR_HEAD_SLOTS) {
+            out[count].write(slot);
+            count += 1;
+        }
+        for &base in bases {
+            let end = base.saturating_add(REMIRROR_HEAD_SLOTS).min(heap_len);
+            for slot in base.min(heap_len)..end {
+                out[count].write(slot);
+                count += 1;
+            }
+        }
+        // Only `count` elements were written; reading exactly that prefix as
+        // `usize` is sound because `MaybeUninit<usize>` has the same layout
+        // and every element of the prefix is initialized.
+        let checked =
+            unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut usize, count) };
+        checked.sort_unstable();
+        let mut write = 0usize;
+        for read in 0..checked.len() {
+            let value = checked[read];
+            if write == 0 || value != checked[write - 1] {
+                checked[write] = value;
+                write += 1;
+            }
+        }
+        let capped = write.min(REMIRROR_MAX_CHECKED_SLOTS);
+        #[cfg(test)]
+        REMIRROR_SORTS.with(|sorts| sorts.set(sorts.get() + 1));
+        let slot = self.checked_next % REMIRROR_CHECKED_CACHE_SLOTS;
+        self.checked_next = slot + 1;
+        let mut entry = RemirrorCheckedSlots::EMPTY;
+        entry.heap_id = heap_id;
+        entry.heap_len = heap_len;
+        entry.base_count = bases.len();
+        entry.bases[..bases.len()].copy_from_slice(bases);
+        entry.checked[..capped].copy_from_slice(&checked[..capped]);
+        entry.checked_count = capped;
+        self.checked[slot] = Some(entry);
+        capped
+    }
+}
+
+thread_local! {
+    static REMIRROR_CACHE: std::cell::RefCell<RemirrorThreadCache> =
+        std::cell::RefCell::new(RemirrorThreadCache::new());
+}
+
+#[cfg(test)]
+thread_local! {
+    static REMIRROR_SORTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static REMIRROR_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn remirror_sort_count() -> usize {
+    REMIRROR_SORTS.with(|sorts| sorts.get())
+}
+
+#[cfg(test)]
+fn remirror_decode_count() -> usize {
+    REMIRROR_DECODES.with(|decodes| decodes.get())
+}
+
 impl GraphicsContext {
     /// Source resource a filled descriptor views, if any. Null, sampler and
     /// address-backed descriptors own no resource handle.
@@ -192,6 +410,7 @@ impl GraphicsContext {
         // of one resource across slots reuse it instead of re-probing.
         let mut span_cache = [None; Self::DESCRIPTOR_SPAN_CACHE_SLOTS];
         let mut span_cache_next = 0usize;
+        let heap_len = heap.slots.len();
         let mut cursor = 0u32;
         for range in ranges {
             let start = if range.offset == DESCRIPTOR_RANGE_OFFSET_APPEND {
@@ -210,7 +429,18 @@ impl GraphicsContext {
                 .checked_add(range.count as usize)
                 .ok_or(GraphicsError::InvalidDescriptor)?;
             for slot in first..last {
+                if slot >= heap_len {
+                    // A named slot past the heap end is a broken table, not
+                    // an empty descriptor: fail closed and name the heap,
+                    // slot and heap length instead of silently dropping it.
+                    return Err(GraphicsError::BackendError(format!(
+                        "[descriptor-table] heap={} slot={slot} is past heap length {heap_len}",
+                        heap.handle.id
+                    )));
+                }
                 let Some(descriptor) = heap.slots.get(slot) else {
+                    // A sparse heap reserves indices without materializing
+                    // empty slots; an in-range miss has nothing to check.
                     continue;
                 };
                 let Some(resource) = Self::descriptor_view_resource(descriptor) else {
@@ -354,44 +584,61 @@ impl GraphicsContext {
     /// Cost is bounded: per bound heap, the first 16 slots plus the
     /// first 16 slots of every bound table into that heap, deduplicated
     /// and capped at 256 slots per heap per call, one 32-byte guest read
-    /// each. The table-base and checked-slot scratch are fixed stack
-    /// arrays (64 tables, at most 16 + 64*16 candidates), so this
-    /// per-draw path allocates nothing; hoisting that scratch into the
-    /// per-list exec state instead would need a proof that bindings
-    /// cannot mutate mid-list, which this change deliberately does not
-    /// claim. Heaps whose guest range is unmapped (synthetic ranges the
-    /// service did not map) are skipped — host slots stay authoritative
-    /// there. All-zero records are unwritten slots and are neither
-    /// learned nor adopted from.
+    /// each. The checked-slot set depends only on the heap id, the sorted
+    /// table-base indices and the heap length, never on the records, so it
+    /// is memoized per thread and reused by an identical draw; table-base
+    /// decodes are memoized by GPU handle until the heap set changes
+    /// (`range_table_version`). The candidate scratch is
+    /// `MaybeUninit`: only the written prefix is ever read, so a draw no
+    /// longer zeroes the full array. Both scratch and memo entries are
+    /// fixed-size arrays, so this per-draw path allocates nothing;
+    /// hoisting the memo into the per-list exec state instead would need a
+    /// proof that bindings cannot mutate mid-list, which this change
+    /// deliberately does not claim. Heaps whose guest range is unmapped
+    /// (synthetic ranges the service did not map) are skipped — host slots
+    /// stay authoritative there. All-zero records are unwritten slots and
+    /// are neither learned nor adopted from.
     fn remirror_bound_descriptor_tables(
         &mut self,
         bindings: &mut TableBindings,
         memory: &GuestMemory,
     ) {
-        /// Slots checked at a heap head and at each bound-table base.
-        const HEAD_SLOTS: usize = 16;
-        /// Hard cap on slots checked per heap per call.
-        const MAX_CHECKED_SLOTS: usize = 256;
         /// Mirrored slots retained per heap; beyond this, new slots are
         /// change-checked against nothing (first-observation learn is
         /// skipped) rather than growing the map without bound.
         const MAX_MIRRORED_SLOTS: usize = 4096;
 
         let bound_heaps: [Option<u32>; 2] = [bindings.srv_heap, bindings.sampler_heap];
-        // Bound table bases per heap, decoded once: (parameter, heap_id,
-        // base_index). `bindings.tables` is a fixed [Option; 64], so the
-        // decoded bases fit a stack array of the same size; entries past
-        // `table_base_count` are unused padding.
-        let mut table_bases: [(usize, u32, usize); 64] = [(0, 0, 0); 64];
+        // Bound table bases per heap: (parameter, heap_id, base_index).
+        // `bindings.tables` is a fixed [Option; 64], so the decoded bases fit
+        // a stack array of the same size; only the written prefix is read.
+        // Decoding is memoized by GPU handle (see `RemirrorThreadCache`): a
+        // handle addresses a fixed heap slot until the heap set changes.
+        let mut table_bases: [std::mem::MaybeUninit<(usize, u32, usize)>; REMIRROR_MAX_TABLES] =
+            [std::mem::MaybeUninit::uninit(); REMIRROR_MAX_TABLES];
         let mut table_base_count = 0usize;
-        for (parameter, base) in bindings.tables.iter().enumerate() {
-            let Some(base) = base else { continue };
-            if let Some((handle, index)) = self.decode_gpu_descriptor_handle(base.0) {
-                table_bases[table_base_count] = (parameter, handle.id, index as usize);
-                table_base_count += 1;
+        let identity = self.identity;
+        let heap_version = self.range_table_version();
+        REMIRROR_CACHE.with_borrow_mut(|cache| {
+            cache.enter(identity, heap_version);
+            for (parameter, base) in bindings.tables.iter().enumerate() {
+                let Some(base) = base else { continue };
+                if let Some((heap_id, index)) = cache.decode_base(base.0, |handle| {
+                    self.decode_gpu_descriptor_handle(handle)
+                        .map(|(heap, index)| (heap.id, index as usize))
+                }) {
+                    table_bases[table_base_count].write((parameter, heap_id, index));
+                    table_base_count += 1;
+                }
             }
-        }
-        let table_bases = &table_bases[..table_base_count];
+        });
+        // Only the first `table_base_count` entries were written above.
+        let table_bases = unsafe {
+            std::slice::from_raw_parts(
+                table_bases.as_ptr() as *const (usize, u32, usize),
+                table_base_count,
+            )
+        };
 
         for heap_id in bound_heaps.into_iter().flatten() {
             let Some(heap) = self.descriptor_heaps.get(&heap_id) else {
@@ -399,36 +646,36 @@ impl GraphicsContext {
             };
             let heap_len = heap.slots.len();
             let guest_base = heap.effective_cpu_base();
-            // Slots to check (deduped below), on the stack: the head
-            // range plus at most HEAD_SLOTS per bound table (at most 64
-            // tables), so the candidate count is fixed at
-            // HEAD_SLOTS * 65 before dedup/cap.
-            const MAX_CANDIDATE_SLOTS: usize = HEAD_SLOTS * 65;
-            let mut checked: [usize; MAX_CANDIDATE_SLOTS] = [0; MAX_CANDIDATE_SLOTS];
-            let mut checked_count = heap_len.min(HEAD_SLOTS);
-            for (offset, slot) in checked[..checked_count].iter_mut().enumerate() {
-                *slot = offset;
-            }
+            // Sorted table-base indices bound into this heap. The checked-slot
+            // set depends only on these, the heap id and the heap length, so
+            // an identical draw reuses the cached set instead of rebuilding
+            // and re-sorting it (see `RemirrorThreadCache::checked_slots`).
+            let mut table_base_indices: [usize; REMIRROR_MAX_TABLES] = [0; REMIRROR_MAX_TABLES];
+            let mut table_base_index_count = 0usize;
             for &(_, table_heap, base_index) in table_bases {
                 if table_heap == heap_id {
-                    let end = base_index.saturating_add(HEAD_SLOTS).min(heap_len);
-                    for slot in base_index.min(heap_len)..end {
-                        checked[checked_count] = slot;
-                        checked_count += 1;
-                    }
+                    table_base_indices[table_base_index_count] = base_index;
+                    table_base_index_count += 1;
                 }
             }
-            let checked_slice = &mut checked[..checked_count];
-            checked_slice.sort_unstable();
-            let mut write = 0usize;
-            for read in 0..checked_slice.len() {
-                let value = checked_slice[read];
-                if write == 0 || value != checked_slice[write - 1] {
-                    checked_slice[write] = value;
-                    write += 1;
-                }
-            }
-            let checked_slice = &checked_slice[..write.min(MAX_CHECKED_SLOTS)];
+            table_base_indices[..table_base_index_count].sort_unstable();
+            // Candidate slots, written only as far as used: the head range
+            // plus at most REMIRROR_HEAD_SLOTS per bound table, so the count
+            // is fixed before dedup/cap. The uninitialized tail is never read.
+            let mut candidates =
+                [std::mem::MaybeUninit::uninit(); REMIRROR_MAX_CANDIDATE_SLOTS];
+            let checked_count = REMIRROR_CACHE.with_borrow_mut(|cache| {
+                cache.checked_slots(
+                    heap_id,
+                    heap_len,
+                    &table_base_indices[..table_base_index_count],
+                    &mut candidates,
+                )
+            });
+            // Only the first `checked_count` candidates were written.
+            let checked_slice = unsafe {
+                std::slice::from_raw_parts(candidates.as_ptr() as *const usize, checked_count)
+            };
 
             let mut heap_changed = false;
             for &slot in checked_slice {
@@ -983,6 +1230,115 @@ mod root_binding_tests {
         assert_eq!(dst_bindings.table_revisions[0], Some(2));
         // The source heap was only learned from, never changed.
         assert_eq!(g.descriptor_heap_guest_epoch(src), Some(0));
+    }
+
+    /// A repeated identical draw reuses the checked-slot set and the decoded
+    /// table base instead of rebuilding them, while a plain-store record
+    /// update still re-mirrors: the set depends only on the heap, base
+    /// indices and heap length, never on the records, so record changes must
+    /// not force a rebuild but must still be seen.
+    #[test]
+    fn repeated_identical_draw_reuses_checked_slots_and_plain_store_remirrors() {
+        use crate::memory::MemoryPermissions;
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        let mut texture = |g: &mut GraphicsContext| {
+            g.create_committed_resource(
+                device,
+                ResourceDesc {
+                    dimension: ResourceDimension::Texture2D,
+                    width: 64,
+                    height: 64,
+                    depth_or_array_size: 1,
+                    mip_levels: 1,
+                    format_rgba8: true,
+                },
+                ResourceStates::COMMON,
+                None,
+            )
+            .unwrap()
+        };
+        let tex_a = texture(&mut g);
+        let tex_b = texture(&mut g);
+        let heap = g
+            .create_com_descriptor_heap_at(device, 0, 4, true, Some(0x20_000))
+            .unwrap();
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x20_000, 0x2000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let srv = ShaderResourceViewDesc {
+            format: 28,
+            view_dimension: SrvDimension::Texture2D,
+            most_detailed_mip: 0,
+            mip_levels: 1,
+        };
+        let slot0 = g.cpu_descriptor_handle_for_heap_start(heap).unwrap();
+        let slot1 = CpuDescriptorHandle(slot0.0 + 32);
+        let record_a = [0xa5u8; 32];
+        memory.write_bytes(0x20_000, &record_a).unwrap();
+        g.create_shader_resource_view(tex_a, &srv, slot0).unwrap();
+        memory.write_bytes(0x20_020, &[0x5au8; 32]).unwrap();
+        g.create_shader_resource_view(tex_b, &srv, slot1)
+            .unwrap();
+
+        let mut bindings = TableBindings::default();
+        bindings.srv_heap = Some(heap.id);
+        bindings.tables[0] = Some(g.gpu_descriptor_handle_for_heap_start(heap).unwrap());
+        bindings.table_revisions[0] = Some(g.descriptor_heap_revision(heap).unwrap());
+
+        // First draw builds (and sorts) the set and decodes the base.
+        g.remirror_bound_descriptor_tables(&mut bindings, &memory);
+        let sorts = remirror_sort_count();
+        let decodes = remirror_decode_count();
+        // The identical draw reuses both memos.
+        g.remirror_bound_descriptor_tables(&mut bindings, &memory);
+        assert_eq!(
+            remirror_sort_count(),
+            sorts,
+            "identical draw must not re-sort the checked-slot set"
+        );
+        assert_eq!(
+            remirror_decode_count(),
+            decodes,
+            "identical draw must not re-decode the table base"
+        );
+
+        // A plain store changes a record with no device call: the checked
+        // set is unchanged (no rebuild) but the slot must still re-mirror.
+        let revision_before = g.descriptor_heap_revision(heap).unwrap();
+        let epoch_before = g.descriptor_heap_guest_epoch(heap);
+        memory.write_bytes(0x20_020, &record_a).unwrap();
+        g.remirror_bound_descriptor_tables(&mut bindings, &memory);
+        assert_eq!(
+            remirror_sort_count(),
+            sorts,
+            "a record change must not rebuild the checked-slot set"
+        );
+        assert_eq!(remirror_decode_count(), decodes);
+        assert!(
+            g.descriptor_heap_revision(heap).unwrap() > revision_before,
+            "plain-store update must advance the heap revision"
+        );
+        assert_eq!(
+            g.descriptor_heap_guest_epoch(heap),
+            epoch_before.map(|epoch| epoch + 1),
+            "plain-store update must advance the heap epoch"
+        );
+        let resolved = g
+            .resolve_binding(
+                &bindings,
+                RequiredBinding::Table {
+                    parameter: 0,
+                    descriptor_offset: 1,
+                },
+                Some(heap.id),
+            )
+            .unwrap();
+        assert!(
+            matches!(resolved, Descriptor::Srv { resource, .. } if resource == tex_a),
+            "plain-store copy must still resolve the copied SRV: {resolved:?}"
+        );
     }
 
     /// An unresolved plain-store change (bytes matching no mirrored
@@ -1738,6 +2094,55 @@ mod root_binding_tests {
         assert_eq!(
             g.check_table_descriptors_live(&g.descriptor_heaps[&heap.id], &ranges, 0),
             Err(GraphicsError::ResourceLifetimeViolation)
+        );
+    }
+
+    /// A table range that names a slot past the heap end fails closed with
+    /// the heap, slot and heap length in the error instead of silently
+    /// skipping the missing slot. In-range slots, including empty ones,
+    /// keep their previous pass behaviour.
+    #[test]
+    fn descriptor_table_check_rejects_named_slot_past_heap_end() {
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        let heap = g
+            .create_com_descriptor_heap_at(device, 0, 4, true, Some(0x20_000))
+            .unwrap();
+        let range = |offset: u32, count: u32| Rts0Range {
+            kind: 0,
+            count,
+            register: 0,
+            space: 0,
+            flags: 0,
+            offset,
+        };
+        // Every slot of the heap is in range, so the check still passes.
+        assert!(
+            g.check_table_descriptors_live(&g.descriptor_heaps[&heap.id], &[range(0, 4)], 0)
+                .is_ok()
+        );
+        // A range starting inside but ending one past the heap must not
+        // silently skip slot 4.
+        let err = g
+            .check_table_descriptors_live(&g.descriptor_heaps[&heap.id], &[range(3, 2)], 0)
+            .unwrap_err();
+        assert_eq!(
+            err,
+            GraphicsError::BackendError(format!(
+                "[descriptor-table] heap={} slot=4 is past heap length 4",
+                heap.id
+            ))
+        );
+        // A base already past the end is named the same way.
+        let err = g
+            .check_table_descriptors_live(&g.descriptor_heaps[&heap.id], &[range(0, 1)], 4)
+            .unwrap_err();
+        assert_eq!(
+            err,
+            GraphicsError::BackendError(format!(
+                "[descriptor-table] heap={} slot=4 is past heap length 4",
+                heap.id
+            ))
         );
     }
 

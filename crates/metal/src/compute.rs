@@ -62,7 +62,18 @@ const MAX_SOURCE_BYTES: usize = 64 * 1024;
 const MAX_IN_FLIGHT: usize = 16;
 /// Upper bound on dispatches packed into one command buffer.
 const MAX_BATCH_COMMANDS: usize = 8;
-const MAX_CACHED_PIPELINES: usize = 16;
+/// Upper bound on cached compute pipelines.
+///
+/// Sized for a frame's pipeline set, not a handful of kernels: a title
+/// frame can touch well over a hundred distinct compute pipelines (culling,
+/// skinning, particles, post-processing and their variants), and every
+/// distinct pipeline beyond this bound is evicted and rebuilt on the next
+/// frame. The previous bound of 16 was smaller than a single frame's set,
+/// so it thrashed. 256 matches the render-side pipeline bound in
+/// `frame.rs`; each entry retains one `MTLComputePipelineState` plus its
+/// key text, and key text stays bounded by the per-entry 64 KiB source
+/// validation and the insert-time budget check.
+const MAX_CACHED_PIPELINES: usize = 256;
 /// Upper bound on memoized compiled libraries. Insertion stops at this bound
 /// (no eviction): later distinct sources compile uncached instead of
 /// displacing entries already held for this device.
@@ -82,6 +93,11 @@ struct CachedPipeline {
     source: Box<str>,
     entry: Box<str>,
     shader_validation: bool,
+    /// Maximum threadgroup width for this pipeline, captured once when the
+    /// pipeline is built. The device and pipeline limits cannot change for
+    /// an immutable pipeline object, so a dispatch reuses this instead of
+    /// querying the device and pipeline again.
+    group_width_limit: usize,
     pipeline: ComputePipeline,
 }
 
@@ -438,8 +454,10 @@ pub struct NativeCompute {
     submissions: Mutex<SubmissionTable>,
     // Idle shared buffers are recycled only after their command reaches a terminal state.
     buffer_pool: Mutex<BufferPool>,
-    // Least recently used first. In-flight submissions retain their own reference.
-    compute_pipelines: Mutex<VecDeque<CachedPipeline>>,
+    // Least recently used first, bounded by MAX_CACHED_PIPELINES. Lookups
+    // compare a stored content id before the full MSL text (see
+    // `ContentIdLru`). In-flight submissions retain their own reference.
+    compute_pipelines: Mutex<ContentIdLru<CachedPipeline>>,
     // Prepared native render pipelines keyed by shader + attachment + blend + sample state.
     render_pipelines: Mutex<HashMap<render::PreparedPipelineKey, Arc<PreparedRenderPipeline>>>,
     // Prepared-pipeline cache counters (see `prepared_pipeline_cache_stats`
@@ -471,8 +489,9 @@ pub struct NativeCompute {
     // registry locks are held only to register/join and to remove the entry,
     // never across compilation or while waiting.
     library_in_flight: Mutex<HashMap<LibraryCacheKey, Arc<SingleflightSlot<CachedLibrary>>>>,
-    compute_pipeline_in_flight:
-        Mutex<HashMap<ComputePipelineKey, Arc<SingleflightSlot<(ComputePipeline, f64, f64)>>>>,
+    compute_pipeline_in_flight: Mutex<
+        HashMap<ComputePipelineKey, Arc<SingleflightSlot<(ComputePipeline, usize, f64, f64)>>>,
+    >,
     render_pipeline_in_flight: Mutex<
         HashMap<render::PreparedPipelineKey, Arc<SingleflightSlot<Arc<PreparedRenderPipeline>>>>,
     >,
@@ -871,7 +890,7 @@ impl NativeCompute {
                 queue,
                 submissions: Mutex::default(),
                 buffer_pool: Mutex::default(),
-                compute_pipelines: Mutex::default(),
+                compute_pipelines: Mutex::new(ContentIdLru::new(MAX_CACHED_PIPELINES)),
                 render_pipelines: Mutex::default(),
                 prepared_cache_hits: AtomicUsize::new(0),
                 prepared_cache_misses: AtomicUsize::new(0),
@@ -1095,9 +1114,8 @@ impl NativeCompute {
         }
         autoreleasepool(|_| {
             let start = Instant::now();
-            let (pipeline, library_seconds, pipeline_seconds) =
-                self.prepare_compute_pipeline(source, entry)?;
-            let limit = self.pipeline_group_width_limit(&pipeline);
+            let (pipeline, limit, library_seconds, pipeline_seconds) =
+                self.prepare_compute_pipeline_with_limit(source, entry)?;
             let width = MAX_THREADS_PER_GROUP.min(word_count).min(limit);
             if width == 0 || word_count.div_ceil(width) > MAX_GROUPS {
                 return Err(MetalError::new(

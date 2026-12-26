@@ -8,6 +8,23 @@ exact revision and known limitations.
 
 ### Added
 
+- `XENORA_CXI_IO_TRACE` reports failed `ReadFile` requests with the guest error and offset. Streamed assets now accept offset reads up to 32 MiB without a completion port. Writes and pipes retain their 1 MiB limit.
+
+- The executor gate now wakes waiting readers when queued writers finish,
+  with a separate wakeup for writers recovering from a timeout.
+
+- The experimental direct executor runs guest workers on dedicated host threads.
+  Workers run DLL thread notifications, park
+  on pending waits and signal completed thread handles during execution.
+  The executor services queued callbacks and audio during main-thread waits and reports
+  graphics pump errors and worker stop reasons. The controller checks for
+  the guest's menu listener even when tracing is off. Account-picker rendering
+  remains unverified.
+
+- DLL thread notifications now count in-flight sequences instead of holding one boolean, so an overlapping attach cannot clear another sequence's exclusion, and `begin_thread_notification_overlapping` can start a second attach after a bounded retry. The ordinary start still refuses a second notification; the scheduler half that waits before using the overlap is not applied because `scheduler.rs` is owned by another change. Verified by the module notification tests (5 passed); no PE or GPU run.
+
+- ttdb file-open diagnostics: `[file-path]` now logs every `ttdb` path the file entrances read, and a capped `[ttdb-open]` trace records each `CreateFile` attempt on the text database set with its access/share/disposition/flags, the resolved drive key, admission refusals and the opened handle (`crates/loader/src/services/files_parts/{paths,create_file}.rs`). Verified by the drive-letter tests (4 passed) and three bounded title runs (180 s, 300 s, 600 s, each killed and its process group verified gone) in which no ttdb path was ever requested; the runs made no GPU work claim.
+
 - APC and DLL-notification safe points for a continuous guest body: a body that never returns to a scheduler can poll one safe point at each translated-block boundary or before it blocks. Queued user APCs are taken together with the wait they interrupt under one thread-table hold, the table is released before the APC task is built, and APCs stay queued while a DLL thread notification is in flight. `begin_apc` now goes through the same safe point, so alertable waits keep the notification ordering. Verified by three new loader unit tests (a direct body taking the APC at its next boundary, a blocked body taking it at the block wait, and notification priority); the threads suite is 35 passed and the events suite 60 passed. No PE or GPU run was made.
 
 - The CLI now wires `xenora-userdata` in: `xenora game where|list` resolves a title's directory from `MicrosoftGame.config`/PE metadata, `xenora config get|set|list` edits the per-game `config.json`, and `xenora run` feeds per-game/global file values into unset environment switches (environment and CLI still win). Covered by CLI tests for identity, config round-trip, precedence and a corrupt `game.json`.
@@ -122,6 +139,14 @@ exact revision and known limitations.
 
 ### Changed
 
+- Expanded the guest memory region cache and changed address hashing to reduce collisions between regularly spaced allocations. Local lookup benchmarks improved for small working sets and regressed for 4,096 adjacent allocations. Startup performance remains unverified.
+
+- The persistent translation cache is now shared by every engine of a thread family (`Arc<PersistentTranslationCache>` plus the identity in `sibling()`) instead of staying per engine. Before, only the main engine ever consulted the on-disk cache, so the per-thread engines re-translated blocks the main engine had already stored. Verified by `sibling_shares_the_persistent_translation_cache` (Arc identity, identity clone, and detach isolation). It stays opt-in (`XENORA_DBT_CACHE_DIR`): the recorded microbenchmark measured a warm verified hit at about 1,778 ns, slower than plain translation, so defaulting it on needs a cold-versus-warm title measurement first.
+
+- Concurrent execution now sizes the shared JIT code arena to a 1 GiB family default instead of a hard 256 MiB floor, and `XENORA_JIT_CACHE_MIB` accepts 1-1024 (it was clamped to 256, so the override could never exceed the floor). A long title run exhausted the 256 MiB arena (`JitCacheExhausted`) at about 5.1B steps; for scale, the reference native runtime ahead-of-time lifts the same title into roughly 3 GiB of translated code. Verified by the override-range unit test; a title run with the larger arena has been started but not yet reported.
+
+- README: the project-status table now describes the current tree (shared per-thread DBT engines, 1:1 host-thread scheduling with a cooperative fallback, object-condition waits, the parallel wave, multiplane present, XMA2 metadata only, typed SRVs admitted but not all executable, host-memory telemetry, and the added tracing switches), and the badge block was refreshed. `AGENTS.md` now requires pull requests to follow `.github/PULL_REQUEST_TEMPLATE.md`, including a `Closes #<n>` or `No linked issue: <reason>` line and an honest verification table. Documentation only; no code or test change.
+
 - Repository hygiene: the default persistent data root is now neutral, `~/Documents/Xenora/ExampleGame/` (`saves/` for XGameSave and guest settings, `pso-cache/` for the binary archive), instead of a folder named after a third-party title or publisher. `XENORA_SAVE_ROOT`, `XENORA_GUEST_DRIVE_ROOT` and `XENORA_BINARY_ARCHIVE_DIR` still override it. There is no migration: data already written under the old path is no longer found automatically and must be moved by hand. The reference-trace script's environment variables and default paths were also renamed to neutral names (`NATIVE_LAUNCHER`, `WINE_DIR`, `WINE_LAUNCHER`, `GUEST_GAME_EXE`), and title, publisher and sibling-project names in comments and research prose were replaced with neutral wording. External repository URLs in research provenance documents were left unchanged so their citations stay valid.
 
 - Repository hygiene: a third-party title name was replaced with neutral examples in non-functional comments, tests and documentation. Functional Documents save and cache path defaults are unchanged. Commit messages on this branch were rewritten, so its published history is force-updated.
@@ -153,6 +178,30 @@ exact revision and known limitations.
 - Prepared-pipeline recency stamps now live on the cached pipeline itself instead of a global side table, so a cache hit refreshes recency with one relaxed atomic store: the hit path no longer acquires a second mutex or re-hashes the full key right after the cache lookup hashed it. Eviction still chooses the least-recently-used entry, now by scanning the live cache under its lock, so stale side entries cannot exist. A randomized test drives 2,000 mixed insert/hit/evict steps against the previous stamp-map model and asserts the same victim at every eviction; the prepared-cache tests pass (8 passed, 1 ignored). A component microbenchmark of 1,000,000 refreshes over 8,192 keys measured 186.5 → 2.8 ns/touch (66.7×) in a release build and 1430.1 → 15.6 ns/touch (91.7×) in a debug build. Component cost only; no end-to-end frame-rate claim.
 
 ### Fixed
+
+- Menu detection reads the 32-bit event bucket count so adjacent data
+  cannot hide a registered account-picker callback.
+
+- The experimental physical memory reservation path selects its page count alongside the guest memory budget: 63,632 for Series S and 99,776 for Series X. The reservation stays sparse until the guest maps pages.
+
+- Display texture allocation and scoped clears now accept the Series S guest flag value `0x00c00005` alongside `0x00300005`. Other descriptor checks remain in place. This addresses the observed allocation rejection; picker rendering remains unverified.
+- The experimental Series X and Series S display allocator rounds each RGBA8 dimension to whole 128×128 tiles before aligning guest backing to 64 KiB. Host pixel dimensions stay unchanged.
+
+- Multisampled 2D texture footprint queries and placement preflight now size and align through the console layout model instead of a fixed 4 MiB MSAA alignment: the resource flags select the 64 KiB render-target or depth swizzle (or 4 KiB otherwise), dimensions pad to the thin MSAA block, depth-stencil formats place the stencil plane at the next block boundary, and both console presets share the geometry. The observed 1×1 4× MSAA RGBA8 target is 64 KiB and the depth-stencil target 128 KiB, both 64 KiB aligned, so the guest's `0x1857200000` placement passes while genuinely misaligned bases are refused. Verified by the focused shape and preflight unit test; live picker rendering remains unverified.
+
+- Xbox Series S and Series X console behavior now comes from one shared profile selector (`XENORA_CONSOLE=series-s` or `series-x`, default Series X). Registry `ConsoleMode` (`0x60`/`0x64`), DXGI adapter memory split, XMem title-memory budgets, the physical reservation aperture (63,632 or 99,776 pages), system analytics naming and runtime device type all select together for either profile. Unit tests cover both profiles' distinct values; no title run or hardware verification is claimed for the change.
+
+- `CreateCommittedResource` now accepts the observed Xbox READBACK heap record (abstract READBACK type, UNKNOWN CPU-page property, UMA pool L0) while continuing to reject unobserved pool and CPU-page combinations, and the generic committed-resource budget no longer counts CXLIX display surfaces that have their own 256 MiB budget. This removes the `0x1524840c5` startup crash's null callback-table entries caused by READBACK creation returning an error. Verified by the focused loader regression test; a live Series S run remains required to confirm the title reaches the account picker in Xenora.
+
+- The present readback guard no longer measures the resolved frame against a deferred snapshot's deliberately empty pixel buffer. When admission predicted the texture route but the resolve hook refused it (a busy ring slot), the CPU readback returned the full plane and was rejected as a length mismatch, so the cleared black plane was presented instead. The guard now compares against the plane's extent conversion, which admission already proved equals the shadow length. The present-resolve ring also grew from 6 to 12 slots, so it exceeds the 6-packet mailbox plus 3 in-flight presents instead of starving permanently after the first few frames. Verified by `present_resolve_readback_survives_texture_hook_refusal` (fails before the guard change, passes after) and the ring model tests (`2 passed`). A live run then showed zero resolve fallbacks or rejects across 5.5B steps (previously over a thousand fallbacks per run).
+
+- `XMemAllocatePhysicalPages` now admits the `0x180` flag shape the title requests during boot instead of refusing it with `ERROR_NOT_SUPPORTED`, which made the guest assert. The reference model ignores the flag word entirely and Xenora only records it per page (no consumer branches on it), so no mapping behaviour changes; a shape no reference has used stays refused. The flag-validation test covers the new shape.
+
+- The stall breaker no longer self-deadlocks: `arm_word_wake` re-locked the guest thread table that its caller already held (`std::sync::Mutex` is not reentrant), so the first long-parked futex-manager waiter with a readable word hung the scheduler thread under `XENORA_STALL_BREAKER=1`. It is split into `arm_word_wake` (takes the guard) and `arm_word_wake_locked` (runs under the held guard, used by the forced-wake loop). The debug bookkeeping assertion also exempts direct host bodies (`ThreadTable::direct_ids`), which own their thread's CPU outside the ready queue by design and previously tripped `ready_not_queued`. Verified by `cargo check --release -p xenora-loader --all-targets` and the scheduler suite (137 passed); no PE or GPU run was made.
+
+- An address wait under the concurrent executor now hands its slice back instead of sleeping inside the wait while holding the DBT exclusive window. The in-slice Mach ULW park kept the quiescence gate for up to two 100 ms slices per retry, so every other wave slice was held at a block boundary and the guest thread that would store the watched word could not run; the waiter then re-parked forever and the scheduler waited in `SlicePool::dispatch_with` for a completion that never arrived. The 1:1 host-thread stress ring reproduces this on an unmodified checkout (first run) and passes ten of ten runs with only this handback; the concurrent address-wait tests pass. No game-execution claim is made.
+
+- The bounded handle trace (`XENORA_HANDLE_TRACE_RANGE`) no longer samples out inserts and releases. Only waits are thinned (first 200 per handle, then every 1000th); a release or insert always prints. In the phase-sync handshake the main thread had already waited on semaphore D 12,000 times, so the guest's actual `ReleaseSemaphore` at PE `0x1423cf2c4` was assigned sequence 12,001 and silently dropped, making a completed C->D handshake read as "D was never posted". Verified by a focused sampling test; the events suite passes (61).
 
 - A controller profile text with a leading UTF-8 byte-order mark is now read instead of being rejected as a bad header, so a profile saved by an editor that writes a BOM is not refused and the pad keeps its intended mapping. Verified by a focused profile-format test: the marked and unmarked texts parse to the same profile, and the profile-format suite passes (10).
 

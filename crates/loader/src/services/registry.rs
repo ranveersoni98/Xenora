@@ -21,11 +21,7 @@ const OEM_KEY_PATH: &str = "SOFTWARE\\MICROSOFT\\WINDOWS NT\\CURRENTVERSION\\OEM
 const CONSOLE_MODE_VALUE: &str = "CONSOLEMODE";
 
 fn console_mode_value() -> u32 {
-    if std::env::var_os("XENORA_CONSOLE").is_some_and(|v| v == "series-s") {
-        0x60
-    } else {
-        0x64
-    }
+    crate::console_profile::ConsoleProfile::from_env().console_mode()
 }
 const ROOTS: [u32; 5] = [
     0x8000_0000, // HKEY_CLASSES_ROOT

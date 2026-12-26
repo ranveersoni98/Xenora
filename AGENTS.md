@@ -55,6 +55,12 @@ A coding agent claims in the name of the person it works for and follows the sam
 - Omit trivial formatting and intermediate steps unless they materially affect maintainability. Keep unreleased changes under `[Unreleased]` until a release is authorized.
 - Before concluding the task, check whether the changelog needs an update and make it when warranted. Rewrite historical entries only to correct factual errors. Preserve existing content when tightening the prose.
 
+## Pull requests
+
+- Open every pull request using `.github/PULL_REQUEST_TEMPLATE.md`, keeping all of its sections: `Summary`, `Implementation and evidence`, `Verification` (with the check table filled from actual commands and outcomes), `Compatibility and limitations`, `Checklist` and `AI assistance`.
+- Link the issue with `Closes #<n>`, or write `No linked issue: <reason>` when there is none. The description check fails a pull request that omits a section or the issue line, so fill the template rather than writing free-form prose.
+- Never check a checklist box for work that was not done, and never report a skipped or unrun test as passing.
+
 ## Public documentation and terminology
 
 - Write public documentation so readers can understand it without earlier agent conversations. Keep `README.md` and `docs/README.md` accessible to new contributors.
@@ -88,3 +94,8 @@ Preserve the configured Git author and committer identity.
 ## Ownership
 
 Xbox and claims owns public console research. ISA owns the decoder and oracle fixtures. Compiler owns the parser, IR and MSL. Metal owns the native GPU backend. Testing owns the independent reference and fixture validation. Infrastructure owns shared Cargo configuration, policies and the CPU boundary. R1 independently audits claims and release evidence. R2 independently validates semantic expectations and mutation results.
+
+## Naming in committed material
+
+- Never mention the explicit name of any game, or of any sibling reference project, in committed material - code, comments, docs, commit messages or PR text. Use "the title", "the game", or describe the behaviour instead.
+- This includes short forms and abbreviations of a title, and project names used as provenance. If a name is genuinely needed for clarity, it belongs only in untracked local notes or under artifacts/.

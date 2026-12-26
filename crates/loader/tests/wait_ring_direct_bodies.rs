@@ -17,9 +17,9 @@
 //!
 //! A waker thread lets a whole round arrive, signals every waiter, and waits
 //! for the round to drain before the next one. Every round therefore checks
-//! out all 32 records and parks all 32 bodies at once. If the runtime loses a
-//! wake, a worker never returns from its wait, the round never drains, and the
-//! run cannot halt.
+//! out all 32 records and brings all 32 bodies to their wait. If the runtime
+//! loses a wake, a worker never returns from its wait, the round never
+//! drains, and the run cannot halt.
 //!
 //! After the threads exit the test asserts the ring is whole again: the free
 //! count is back to 32, the checked-out count is zero, no record bit remains

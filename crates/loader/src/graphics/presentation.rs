@@ -16,8 +16,9 @@ fn present_resolve_switch() -> bool {
 #[link(name = "System")]
 unsafe extern "C" {
     /// CommonCrypto's SHA-256; on Apple Silicon it runs the ARMv8 SHA2
-    /// instructions, while the RustCrypto backend built here is software
-    /// only.
+    /// instructions, as does the RustCrypto backend built here when sha2's
+    /// `asm-aarch64` feature is enabled (it falls back to software on CPUs
+    /// without the instructions).
     fn CC_SHA256(data: *const u8, len: u32, md: *mut u8) -> *mut u8;
 }
 
@@ -3455,19 +3456,36 @@ impl GraphicsContext {
                                 // of the match below applies the frame.
                                 None if texture_routed => {}
                                 None => reject = Some("no token readback callback".to_string()),
-                                Some(cb) => match cb(&token) {
-                                    Ok(bytes) if bytes.len() == snapshot.pixels.len() => {
-                                        raw = Some(bytes);
+                                Some(cb) => {
+                                    // A deferred snapshot's `pixels` are
+                                    // empty by construction (admission
+                                    // above fills them only when the
+                                    // texture route is not predicted), so
+                                    // the readback is measured against the
+                                    // plane's extent conversion, exactly
+                                    // what admission proved equals the
+                                    // shadow length - never against that
+                                    // deferred buffer.
+                                    let expected = snapshot
+                                        .width
+                                        .checked_mul(snapshot.height)
+                                        .and_then(|n| {
+                                            n.checked_mul(snapshot.conversion.bytes_per_texel())
+                                        });
+                                    match cb(&token) {
+                                        Ok(bytes) if expected == Some(bytes.len()) => {
+                                            raw = Some(bytes);
+                                        }
+                                        Ok(bytes) => {
+                                            reject = Some(format!(
+                                                "readback {} bytes != plane {} bytes",
+                                                bytes.len(),
+                                                expected.unwrap_or(0)
+                                            ))
+                                        }
+                                        Err(e) => reject = Some(format!("readback failed: {e:?}")),
                                     }
-                                    Ok(bytes) => {
-                                        reject = Some(format!(
-                                            "readback {} bytes != plane {} bytes",
-                                            bytes.len(),
-                                            snapshot.pixels.len()
-                                        ))
-                                    }
-                                    Err(e) => reject = Some(format!("readback failed: {e:?}")),
-                                },
+                                }
                             }
                         }
                     }
@@ -5856,6 +5874,61 @@ mod multiplane_present_tests {
             seen.lock().unwrap()[1],
             (vec![77u8; 16], 2, 2, 22, Some(dst))
         );
+        assert_eq!(g.resources[&dst].data, vec![77u8; 16]);
+    }
+
+    #[test]
+    fn present_resolve_readback_survives_texture_hook_refusal() {
+        // The texture route is predicted at admission (so the snapshot's
+        // pixels are deferred and empty) but the hook refuses, as the live
+        // run's busy ring does. The CPU readback then returns the full
+        // plane; it must be applied, not rejected against the deferred
+        // empty buffer, or the cleared plane is presented (a black frame).
+        let _guard = PRESENT_RESOLVE_ENV_LOCK.lock().unwrap();
+        let (mut g, queue, dst, src) = present_resolve_setup();
+        let seen: Arc<Mutex<Vec<(Vec<u8>, usize, usize, u64, Option<GraphicsHandle>)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let seen_presenter = Arc::clone(&seen);
+        g.set_resource_presenter(move |pixels, width, height, sequence, handle| {
+            seen_presenter
+                .lock()
+                .unwrap()
+                .push((pixels.to_vec(), width, height, sequence, handle));
+            Ok(())
+        });
+        let plane = |resource| PresentPlane {
+            guest_index: 0,
+            token: 0,
+            count: 1,
+            resources_null: false,
+            resource,
+            colour_space: 0,
+        };
+        // Ring slot busy: the route is predicted but the hook refuses.
+        g.set_present_resolve_texture_hook(|_, _, _, _, _, _| {
+            Err(GraphicsError::InvalidDescriptor)
+        });
+        // Sequence 21 is past the sampled window (first eight and every
+        // 120th always present pixels).
+        g.present_sequence = 20;
+        g.phoenix_v36_8_draw_seq = 5;
+        g.phoenix_v16_msaa
+            .get_mut(&src)
+            .unwrap()
+            .phoenix_v36_8_draw_seq = 5;
+        g.phoenix_v36_8_present_source = Some((src, 5));
+        unsafe { std::env::set_var("XENORA_PHOENIX_V36_8_PRESENT_RESOLVE", "1") };
+
+        g.present_display_planes(queue, &[plane(dst)]).unwrap();
+        unsafe { std::env::remove_var("XENORA_PHOENIX_V36_8_PRESENT_RESOLVE") };
+        *PRESENT_RESOLVE_TEXTURE_HOOK
+            .get_or_init(|| std::sync::Mutex::new(None))
+            .lock()
+            .unwrap() = None;
+
+        // The 2x2 RGBA8 plane is 16 bytes: the readback must reach the
+        // presenter and fill the shadow, despite the deferred snapshot.
+        assert_eq!(seen.lock().unwrap()[0].0, vec![77u8; 16]);
         assert_eq!(g.resources[&dst].data, vec![77u8; 16]);
     }
 

@@ -1517,6 +1517,26 @@ impl GraphicsContext {
                     let slice = words
                         .get(first as usize..end as usize)
                         .ok_or(GraphicsError::InvalidDescriptor)?;
+                    // Diagnostic: a draw whose shader output is all zero can
+                    // be explained by an all-zero constant slice. Name the
+                    // first dwords so a black draw is attributable to the
+                    // constants rather than to the shader. Trace-gated,
+                    // throttled, read-only.
+                    if std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
+                        static CONST_DATA: std::sync::atomic::AtomicUsize =
+                            std::sync::atomic::AtomicUsize::new(0);
+                        if CONST_DATA.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
+                            let head: Vec<u32> = slice.iter().take(8).copied().collect();
+                            eprintln!(
+                                "[PHOENIX-V44-CONST-DATA] vis={} parameter={} first={} words={} nonzero={} head={head:08x?}",
+                                b.visibility,
+                                parameter,
+                                first,
+                                slice.len(),
+                                slice.iter().filter(|w| **w != 0).count(),
+                            );
+                        }
+                    }
                     let mut bytes = Vec::with_capacity(slice.len() * 4);
                     for w in slice {
                         bytes.extend_from_slice(&w.to_le_bytes());
@@ -1888,6 +1908,33 @@ impl GraphicsContext {
                     return Err(GraphicsError::InvalidDescriptor);
                 }
             };
+            // Diagnostic: attribute a uniformly-black V44 draw to the bytes
+            // actually handed to Metal for each bound stream. Covers root
+            // constants, direct CBVs and table CBVs alike; trace-gated,
+            // read-only and capped.
+            if std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
+                static BIND_DATA: std::sync::atomic::AtomicUsize =
+                    std::sync::atomic::AtomicUsize::new(0);
+                if BIND_DATA.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 32 {
+                    let nonzero = bytes
+                        .chunks_exact(4)
+                        .filter(|w| w.iter().any(|byte| *byte != 0))
+                        .count();
+                    let head: Vec<u32> = bytes
+                        .chunks_exact(4)
+                        .take(8)
+                        .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
+                        .collect();
+                    eprintln!(
+                        "[PHOENIX-V44-BIND-DATA] slot={} vis={} bytes={} source={:?} nonzero={} head={head:08x?}",
+                        b.metal,
+                        b.visibility,
+                        b.bytes,
+                        b.source,
+                        nonzero
+                    );
+                }
+            }
             streams.push(AbiBufferStream {
                 slot: b.metal,
                 bytes,

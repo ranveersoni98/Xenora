@@ -207,6 +207,47 @@ fn concurrent_reads_and_opens_are_race_free() {
 }
 
 #[test]
+fn positional_reads_return_exact_bytes_and_stay_independent_across_threads() {
+    let temp = TempRoot::new();
+    let root = temp.package("game");
+    let data: Vec<u8> = (0..8192u32).map(|index| (index % 251) as u8).collect();
+    write(&root.join("stream.bin"), &data);
+    let vfs = PackageVfs::new(vec![mount('D', root)]).unwrap();
+    let file = vfs.open_file(r"D:\stream.bin").unwrap();
+    assert_eq!(file.size().unwrap(), data.len() as u64);
+
+    let slice = file.read_at(1234, 16).unwrap();
+    assert_eq!(slice, data[1234..1250], "exact bytes at a nonzero offset");
+    assert_eq!(
+        file.read_all().unwrap(),
+        data,
+        "a positional read leaves the sequential cursor at the start"
+    );
+
+    let short = file.read_at(data.len() as u64 - 4, 16).unwrap();
+    assert_eq!(short, data[data.len() - 4..], "a read is clamped to EOF");
+    assert!(file.read_at(data.len() as u64 + 8, 16).unwrap().is_empty());
+
+    let shared = Arc::new(file);
+    let data = Arc::new(data);
+    let mut threads = Vec::new();
+    for &(offset, len) in &[(0u64, 1024usize), (4096u64, 2048usize)] {
+        let file = Arc::clone(&shared);
+        let data = Arc::clone(&data);
+        threads.push(std::thread::spawn(move || {
+            let expected = &data[offset as usize..offset as usize + len];
+            for _ in 0..64 {
+                assert_eq!(file.read_at(offset, len).unwrap(), expected);
+            }
+        }));
+    }
+    for thread in threads {
+        thread.join().unwrap();
+    }
+    assert_eq!(shared.read_all().unwrap(), *data);
+}
+
+#[test]
 fn ten_thousand_open_close_cycles_leave_handle_table_reusable() {
     let temp = TempRoot::new();
     let root = temp.package("game");

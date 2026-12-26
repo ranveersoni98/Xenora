@@ -18,6 +18,7 @@ use crate::dbt_pressure::{
     CachePressure, MemoryProfile, PressureSample, current_pressure, watch_host_pressure,
 };
 use crate::jit::{JitBlock, JitBranchSite, JitError, SharedCodeArena};
+use std::sync::Arc;
 use crate::memory::{GuestMemory, MemoryError, MemoryPermissions, SharedMemory};
 use crate::memory_ledger;
 use crate::x86_decode::{
@@ -1265,6 +1266,38 @@ mod shared_reclamation_tests {
         assert!(!engine.pressure_retires_pending_link);
         assert_eq!(missed, 0x1000 as *mut LinkSlot);
     }
+
+    /// A sibling must see the same persistent translation cache as the
+    /// engine that attached it: per-engine copies meant only the main
+    /// engine ever consulted the on-disk cache.
+    #[test]
+    fn sibling_shares_the_persistent_translation_cache() {
+        use crate::dbt_cache::{CacheLimits, PersistentTranslationCache, default_identity};
+        let mut engine = engine_with_translation();
+        let root = std::env::temp_dir().join(format!(
+            "xenora-sibling-cache-{}",
+            std::process::id()
+        ));
+        let code = [0xB8, 0x01, 0x00, 0x00, 0x00, 0xF4]; // mov eax, 1; hlt
+        let identity = default_identity(&code);
+        engine.attach_persistent_cache(
+            PersistentTranslationCache::open(&root, CacheLimits::default()).unwrap(),
+            identity.clone(),
+        );
+        let mut sibling = engine.sibling();
+        let parent = engine.persistent_cache.as_ref().unwrap();
+        let child = sibling.persistent_cache.as_ref().unwrap();
+        assert!(
+            std::sync::Arc::ptr_eq(parent, child),
+            "the family must share one cache store"
+        );
+        assert_eq!(sibling.cache_identity.as_ref(), Some(&identity));
+        // Detaching on one engine must not blind the other.
+        sibling.detach_persistent_cache();
+        assert!(engine.persistent_cache.is_some());
+        assert!(engine.cache_identity.is_some());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
 
 #[cfg(test)]
@@ -1505,7 +1538,10 @@ pub struct DbtEngine {
     exited: Option<u32>,
     /// Optional on-disk translations. Only blocks the emitter proved portable
     /// are stored, and every restored block is verified before publication.
-    persistent_cache: Option<PersistentTranslationCache>,
+    /// Shared (`Arc`) with every sibling engine: the cache is one
+    /// internally synchronized store for the whole process, and a per-engine
+    /// copy meant only the main engine ever consulted it.
+    persistent_cache: Option<Arc<PersistentTranslationCache>>,
     cache_identity: Option<CacheIdentity>,
     last_persistent_cache_error: Option<String>,
 }
@@ -1581,6 +1617,12 @@ impl DbtEngine {
         sibling.family_code_pages = Some(family);
         sibling.services = self.services.clone();
         sibling.import_registry = self.import_registry.clone();
+        // The persistent translation cache is one synchronized store for the
+        // process: every engine of the family must be able to consult it, or
+        // per-thread engines re-translate what the main engine already has
+        // on disk. Only the last error latch stays per engine.
+        sibling.persistent_cache = self.persistent_cache.clone();
+        sibling.cache_identity = self.cache_identity.clone();
         sibling.linking = self.linking;
         sibling.native_branch_publication = self.native_branch_publication;
         sibling.report_memory = self.report_memory;
@@ -1671,8 +1713,14 @@ impl DbtEngine {
         // documented maximum unless the operator chose a size; the
         // publication limit starts at capacity and stays family-wide
         // because every sibling clones this same arena.
+        //
+        // The 1 GiB family floor replaced a 256 MiB one after a long title
+        // run exhausted it (`JitCacheExhausted`) at ~5.1B steps. For scale,
+        // the reference native runtime ahead-of-time lifts the same title
+        // into about 3 GiB of translated code, so even 1 GiB is a small
+        // fraction of what the guest's code actually needs.
         if crate::scheduler::concurrent_execution() {
-            let family = hosted_jit_capacity(host_ram, Some("256"));
+            let family = hosted_jit_capacity(host_ram, Some("1024"));
             capacity = capacity.max(family);
         }
         let mut engine = Self::new(capacity)?;
@@ -2139,7 +2187,7 @@ impl DbtEngine {
         cache: PersistentTranslationCache,
         identity: CacheIdentity,
     ) {
-        self.persistent_cache = Some(cache);
+        self.persistent_cache = Some(Arc::new(cache));
         self.cache_identity = Some(identity);
         self.last_persistent_cache_error = None;
     }
@@ -2722,6 +2770,34 @@ impl DbtEngine {
                                     words[1],
                                     words[2],
                                     words[3]
+                                );
+                            }
+                            if std::env::var_os("XENORA_WATCH_RIP_DEREF_RSI").is_some_and(|v| v == "1") {
+                                let rsi = cpu.get(crate::cpu::Register::Rsi);
+                                let rsp = cpu.get(crate::cpu::Register::Rsp);
+                                let rd = |off: u64| {
+                                    access.read().read_u64(rsi.wrapping_add(off)).unwrap_or(0)
+                                };
+                                let sd = |off: u64| {
+                                    access.read().read_u64(rsp.wrapping_add(off)).unwrap_or(0)
+                                };
+                                eprintln!(
+                                    "[watch-rip-obj] rip={rip:#x} hits={} rsi={rsi:#x} buf={:#x},{:#x},{:#x} c25a0={:#x} c25a4={:#x} c25a8={:#x} c25ac={:#x} c25b0={:#x} c25b4={:#x} stack88={:#x} stack58={:#x} stack68={:#x} stack70={:#x} stack60={:#x}",
+                                    n + 1,
+                                    rd(0x1d0),
+                                    rd(0x1d8),
+                                    rd(0x1e0),
+                                    rd(0x5a0) & 0xffff_ffff,
+                                    rd(0x5a4) & 0xffff_ffff,
+                                    rd(0x5a8) & 0xffff_ffff,
+                                    rd(0x5ac) & 0xffff_ffff,
+                                    rd(0x5b0) & 0xffff_ffff,
+                                    rd(0x5b4) & 0xffff_ffff,
+                                    sd(0x88),
+                                    sd(0x58),
+                                    sd(0x68),
+                                    sd(0x70),
+                                    sd(0x60)
                                 );
                             }
                         }

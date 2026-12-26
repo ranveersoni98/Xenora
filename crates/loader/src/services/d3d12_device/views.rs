@@ -2316,7 +2316,8 @@ mod view_resolve_cache_tests {
             heap_type: 2,
             base,
             slots: vec![None; slots],
-            dsv_views: vec![None; slots],
+            // RTV heaps carry no DSV metadata.
+            dsv_views: Vec::new(),
         }
     }
 

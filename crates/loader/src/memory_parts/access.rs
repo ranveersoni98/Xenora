@@ -173,7 +173,12 @@ impl GuestMemory {
     /// two pages sharing a slot evict each other, and validation decides.
     fn region_hit_slot(address: u64) -> usize {
         let page = (address >> 12) as usize;
-        (page ^ (page >> 4)) & (REGION_HIT_SLOTS - 1)
+        // Dynamic allocations start on 64 KiB boundaries. Mix their
+        // allocation numbers, including high bits so that equal offsets
+        // in widely spaced allocations do not all evict one another.
+        let allocation = page >> 4;
+        let folded = allocation ^ (allocation >> 16);
+        (page ^ folded ^ (folded >> 8)) & (REGION_HIT_SLOTS - 1)
     }
 
     /// The cached candidate for `address`, if it is provably the region
@@ -1717,6 +1722,60 @@ pub(crate) struct SharedMemory<'a> {
     memory: &'a GuestMemory,
 }
 
+/// Shared-memory view passed to the interpreter fallback semantics from a
+/// shared slice, so fallback instructions execute without a global exclusive
+/// window. Writes that need non-dense backing (or guard-page consumption) are
+/// refused with a typed error; the caller then retries under an exclusive
+/// window.
+pub(crate) struct SharedExecMemory<'a> {
+    shared: SharedMemory<'a>,
+}
+
+impl<'a> SharedExecMemory<'a> {
+    pub(crate) fn new(memory: &'a GuestMemory) -> Self {
+        Self {
+            shared: SharedMemory::new(memory),
+        }
+    }
+}
+
+impl crate::x86_exec::ExecMemory for SharedExecMemory<'_> {
+    fn guest_read_bytes(&mut self, address: u64, dst: &mut [u8]) -> Result<(), MemoryError> {
+        self.shared.read_bytes(address, dst)
+    }
+
+    fn guest_write_bytes(&mut self, address: u64, src: &[u8]) -> Result<(), MemoryError> {
+        self.shared.write_bytes(address, src)
+    }
+
+    fn guest_xchg(
+        &mut self,
+        address: u64,
+        new: &[u8],
+        old: &mut [u8],
+    ) -> Result<(), MemoryError> {
+        let len = new.len();
+        debug_assert_eq!(len, old.len());
+        self.shared.atomic_rmw(address, len, |bytes| {
+            old.copy_from_slice(bytes);
+            bytes.copy_from_slice(new);
+            ((), true)
+        })
+    }
+
+    fn can_write(&self, address: u64, len: usize) -> bool {
+        self.shared.can_write(address, len)
+    }
+
+    fn read_time_stamp_counter(&mut self) -> Option<u64> {
+        None
+    }
+
+    fn as_guest_memory_mut(&mut self) -> Option<&mut GuestMemory> {
+        None
+    }
+}
+
 impl<'a> SharedMemory<'a> {
     pub(crate) fn new(memory: &'a GuestMemory) -> Self {
         Self { memory }
@@ -1780,6 +1839,68 @@ impl<'a> SharedMemory<'a> {
         Ok(())
     }
 
+    /// Atomic read-modify-write over a single dense region: resolve the span
+    /// with write permission, take the region's own write lock, let
+    /// `update` read and rewrite the bytes in place, and report the store to
+    /// the same hooks as [`Self::write_bytes`]. `update` returns the
+    /// caller's result and whether it changed the bytes. A span that is not
+    /// one dense piece of at most 16 bytes (or any non-dense backing) is
+    /// refused whole with `dense-shared`, so the dispatcher retries the
+    /// instruction under an exclusive window instead of tearing the update.
+    pub(crate) fn atomic_rmw<R>(
+        &self,
+        address: u64,
+        len: usize,
+        update: impl FnOnce(&mut [u8]) -> (R, bool),
+    ) -> Result<R, MemoryError> {
+        if len > 16 {
+            return Err(MemoryError::PermissionViolation {
+                address,
+                required: "dense-shared",
+            });
+        }
+        let pieces = self
+            .memory
+            .resolve_stacked(address, len, Some("write"))?;
+        #[cfg(debug_assertions)]
+        self.oracle(address, len, pieces.as_slice());
+        let &[(index, offset, take)] = pieces.as_slice() else {
+            return Err(MemoryError::PermissionViolation {
+                address,
+                required: "dense-shared",
+            });
+        };
+        if take != len {
+            return Err(MemoryError::PermissionViolation {
+                address,
+                required: "dense-shared",
+            });
+        }
+        let RegionData::Dense(bytes) = &self.memory.regions[index].data else {
+            return Err(MemoryError::PermissionViolation {
+                address,
+                required: "dense-shared",
+            });
+        };
+        let mut stored = [0u8; 16];
+        let (result, wrote) = bytes.with_exclusive(|vec| {
+            let slice = &mut vec[offset..offset + take];
+            let (result, wrote) = update(slice);
+            if wrote {
+                stored[..take].copy_from_slice(slice);
+            }
+            (result, wrote)
+        });
+        if wrote {
+            crate::graphics::note_cpu_store(self.memory, address, take);
+            crate::host_threads::note_guest_store(address, take as u64);
+            if interp_va_watch_possible() {
+                crate::dbt::watch_interp_access("store", address, &stored[..take]);
+            }
+        }
+        Ok(result)
+    }
+
     /// Little-endian 32-bit shared read.
     pub(crate) fn read_u32(&self, address: u64) -> Result<u32, MemoryError> {
         let mut buf = [0u8; 4];
@@ -1802,6 +1923,13 @@ impl<'a> SharedMemory<'a> {
     /// Little-endian 64-bit shared write.
     pub(crate) fn write_u64(&self, address: u64, value: u64) -> Result<(), MemoryError> {
         self.write_bytes(address, &value.to_le_bytes())
+    }
+
+    /// Whether the complete span is writable. The region table and its
+    /// permission bits are immutable while a shared permit is held, so the
+    /// exclusive handle's check is safe to read from a shared slice.
+    pub(crate) fn can_write(&self, address: u64, len: usize) -> bool {
+        self.memory.can_write(address, len)
     }
 
     /// Debug-only replay oracle: the span the shared path just resolved must

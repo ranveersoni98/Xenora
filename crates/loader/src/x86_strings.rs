@@ -8,8 +8,8 @@
 //! is reserved and ignored.
 
 use crate::cpu::{CpuState, ExitReason, RFlags, Register};
-use crate::memory::GuestMemory;
 use crate::x86_decode::Insn;
+use crate::x86_exec::ExecMemory;
 use crate::x86_simd::{lane, read_rm};
 use crate::x86_table::Op;
 
@@ -102,9 +102,9 @@ fn aggregate(elements: Elements, imm: u64, a: Fragment, b: Fragment) -> u32 {
     result
 }
 
-pub(crate) fn execute(
+pub(crate) fn execute<M: ExecMemory>(
     cpu: &mut CpuState,
-    memory: &mut GuestMemory,
+    memory: &mut M,
     insn: &Insn,
 ) -> Result<(), ExitReason> {
     let (explicit, index) = match insn.op {

@@ -52,6 +52,11 @@ const MAX_WORKER_OUTPUT_BYTES: usize = MAX_STORAGE_PENDING_OUTPUT_BYTES + MAX_ST
 
 static NEXT_STORAGE_QUEUE_ID: AtomicU64 = AtomicU64::new(1);
 
+/// Idle capacity the per-thread file read buffer may retain. A larger
+/// transfer shrinks back to this bound when it finishes, while smaller reads
+/// keep reusing the warm allocation without reallocating.
+const FILE_READ_BUFFER_MAX_IDLE_BYTES: usize = 8 * 1024 * 1024;
+
 thread_local! {
     /// Per-thread source buffer for compressed file requests. Each storage
     /// worker (and the inline caller) keeps one warm allocation across jobs
@@ -1593,11 +1598,23 @@ impl StorageFactory {
                 // worker's warm read buffer serves every job it runs.
                 FILE_READ_BUFFER.with(|buffer| {
                     let mut buffer = buffer.borrow_mut();
-                    let encoded = file
-                        .file
-                        .read_range_into(*offset, request.source_len, &mut buffer)
-                        .map_err(StorageFailure::Read)?;
-                    Self::decode_compressed(request, encoded)
+                    let decoded =
+                        match file
+                            .file
+                            .read_range_into(*offset, request.source_len, &mut buffer)
+                        {
+                            Ok(encoded) => Self::decode_compressed(request, encoded),
+                            Err(error) => Err(StorageFailure::Read(error)),
+                        };
+                    // Keep the warm allocation for steady-state small reads,
+                    // but release everything above the idle bound after a
+                    // large transfer so one big job does not pin its capacity
+                    // on this thread forever.
+                    if buffer.capacity() > FILE_READ_BUFFER_MAX_IDLE_BYTES {
+                        buffer.truncate(FILE_READ_BUFFER_MAX_IDLE_BYTES);
+                        buffer.shrink_to(FILE_READ_BUFFER_MAX_IDLE_BYTES);
+                    }
+                    decoded
                 })
             }
             RequestSource::Memory { bytes, offset } => {
@@ -2073,6 +2090,93 @@ mod tests {
             assert_eq!(buffer.capacity(), warmed_capacity);
         });
         std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    fn adler32(bytes: &[u8]) -> u32 {
+        let mut a: u32 = 1;
+        let mut b: u32 = 0;
+        for &byte in bytes {
+            a = (a + u32::from(byte)) % 65521;
+            b = (b + a) % 65521;
+        }
+        (b << 16) | a
+    }
+
+    /// A zlib stream made of stored (uncompressed) DEFLATE blocks, so the test
+    /// needs no encoder dependency. Each block carries at most 65 535 bytes.
+    fn stored_zlib(bytes: &[u8]) -> Vec<u8> {
+        let mut stream = vec![0x78, 0x01];
+        let mut chunks = bytes.chunks(65_535).peekable();
+        while let Some(chunk) = chunks.next() {
+            let last = chunks.peek().is_none();
+            stream.push(u8::from(last));
+            let len = chunk.len() as u16;
+            stream.extend_from_slice(&len.to_le_bytes());
+            stream.extend_from_slice(&(!len).to_le_bytes());
+            stream.extend_from_slice(chunk);
+        }
+        if bytes.is_empty() {
+            stream.extend_from_slice(&[0x01, 0x00, 0x00, 0xff, 0xff]);
+        }
+        stream.extend_from_slice(&adler32(bytes).to_be_bytes());
+        stream
+    }
+
+    #[test]
+    fn large_file_transfer_shrinks_the_read_buffer_to_the_idle_bound() {
+        const LARGE: usize = 16 * 1024 * 1024;
+        let dir =
+            std::env::temp_dir().join(format!("xenora-ds-readbuf-cap-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let large_path = dir.join("large.bin");
+        let small_path = dir.join("small.bin");
+        let large_payload = vec![0x5a_u8; LARGE];
+        std::fs::write(&large_path, stored_zlib(&large_payload)).unwrap();
+        std::fs::write(&small_path, ZLIB_SOURCE).unwrap();
+
+        let factory = StorageFactory::new();
+        let cache = SharedDecodeCache::new(0);
+        let large_file = factory
+            .open_file(std::fs::File::open(&large_path).unwrap())
+            .unwrap();
+        let large_source_len = std::fs::metadata(&large_path).unwrap().len() as usize;
+        let large_request =
+            StorageRequest::file(large_file, 0, large_source_len, Compression::Zlib, LARGE);
+        assert_eq!(
+            StorageFactory::execute_request(&large_request, &cache).unwrap(),
+            large_payload
+        );
+        let bounded = FILE_READ_BUFFER.with(|buffer| buffer.borrow().capacity());
+        assert!(
+            bounded <= FILE_READ_BUFFER_MAX_IDLE_BYTES,
+            "capacity {bounded} after a 16 MiB transfer"
+        );
+
+        let small_file = factory
+            .open_file(std::fs::File::open(&small_path).unwrap())
+            .unwrap();
+        let small_request = StorageRequest::file(
+            small_file,
+            0,
+            ZLIB_SOURCE.len(),
+            Compression::Zlib,
+            ZLIB_DECODED_LEN,
+        );
+        for _ in 0..64 {
+            assert_eq!(
+                StorageFactory::execute_request(&small_request, &cache).unwrap(),
+                zlib_payload()
+            );
+            let capacity = FILE_READ_BUFFER.with(|buffer| buffer.borrow().capacity());
+            assert!(capacity <= FILE_READ_BUFFER_MAX_IDLE_BYTES);
+            assert_eq!(
+                capacity, bounded,
+                "a small transfer reallocated the read buffer"
+            );
+        }
+        std::fs::remove_file(large_path).unwrap();
+        std::fs::remove_file(small_path).unwrap();
         std::fs::remove_dir(dir).unwrap();
     }
 

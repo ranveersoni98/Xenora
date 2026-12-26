@@ -130,7 +130,7 @@ impl WaveFormat {
         validate_common(channels, sample_rate)?;
 
         if tag == XMA2_TAG {
-            return reject_xma2(bytes, channels, block_align, bits);
+            return reject_xma2(bytes);
         }
         if tag == EXTENSIBLE_TAG {
             tag = extensible_subtype(bytes, bits)?;
@@ -375,6 +375,82 @@ impl WaveFormat {
     }
 }
 
+/// The validated metadata of an XMA2 wave format header.
+///
+/// XMA2 decoding is not implemented. Keeping the parsed fields here means a
+/// future stateful decoder receives them instead of losing them with the
+/// decoder refusal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Xma2Info {
+    /// The number of XMA streams the channels are grouped into.
+    pub streams: u16,
+    /// Decoded samples in one encoded block.
+    pub samples_per_block: u32,
+    /// Encoded bytes in one block, always a multiple of 2048.
+    pub block_bytes: u32,
+}
+
+impl Xma2Info {
+    /// Validate and read the 34-byte XMA2 extension of a WAVEFORMATEX header.
+    ///
+    /// A header that is not XMA2, is truncated, or carries an invalid or
+    /// unbounded extent is an invalid argument, exactly as
+    /// [`WaveFormat::parse`] reports it. A valid header yields its metadata
+    /// even though decoding itself remains unimplemented.
+    pub fn parse(bytes: &[u8]) -> Result<Self, Error> {
+        if bytes.first_chunk::<2>().map(|tag| u16::from_le_bytes(*tag)) != Some(XMA2_TAG) {
+            return Err(Error::InvalidArg("the wave format is not XMA2"));
+        }
+        let required = WaveFormat::required_size(bytes)?;
+        if bytes.len() < required {
+            return Err(Error::InvalidArg("the wave format extension is incomplete"));
+        }
+        let channels = read_u16(bytes, 2);
+        let sample_rate = read_u32(bytes, 4);
+        let align = read_u16(bytes, 12);
+        let bits = read_u16(bytes, 14);
+        validate_common(channels, sample_rate)?;
+        let streams = read_u16(bytes, 18);
+        let mask = read_u32(bytes, 20);
+        let samples = read_u32(bytes, 24);
+        let block_bytes = read_u32(bytes, 28);
+        let play_begin = read_u32(bytes, 32);
+        let play_length = read_u32(bytes, 36);
+        let loop_begin = read_u32(bytes, 40);
+        let loop_length = read_u32(bytes, 44);
+        let loop_count = bytes[48];
+        let block_count = read_u16(bytes, 50);
+        if streams == 0
+            || streams > channels
+            || streams.saturating_mul(2) < channels
+            || (mask != 0 && mask.count_ones() != u32::from(channels))
+            || bits != 16
+            || u32::from(align) != u32::from(channels) * 2
+            || samples == 0
+            || block_bytes == 0
+            || !block_bytes.is_multiple_of(2048)
+            || block_count == 0
+            || u64::from(block_bytes) * u64::from(block_count) > u64::from(u32::MAX)
+            || play_begin
+                .checked_add(play_length)
+                .is_none_or(|end| end > samples)
+            || loop_begin
+                .checked_add(loop_length)
+                .is_none_or(|end| end > samples)
+            || (loop_count != 0 && loop_length == 0)
+        {
+            return Err(Error::InvalidArg(
+                "the XMA2 header has an invalid or unbounded extent",
+            ));
+        }
+        Ok(Self {
+            streams,
+            samples_per_block: samples,
+            block_bytes,
+        })
+    }
+}
+
 fn extensible_subtype(bytes: &[u8], container_bits: u16) -> Result<u16, Error> {
     if bytes[28..40] != SUBTYPE_GUID_TAIL {
         return Err(Error::NotImplemented(
@@ -415,40 +491,11 @@ fn validate_common(channels: u16, sample_rate: u32) -> Result<(), Error> {
 }
 
 /// Validate bounded XMA2 metadata without decoding or allocating audio.
-fn reject_xma2(bytes: &[u8], channels: u16, align: u16, bits: u16) -> Result<WaveFormat, Error> {
-    let streams = read_u16(bytes, 18);
-    let mask = read_u32(bytes, 20);
-    let samples = read_u32(bytes, 24);
-    let block_bytes = read_u32(bytes, 28);
-    let play_begin = read_u32(bytes, 32);
-    let play_length = read_u32(bytes, 36);
-    let loop_begin = read_u32(bytes, 40);
-    let loop_length = read_u32(bytes, 44);
-    let loop_count = bytes[48];
-    let block_count = read_u16(bytes, 50);
-    if streams == 0
-        || streams > channels
-        || streams.saturating_mul(2) < channels
-        || (mask != 0 && mask.count_ones() != u32::from(channels))
-        || bits != 16
-        || u32::from(align) != u32::from(channels) * 2
-        || samples == 0
-        || block_bytes == 0
-        || !block_bytes.is_multiple_of(2048)
-        || block_count == 0
-        || u64::from(block_bytes) * u64::from(block_count) > u64::from(u32::MAX)
-        || play_begin
-            .checked_add(play_length)
-            .is_none_or(|end| end > samples)
-        || loop_begin
-            .checked_add(loop_length)
-            .is_none_or(|end| end > samples)
-        || (loop_count != 0 && loop_length == 0)
-    {
-        return Err(Error::InvalidArg(
-            "the XMA2 header has an invalid or unbounded extent",
-        ));
-    }
+///
+/// The metadata stays available through [`Xma2Info::parse`]; this refusal
+/// reports only that the decoder itself is not implemented.
+fn reject_xma2(bytes: &[u8]) -> Result<WaveFormat, Error> {
+    let _info = Xma2Info::parse(bytes)?;
     Err(Error::NotImplemented("XMA2 decoding is not implemented"))
 }
 
@@ -566,5 +613,126 @@ mod tests {
             format.decode_linear(&bytes).unwrap(),
             [-1.0, 0.0, 0.5, -0.5]
         );
+    }
+
+    fn xma2_header(
+        streams: u16,
+        mask: u32,
+        samples: u32,
+        block_bytes: u32,
+        block_count: u16,
+    ) -> Vec<u8> {
+        // Two 16-bit channels give a four-byte block alignment.
+        let mut header = pcm_header(2, 48_000, 16).to_vec();
+        header[0..2].copy_from_slice(&XMA2_TAG.to_le_bytes());
+        header[16..18].copy_from_slice(&34u16.to_le_bytes());
+        header.extend_from_slice(&streams.to_le_bytes());
+        header.extend_from_slice(&mask.to_le_bytes());
+        header.extend_from_slice(&samples.to_le_bytes());
+        header.extend_from_slice(&block_bytes.to_le_bytes());
+        header.extend_from_slice(&0u32.to_le_bytes()); // play begin
+        header.extend_from_slice(&samples.to_le_bytes()); // play length
+        header.extend_from_slice(&0u32.to_le_bytes()); // loop begin
+        header.extend_from_slice(&0u32.to_le_bytes()); // loop length
+        header.push(0); // loop count
+        header.push(4); // encoder version
+        header.extend_from_slice(&block_count.to_le_bytes());
+        header
+    }
+
+    #[test]
+    fn xma2_metadata_is_parsed_and_decoding_stays_refused() {
+        for (streams, mask, samples, block_bytes, block_count) in [
+            (1u16, 3u32, 512u32, 2048u32, 1u16),
+            (2, 0, 1024, 4096, 4),
+            (1, 3, 4096, 8192, 2),
+        ] {
+            let header = xma2_header(streams, mask, samples, block_bytes, block_count);
+            assert_eq!(
+                Xma2Info::parse(&header).unwrap(),
+                Xma2Info {
+                    streams,
+                    samples_per_block: samples,
+                    block_bytes,
+                }
+            );
+            assert!(matches!(
+                WaveFormat::parse(&header),
+                Err(Error::NotImplemented("XMA2 decoding is not implemented"))
+            ));
+        }
+    }
+
+    #[test]
+    fn xma2_parse_rejects_a_non_xma2_header() {
+        for tag in [PCM_TAG, XMA_TAG, 0x1234] {
+            let mut header = xma2_header(1, 3, 512, 2048, 1);
+            header[0..2].copy_from_slice(&tag.to_le_bytes());
+            assert_eq!(
+                Xma2Info::parse(&header),
+                Err(Error::InvalidArg("the wave format is not XMA2")),
+                "tag {tag:#06x}"
+            );
+        }
+        assert!(matches!(
+            Xma2Info::parse(&[]),
+            Err(Error::InvalidArg("the wave format is not XMA2"))
+        ));
+    }
+
+    #[test]
+    fn xma2_parse_rejects_invalid_metadata() {
+        let base = xma2_header(1, 3, 512, 2048, 1);
+        let cases: [(&str, usize, Vec<u8>); 13] = [
+            ("zero streams", 18, 0u16.to_le_bytes().to_vec()),
+            ("too many streams", 18, 3u16.to_le_bytes().to_vec()),
+            ("mask mismatch", 20, 1u32.to_le_bytes().to_vec()),
+            ("wrong bit depth", 14, 8u16.to_le_bytes().to_vec()),
+            ("wrong block align", 12, 2u16.to_le_bytes().to_vec()),
+            ("zero samples", 24, 0u32.to_le_bytes().to_vec()),
+            ("zero block bytes", 28, 0u32.to_le_bytes().to_vec()),
+            ("unaligned block bytes", 28, 2049u32.to_le_bytes().to_vec()),
+            ("zero block count", 50, 0u16.to_le_bytes().to_vec()),
+            (
+                "play range past samples",
+                32,
+                u32::MAX.to_le_bytes().to_vec(),
+            ),
+            (
+                "loop range past samples",
+                40,
+                u32::MAX.to_le_bytes().to_vec(),
+            ),
+            ("loop count without loop", 48, vec![1]),
+            ("wrong channel count", 2, 0u16.to_le_bytes().to_vec()),
+        ];
+        for (name, at, patch) in cases {
+            let mut header = base.clone();
+            header[at..at + patch.len()].copy_from_slice(&patch);
+            assert!(
+                matches!(Xma2Info::parse(&header), Err(Error::InvalidArg(_))),
+                "{name}: {:?}",
+                Xma2Info::parse(&header)
+            );
+        }
+        // The encoded extent must fit in a 32-bit byte count.
+        let mut oversized = base.clone();
+        oversized[28..32].copy_from_slice(&0xffff_f800u32.to_le_bytes());
+        oversized[50..52].copy_from_slice(&2u16.to_le_bytes());
+        assert!(matches!(
+            Xma2Info::parse(&oversized),
+            Err(Error::InvalidArg(_))
+        ));
+        // The extension size and length are structural.
+        let mut wrong_size = base.clone();
+        wrong_size[16..18].copy_from_slice(&33u16.to_le_bytes());
+        assert!(matches!(
+            Xma2Info::parse(&wrong_size),
+            Err(Error::InvalidArg(_))
+        ));
+        assert!(matches!(
+            Xma2Info::parse(&base[..51]),
+            Err(Error::InvalidArg(_))
+        ));
     }
 }

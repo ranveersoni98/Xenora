@@ -194,10 +194,56 @@ pub(super) fn crt_memset(
     Ok(dest)
 }
 
+/// Shared-memory variant of `memset` for concurrent direct-thread dispatch.
+/// Falls back to exclusive dispatch when `count` exceeds `SCAN_BUDGET` or the
+/// destination touches non-dense (e.g. sparse) backing.
+pub(super) fn crt_memset_shared(
+    memory: &crate::memory::SharedMemory<'_>,
+    dest: u64,
+    value: u64,
+    count: u64,
+) -> Result<u64, ExitReason> {
+    if count != 0 {
+        if count > SCAN_BUDGET {
+            return Err(ExitReason::MemoryFault(MemoryError::PermissionViolation {
+                address: dest,
+                required: "dense-shared",
+            }));
+        }
+        let buffer = transfer_buffer(count, value as u8)?;
+        memory
+            .write_bytes(dest, &buffer)
+            .map_err(ExitReason::MemoryFault)?;
+    }
+    Ok(dest)
+}
+
 /// memcpy and memmove copy through a bounce buffer, so overlap resolves as
 /// memmove requires, and answer the destination.
 pub(super) fn crt_memcpy(
     memory: &mut GuestMemory,
+    dest: u64,
+    source: u64,
+    count: u64,
+) -> Result<u64, ExitReason> {
+    if count != 0 {
+        let mut buffer = transfer_buffer(count, 0)?;
+        memory
+            .read_bytes(source, &mut buffer)
+            .map_err(ExitReason::MemoryFault)?;
+        memory
+            .write_bytes(dest, &buffer)
+            .map_err(ExitReason::MemoryFault)?;
+    }
+    Ok(dest)
+}
+
+/// Shared-memory variant of `memcpy` and `memmove` for concurrent
+/// direct-thread dispatch. Uses a bounce buffer so overlap resolves as
+/// `memmove` requires, and falls back to exclusive dispatch when the
+/// destination touches non-dense (e.g. sparse) backing.
+pub(super) fn crt_memcpy_shared(
+    memory: &crate::memory::SharedMemory<'_>,
     dest: u64,
     source: u64,
     count: u64,
@@ -244,6 +290,97 @@ pub(super) fn crt_memcmp(
 /// strlen measures the narrow string.
 pub(super) fn crt_strlen(memory: &mut GuestMemory, text: u64) -> Result<u64, ExitReason> {
     string_length(memory, text, u64::MAX, StringUnit::Byte)
+}
+
+fn read_shared_u8(
+    memory: &crate::memory::SharedMemory<'_>,
+    base: u64,
+    offset: u64,
+) -> Result<u8, ExitReason> {
+    if base == 0 {
+        return Err(ExitReason::MemoryFault(MemoryError::UnmappedAddress(0)));
+    }
+    let addr = base
+        .checked_add(offset)
+        .ok_or(ExitReason::MemoryFault(MemoryError::UnmappedAddress(
+            u64::MAX,
+        )))?;
+    let mut byte = [0u8; 1];
+    memory
+        .read_bytes(addr, &mut byte)
+        .map_err(ExitReason::MemoryFault)?;
+    Ok(byte[0])
+}
+
+/// Shared-memory variant of `strlen` for concurrent direct-thread dispatch.
+pub(super) fn crt_strlen_shared(
+    memory: &crate::memory::SharedMemory<'_>,
+    address: u64,
+) -> Result<u64, ExitReason> {
+    const BLOCK: u64 = 256;
+    let mut buffer = [0u8; BLOCK as usize];
+    let mut offset = 0;
+    while offset < SCAN_BUDGET {
+        let count = BLOCK.min(SCAN_BUDGET - offset);
+        let bytes = &mut buffer[..count as usize];
+        let block = address
+            .checked_add(offset)
+            .filter(|_| address != 0)
+            .is_some_and(|start| memory.read_bytes(start, bytes).is_ok());
+        for index in 0..count {
+            let value = if block {
+                bytes[index as usize]
+            } else {
+                read_shared_u8(memory, address, offset + index)?
+            };
+            if value == 0 {
+                return Ok(offset + index);
+            }
+        }
+        offset += count;
+    }
+    Err(ExitReason::IllegalInstruction(0xFE))
+}
+
+/// Shared-memory variant of `strcmp` for concurrent direct-thread dispatch.
+pub(super) fn crt_strcmp_shared(
+    memory: &crate::memory::SharedMemory<'_>,
+    left: u64,
+    right: u64,
+) -> Result<u64, ExitReason> {
+    for offset in 0..SCAN_BUDGET {
+        let a = read_shared_u8(memory, left, offset)?;
+        let b = read_shared_u8(memory, right, offset)?;
+        if a != b || a == 0 {
+            return Ok(u64::from((i32::from(a) - i32::from(b)) as u32));
+        }
+    }
+    Err(ExitReason::IllegalInstruction(0xFE))
+}
+
+/// Shared-memory variant of `_strnicmp` for concurrent direct-thread dispatch.
+pub(super) fn crt_strnicmp_shared(
+    memory: &crate::memory::SharedMemory<'_>,
+    left: u64,
+    right: u64,
+    bounded: u64,
+) -> Result<u64, ExitReason> {
+    let fold = |byte: u8| -> u8 {
+        if byte.is_ascii_uppercase() {
+            byte + 32
+        } else {
+            byte
+        }
+    };
+    let budget = SCAN_BUDGET.min(bounded);
+    for offset in 0..budget {
+        let a = fold(read_shared_u8(memory, left, offset)?);
+        let b = fold(read_shared_u8(memory, right, offset)?);
+        if a != b || a == 0 {
+            return Ok(u64::from((i32::from(a) - i32::from(b)) as u32));
+        }
+    }
+    Ok(0)
 }
 
 /// strnlen measures the narrow string up to the bound.

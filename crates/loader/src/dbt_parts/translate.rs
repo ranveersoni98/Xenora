@@ -153,8 +153,44 @@ fn emit_translation_words(
         spin_backedge: polling_head.map(|head| insns[head].rip),
     };
     debug_assert!(emitter.fault_guards.is_empty());
-    let mut helper_insns: Option<Box<[Insn]>> = None;
     let live = flags_live_after(insns);
+    // Only a call through the shared semantics embeds its instruction's
+    // address in the generated code, so those are the only instructions that
+    // need an owned copy: the decoder reuses its scratch for the next block.
+    // The checks are shared by the pre-pass below and the emission loop.
+    let force_shared = |index: usize, insn: &Insn| {
+        (polling_head.is_some_and(|head| index >= head) && insn.memory().is_some())
+            || is_memory_indirect_dispatch(insn)
+            || (backedge_read_head.is_some_and(|head| index >= head) && is_memory_read(insn))
+    };
+    let clwb_fast_path = |index: usize, insn: &Insn| {
+        insn.op == Op::Clwb
+            && !insn.lock
+            && matches!(insn.rm, Some(RmOperand::Mem(_)))
+            && !polling_head.is_some_and(|head| index >= head)
+    };
+    let needs_owned = |index: usize, insn: &Insn| {
+        !clwb_fast_path(index, insn) && !(is_native(insn) && !force_shared(index, insn))
+    };
+    // Size the retained storage to the helper instructions alone. The whole
+    // block used to be copied on the first shared call and kept for the
+    // engine's life, so a single helper pinned every decoded instruction.
+    // The set is computed up front so the box has its final address before
+    // any helper call embeds a pointer to it.
+    let helper_insns: Option<Box<[Insn]>> = {
+        let helpers: Vec<Insn> = insns
+            .iter()
+            .enumerate()
+            .filter(|(index, insn)| needs_owned(*index, insn))
+            .map(|(_, insn)| *insn)
+            .collect();
+        if helpers.is_empty() {
+            None
+        } else {
+            Some(helpers.into_boxed_slice())
+        }
+    };
+    let mut helper_index = 0usize;
     // A block-entry watch misses linked execution; the waiter trace is
     // emitted at the traced instructions themselves (see
     // `Emitter::wait_trace`), for every RIP in the configured ranges.
@@ -178,26 +214,18 @@ fn emit_translation_words(
         // poll is not a classified polling loop, but its read is still
         // re-executed every chained iteration and must not be served
         // from that cache either.
-        let force_shared = (polling_head.is_some_and(|head| index >= head)
-            && insn.memory().is_some())
-            || is_memory_indirect_dispatch(insn)
-            || (backedge_read_head.is_some_and(|head| index >= head) && is_memory_read(insn));
-        // CLWB fast path: emit the inline discarded byte read directly
-        // (see `Emitter::call_semantics`), without embedding the shared
-        // helper for this instruction. Polling-body forms stay shared.
-        let clwb_fast_path = insn.op == Op::Clwb
-            && !insn.lock
-            && matches!(insn.rm, Some(RmOperand::Mem(_)))
-            && !polling_head.is_some_and(|head| index >= head);
-        if clwb_fast_path {
+        if clwb_fast_path(index, insn) {
             emitter.call_semantics(insn, index);
-        } else if is_native(insn) && !force_shared {
+        } else if is_native(insn) && !force_shared(index, insn) {
             emitter.lower(insn, index, live[index]);
         } else {
             // Only a shared helper embeds an instruction address. Give it
             // an owned copy instead of exposing the decoder's reusable scratch.
-            let owned = helper_insns.get_or_insert_with(|| Box::from(insns));
-            emitter.call_semantics(&owned[index], index);
+            let owned = helper_insns
+                .as_ref()
+                .expect("a shared helper has a precomputed owned copy");
+            emitter.call_semantics(&owned[helper_index], index);
+            helper_index += 1;
         }
     }
     let Emitter {
@@ -804,7 +832,9 @@ fn locked_rmw_native(insn: &Insn) -> bool {
         Op::Inc | Op::Dec | Op::Neg | Op::Not => insn.lock && insn.encoding == Encoding::Rm,
         Op::Bts | Op::Btr | Op::Btc => insn.lock && insn.encoding == Encoding::RmImm,
         Op::Xadd | Op::Cmpxchg => insn.encoding == Encoding::RmReg,
-        Op::Xchg => insn.lock && insn.encoding == Encoding::RmReg,
+        // Memory XCHG is implicitly atomic on x86, so both prefixed and
+        // unprefixed RmReg forms take the locked-RMW path.
+        Op::Xchg => insn.encoding == Encoding::RmReg,
         _ => false,
     }
 }
@@ -1257,8 +1287,10 @@ mod lock_spin_polling_tests {
             // lock xadd [rcx], edx (lock optional for the RMW path)
             (&[0xF0, 0x0F, 0xC1, 0x11, 0xF4][..], true),
             (&[0x0F, 0xC1, 0x11, 0xF4][..], true),
-            // lock xchg [rcx], edx
+            // lock xchg [rcx], edx; and the unprefixed form, which is
+            // implicitly atomic on x86 and lowers through the same path.
             (&[0xF0, 0x87, 0x11, 0xF4][..], true),
+            (&[0x87, 0x11, 0xF4][..], true),
             // lock neg / not dword [rcx]
             (&[0xF0, 0xF7, 0x19, 0xF4][..], true),
             (&[0xF0, 0xF7, 0x11, 0xF4][..], true),

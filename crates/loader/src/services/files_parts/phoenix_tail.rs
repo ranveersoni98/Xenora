@@ -326,7 +326,10 @@ mod streamed_async_offset_tests {
         }
 
         let _cleanup = Cleanup(path.clone());
-        std::fs::write(&path, b"AAAABBBBCCCCDDDD").unwrap();
+        let mut fixture = b"AAAABBBBCCCCDDDD".to_vec();
+        fixture.resize(16 + MAX_TRANSFER, 0x5a);
+        fixture.extend_from_slice(b"TAIL");
+        std::fs::write(&path, &fixture).unwrap();
 
         let state = Arc::new(
             ServicesState::new(Arc::new(MockClock::new(0)))
@@ -388,5 +391,16 @@ mod streamed_async_offset_tests {
 
             assert_eq!(actual, expected);
         }
+
+        let count = (MAX_TRANSFER + 4) as u32;
+        mem.map_region(0x10000, 0x101000, MemoryPermissions::READ_WRITE).unwrap();
+        mem.write_u64(ov + 16, 16).unwrap();
+        assert_eq!(
+            read_write_file_typed(&state, 0, &mut mem, h, 0x10000, count, 0x1100, ov, false),
+            Ok(1)
+        );
+        assert_eq!(mem.read_u32(0x1100).unwrap(), count);
+        assert_eq!(mem.read_u64(ov + 16).unwrap(), 16);
+        assert_eq!(mem.read_u32(0x110000).unwrap(), u32::from_le_bytes(*b"TAIL"));
     }
 }

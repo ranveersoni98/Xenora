@@ -343,6 +343,11 @@ pub struct Scheduler {
     // dropped when the thread leaves Blocked (`wake` completion arms
     // clear explicitly; `blocked` retains live blocked ids as a backstop).
     sleep_coalesce_park: Mutex<std::collections::BTreeMap<u32, u64>>,
+    // Attach deferrals spent per thread while another DLL notification is in
+    // flight (`ATTACH_DEFERRAL_LIMIT`): a thread with a pending attach cutoff
+    // is put back for a bounded number of retries so the notifying owner can
+    // finish first. Cleared when its attach starts or the thread ends.
+    attach_deferrals: Mutex<std::collections::BTreeMap<u32, u32>>,
     // Consecutive front-requeued turns per thread (see
     // `front_yield_streak_next`): a guest loop whose every slice stops
     // at a signaling service call would otherwise requeue at the front
@@ -471,6 +476,10 @@ pub struct Scheduler {
     parallel_slices: std::sync::atomic::AtomicUsize,
     /// Latched `XENORA_THREADS=concurrent` for this scheduler.
     concurrent: bool,
+    /// Latched `XENORA_THREADS=direct` for this scheduler: each guest thread
+    /// runs continuously on its own host OS thread with no wave-boundary joins
+    /// or cooperative ready queue.
+    direct: bool,
     /// Latched preemptive host waits (concurrent executor only; on by
     /// default, `XENORA_PREEMPTIVE_WAITS=0` is the A/B kill switch for
     /// guest-lock waits). A blocked wave slice whose wait is a kernel object
@@ -496,6 +505,12 @@ pub struct Scheduler {
     /// samples it while the turn loop is wedged and cannot reach the
     /// between-turns snapshot.
     host_parked: std::sync::Arc<Mutex<std::collections::BTreeSet<u32>>>,
+    /// Guest threads a parallel wave has taken but not yet folded back
+    /// (debug/test bookkeeping assertion only). Their CPU is held by the
+    /// wave worker, so the Ready/queued/CPU-or-parked postcondition treats
+    /// them as having one until they settle.
+    #[cfg(any(debug_assertions, test))]
+    wave_in_flight: Mutex<std::collections::BTreeSet<u32>>,
     /// Slices that parked a host worker (diagnostic).
     host_parked_slices: std::sync::atomic::AtomicUsize,
     /// Address-wait slices that parked on their own guest word (diagnostic;
@@ -1463,6 +1478,58 @@ fn park_lock_trace_enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var_os("XENORA_PARK_LOCK_TRACE").is_some())
 }
 
+/// Env-gated (`XENORA_BLOCK_TRACE=1`) block-site trace: logs the guest
+/// register and stack context the first time each thread parks at a given
+/// site, including the concurrent wave `Parked` path that bypasses the
+/// serial post-slice fold and therefore the `phoenix-cx-wait` probe.
+static BLOCK_TRACE_SITES: std::sync::Mutex<std::collections::BTreeSet<(u32, u64, u64, u64)>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+fn block_trace_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("XENORA_BLOCK_TRACE").is_some())
+}
+
+fn trace_guest_block(memory: &GuestMemory, id: u32, cpu: &CpuState, word: Option<&WordPark>) {
+    if !block_trace_enabled() {
+        return;
+    }
+    let rsp = cpu.get(Register::Rsp);
+    let caller = memory.read_u64(rsp).ok();
+    let key = (id, cpu.rip, caller.unwrap_or(0), cpu.get(Register::Rcx));
+    let mut sites = match BLOCK_TRACE_SITES.lock() {
+        Ok(s) => s,
+        Err(_) => return,
+    };
+    if sites.len() >= 512 || !sites.insert(key) {
+        return;
+    }
+    let stack: Vec<Option<u64>> = (0..48u64)
+        .map(|i| rsp.checked_add(i * 8).and_then(|p| memory.read_u64(p).ok()))
+        .collect();
+    let word = word.map(|w| (w.address, w.expected));
+    eprintln!(
+        "[block-trace] id={id} teb={:#x} rip={:#x} rsp={rsp:#x} caller={:#x} rax={:#x} rbx={:#x} rcx={:#x} rdx={:#x} rsi={:#x} rdi={:#x} rbp={:#x} r8={:#x} r9={:#x} r10={:#x} r11={:#x} r12={:#x} r13={:#x} r14={:#x} r15={:#x} word={word:?} stack={stack:x?}",
+        cpu.gs_base,
+        cpu.rip,
+        caller.unwrap_or(0),
+        cpu.get(Register::Rax),
+        cpu.get(Register::Rbx),
+        cpu.get(Register::Rcx),
+        cpu.get(Register::Rdx),
+        cpu.get(Register::Rsi),
+        cpu.get(Register::Rdi),
+        cpu.get(Register::Rbp),
+        cpu.get(Register::R8),
+        cpu.get(Register::R9),
+        cpu.get(Register::R10),
+        cpu.get(Register::R11),
+        cpu.get(Register::R12),
+        cpu.get(Register::R13),
+        cpu.get(Register::R14),
+        cpu.get(Register::R15),
+    );
+}
+
 /// Locks a guest thread still owns when it parks (diagnostic, logged as
 /// `[park-holding-lock]`): scans the general registers and a bounded window of
 /// the parked stack for addresses whose lock word is owned by this thread.
@@ -1677,10 +1744,15 @@ fn threads_are_hosted() -> bool {
 /// qpc ~0.49e9) and reported by the paired stress workload at round 220. It
 /// is the default because the 1:1 all-cores configuration was explicitly
 /// requested; the origin is still open.
+fn threads_are_direct() -> bool {
+    static DIRECT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DIRECT.get_or_init(|| std::env::var_os("XENORA_THREADS").is_none_or(|v| v == "direct"))
+}
+
 fn threads_are_concurrent() -> bool {
     static CONCURRENT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *CONCURRENT.get_or_init(|| {
-        std::env::var_os("XENORA_THREADS").is_none_or(|v| v == "concurrent")
+        std::env::var_os("XENORA_THREADS").is_none_or(|v| v == "concurrent" || v == "direct")
     })
 }
 
@@ -2089,6 +2161,7 @@ impl SliceWorker {
                                 None
                             };
                             if host_parkable || word.is_some() {
+                                trace_guest_block(memory, job.id, &cpu, word.as_ref());
                                 if word.is_some() {
                                     job.word_parked
                                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2933,6 +3006,7 @@ impl Scheduler {
         // The concurrent executor keeps that parking too: a guest thread
         // parked on a host object must not sleep-poll while another thread
         // runs on its own engine.
+        let direct = threads_are_direct();
         let concurrent = threads_are_concurrent();
         if threads_are_hosted() || concurrent {
             state.hooks.attach_parker();
@@ -2969,6 +3043,7 @@ impl Scheduler {
             last_wake_pass_turn: std::sync::atomic::AtomicUsize::new(0),
             wake_gate_skips: std::sync::atomic::AtomicUsize::new(0),
             sleep_coalesce_park: Mutex::new(std::collections::BTreeMap::new()),
+            attach_deferrals: Mutex::new(std::collections::BTreeMap::new()),
             front_yield_streak: Mutex::new(std::collections::BTreeMap::new()),
             spin_tracks: Mutex::new(std::collections::BTreeMap::new()),
             releaser_boost: std::sync::atomic::AtomicU64::new(0),
@@ -2990,6 +3065,7 @@ impl Scheduler {
             wave_pool: Mutex::new(SlicePool::default()),
             thread_engines: Mutex::new(std::collections::BTreeMap::new()),
             concurrent,
+            direct,
             // Concurrent executor only (the park path needs the wave pool:
             // a blocked slice's worker stays parked while other workers
             // run). On by default; `XENORA_PREEMPTIVE_WAITS=0` restores the
@@ -2998,6 +3074,8 @@ impl Scheduler {
                 && std::env::var_os("XENORA_PREEMPTIVE_WAITS")
                     .is_none_or(|value| value != "0"),
             host_parked: std::sync::Arc::new(Mutex::new(std::collections::BTreeSet::new())),
+            #[cfg(any(debug_assertions, test))]
+            wave_in_flight: Mutex::new(std::collections::BTreeSet::new()),
             host_parked_slices: std::sync::atomic::AtomicUsize::new(0),
             word_parked_slices: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             parallel_slices: std::sync::atomic::AtomicUsize::new(0),
@@ -3097,6 +3175,559 @@ impl Scheduler {
         )
     }
 
+    /// Run the guest in 1:1 direct thread mode (`XENORA_THREADS=direct`):
+    /// every created guest thread owns its own host OS thread, `DbtEngine`
+    /// sibling and `CpuState`, running continuously without wave-boundary
+    /// joins or the cooperative ready queue. Blocked slices park directly on
+    /// [`park_blocked_slice`], and all direct threads are joined at shutdown.
+    fn run_direct_with_engine(
+        &self,
+        main_engine: &mut DbtEngine,
+        memory: &mut GuestMemory,
+        main_id: u32,
+        main: &CpuState,
+        budget: usize,
+    ) -> Result<ScheduleReport, ExitReason> {
+        use std::collections::BTreeSet;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct DirectBodiesGuard<'a>(&'a ServicesState);
+        impl Drop for DirectBodiesGuard<'_> {
+            fn drop(&mut self) {
+                self.0.set_direct_bodies(false);
+            }
+        }
+        self.state.set_direct_bodies(true);
+        let _direct_guard = DirectBodiesGuard(&self.state);
+
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let total_instructions = Arc::new(AtomicUsize::new(0));
+        let peak_threads = Arc::new(AtomicUsize::new(1));
+        let spawned_ids = Arc::new(Mutex::new(BTreeSet::new()));
+        let spawned_handles: Arc<Mutex<Vec<std::thread::JoinHandle<()>>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let exited: Arc<Mutex<Vec<(u32, u32, CpuState)>>> = Arc::new(Mutex::new(Vec::new()));
+        let direct_rips: Arc<Mutex<std::collections::BTreeMap<u32, std::sync::Arc<AtomicUsize>>>> =
+            Arc::new(Mutex::new(std::collections::BTreeMap::new()));
+        let mem_addr = memory as *const GuestMemory as usize;
+        let quantum = self.quantum.max(65_536);
+
+        let mut main_cpu = main.clone();
+        let mut outcome = Outcome::BudgetExhausted;
+        let mut turns = 0usize;
+        let mut first_error: Option<ExitReason> = None;
+        let worker_stop = Arc::new(Mutex::new(None));
+
+        // Shared spawner closure invoked whenever a new direct guest thread is
+        // observed in `table.direct_ids()` with a ready `CpuState`.
+        let spawn_pending = |engine_src: &mut DbtEngine,
+                             state: &Arc<ServicesState>,
+                             shutdown: &Arc<AtomicBool>,
+                             total_instructions: &Arc<AtomicUsize>,
+                             peak_threads: &Arc<AtomicUsize>,
+                             spawned_ids: &Arc<Mutex<BTreeSet<u32>>>,
+                             spawned_handles: &Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>,
+                             exited: &Arc<Mutex<Vec<(u32, u32, CpuState)>>>| {
+            let candidates: Vec<(u32, CpuState, Option<u64>)> = {
+                let mut table = state.threads.lock().expect("guest thread table");
+                let mut spawned = spawned_ids.lock().expect("direct spawned ids");
+                let ids: Vec<u32> = table.direct_ids().collect();
+                let mut ready = Vec::new();
+                for id in ids {
+                    if id == main_id || spawned.contains(&id) {
+                        continue;
+                    }
+                    let Some(thread) = table.threads.get_mut(&id) else {
+                        continue;
+                    };
+                    if thread.exit.is_some()
+                        || thread.suspend != 0
+                        || !matches!(thread.run, RunState::Ready)
+                    {
+                        continue;
+                    }
+                    let Some(cpu) = thread.cpu.take() else {
+                        continue;
+                    };
+                    spawned.insert(id);
+                    ready.push((id, cpu, thread.attach_cutoff.take()));
+                }
+                if !ready.is_empty() {
+                    let active = table.threads.len();
+                    peak_threads.fetch_max(active, Ordering::Relaxed);
+                }
+                ready
+            };
+            for (id, mut cpu, mut cutoff) in candidates {
+                let rip_slot = std::sync::Arc::new(AtomicUsize::new(cpu.rip as usize));
+                direct_rips
+                    .lock()
+                    .expect("direct rip samples")
+                    .insert(id, std::sync::Arc::clone(&rip_slot));
+                let child_engine = engine_src.sibling();
+                let state = Arc::clone(state);
+                let shutdown = Arc::clone(shutdown);
+                let total_instructions = Arc::clone(total_instructions);
+                let exited = Arc::clone(exited);
+                let worker_stop = Arc::clone(&worker_stop);
+                let builder = std::thread::Builder::new()
+                    .name(format!("xenora-direct-{id}"))
+                    .stack_size(2 * 1024 * 1024);
+                let handle = builder
+                    .spawn(move || {
+                        let mut engine = child_engine;
+                        let catalog = engine.import_registry.as_ref().map(|r| r.module_catalog.clone());
+                        let modules = catalog.as_ref().and_then(|c| c.get());
+                        let mut notification: Option<ThreadNotification> = None;
+                        let mut detaching = false;
+                        let mut exit_code = 0u32;
+                        loop {
+                            if shutdown.load(Ordering::Acquire) {
+                                break;
+                            }
+                            let done = total_instructions.load(Ordering::Relaxed);
+                            if done >= budget {
+                                shutdown.store(true, Ordering::Release);
+                                crate::host_threads::notify_wait_park();
+                                break;
+                            }
+                            rip_slot.store(cpu.rip as usize, Ordering::Relaxed);
+                            let (terminated, suspended) = {
+                                let table = state.threads.lock().expect("guest thread table");
+                                match table.threads.get(&id) {
+                                    Some(t) => (t.exit, t.suspend != 0),
+                                    None => (Some(0), false),
+                                }
+                            };
+                            if let Some(code) = terminated {
+                                exit_code = code;
+                                break;
+                            }
+                            if suspended {
+                                let generation = crate::host_threads::wait_park_generation();
+                                crate::host_threads::park_wait(
+                                    generation,
+                                    Some(std::time::Duration::from_millis(5)),
+                                );
+                                continue;
+                            }
+                            let slice_limit = quantum.min(budget.saturating_sub(done).max(1));
+                            let mem_ref = unsafe { &*(mem_addr as *const GuestMemory) };
+                            // Thread notices run on the worker's own stack. Only
+                            // callback frame setup needs exclusive memory access.
+                            if detaching && modules.is_none() {
+                                break;
+                            }
+                            if let Some(modules) = modules
+                                && (cutoff.is_some()
+                                    || (detaching && notification.is_none())
+                                    || (notification.is_some() && cpu.rip == crate::tls::TLS_CALLBACK_RETURN))
+                            {
+                                let Ok(mut access) = crate::dbt::GuestAccess::shared(mem_ref) else {
+                                    std::thread::yield_now();
+                                    continue;
+                                };
+                                let step = access.with_exclusive(|memory| {
+                                    if notification.is_none() {
+                                        let calls = modules.begin_thread_notification_overlapping(cutoff.take())?;
+                                        if !calls.is_empty() {
+                                            match notification_from_calls(calls, &mut cpu, memory, None) {
+                                                Ok(sequence) => notification = sequence,
+                                                Err(reason) => {
+                                                    modules.end_thread_notification();
+                                                    return Err(reason);
+                                                }
+                                            }
+                                        }
+                                    } else if let Some(sequence) = notification.as_mut() {
+                                        if !sequence.valid_return(&cpu) {
+                                            return Err(ExitReason::ServiceAbiViolation);
+                                        }
+                                        if !sequence.next(&mut cpu, memory)? {
+                                            modules.end_thread_notification();
+                                            notification = None;
+                                        }
+                                    }
+                                    Ok(())
+                                });
+                                if detaching && notification.is_none() && matches!(step, Some(Ok(()))) {
+                                    break;
+                                }
+                                if let Some(Err(reason)) = step {
+                                    worker_stop.lock().expect("direct worker stop").get_or_insert(
+                                        Outcome::Fault { thread: id, reason, rip: cpu.rip },
+                                    );
+                                    shutdown.store(true, Ordering::Release);
+                                    crate::host_threads::notify_wait_park();
+                                    break;
+                                }
+                                continue;
+                            }
+                            let result = match crate::dbt::GuestAccess::shared(mem_ref) {
+                                Ok(access) => engine.run_slice(&mut cpu, access, slice_limit),
+                                Err(_retry) => ExecutionResult {
+                                    instructions_executed: 0,
+                                    final_state: cpu.clone(),
+                                    exit_reason: ExitReason::GuestYield,
+                                },
+                            };
+                            cpu = result.final_state;
+                            rip_slot.store(cpu.rip as usize, Ordering::Relaxed);
+                            total_instructions
+                                .fetch_add(result.instructions_executed, Ordering::Relaxed);
+                            if notification.is_some() && cpu.rip == crate::tls::TLS_CALLBACK_RETURN {
+                                continue;
+                            }
+                            if cpu.rip == THREAD_RETURN && notification.is_none() {
+                                let code = cpu.get(Register::Rax) as u32;
+                                if !state.has_thread_fls_callbacks(cpu.gs_base) {
+                                    exit_code = code;
+                                    detaching = true;
+                                    continue;
+                                }
+                                let Ok(mut access) = crate::dbt::GuestAccess::shared(mem_ref) else {
+                                    continue;
+                                };
+                                if let Some(Err(reason)) = access.with_exclusive(|memory| {
+                                    prepare_worker_exit(engine.import_registry.as_deref(), &mut cpu, memory, code)
+                                }) {
+                                    worker_stop.lock().expect("direct worker stop").get_or_insert(
+                                        Outcome::Fault { thread: id, reason, rip: cpu.rip },
+                                    );
+                                    shutdown.store(true, Ordering::Release);
+                                    crate::host_threads::notify_wait_park();
+                                    break;
+                                }
+                                continue;
+                            }
+                            match result.exit_reason {
+                                ExitReason::GuestYield | ExitReason::StepLimitExceeded => {
+                                    if result.instructions_executed == 0 {
+                                        std::thread::yield_now();
+                                    }
+                                }
+                                ExitReason::GuestBlocked => {
+                                    if park_lock_trace_enabled() {
+                                        let locks = park_held_locks(mem_ref, &cpu);
+                                        log_park_held_locks(mem_ref, id, &cpu, &locks);
+                                    }
+                                    set_direct_blocked(&state, id, true);
+                                    let word = {
+                                        let table =
+                                            state.threads.lock().expect("guest thread table");
+                                        address_park_word(mem_ref, &table, id)
+                                    };
+                                    park_blocked_slice_with_backstop(
+                                        &state, id, &shutdown, None, word,
+                                        std::time::Duration::from_millis(8),
+                                    );
+                                    set_direct_blocked(&state, id, false);
+                                }
+                                ExitReason::GuestThreadExited if notification.is_none() => {
+                                    let mut table = state.threads.lock().expect("guest thread table");
+                                    let Some(thread) = table.threads.get_mut(&id) else { break };
+                                    exit_code = thread.exit.take().unwrap_or(0);
+                                    detaching = thread.clean_exit;
+                                    if !detaching {
+                                        break;
+                                    }
+                                }
+                                ExitReason::Halt => break,
+                                reason => {
+                                    if let ExitReason::ProcessExit(code) = &reason {
+                                        exit_code = *code;
+                                    }
+                                    worker_stop
+                                        .lock()
+                                        .expect("direct worker stop")
+                                        .get_or_insert(Outcome::Fault {
+                                            thread: id,
+                                            reason,
+                                            rip: cpu.rip,
+                                        });
+                                    shutdown.store(true, Ordering::Release);
+                                    crate::host_threads::notify_wait_park();
+                                    break;
+                                }
+                            }
+                        }
+                        if notification.is_some() && let Some(modules) = modules {
+                            modules.end_thread_notification();
+                        }
+                        exited.lock().expect("direct exited").push((id, exit_code, cpu));
+                    })
+                    .expect("spawn direct guest thread");
+                spawned_handles.lock().expect("direct handles").push(handle);
+            }
+        };
+
+        let watchdog_va = self
+            .watchdog_feeding
+            .then(|| watchdog_heartbeat_va(memory))
+            .flatten();
+        if self.cix_trace {
+            eprintln!(
+                "[phoenix-direct] watchdog_feeding={} watchdog_va={watchdog_va:x?} step_limit={}",
+                self.watchdog_feeding,
+                if budget == usize::MAX {
+                    "none".to_owned()
+                } else {
+                    budget.to_string()
+                }
+            );
+        }
+        let mut last_direct_hb = std::time::Instant::now();
+        let mut last_direct_stack_dump = std::time::Instant::now();
+        let mut last_direct_pump = std::time::Instant::now();
+        let completed = std::cell::Cell::new(0usize);
+        let build_hash = engagement_build_hash(&self.state, std::env::var("XENORA_BUILD_HASH").ok());
+        self.state.set_engagement(false);
+        let mut pump = |memory: &mut GuestMemory, engine: &DbtEngine, teb: u64| {
+            if last_direct_pump.elapsed() < std::time::Duration::from_millis(8) {
+                return Ok(());
+            }
+            let Some(_window) = crate::dbt::ExclusiveWindow::enter() else {
+                return Ok(());
+            };
+            last_direct_pump = std::time::Instant::now();
+            // Publish completed thread handles while their joiners can still run.
+            let finished = std::mem::take(&mut *exited.lock().expect("direct exited"));
+            completed.set(completed.get() + finished.len());
+            for (id, code, _) in finished {
+                self.state.end_direct_thread(id, code, memory);
+            }
+            crate::cpu::drain_bink_writeback_spans(&self.state.graphics, memory);
+            if watchdog_va.is_some() {
+                self.feed_watchdog(memory, watchdog_va, std::time::Duration::from_secs(1));
+            }
+            // Defer callback thread creation during DLL notifications, as in turn().
+            if !engine
+                .import_registry
+                .as_deref()
+                .and_then(|registry| registry.module_catalog.get())
+                .is_some_and(|modules| modules.notifying())
+            {
+                let now = self.state.clock.performance_count();
+                crate::services::gdk_queue::pump_serialized_callback_at(
+                    &self.state, teb, memory, now,
+                )?;
+                crate::services::threadpool::pump_legacy_at(&self.state, teb, memory, now)?;
+                self.state.schedule_audio_pump(memory, now)?;
+            }
+            self.pump_graphics(memory)?;
+            // The direct executor never enters the periodic scheduler snapshot.
+            // Keep the controller's menu gate current even with tracing disabled.
+            let engaged = engagement_engaged(
+                memory,
+                memory.main_image.map(|image| image.base),
+                build_hash.as_deref(),
+            )
+            .unwrap_or(false);
+            if engaged != self.state.engagement() {
+                self.state.set_engagement(engaged);
+                if self.cix_trace {
+                    eprintln!("[phoenix-direct] engagement={engaged}");
+                }
+            }
+            Ok(())
+        };
+        loop {
+            spawn_pending(
+                main_engine,
+                &self.state,
+                &shutdown,
+                &total_instructions,
+                &peak_threads,
+                &spawned_ids,
+                &spawned_handles,
+                &exited,
+            );
+            if let Err(reason) = pump(memory, main_engine, main_cpu.gs_base) {
+                first_error = Some(reason);
+                break;
+            }
+            if self.cix_trace && last_direct_hb.elapsed().as_secs() >= 1 {
+                let done = total_instructions.load(Ordering::Relaxed);
+                let spawned = spawned_ids.lock().expect("direct spawned ids").len();
+                let fin = completed.get();
+                let (live, main_state) = {
+                    let table = self.state.threads.lock().expect("guest thread table");
+                    let st = table
+                        .threads
+                        .get(&main_id)
+                        .map(|t| format!("{:?}", t.run))
+                        .unwrap_or_else(|| "gone".to_owned());
+                    (table.threads.len(), st)
+                };
+                let main_import = main_engine
+                    .import_registry
+                    .as_deref()
+                    .and_then(|registry| registry.trampoline_label(main_cpu.rip))
+                    .unwrap_or_default();
+                eprintln!(
+                    "[phoenix-direct] steps={done} turns={turns} live={live} spawned={spawned} exited={fin} main_rip={:#x} main_teb={:#x} main_import={main_import} main_state={main_state}",
+                    main_cpu.rip, main_cpu.gs_base
+                );
+                if park_lock_trace_enabled()
+                    && let Some(image) = memory.main_image
+                {
+                    let addr = image.base.wrapping_add(0x78f5e00);
+                    if let Ok(word) = memory.read_u64(addr) {
+                        let owner = (word >> 32) as u32;
+                        let depth = memory.read_u32(addr.wrapping_add(0x10)).unwrap_or(0);
+                        let futex = memory.read_u64(addr.wrapping_add(8)).unwrap_or(0);
+                        let owner_rip = direct_rips
+                            .lock()
+                            .expect("direct rip samples")
+                            .get(&owner)
+                            .map(|slot| slot.load(Ordering::Relaxed))
+                            .unwrap_or(0);
+                        let (owner_teb, owner_state) = {
+                            let table = self.state.threads.lock().expect("guest thread table");
+                            table
+                                .threads
+                                .get(&owner)
+                                .map(|t| (t.teb, format!("{:?}", t.run)))
+                                .unwrap_or((0, "none".to_owned()))
+                        };
+                        eprintln!(
+                            "[phoenix-direct-lock] addr={addr:#x} word={word:#x} owner={owner:#x} depth={depth} futex={futex:#x} owner_teb={owner_teb:#x} owner_state={owner_state} owner_rip={owner_rip:#x}"
+                        );
+                    }
+                }
+                if std::env::var_os("XENORA_DIRECT_THREAD_DUMP").is_some() {
+                    let samples = direct_rips.lock().expect("direct rip samples").clone();
+                    let registry = main_engine.import_registry.as_deref();
+                    let lines: Vec<String> = {
+                        let table = self.state.threads.lock().expect("guest thread table");
+                        table
+                            .threads
+                            .iter()
+                            .map(|(&id, thread)| {
+                                let rip = if id == main_id {
+                                    main_cpu.rip
+                                } else {
+                                    samples
+                                        .get(&id)
+                                        .map(|slot| slot.load(Ordering::Relaxed) as u64)
+                                        .unwrap_or(0)
+                                };
+                                let import = registry
+                                    .and_then(|r| r.trampoline_label(rip))
+                                    .unwrap_or_default();
+                                format!(
+                                    "{id}:{rip:#x}:{import}:{:?}:suspend={}",
+                                    thread.run, thread.suspend
+                                )
+                            })
+                            .collect()
+                    };
+                    eprintln!("[phoenix-direct-threads] {}", lines.join(" | "));
+                }
+                if std::env::var_os("XENORA_DIRECT_STACK_DUMP").is_some()
+                    && last_direct_stack_dump.elapsed().as_secs() >= 4
+                {
+                    crate::stack_walk::dump_context(&*memory, &main_cpu, "main");
+                    last_direct_stack_dump = std::time::Instant::now();
+                }
+                last_direct_hb = std::time::Instant::now();
+            }
+            let done = total_instructions.load(Ordering::Relaxed);
+            if done >= budget || shutdown.load(Ordering::Acquire) {
+                break;
+            }
+            let main_suspended = {
+                let table = self.state.threads.lock().expect("guest thread table");
+                table
+                    .threads
+                    .get(&main_id)
+                    .is_some_and(|thread| thread.suspend != 0)
+            };
+            if main_suspended {
+                let generation = crate::host_threads::wait_park_generation();
+                crate::host_threads::park_wait(
+                    generation,
+                    Some(std::time::Duration::from_millis(5)),
+                );
+                continue;
+            }
+            let slice_limit = quantum.min(budget.saturating_sub(done).max(1));
+            let result = match crate::dbt::GuestAccess::shared(memory) {
+                Ok(access) => main_engine.run_slice(&mut main_cpu, access, slice_limit),
+                Err(_retry) => ExecutionResult {
+                    instructions_executed: 0,
+                    final_state: main_cpu.clone(),
+                    exit_reason: ExitReason::GuestYield,
+                },
+            };
+            main_cpu = result.final_state;
+            total_instructions.fetch_add(result.instructions_executed, Ordering::Relaxed);
+            turns = turns.saturating_add(1);
+            match result.exit_reason {
+                ExitReason::GuestYield | ExitReason::StepLimitExceeded => {
+                    if result.instructions_executed == 0 {
+                        std::thread::yield_now();
+                    }
+                }
+                ExitReason::GuestBlocked => {
+                    // Keep servicing callbacks while waiting. The guest import
+                    // rechecks the pending wait against its original deadline.
+                    set_direct_blocked(&self.state, main_id, true);
+                    let word = {
+                        let table = self.state.threads.lock().expect("guest thread table");
+                        address_park_word(memory, &table, main_id)
+                    };
+                    park_blocked_slice_with_backstop(
+                        &self.state,
+                        main_id,
+                        &shutdown,
+                        None,
+                        word,
+                        std::time::Duration::from_millis(2),
+                    );
+                    set_direct_blocked(&self.state, main_id, false);
+                }
+                ExitReason::Halt => {
+                    outcome = Outcome::Halted;
+                    break;
+                }
+                ExitReason::GuestThreadExited => {
+                    outcome = Outcome::AllThreadsExited;
+                    break;
+                }
+                other => {
+                    first_error = Some(other);
+                    break;
+                }
+            }
+        }
+
+        shutdown.store(true, Ordering::Release);
+        crate::host_threads::notify_wait_park();
+        let handles = std::mem::take(&mut *spawned_handles.lock().expect("direct handles"));
+        for handle in handles {
+            let _ = handle.join();
+        }
+        let finished = std::mem::take(&mut *exited.lock().expect("direct exited"));
+        for (id, code, _cpu) in finished {
+            let _ = self.state.end_direct_thread(id, code, memory);
+        }
+
+        if let Some(err) = first_error {
+            return Err(err);
+        }
+        if let Some(stop) = worker_stop.lock().expect("direct worker stop").take() {
+            outcome = stop;
+        }
+        Ok(ScheduleReport {
+            outcome,
+            instructions: total_instructions.load(Ordering::Relaxed),
+            turns,
+            peak_threads: peak_threads.load(Ordering::Relaxed),
+            main: main_cpu,
+        })
+    }
+
     fn run_with_engine(
         &self,
         engine: &mut SliceEngine<'_>,
@@ -3114,6 +3745,17 @@ impl Scheduler {
             && let SliceEngine::Dbt(engine) = engine
         {
             engine.disable_shared_jit_reclamation();
+        }
+        if self.direct
+            && let SliceEngine::Dbt(dbt) = engine
+        {
+            let result = self.run_direct_with_engine(dbt, memory, main_id, main, budget);
+            let continued = result.as_ref().ok()
+                .filter(|report| report.outcome == Outcome::BudgetExhausted)
+                .map(|report| &report.main);
+            self.state.detach_scheduler(memory, continued);
+            self.state.detach_audio_pump(continued.is_some());
+            return result;
         }
         let mut report = ScheduleReport {
             outcome: Outcome::BudgetExhausted,
@@ -3264,6 +3906,7 @@ impl Scheduler {
         // guest threads go back to the front of the ready queue before any
         // pump or wake pass looks at the blocked set.
         self.drain_host_parked_ready();
+        self.assert_thread_bookkeeping();
         // Thread notifications run on their own thread, but retain exclusive
         // scheduler turns until the module catalog can accept transitions.
         let notifying = engine
@@ -3570,7 +4213,7 @@ impl Scheduler {
         generation_before: u64,
         report: &mut ScheduleReport,
     ) -> Turn {
-        match stop {
+        let turn = match stop {
             Stop::Outcome(outcome) => {
                 self.clear_spin(id);
                 self.clear_blocked_since(id);
@@ -3578,10 +4221,19 @@ impl Scheduler {
                 Turn::Stop(outcome)
             }
             Stop::Ended => {
+                self.clear_attach_deferral(id);
                 self.clear_front_yield_streak(id);
                 self.clear_spin(id);
                 self.clear_blocked_since(id);
                 self.clear_cix_steps(id);
+                // The thread is gone (ids are never reused), so its minted
+                // engine has no owner left. A wave slice that ends here has
+                // its engine in `engines_back`/the wave ticket rather than
+                // this map; the hand-back gate discards it there.
+                self.thread_engines
+                    .lock()
+                    .expect("thread engines")
+                    .remove(&id);
                 self.requeue_if_unqueued(id);
                 // Waiters on this thread's object can now complete.
                 self.bump_wake_generation();
@@ -3681,7 +4333,9 @@ impl Scheduler {
                 }
                 Turn::Continue
             }
-        }
+        };
+        self.assert_thread_bookkeeping();
+        turn
     }
 
     /// Fold a slice whose host worker parked on its wait
@@ -3736,6 +4390,7 @@ impl Scheduler {
             };
         }
         self.note_wake_tried(id, generation_before);
+        self.assert_thread_bookkeeping();
     }
 
     /// Put guest threads whose parked host worker woke back on the ready
@@ -3793,6 +4448,88 @@ impl Scheduler {
             }
         }
     }
+
+    /// Hand a wave slice's engine back to `engines`, but only while `id`'s
+    /// guest thread still exists in the thread table. A slice that ended during
+    /// the wave already had its engine dropped by [`Self::apply_stop`]'s
+    /// `Ended` arm, and ids are never reused, so re-inserting would keep the
+    /// dead thread's engine alive for the rest of the run.
+    ///
+    /// The caller holds the `thread_engines` lock; the thread table is taken
+    /// inside it. That is the established engines -> table order (the same as
+    /// [`Self::drain_host_parked_ready`] and the skipped-job hand-back), never
+    /// the reverse.
+    fn hand_back_engine(
+        &self,
+        engines: &mut std::collections::BTreeMap<u32, DbtEngine>,
+        id: u32,
+        engine: DbtEngine,
+    ) {
+        let table = self.state.threads.lock().expect("guest thread table");
+        if table.threads.contains_key(&id) {
+            engines.insert(id, engine);
+        }
+    }
+
+    /// Unconditional debug/test bookkeeping assertion, run on the scheduler
+    /// thread after [`Self::drain_host_parked_ready`] and after every
+    /// `apply_stop`/settle fold: every Ready, non-suspended guest thread is in
+    /// the ready queue and has a CPU in the table or is host-parked. A wave
+    /// slice still in flight is exempt from both halves: `next_ready` took it
+    /// out of the queue while its worker holds the CPU, until the slice
+    /// settles. A thread on a direct host body is exempt the same way: its
+    /// body owns the CPU outside the queue by design. Panics naming every
+    /// violating id instead of leaving only a run state behind.
+    #[cfg(any(debug_assertions, test))]
+    fn assert_thread_bookkeeping(&self) {
+        let parked: Vec<u32> = self
+            .host_parked
+            .lock()
+            .expect("host parked")
+            .iter()
+            .copied()
+            .collect();
+        let in_flight: Vec<u32> = self
+            .wave_in_flight
+            .lock()
+            .expect("wave in flight")
+            .iter()
+            .copied()
+            .collect();
+        let table = self.state.threads.lock().expect("guest thread table");
+        let facts: Vec<(u32, bool, bool, bool)> = table
+            .threads
+            .iter()
+            .map(|(&id, thread)| {
+                (
+                    id,
+                    thread.run == RunState::Ready,
+                    thread.suspend != 0,
+                    thread.cpu.is_some(),
+                )
+            })
+            .collect();
+        let queued: Vec<u32> = table.queue.iter().copied().collect();
+        // Direct host bodies own their thread's CPU outside the ready
+        // queue by design (`ThreadTable::direct`), so they are exempt from
+        // both halves exactly like an in-flight wave slice.
+        let direct: Vec<u32> = table.direct_ids().collect();
+        let (mut ready_not_queued, mut ready_no_cpu) =
+            park_postcondition_violations(&facts, &queued, &parked);
+        ready_not_queued.retain(|id| !in_flight.contains(id) && !direct.contains(id));
+        ready_no_cpu.retain(|id| !in_flight.contains(id) && !direct.contains(id));
+        assert!(
+            ready_not_queued.is_empty() && ready_no_cpu.is_empty(),
+            "thread bookkeeping invariant violated: ready_not_queued={ready_not_queued:?} \
+             ready_no_cpu_unparked={ready_no_cpu:?} queue={queued:?} \
+             host_parked={parked:?} in_flight={in_flight:?} direct={direct:?}"
+        );
+    }
+
+    /// Release builds pay nothing: the assertion and the state it reads are
+    /// compiled out.
+    #[cfg(not(any(debug_assertions, test)))]
+    fn assert_thread_bookkeeping(&self) {}
 
     /// Advance suspended V33/V36 graphics jobs at a turn boundary.
     ///
@@ -4395,85 +5132,126 @@ impl Scheduler {
                         } else {
                             0
                         };
-                        // Executor pool object (ptr stored at +0xb8;
-                        // slot-run PE 0x144e53ef0 scans claimed range
-                        // +0x1a90..+0x1a92 with count +0x1a94, enqueue
-                        // PE 0x14003f470 appends slot ids (i16) to the
-                        // queue at +0x1868 (cap +0x1860, count +0x1864)
-                        // and sets state word +0x1850): name whether
-                        // slot work is stuck queued/claimed. Also dump
-                        // the wait-helper task ptr at +0x618 head fields
-                        // (state +0xe0, word +0xf0, slot +0xce, flags
-                        // +0xf4/+0xf8) that main waits on.
-                        let poolobj = memory.read_u64(owner + 0xb8).unwrap_or(0);
-                        let pool_dump2 = if poolobj != 0 {
-                            let st1850 = memory.read_u16(poolobj + 0x1850).unwrap_or(0xffff);
-                            let cap1860 = memory.read_u32(poolobj + 0x1860).unwrap_or(0);
-                            let cnt1864 = memory.read_u32(poolobj + 0x1864).unwrap_or(0);
-                            let qptr = memory.read_u64(poolobj + 0x1868).unwrap_or(0);
-                            let queue: Vec<String> = if qptr != 0 {
-                                (0..8_u64)
+                        // Executor context (owner+0xb8) holds the actual
+                        // pool pointer at +0xa90. The pool's dispatch pump
+                        // (PE 0x144e53470) takes work from the ctx dispatch
+                        // array (+0x880, count +0x87c), sets claimed bits at
+                        // pool+0x1870 and queues slots through PE 0x14003f470
+                        // at pool+0x1868 (cap +0x1860, count +0x1864); the
+                        // slot-run worker (PE 0x144e53ef0) claims slots
+                        // between +0x1a90..+0x1a92 (count +0x1a94), matches
+                        // them against node pointers at pool+0x1ab0 and
+                        // metadata masks at pool+0x1aa0 (stride 0x220), and
+                        // releases them through the free bitmap at +0x11f0.
+                        // The node's flag byte +0xf4 and queued byte +0xf8
+                        // gate every enqueue path. Also dump the wait-helper
+                        // task ptr at +0x618 head fields (state +0xe0, word
+                        // +0xf0, slot +0xce, flags +0xf4/+0xf8) that main
+                        // waits on.
+                        let ctxobj = memory.read_u64(owner + 0xb8).unwrap_or(0);
+                        let pool_dump2 = if ctxobj != 0 {
+                            let dep_count = memory.read_u32(ctxobj + 0x4).unwrap_or(0);
+                            let dep_array = memory.read_u64(ctxobj + 0x8).unwrap_or(0);
+                            let dispatch_count = memory.read_u32(ctxobj + 0x87c).unwrap_or(0);
+                            let dispatch_array = memory.read_u64(ctxobj + 0x880).unwrap_or(0);
+                            let dispatch: Vec<String> = if dispatch_array != 0 {
+                                (0..u64::from(dispatch_count.min(64)))
                                     .map(|i| {
-                                        memory
-                                            .read_u16(qptr + i * 2)
-                                            .map_or_else(|_| "?".to_owned(), |w| format!("{w}"))
+                                        let node = memory
+                                            .read_u64(dispatch_array + i * 8)
+                                            .unwrap_or(0);
+                                        if node == 0 {
+                                            return format!("{i}:null");
+                                        }
+                                        format!(
+                                            "{i}:{node:#x}:e0={}:f0={:#x}:ce={:#x}:f4={}:f8={}",
+                                            memory.read_u8(node + 0xe0).unwrap_or(0xff),
+                                            memory.read_u32(node + 0xf0).unwrap_or(u32::MAX),
+                                            memory.read_u16(node + 0xce).unwrap_or(0xffff),
+                                            memory.read_u8(node + 0xf4).unwrap_or(0xff),
+                                            memory.read_u8(node + 0xf8).unwrap_or(0xff),
+                                        )
                                     })
                                     .collect()
                             } else {
                                 Vec::new()
                             };
-                            let claimed: Vec<String> = (0..4_u64)
-                                .map(|i| {
-                                    memory.read_u64(poolobj + 0x1870 + i * 8).map_or_else(
-                                        |_| "?".to_owned(),
-                                        |w| format!("{w:#x}"),
-                                    )
-                                })
-                                .collect();
-                            let freebm: Vec<String> = (0..4_u64)
-                                .map(|i| {
-                                    memory.read_u64(poolobj + 0x11f0 + i * 8).map_or_else(
-                                        |_| "?".to_owned(),
-                                        |w| format!("{w:#x}"),
-                                    )
-                                })
-                                .collect();
-                            let lo = memory.read_u16(poolobj + 0x1a90).unwrap_or(0xffff);
-                            let hi = memory.read_u16(poolobj + 0x1a92).unwrap_or(0xffff);
-                            let cn = memory.read_u16(poolobj + 0x1a94).unwrap_or(0xffff);
-                            // Slot objects array at +0x1ab0 (slot-run
-                            // PE 0x144e53ef0 loads slot ptrs from
-                            // [poolobj+0x1ab0 + slot*8]): dump first 8
-                            // slot head fields (state +0xe0, word +0xf0,
-                            // slot id +0xce, queued +0xf8, flags +0xd8).
-                            let slots_ptr = memory.read_u64(poolobj + 0x1ab0).unwrap_or(0);
-                            let slots_dump = if slots_ptr != 0 {
-                                (0..8_u64)
-                                    .map(|i| {
-                                        let slot =
-                                            memory.read_u64(slots_ptr + i * 8).unwrap_or(0);
-                                        if slot == 0 {
-                                            return format!("{i}:null");
-                                        }
-                                        format!(
-                                            "{i}:{slot:#x}:e0={}:f0={:#x}:ce={:#x}:f8={}:d8={:#x}",
-                                            memory.read_u8(slot + 0xe0).unwrap_or(0xff),
-                                            memory.read_u32(slot + 0xf0).unwrap_or(u32::MAX),
-                                            memory.read_u16(slot + 0xce).unwrap_or(0xffff),
-                                            memory.read_u8(slot + 0xf8).unwrap_or(0xff),
-                                            memory.read_u32(slot + 0xd8).unwrap_or(u32::MAX),
-                                        )
-                                    })
-                                    .collect::<Vec<_>>()
-                                    .join(",")
+                            let pool= memory.read_u64(ctxobj + 0xa90).unwrap_or(0);
+                            let pool_body = if pool != 0 {
+                                let st1850 = memory.read_u8(pool + 0x1850).unwrap_or(0xff);
+                                let st1851 = memory.read_u8(pool + 0x1851).unwrap_or(0xff);
+                                let cap1860 = memory.read_u32(pool + 0x1860).unwrap_or(0);
+                                let cnt1864 = memory.read_u32(pool + 0x1864).unwrap_or(0);
+                                let qptr = memory.read_u64(pool + 0x1868).unwrap_or(0);
+                                let queue: Vec<String> = if qptr != 0 {
+                                    (0..u64::from(cnt1864.min(32)))
+                                        .map(|i| {
+                                            memory
+                                                .read_u16(qptr + i * 2)
+                                                .map_or_else(|_| "?".to_owned(), |w| format!("{w}"))
+                                        })
+                                        .collect()
+                                } else {
+                                    Vec::new()
+                                };
+                                let bitset = |base: u64| -> Vec<String> {
+                                    (0..8_u64)
+                                        .map(|i| {
+                                            memory.read_u64(pool + base + i * 8).map_or_else(
+                                                |_| "?".to_owned(),
+                                                |w| format!("{w:#x}"),
+                                            )
+                                        })
+                                        .collect()
+                                };
+                                let claimed = bitset(0x1870);
+                                let freebm = bitset(0x11f0);
+                                let lo = memory.read_u16(pool + 0x1a90).unwrap_or(0xffff);
+                                let hi = memory.read_u16(pool + 0x1a92).unwrap_or(0xffff);
+                                let cn = memory.read_u16(pool + 0x1a94).unwrap_or(0xffff);
+                                let nodes_ptr = memory.read_u64(pool + 0x1ab0).unwrap_or(0);
+                                let meta_ptr = memory.read_u64(pool + 0x1aa0).unwrap_or(0);
+                                // Every non-null slot pointer in the pool's
+                                // +0x1ab0 array (slot ids are node+0xce; cap
+                                // bounded by the free bitmap's 248 slots and
+                                // a 256-entry read limit).
+                                let slots_dump = if nodes_ptr != 0 {
+                                    (0..248_u64)
+                                        .filter_map(|i| {
+                                            let slot =
+                                                memory.read_u64(nodes_ptr + i * 8).ok()?;
+                                            if slot == 0 {
+                                                return None;
+                                            }
+                                            Some(format!(
+                                                "{i}:{slot:#x}:e0={}:f0={:#x}:ce={:#x}:f4={}:f8={}:d8={:#x}:fn50={:#x}",
+                                                memory.read_u8(slot + 0xe0).unwrap_or(0xff),
+                                                memory.read_u32(slot + 0xf0).unwrap_or(u32::MAX),
+                                                memory.read_u16(slot + 0xce).unwrap_or(0xffff),
+                                                memory.read_u8(slot + 0xf4).unwrap_or(0xff),
+                                                memory.read_u8(slot + 0xf8).unwrap_or(0xff),
+                                                memory.read_u32(slot + 0xd8).unwrap_or(u32::MAX),
+                                                memory.read_u64(slot + 0x50).unwrap_or(0),
+                                            ))
+                                        })
+                                        .take(64)
+                                        .collect::<Vec<_>>()
+                                        .join(",")
+                                } else {
+                                    String::new()
+                                };
+                                format!(
+                                    "pool={pool:#x} st1850={st1850:#x}/{st1851:#x} qcap={cap1860} qcnt={cnt1864} q=[{}] claimed=[{}] freebm=[{}] range={lo}..{hi} claimed_cnt={cn} meta={meta_ptr:#x} nodes={nodes_ptr:#x} slots=[{slots_dump}]",
+                                    queue.join(","),
+                                    claimed.join(","),
+                                    freebm.join(",")
+                                )
                             } else {
-                                String::new()
+                                "pool=null".to_owned()
                             };
                             format!(
-                                "poolobj={poolobj:#x} st1850={st1850:#x} qcap={cap1860} qcnt={cnt1864} q=[{}] claimed=[{}] freebm=[{}] range={lo}..{hi} claimed_cnt={cn} slots=[{slots_dump}]",
-                                queue.join(","),
-                                claimed.join(","),
-                                freebm.join(",")
+                                "ctx={ctxobj:#x} depcnt={dep_count} deparr={dep_array:#x} dispcnt={dispatch_count} disarr={dispatch_array:#x} disp=[{}] {pool_body}",
+                                dispatch.join(",")
                             )
                         } else {
                             String::new()
@@ -5785,21 +6563,22 @@ impl Scheduler {
         if !self.stall_breaker_enabled {
             return;
         }
-        // Post-first-draw gate: during startup/pipeline enumeration
-        // (including after the initial clear-only present where
-        // `presents=1, draws=0`), futex waiters are legitimately parked
-        // while their holder initializes; forcing tokens there churns
-        // CAS-fail/re-park cycles and can wedge init threads (observed
-        // live at bucket=50 with `presents=1, draws=0`). The graph-freeze
-        // waiters this breaker targets park only after real draws begin.
+        // Post-first-draw gate for fabricated tokens: during startup/pipeline
+        // enumeration (including after the initial clear-only present where
+        // `presents=1, draws=0`), futex waiters are legitimately parked while
+        // their holder initializes; forcing tokens there churns CAS-fail/
+        // re-park cycles and can wedge init threads (observed live at bucket=50
+        // with `presents=1, draws=0`). The graph-freeze waiters this breaker
+        // targets park only after real draws begin. The stack-classified Mach
+        // word wake below is not a fabricated token (it waits for the guest's
+        // own release store), so it may run before the first present; only the
+        // `force_semaphore_token_for_id` injection is gated.
         let (presents, _, draws, _any_recording) = {
             let graphics = self.state.graphics.lock().expect("guest graphics state");
             let (presents, _, draws) = graphics.milestone_counters();
             (presents, (), draws, graphics.any_command_list_recording())
         };
-        if presents == 0 || draws == 0 {
-            return;
-        }
+        let token_injection_allowed = presents != 0 && draws != 0;
         let parked: Vec<u32> = {
             let parked = self.blocked_since_turn.lock().expect("blocked-since turns");
             parked
@@ -5981,8 +6760,13 @@ impl Scheduler {
             // instead of fabricating a semaphore token. The stack
             // classification is the safety gate; the mode is not.
             if table.wait_stack_references_futex_manager_wait(memory, id)
-                && self.arm_word_wake(memory, id)
+                && self.arm_word_wake_locked(memory, &table, id)
             {
+                continue;
+            }
+            // Fabricated-token injection stays behind the post-first-draw
+            // gate; the stack-classified recovery above already ran.
+            if !token_injection_allowed {
                 continue;
             }
             table.force_semaphore_token_for_id(&self.state, id);
@@ -5994,17 +6778,28 @@ impl Scheduler {
     /// guest really changes the word. Returns whether a helper is watching
     /// (`false`: no registry, no readable word, or already armed).
     fn arm_word_wake(&self, memory: &GuestMemory, id: u32) -> bool {
+        let table = self.state.threads.lock().expect("guest thread table");
+        self.arm_word_wake_locked(memory, &table, id)
+    }
+
+    /// [`Self::arm_word_wake`] under an already-held thread table: the
+    /// stall breaker holds that guard across its whole forced-wake loop, so
+    /// re-locking it here was a self-deadlock (`std::sync::Mutex` is not
+    /// reentrant) on the first long-parked futex-manager waiter with a
+    /// readable word.
+    fn arm_word_wake_locked(
+        &self,
+        memory: &GuestMemory,
+        table: &crate::services::threads::ThreadTable,
+        id: u32,
+    ) -> bool {
         let Some(watch) = crate::host_threads::WordWatch::global() else {
             return false;
         };
-        let (teb, word) = {
-            let table = self.state.threads.lock().expect("guest thread table");
-            let Some(teb) = table.threads.get(&id).map(|thread| thread.teb) else {
-                return false;
-            };
-            (teb, table.wait_submit_futex_word(memory, id))
+        let Some(teb) = table.threads.get(&id).map(|thread| thread.teb) else {
+            return false;
         };
-        let Some((guest_addr, expected)) = word else {
+        let Some((guest_addr, expected)) = table.wait_submit_futex_word(memory, id) else {
             return false;
         };
         let Some((host, guest_base, _)) = memory.dense_write_span(guest_addr, 4) else {
@@ -7392,11 +8187,30 @@ impl Scheduler {
                 }
                 self.note_wake_dispatched(id, report.turns);
                 if futex_recheck && let Some(state) = recheck {
-                    // Hand the waiter its post-wait recheck through the
-                    // existing word-wake resume path: the wait reports
-                    // success without taking a semaphore token, and the
-                    // guest re-CASes. Bounded by `FUTEX_RECHECK_MAX`.
-                    self.state.note_word_woken(state.teb);
+                    // Hand the waiter its post-wait recheck. A word wake is
+                    // only a hint, and events.rs deliberately discards it for
+                    // a semaphore wait: the guest's wait wrapper unregisters
+                    // its futex slot on any return, so completing on the word
+                    // alone frees a slot the word still names (the recorded
+                    // livelock). For a single-object semaphore park, transfer
+                    // a real permit instead; the guest loop still re-CASes and
+                    // re-parks if its lock word is held. Ring-ticket and
+                    // mutex-acquire waiters proceed on wake without that
+                    // recheck, so they never receive a fabricated token and
+                    // keep the word-wake path. Bounded by `FUTEX_RECHECK_MAX`.
+                    let permit = {
+                        let table = self.state.threads.lock().expect("guest thread table");
+                        if table.wait_stack_references_ring_ticket(memory, id)
+                            || table.wait_stack_references_mutex_acquire(memory, id)
+                        {
+                            false
+                        } else {
+                            table.force_semaphore_token_for_id(&self.state, id)
+                        }
+                    };
+                    if !permit {
+                        self.state.note_word_woken(state.teb);
+                    }
                     let mut dispatched = state;
                     futex_recheck_dispatched(&mut dispatched, report.turns);
                     self.store_futex_recheck(id, sequence, dispatched);
@@ -7857,6 +8671,54 @@ impl Scheduler {
         )
     }
 
+    /// Count one more attach deferral for `id` and report whether it should
+    /// still wait: `true` while fewer than [`ATTACH_DEFERRAL_LIMIT`] retries
+    /// have been spent, `false` once the budget is gone (the caller then
+    /// overlaps the in-flight notification instead of faulting).
+    fn defer_attach(&self, id: u32) -> bool {
+        let mut deferrals = self.attach_deferrals.lock().expect("attach deferrals");
+        let spent = deferrals.entry(id).or_default();
+        if *spent >= ATTACH_DEFERRAL_LIMIT {
+            return false;
+        }
+        *spent += 1;
+        true
+    }
+
+    /// Drop `id`'s spent deferral count: its attach started, or it ended.
+    fn clear_attach_deferral(&self, id: u32) {
+        self.attach_deferrals
+            .lock()
+            .expect("attach deferrals")
+            .remove(&id);
+    }
+
+    /// Move the thread that owns the in-flight DLL notification to the front
+    /// of the ready queue when it is queued and runnable. The caller holds the
+    /// thread table. A deferring thread is never queued here, so this only
+    /// reorders the owner's existing entry and never duplicates it.
+    fn front_queue_notifying_owner(table: &mut crate::services::threads::ThreadTable) {
+        let Some(owner) = table
+            .threads
+            .iter()
+            .find(|(_, thread)| thread.notification.is_some())
+            .map(|(&id, _)| id)
+        else {
+            return;
+        };
+        if !table
+            .threads
+            .get(&owner)
+            .is_some_and(|thread| thread.suspend == 0)
+        {
+            return;
+        }
+        if let Some(position) = table.queue.iter().position(|&queued| queued == owner) {
+            table.queue.remove(position);
+            table.queue.push_front(owner);
+        }
+    }
+
     /// Take one guest thread's CPU out of the table for a slice and run the
     /// host-side pre-slice work: TLS attach notification, switch bookkeeping
     /// and the deferred Bink writeback drain. Fails closed with `Ended` when
@@ -7889,8 +8751,35 @@ impl Scheduler {
             eprintln!("[tls-attach] thread {id} notification skipped: catalog unavailable");
         }
         let started = if let (Some(cutoff), Some(modules)) = (attach_cutoff, modules) {
-            match begin_notification(modules, &mut cpu, memory, Some(cutoff), None) {
-                Ok(notification) => notification,
+            // A DLL notification already in flight owns the catalog. Retry
+            // this attach later for a bounded number of times so the owner
+            // can finish first, then overlap it: the owner may be blocked on
+            // work only this thread can run, so waiting forever would
+            // livelock and refusing would fault an innocent attach.
+            let begun = if modules.notifying() {
+                if self.defer_attach(id) {
+                    // The take is rolled back exactly like the refused-start
+                    // path below, but the thread is reported Preempted instead
+                    // of faulted: `apply_stop` requeues it once (it is not in
+                    // the queue here), and the notifying owner moves to the
+                    // front so its slice drains first.
+                    let mut table = self.state.threads.lock().expect("guest thread table");
+                    if let Some(thread) = table.threads.get_mut(&id) {
+                        thread.cpu.get_or_insert(cpu);
+                        thread.attach_cutoff.get_or_insert(cutoff);
+                    }
+                    Self::front_queue_notifying_owner(&mut table);
+                    return Err(Stop::Preempted { front: false });
+                }
+                modules.begin_thread_notification_overlapping(Some(cutoff))
+            } else {
+                modules.begin_thread_notification(Some(cutoff))
+            };
+            match begun.and_then(|calls| notification_from_calls(calls, &mut cpu, memory, None)) {
+                Ok(notification) => {
+                    self.clear_attach_deferral(id);
+                    notification
+                }
                 Err(reason) => {
                     // Roll the take back: nothing ran, so the CPU and the
                     // unconsumed attach cutoff still belong to the thread.
@@ -8080,6 +8969,9 @@ impl Scheduler {
             }
         }
         self.note_signal_if_requested();
+        if result.exit_reason == ExitReason::GuestBlocked {
+            trace_guest_block(memory, id, &cpu, None);
+        }
         if self.cx_wait_trace && result.exit_reason == ExitReason::GuestBlocked {
             let rsp = cpu.get(Register::Rsp);
             let caller = memory.read_u64(rsp).ok();
@@ -8210,6 +9102,9 @@ impl Scheduler {
         // Sample before the exit-reason match consumes the flag: any signal
         // this slice made may complete another thread's wait next turn.
         self.note_signal_if_requested();
+        if result.exit_reason == ExitReason::GuestBlocked {
+            trace_guest_block(memory, id, &cpu, None);
+        }
         if self.cx_wait_trace && result.exit_reason == ExitReason::GuestBlocked {
             let rsp = cpu.get(Register::Rsp);
             let caller = memory.read_u64(rsp).ok();
@@ -8682,6 +9577,11 @@ impl Scheduler {
                     word_parked: std::sync::Arc::clone(&self.word_parked_slices),
                 })
                 .collect();
+            #[cfg(any(debug_assertions, test))]
+            self.wave_in_flight
+                .lock()
+                .expect("wave in flight")
+                .extend(jobs.iter().map(|job| job.id));
             let skipped = pool.dispatch_with(jobs, |completion| match completion {
                 WaveCompletion::Done(done_slice) => {
                     let WaveDone {
@@ -8706,6 +9606,11 @@ impl Scheduler {
                                 generation_before,
                                 report,
                             );
+                            #[cfg(any(debug_assertions, test))]
+                            self.wave_in_flight
+                                .lock()
+                                .expect("wave in flight")
+                                .remove(&id);
                             if matches!(wave_turn, Turn::Continue) {
                                 wave_turn = stopped;
                             }
@@ -8725,6 +9630,11 @@ impl Scheduler {
                     // worker keeps its CPU and engine until the wait's
                     // release wakes it (`drain_host_parked_ready`).
                     self.apply_host_parked(id, result, generation_before, report);
+                    #[cfg(any(debug_assertions, test))]
+                    self.wave_in_flight
+                        .lock()
+                        .expect("wave in flight")
+                        .remove(&id);
                 }
                 WaveCompletion::Skipped(_) | WaveCompletion::Panicked(_) => {
                     unreachable!("the pool settles only started slices")
@@ -8733,7 +9643,7 @@ impl Scheduler {
             {
                 let mut engines = self.thread_engines.lock().expect("thread engines");
                 for (id, engine) in engines_back.drain(..) {
-                    engines.insert(id, engine);
+                    self.hand_back_engine(&mut engines, id, engine);
                 }
                 // Jobs no worker could start: put their threads (CPU, engine
                 // and queue place) back exactly as `next_ready` took them,
@@ -8746,6 +9656,11 @@ impl Scheduler {
                         thread.cpu = Some(job.cpu);
                         table.queue.push_front(job.id);
                     }
+                    #[cfg(any(debug_assertions, test))]
+                    self.wave_in_flight
+                        .lock()
+                        .expect("wave in flight")
+                        .remove(&job.id);
                 }
             }
         }
@@ -8778,14 +9693,20 @@ impl Scheduler {
                 generation_before,
                 report,
             );
+            #[cfg(any(debug_assertions, test))]
+            self.wave_in_flight
+                .lock()
+                .expect("wave in flight")
+                .remove(&id);
             if matches!(wave_turn, Turn::Continue) {
                 wave_turn = stopped;
             }
-            self.thread_engines
-                .lock()
-                .expect("thread engines")
-                .insert(id, engine);
+            {
+                let mut engines = self.thread_engines.lock().expect("thread engines");
+                self.hand_back_engine(&mut engines, id, engine);
+            }
         }
+        self.assert_thread_bookkeeping();
         Some(wave_turn)
     }
 }
@@ -8798,6 +9719,18 @@ fn begin_notification(
     exit: Option<u32>,
 ) -> Result<Option<ThreadNotification>, ExitReason> {
     let calls = modules.begin_thread_notification(attach_cutoff)?;
+    notification_from_calls(calls, cpu, memory, exit)
+}
+
+/// Build and enter the first callback of a notification from an already
+/// started sequence. Shared by the ordinary start and the scheduler's
+/// bounded overlapping start.
+fn notification_from_calls(
+    calls: std::collections::VecDeque<crate::module_runtime::InitializerCall>,
+    cpu: &mut CpuState,
+    memory: &mut GuestMemory,
+    exit: Option<u32>,
+) -> Result<Option<ThreadNotification>, ExitReason> {
     if calls.is_empty() {
         return Ok(None);
     }
@@ -8901,6 +9834,13 @@ fn wake_retry_due(last_tried: Option<u64>, generation: u64, forced: bool) -> boo
 /// `wake`). Matches the probe stagger so a satisfiable wait is still
 /// retried within the same bounded window.
 const WAKE_RETRY_MIN_TURNS: usize = WAKE_PROBE_STAGGER_TURNS;
+
+/// Retries an attach waits for the in-flight DLL notification to finish
+/// before it overlaps it (`begin_thread_notification_overlapping`). The
+/// owner may be blocked on work only the attaching thread can run, so the
+/// wait is bounded instead of indefinite: after this many deferrals the
+/// attach proceeds alongside the owner rather than faulting.
+const ATTACH_DEFERRAL_LIMIT: u32 = 32;
 
 /// Bounded spurious rechecks for futex-manager waiters
 /// (`XENORA_FUTEX_RECHECK=1`): one recheck per `FUTEX_RECHECK_MIN_TURNS`
@@ -9275,6 +10215,20 @@ fn park_blocked_slice(
     park_blocked_slice_with_backstop(state, id, shutdown, held_lock, word, HOST_PARK_BACKSTOP);
 }
 
+fn set_direct_blocked(state: &ServicesState, id: u32, blocked: bool) {
+    let mut table = state.threads.lock().expect("guest thread table");
+    let ticket = blocked.then(|| table.ticket());
+    if let Some(thread) = table.threads.get_mut(&id)
+        && thread.exit.is_none()
+    {
+        match (ticket, &thread.run) {
+            (Some(ticket), RunState::Ready) => thread.run = RunState::Blocked(ticket),
+            (None, RunState::Blocked(_)) => thread.run = RunState::Ready,
+            _ => {}
+        }
+    }
+}
+
 /// [`park_blocked_slice`] with an injectable backstop, so the rescue can be
 /// tested without waiting a real second.
 pub(crate) fn park_blocked_slice_with_backstop(
@@ -9342,17 +10296,14 @@ pub(crate) fn park_blocked_slice_with_backstop(
         if ready {
             return;
         }
+        // Never sleep past the wait's own deadline: an expired timed wait is
+        // completion (WAIT_TIMEOUT) and the next probe reports it Ready.
+        let timeout = deadline.map_or(backstop, |deadline| {
+            std::time::Duration::from_nanos(deadline.saturating_sub(now).saturating_mul(100))
+                .min(backstop)
+        });
         match &word {
             Some(word) => {
-                // Never sleep past the wait's own deadline: an expired
-                // timed wait is completion (WAIT_TIMEOUT) and the next
-                // probe reports it Ready.
-                let timeout = deadline.map_or(backstop, |deadline| {
-                    std::time::Duration::from_nanos(
-                        deadline.saturating_sub(now).saturating_mul(100),
-                    )
-                    .min(backstop)
-                });
                 if crate::host_threads::park_on_word(
                     word.watch,
                     word.address,
@@ -9370,10 +10321,15 @@ pub(crate) fn park_blocked_slice_with_backstop(
                 // the signal path notifies under the object lock, so a release
                 // reaches this worker without a scheduler turn. Other wait
                 // shapes keep the process-wide park.
-                if !crate::services::park_on_object_wait(state, id, shutdown, backstop) {
-                    generation = crate::host_threads::park_wait(generation, Some(backstop));
+                if !crate::services::park_on_object_wait(state, id, shutdown, timeout) {
+                    generation = crate::host_threads::park_wait(generation, Some(timeout));
                 }
             }
+        }
+        // A direct body owns the retry itself. Return after one bounded park
+        // so the main body can pump services even for an infinite wait.
+        if state.direct_bodies() {
+            return;
         }
         // Owner rescue, once per backstop: the slice itself parked owning a
         // guest lock, or it waits behind a lock owner the existing probes can
@@ -9736,6 +10692,35 @@ fn bookkeeping_violations(
         }
     }
     (ready_not_queued, no_cpu_unparked)
+}
+
+/// Ids violating the park postcondition: every Ready, non-suspended thread is
+/// queued and has a CPU in the table or is host-parked. Returns
+/// `(ready_not_queued, ready_no_cpu_unparked)`.
+///
+/// Narrower than [`bookkeeping_violations`] on purpose: a Blocked thread may
+/// legitimately have its CPU with a wave worker while its completion is being
+/// settled, so only Ready threads are judged here.
+#[cfg(any(debug_assertions, test))]
+fn park_postcondition_violations(
+    threads: &[(u32, bool, bool, bool)],
+    queued: &[u32],
+    parked: &[u32],
+) -> (Vec<u32>, Vec<u32>) {
+    let mut ready_not_queued = Vec::new();
+    let mut ready_no_cpu_unparked = Vec::new();
+    for &(id, ready, suspended, cpu_present) in threads {
+        if !ready || suspended {
+            continue;
+        }
+        if !queued.contains(&id) {
+            ready_not_queued.push(id);
+        }
+        if !cpu_present && !parked.contains(&id) {
+            ready_no_cpu_unparked.push(id);
+        }
+    }
+    (ready_not_queued, ready_no_cpu_unparked)
 }
 
 /// One table view of the bookkeeping invariant: `(ready_not_queued,
@@ -13450,7 +14435,7 @@ mod shared_finish_tests {
 
 #[cfg(test)]
 mod take_thread_tests {
-    use super::{Outcome, Scheduler, Stop};
+    use super::{Scheduler, Stop};
     use crate::cpu::CpuState;
     use crate::imports::ImportRegistry;
     use crate::memory::GuestMemory;
@@ -13460,14 +14445,12 @@ mod take_thread_tests {
     use crate::services::{MockClock, ServicesState, register_standard_services};
     use std::sync::Arc;
 
-    /// A take that cannot start its DLL notification must not keep the CPU:
-    /// `take_thread` removed it from the thread table before
-    /// `begin_notification` refused the start, so the thread would be left
-    /// Ready with no CPU and no host park to restore it (the v94 shape).
-    /// The refused attach cutoff is unconsumed as well, so the attach runs
-    /// when the catalog can accept it.
+    /// A take that cannot start its DLL notification because another one is
+    /// in flight must not keep the CPU: it is deferred with the CPU and the
+    /// unconsumed attach cutoff back in the thread table, and `take_thread`
+    /// must not queue it (the `Preempted` stop is what requeues it once).
     #[test]
-    fn a_refused_notification_start_returns_the_cpu_and_cutoff() {
+    fn a_deferred_notification_start_returns_the_cpu_and_cutoff() {
         let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
         let mut registry = ImportRegistry::new();
         register_standard_services(&mut registry, Arc::clone(&state));
@@ -13509,21 +14492,229 @@ mod take_thread_tests {
             .unwrap()
             .attach_cutoff = Some(u64::MAX);
         let scheduler = Scheduler::new(Arc::clone(&state), 1);
+        // Model the pick: `next_ready` removes the thread before `take_thread`.
+        state.threads.lock().unwrap().queue.clear();
         let taken = scheduler.take_thread(&mut memory, Some(&registry), id);
         assert!(
-            matches!(taken, Err(Stop::Outcome(Outcome::Fault { .. }))),
-            "a refused notification start must report the ABI fault"
+            matches!(taken, Err(Stop::Preempted { front: false })),
+            "a notifying catalog must defer the attach, not fault it"
         );
         let table = state.threads.lock().unwrap();
         assert!(
             table.threads[&id].cpu.is_some(),
-            "a refused notification start took the thread's CPU out of the table"
+            "a deferred notification start took the thread's CPU out of the table"
         );
         assert_eq!(
             table.threads[&id].attach_cutoff,
             Some(u64::MAX),
             "a take that never started consumed the attach cutoff"
         );
+        assert!(
+            !table.queue.contains(&id),
+            "take_thread queued a deferred thread: apply_stop would queue it twice"
+        );
+    }
+}
+
+#[cfg(test)]
+mod thread_notification_tests {
+    use super::{ATTACH_DEFERRAL_LIMIT, Outcome, ScheduleReport, Scheduler, Stop, Turn};
+    use crate::cpu::{CpuState, Register};
+    use crate::import_table::ImportName;
+    use crate::imports::{ImportRegistry, Win64Args};
+    use crate::memory::{GuestMemory, MemoryPermissions};
+    use crate::services::modules::{
+        DetachInit, DynamicModuleRegistration, register_dynamic_module,
+    };
+    use crate::services::{MockClock, ServicesState, register_standard_services};
+    use std::sync::Arc;
+
+    /// Model a pick: `next_ready` removes exactly one queue entry before the
+    /// take, so a take that queued its thread again would be caught.
+    fn pick(state: &ServicesState, id: u32) {
+        let mut table = state.threads.lock().unwrap();
+        let position = table
+            .queue
+            .iter()
+            .position(|&queued| queued == id)
+            .expect("picked thread is queued");
+        table.queue.remove(position);
+        assert_eq!(
+            table.queue.iter().filter(|&&queued| queued == id).count(),
+            0,
+            "a pick left a duplicate queue entry"
+        );
+    }
+
+    fn queued_count(state: &ServicesState, id: u32) -> usize {
+        state
+            .threads
+            .lock()
+            .unwrap()
+            .queue
+            .iter()
+            .filter(|&&queued| queued == id)
+            .count()
+    }
+
+    /// Two threads with pending attach cutoffs while the first is still
+    /// notifying: each defers for a bounded number of takes, then starts its
+    /// attach alongside the owner instead of faulting. The deferred thread is
+    /// requeued exactly once per deferral (no duplicates), and both attaches
+    /// complete.
+    #[test]
+    fn two_attach_threads_complete_around_a_blocked_notifier() {
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let mut registry = ImportRegistry::new();
+        register_standard_services(&mut registry, Arc::clone(&state));
+        let modules = registry.module_catalog.get().expect("module catalog");
+        register_dynamic_module(
+            &registry,
+            DynamicModuleRegistration {
+                name: "notify.dll".into(),
+                base: 0x40_0000,
+                size: 0x1000,
+                exports: None,
+                detach: Some(DetachInit {
+                    tls_callbacks: Vec::new(),
+                    dll_main: 0x40_0100,
+                }),
+                batch_members: Vec::new(),
+            },
+        )
+        .unwrap();
+
+        let mut memory = GuestMemory::new();
+        // The attach notification writes its callback return address below
+        // RSP, so the main thread's stack must be mapped.
+        memory
+            .map_region(0x1000, 0x3000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        // `_Thrd_t` descriptor: thread handle then thread id.
+        memory
+            .map_region(0x5000, 0x1000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let main = CpuState::new(0x1000, 0x3000);
+        let main_id = state.attach_scheduler(&main, &memory).unwrap();
+
+        // Start a second guest thread through the ordinary CRT service so it
+        // carries the same pending attach cutoff a real worker gets.
+        const DESCRIPTOR: u64 = 0x5000;
+        let mut creator = main.clone();
+        creator.gs_base = 0x9000; // not a guest thread TEB
+        creator.set(Register::Rcx, DESCRIPTOR);
+        creator.set(Register::Rdx, 0x1000);
+        creator.set(Register::R8, 0);
+        let args = Win64Args::new(&creator);
+        let handler = registry
+            .resolve("msvcp140.dll", &ImportName::Name("_Thrd_create".into()))
+            .expect("_Thrd_create is a standard service")
+            .handler
+            .clone();
+        assert_eq!(
+            (handler)(&args, &mut creator, &mut memory).expect("_Thrd_create"),
+            0
+        );
+        let worker_id = memory.read_u32(DESCRIPTOR + 8).unwrap();
+        {
+            let mut table = state.threads.lock().unwrap();
+            table.threads.get_mut(&main_id).unwrap().attach_cutoff = Some(u64::MAX);
+        }
+        let scheduler = Scheduler::new(Arc::clone(&state), 1);
+
+        // Main starts its attach, then is rescheduled while the notification
+        // is still in flight: it is the notifying owner the worker waits on.
+        pick(&state, main_id);
+        let main_cpu = match scheduler.take_thread(&mut memory, Some(&registry), main_id) {
+            Ok(cpu) => cpu,
+            Err(_) => panic!("main attach starts with no notification in flight"),
+        };
+        assert!(modules.notifying());
+        {
+            let mut table = state.threads.lock().unwrap();
+            table.threads.get_mut(&main_id).unwrap().cpu = Some(main_cpu);
+            table.queue.push_back(main_id);
+        }
+
+        let mut takes = 0usize;
+        loop {
+            pick(&state, worker_id);
+            takes += 1;
+            match scheduler.take_thread(&mut memory, Some(&registry), worker_id) {
+                Ok(_) => break,
+                Err(Stop::Preempted { front: false }) => {
+                    assert!(
+                        takes <= ATTACH_DEFERRAL_LIMIT as usize,
+                        "the attach retried past its bound without overlapping"
+                    );
+                    {
+                        let table = state.threads.lock().unwrap();
+                        assert!(
+                            table.threads[&worker_id].cpu.is_some(),
+                            "a deferred take dropped the CPU"
+                        );
+                        assert!(
+                            table.threads[&worker_id].attach_cutoff.is_some(),
+                            "a deferred take consumed the attach cutoff"
+                        );
+                        assert!(
+                            !table.queue.contains(&worker_id),
+                            "take_thread queued the deferred thread: apply_stop would queue it twice"
+                        );
+                        assert_eq!(
+                            table.queue.front().copied(),
+                            Some(main_id),
+                            "the notifying owner was not front-queued"
+                        );
+                    }
+                    let mut report = ScheduleReport {
+                        outcome: Outcome::BudgetExhausted,
+                        instructions: 0,
+                        turns: 0,
+                        peak_threads: 0,
+                        main: main.clone(),
+                    };
+                    let turn = scheduler.apply_stop(
+                        worker_id,
+                        main_id,
+                        Stop::Preempted { front: false },
+                        100,
+                        0,
+                        None,
+                        0,
+                        &mut report,
+                    );
+                    assert!(matches!(turn, Turn::Continue));
+                    assert_eq!(
+                        queued_count(&state, worker_id),
+                        1,
+                        "a deferral left the thread queued more than once"
+                    );
+                }
+                Err(other) => panic!(
+                    "the attach faulted instead of deferring or overlapping: {}",
+                    match other {
+                        Stop::Outcome(Outcome::Fault { reason, .. }) => format!("{reason:?}"),
+                        _ => "non-fault stop".to_owned(),
+                    }
+                ),
+            }
+        }
+        assert_eq!(
+            takes,
+            ATTACH_DEFERRAL_LIMIT as usize + 1,
+            "the overlapping attach must start exactly when the budget is spent"
+        );
+        assert!(modules.notifying());
+        let table = state.threads.lock().unwrap();
+        assert!(
+            table.threads[&worker_id].notification.is_some(),
+            "the overlapping attach did not start"
+        );
+        let mut seen = std::collections::BTreeSet::new();
+        for &id in &table.queue {
+            assert!(seen.insert(id), "duplicate queue entry for thread {id}");
+        }
     }
 }
 
@@ -14488,7 +15679,7 @@ mod engagement_diagnostic_tests {
 #[cfg(test)]
 mod wave_take_hardening_tests {
     use super::{Outcome, Scheduler, SliceEngine, Stop, Turn};
-    use crate::cpu::{CpuState, ExitReason};
+    use crate::cpu::CpuState;
     use crate::imports::ImportRegistry;
     use crate::memory::{GuestMemory, MemoryPermissions};
     use crate::services::modules::{DetachInit, DynamicModuleRegistration};
@@ -14496,12 +15687,12 @@ mod wave_take_hardening_tests {
     use crate::services::{MockClock, ServicesState, register_standard_services};
     use std::sync::{Arc, Mutex};
 
-    /// A wave slice whose `take_thread` is refused by the module catalog (a
-    /// second DLL notification cannot start while one is in flight) must not
-    /// lose its CPU: it goes back on the ready queue and the next pick has to
-    /// be able to run it, not report `Ended` and strand it Ready/CPU-less.
+    /// A wave slice whose attach is deferred by the module catalog (another
+    /// DLL notification is in flight) must not lose its CPU: the take restores
+    /// it and `apply_stop` requeues the thread exactly once, so the next pick
+    /// can run it instead of reporting `Ended` and stranding it Ready/CPU-less.
     #[test]
-    fn a_refused_notification_keeps_the_threads_cpu_and_queue_slot() {
+    fn a_deferred_notification_keeps_the_threads_cpu_and_queue_slot() {
         let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
         let mut registry = ImportRegistry::new();
         register_standard_services(&mut registry, Arc::clone(&state));
@@ -14521,7 +15712,7 @@ mod wave_take_hardening_tests {
             },
         )
         .unwrap();
-        // Another slice is already notifying: a second begin is refused.
+        // Another slice is already notifying: the attach is deferred.
         assert_eq!(
             modules
                 .begin_thread_notification(Some(u64::MAX))
@@ -14533,40 +15724,49 @@ mod wave_take_hardening_tests {
         let mut memory = GuestMemory::new();
         let main = CpuState::new(0x1000, 0x2000);
         let main_id = state.attach_scheduler(&main, &memory).unwrap();
-        state
-            .threads
-            .lock()
-            .unwrap()
-            .threads
-            .get_mut(&main_id)
-            .unwrap()
-            .attach_cutoff = Some(u64::MAX);
+        {
+            let mut table = state.threads.lock().unwrap();
+            // Model the pick: `next_ready` removes the thread before the take.
+            table.queue.clear();
+            table.threads.get_mut(&main_id).unwrap().attach_cutoff = Some(u64::MAX);
+        }
         let scheduler = Scheduler::new(Arc::clone(&state), 1);
         let stop = scheduler
             .take_thread(&mut memory, Some(&registry), main_id)
-            .expect_err("the refused notification must fail the take");
-        assert!(matches!(
-            stop,
-            Stop::Outcome(Outcome::Fault {
-                reason: ExitReason::ServiceAbiViolation,
-                ..
-            })
-        ));
+            .expect_err("the deferred notification must not start the take");
+        assert!(matches!(stop, Stop::Preempted { front: false }));
+        {
+            let table = state.threads.lock().unwrap();
+            let thread = &table.threads[&main_id];
+            assert!(
+                thread.cpu.is_some(),
+                "the deferred take dropped the CPU: the thread would be stranded Ready/unqueued"
+            );
+            assert_eq!(
+                thread.attach_cutoff,
+                Some(u64::MAX),
+                "the unconsumed attach cutoff was lost"
+            );
+            assert_eq!(thread.run, RunState::Ready);
+            assert!(
+                !table.queue.contains(&main_id),
+                "take_thread queued the deferred thread: apply_stop would queue it twice"
+            );
+        }
+        let mut report = super::ScheduleReport {
+            outcome: Outcome::BudgetExhausted,
+            instructions: 0,
+            turns: 0,
+            peak_threads: 0,
+            main,
+        };
+        let turn = scheduler.apply_stop(main_id, main_id, stop, 100, 0, None, 0, &mut report);
+        assert!(matches!(turn, Turn::Continue));
         let table = state.threads.lock().unwrap();
-        let thread = &table.threads[&main_id];
-        assert!(
-            thread.cpu.is_some(),
-            "the refused take dropped the CPU: the thread would be stranded Ready/unqueued"
-        );
         assert_eq!(
-            thread.attach_cutoff,
-            Some(u64::MAX),
-            "the unconsumed attach cutoff was lost"
-        );
-        assert_eq!(thread.run, RunState::Ready);
-        assert!(
-            table.queue.contains(&main_id),
-            "a Ready thread is missing from the ready queue"
+            table.queue.iter().filter(|&&id| id == main_id).count(),
+            1,
+            "apply_stop must requeue the deferred thread exactly once"
         );
     }
 
@@ -14626,11 +15826,11 @@ mod wave_take_hardening_tests {
         );
     }
 
-    /// A refused DLL notification inside a real turn is reported as a fault,
-    /// and the thread is left queued (never Ready-but-unqueued) so the run
+    /// A deferred DLL notification inside a real turn is not a fault: the
+    /// thread keeps its CPU, `apply_stop` requeues it exactly once, and the run
     /// boundary sees a consistent table.
     #[test]
-    fn a_refused_notification_is_reported_and_the_thread_stays_queued() {
+    fn a_deferred_notification_is_not_a_fault_and_the_thread_stays_queued() {
         let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
         let mut registry = ImportRegistry::new();
         register_standard_services(&mut registry, Arc::clone(&state));
@@ -14684,22 +15884,17 @@ mod wave_take_hardening_tests {
         };
         let turn = scheduler.turn(&mut engine, &mut memory, main_id, 10_000, &mut report);
         assert!(
-            matches!(
-                turn,
-                Turn::Stop(Outcome::Fault {
-                    reason: ExitReason::ServiceAbiViolation,
-                    ..
-                })
-            ),
-            "the refused notification was not reported as a fault"
+            matches!(turn, Turn::Continue),
+            "a deferred notification must continue the turn, not fault it"
         );
         let table = state.threads.lock().unwrap();
         let thread = &table.threads[&main_id];
         assert_eq!(thread.run, RunState::Ready);
-        assert!(thread.cpu.is_some(), "the refused take dropped the CPU");
-        assert!(
-            table.queue.contains(&main_id),
-            "the faulted thread was left Ready and unqueued"
+        assert!(thread.cpu.is_some(), "the deferred take dropped the CPU");
+        assert_eq!(
+            table.queue.iter().filter(|&&id| id == main_id).count(),
+            1,
+            "the deferred thread must be queued exactly once"
         );
         let facts: Vec<(u32, bool, bool, bool)> = table
             .threads
@@ -14775,6 +15970,7 @@ mod host_slice_worker_tests {
 mod park_bookkeeping_tests {
     use super::{
         FutexRecheck, Outcome, ScheduleReport, Scheduler, Stop, Turn, park_blocked_bookkeeping,
+        park_postcondition_violations,
     };
     use crate::cpu::CpuState;
     use crate::memory::GuestMemory;
@@ -14789,6 +15985,9 @@ mod park_bookkeeping_tests {
         id: u32,
         run: RunState,
         queue: Vec<u32>,
+        cpu_present: bool,
+        suspended: bool,
+        host_parked: Vec<u32>,
         gate_generation: Option<u64>,
         gate_probe_mask: u32,
         gate_next_deadline: Option<u64>,
@@ -14840,12 +16039,22 @@ mod park_bookkeeping_tests {
                 3,
             );
         }
+        let host_parked: Vec<u32> = scheduler
+            .host_parked
+            .lock()
+            .unwrap()
+            .iter()
+            .copied()
+            .collect();
         let table = state.threads.lock().unwrap();
         let cache = scheduler.wake_gate_cache.lock().unwrap();
         ParkSnapshot {
             id,
             run: table.threads[&id].run,
             queue: table.queue.iter().copied().collect(),
+            cpu_present: table.threads[&id].cpu.is_some(),
+            suspended: table.threads[&id].suspend != 0,
+            host_parked,
             gate_generation: cache.generation,
             gate_probe_mask: cache.probe_mask,
             gate_next_deadline: cache.next_deadline,
@@ -14870,6 +16079,197 @@ mod park_bookkeeping_tests {
         assert_eq!(from_function.dispatch_turn.get(&from_function.id), Some(&7));
         assert_eq!(from_function.tried.get(&from_function.id), Some(&3));
         assert!(from_function.futex.contains_key(&(from_function.id, 1)));
+    }
+
+    /// Ending every thread must leave no minted engine behind: the `Ended`
+    /// fold drops the thread's entry, and a wave hand-back for a thread that
+    /// already ended is discarded instead of re-inserting it.
+    #[test]
+    fn ended_threads_drop_their_engines() {
+        use crate::dbt::DbtEngine;
+        use crate::services::threads::GuestThread;
+
+        const N: usize = 4;
+        let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+        let mut memory = GuestMemory::new();
+        let main = CpuState::new(0x1000, 0x2000);
+        let main_id = state.attach_scheduler(&main, &memory).unwrap();
+        // Mint N live table entries on the one state: detach re-arms attach,
+        // so each cycle renames the entries set aside and attaches one more.
+        let mut next_id = main_id + 4;
+        for _ in 1..N {
+            let saved: Vec<(u32, GuestThread)> = {
+                let mut table = state.threads.lock().unwrap();
+                let ids: Vec<u32> = table.threads.keys().copied().collect();
+                let saved = ids
+                    .into_iter()
+                    .map(|id| (id, table.threads.remove(&id).unwrap()))
+                    .collect();
+                table.queue.clear();
+                saved
+            };
+            state.detach_scheduler(&mut memory, None);
+            {
+                let mut table = state.threads.lock().unwrap();
+                for (_, thread) in saved {
+                    table.threads.insert(next_id, thread);
+                    table.queue.push_back(next_id);
+                    next_id += 4;
+                }
+            }
+            state.attach_scheduler(&main, &memory).unwrap();
+        }
+        let ids: Vec<u32> = state
+            .threads
+            .lock()
+            .unwrap()
+            .threads
+            .keys()
+            .copied()
+            .collect();
+        assert_eq!(ids.len(), N, "test setup must model N live threads");
+        let scheduler = Scheduler::new(Arc::clone(&state), 1);
+        for &id in &ids {
+            scheduler
+                .thread_engines
+                .lock()
+                .unwrap()
+                .insert(id, DbtEngine::new(1024 * 1024).unwrap());
+        }
+        // A hand-back for a live thread keeps its engine...
+        let live = ids[0];
+        {
+            let mut engines = scheduler.thread_engines.lock().unwrap();
+            scheduler.hand_back_engine(&mut engines, live, DbtEngine::new(1024 * 1024).unwrap());
+            assert!(engines.contains_key(&live));
+        }
+        // ...and one for a thread that already ended is dropped.
+        let gone = next_id;
+        {
+            let mut engines = scheduler.thread_engines.lock().unwrap();
+            scheduler.hand_back_engine(&mut engines, gone, DbtEngine::new(1024 * 1024).unwrap());
+            assert!(
+                !engines.contains_key(&gone),
+                "hand-back resurrected an ended thread's engine"
+            );
+        }
+        // End every thread: the exit path reclaims the table entry first
+        // (`reclaim_thread`), then the scheduler folds the `Ended` stop.
+        for &id in &ids {
+            state.threads.lock().unwrap().threads.remove(&id);
+            let mut report = ScheduleReport {
+                outcome: Outcome::BudgetExhausted,
+                instructions: 0,
+                turns: 0,
+                peak_threads: 0,
+                main: main.clone(),
+            };
+            let turn = scheduler.apply_stop(id, main_id, Stop::Ended, 100, 0, None, 0, &mut report);
+            assert!(matches!(turn, Turn::Continue));
+        }
+        assert!(
+            scheduler.thread_engines.lock().unwrap().is_empty(),
+            "an ended thread left its engine behind"
+        );
+    }
+
+    /// Forced interleaving: put the one live thread into every table-state
+    /// combination (Blocked vs Ready, CPU present vs absent, queued vs not)
+    /// and fold a matching stop. A missing CPU is paired with a host park,
+    /// the only legitimate reason it is out of the table outside a wave. The
+    /// postcondition must hold afterwards: every Ready, non-suspended thread
+    /// is queued and has a CPU or is in host_parked.
+    #[test]
+    fn every_park_interleaving_keeps_ready_threads_queued_and_owned() {
+        for run in [RunState::Ready, RunState::Blocked(1)] {
+            for cpu_present in [false, true] {
+                for was_queued in [false, true] {
+                    let state = Arc::new(ServicesState::new(Arc::new(MockClock::new(0))));
+                    let memory = GuestMemory::new();
+                    let mut main = CpuState::new(0x1000, 0x2000);
+                    main.gs_base = 0x7000;
+                    let id = state.attach_scheduler(&main, &memory).unwrap();
+                    let mut scheduler = Scheduler::new(Arc::clone(&state), 1);
+                    scheduler.futex_recheck_enabled = true;
+                    {
+                        let mut table = state.threads.lock().unwrap();
+                        let thread = table.threads.get_mut(&id).unwrap();
+                        thread.run = run;
+                        if !cpu_present {
+                            thread.cpu = None;
+                        }
+                        table.queue.clear();
+                        if was_queued {
+                            table.queue.push_back(id);
+                        }
+                    }
+                    if !cpu_present {
+                        scheduler.host_parked.lock().unwrap().insert(id);
+                    }
+                    // Both stops leave the run state as it was: an outcome
+                    // requeues only if unqueued, and a park blocks.
+                    let stop = if run == RunState::Ready {
+                        Stop::Outcome(Outcome::BudgetExhausted)
+                    } else {
+                        Stop::Blocked
+                    };
+                    let mut report = ScheduleReport {
+                        outcome: Outcome::BudgetExhausted,
+                        instructions: 0,
+                        turns: 0,
+                        peak_threads: 0,
+                        main: main.clone(),
+                    };
+                    let _ = scheduler.apply_stop(id, id, stop, 100, 0, None, 0, &mut report);
+                    let parked: Vec<u32> = scheduler
+                        .host_parked
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .copied()
+                        .collect();
+                    let table = state.threads.lock().unwrap();
+                    let facts: Vec<(u32, bool, bool, bool)> = table
+                        .threads
+                        .iter()
+                        .map(|(&id, thread)| {
+                            (
+                                id,
+                                thread.run == RunState::Ready,
+                                thread.suspend != 0,
+                                thread.cpu.is_some(),
+                            )
+                        })
+                        .collect();
+                    let queued: Vec<u32> = table.queue.iter().copied().collect();
+                    assert_eq!(
+                        park_postcondition_violations(&facts, &queued, &parked),
+                        (Vec::new(), Vec::new()),
+                        "run={run:?} cpu_present={cpu_present} was_queued={was_queued} \
+                         queue={queued:?} host_parked={parked:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The postcondition is not vacuous: it names a Ready thread that left the
+    /// queue or lost its CPU without a host park, and ignores a suspended one.
+    #[test]
+    fn the_park_postcondition_flags_lost_ready_threads() {
+        // (id, ready, suspended, cpu_present)
+        let facts = [
+            (1, true, false, true),   // ready, queued, owned: fine
+            (2, true, false, true),   // ready but not queued: flagged
+            (3, true, false, false),  // ready, no CPU, not parked: flagged
+            (4, true, false, false),  // ready, no CPU, host-parked: fine
+            (5, true, true, false),   // suspended: not judged
+            (6, false, false, false), // blocked: not judged here
+        ];
+        assert_eq!(
+            park_postcondition_violations(&facts, &[1, 3, 4, 5], &[4]),
+            (vec![2], vec![3])
+        );
     }
 }
 

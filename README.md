@@ -6,9 +6,13 @@
 
 <p align="center">
   <a href="https://github.com/ranveersoni98/Xenora/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/ranveersoni98/Xenora/actions/workflows/ci.yml/badge.svg?branch=main"></a>
-  <img alt="Apple Silicon" src="https://img.shields.io/badge/macOS-Apple%20Silicon-333333?style=flat-square">
-  <img alt="Metal" src="https://img.shields.io/badge/Graphics-Metal-333333?style=flat-square">
-  <a href="LICENSE"><img alt="GPL-3.0-or-later" src="https://img.shields.io/badge/License-GPL--3.0+-333333?style=flat-square"></a>
+  <img alt="Platform: Apple Silicon" src="https://img.shields.io/badge/platform-Apple%20Silicon-black?logo=apple&logoColor=white">
+  <img alt="macOS 14+" src="https://img.shields.io/badge/macOS-14%2B-blue?logo=apple&logoColor=white">
+  <img alt="UI: SwiftUI" src="https://img.shields.io/badge/UI-SwiftUI-F05138?logo=swift&logoColor=white">
+  <img alt="Engine: Rust" src="https://img.shields.io/badge/engine-Rust-000000?logo=rust&logoColor=white">
+  <img alt="Graphics: Metal" src="https://img.shields.io/badge/graphics-Metal-black?logo=apple&logoColor=white">
+  <a href="LICENSE"><img alt="License: GPL-3.0" src="https://img.shields.io/badge/license-GPL--3.0-blue"></a>
+  <img alt="Status: pre-release" src="https://img.shields.io/badge/status-pre--release-orange">
 </p>
 
 <p align="center">
@@ -33,16 +37,17 @@ Xenora is an independent, open-source compatibility research project built prima
 
 | Subsystem | Current support |
 | :--- | :--- |
-| Guest CPU | Bounded x86-64 execution and partial ARM64 recompilation |
+| Guest CPU | Bounded x86-64 execution and partial ARM64 recompilation on shared per-thread DBT engines |
 | PE loader | Synthetic PE execution and static inspection |
-| Runtime | Partial imports, memory, threading and system services |
-| Audio | [Guest XAudio2 and WASAPI PCM rendering, with opt-in CoreAudio](docs/runtime/xaudio2.md) |
+| Runtime | Partial imports, memory, threading and system services; 1:1 host-thread scheduling by default with a cooperative fallback, object-condition waits and attach deferral |
+| Concurrency | Per-guest-thread host threads over shared code arenas, a parallel wave dispatcher, preemptive object waits and Mach ULW word parking |
+| Audio | [Guest XAudio2 and WASAPI PCM rendering, with opt-in CoreAudio](docs/runtime/xaudio2.md); XMA2 metadata only |
 | GPU | Partial RDNA 2 → Metal shader translation |
-| Graphics | Offscreen rendering, blending, depth and indexed draws |
-| Textures | Block-compressed texture upload, readback and partial decoding |
-| Supporting libraries | Durable local save containers, deterministic import generation, deterministic media clocks, package VFS |
-| Diagnostics | `xenora doctor` host/Metal/device report with text, JSON and Markdown modes |
-| Integration | Persistent synthetic applications and native macOS app |
+| Graphics | Offscreen rendering, blending, depth and indexed draws; multiplane present and Metal HUD |
+| Textures | Block-compressed texture upload, readback and partial decoding; typed SRV formats are admitted, not all executable |
+| Supporting libraries | Durable local save containers, deterministic import generation, deterministic media clocks, package VFS and host-memory telemetry |
+| Diagnostics | `xenora doctor` host/Metal/device report with text, JSON and Markdown modes, plus scheduler, wait-manager, job-graph, pool, file-path and ttdb tracing |
+| Integration | Persistent synthetic applications and the native macOS SwiftUI app |
 
 The next major goals are broader CPU and GPU coverage, authentic Xbox startup compatibility and reproducible application execution. See the [changelog](CHANGELOG.md) for ongoing development.
 

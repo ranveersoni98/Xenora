@@ -245,6 +245,9 @@ pub(super) struct Object {
     cxviii_queue_desc: Option<[u8; 16]>,
     cxx_list_desc: Option<[u8; 16]>,
     cxxviii_placed_desc: Option<[u8; 64]>,
+    /// Created through the generic `CreateCommittedResource` path, so its
+    /// bytes count against `MAX_TOTAL_RESOURCE_BYTES`.
+    pub(super) generic_resource_budgeted: bool,
     clxvi_backing: Option<(u64, u64)>,
     pub(super) dxgi: Option<super::dxgi::DxgiObject>,
 }
@@ -377,6 +380,7 @@ pub(super) fn allocate(
             cxviii_queue_desc: None,
             cxx_list_desc: None,
             cxxviii_placed_desc: None,
+            generic_resource_budgeted: false,
             clxxi_query_heap: None,
             clxxix_signature: None,
             clxxxvi_page_pools: ClxxxviPagePools::default(),

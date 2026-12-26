@@ -139,7 +139,7 @@ fn value64(x: Float64) -> f64 {
     f64::from_bits(x.0)
 }
 
-fn value32(x: Float32) -> f32 {
+pub(super) fn value32(x: Float32) -> f32 {
     f32::from_bits(x.0)
 }
 
@@ -152,7 +152,7 @@ fn result64(arguments: &[Float64], result: f64) -> Float64 {
     Float64(first_nan.map_or(DEFAULT_NAN64, |x| x.0 | QUIET64))
 }
 
-fn result32(arguments: &[Float32], result: f32) -> Float32 {
+pub(super) fn result32(arguments: &[Float32], result: f32) -> Float32 {
     if !result.is_nan() {
         return Float32(result.to_bits());
     }

@@ -10,14 +10,13 @@
 pub mod x87_compare;
 
 use crate::cpu::{CpuState, ExitReason, RFlags};
-use crate::memory::GuestMemory;
 use crate::softfloat::{
     Arithmetic, Control, F16, F32, F64, Format, Fused, Outcome, PRE_COMPUTATION, PRECISION,
     Rounding, arithmetic, compare, convert, from_integer, fused_multiply_add, half_to_single,
     round_to_integral, single_to_half, square_root, to_integer,
 };
 use crate::x86_decode::{Insn, RmOperand};
-use crate::x86_exec::{address, read_mem, read_reg, rm_operand, write_reg};
+use crate::x86_exec::{ExecMemory, address, read_mem, read_reg, rm_operand, write_reg};
 use crate::x86_simd::{lane, read_rm};
 use crate::x86_table::Op;
 use std::cmp::Ordering;
@@ -504,9 +503,9 @@ fn lanes(
 }
 
 /// `old` with its low lane converted from a general register or memory.
-pub(crate) fn from_general(
+pub(crate) fn from_general<M: ExecMemory>(
     cpu: &mut CpuState,
-    memory: &mut GuestMemory,
+    memory: &mut M,
     insn: &Insn,
     old: u128,
 ) -> Result<u128, ExitReason> {
@@ -628,9 +627,9 @@ pub(crate) fn half_precision(
 }
 
 /// Execute a floating-point instruction, or return `false` if it is not one.
-pub(crate) fn execute(
+pub(crate) fn execute<M: ExecMemory>(
     cpu: &mut CpuState,
-    memory: &mut GuestMemory,
+    memory: &mut M,
     insn: &Insn,
 ) -> Result<bool, ExitReason> {
     let control = Control::from_mxcsr(cpu.mxcsr.0);

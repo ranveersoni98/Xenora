@@ -516,7 +516,41 @@ struct PresentedTiming {
     /// stall visible in a snapshot.
     over_100ms: AtomicU64,
     over_150ms: AtomicU64,
-    recent_deltas: [AtomicU64; 512],
+    recent_deltas: [AtomicU64; RECENT_PRESENT_DELTAS],
+}
+
+/// Length of the recent on-glass present-interval history. A ring: entry
+/// `n % RECENT_PRESENT_DELTAS` holds the n-th recorded interval.
+const RECENT_PRESENT_DELTAS: usize = 512;
+
+/// Number of history entries a snapshot must read: the recorded interval
+/// count, capped at the ring length. Zero is the common early state (no
+/// presented callback has measured a gap yet), so a snapshot can return
+/// without copying or sorting the whole history. Entries past the count
+/// were never written, so reading them would only add zeroes to the sort.
+const fn presented_history_sample_count(recorded: u64) -> usize {
+    if recorded < RECENT_PRESENT_DELTAS as u64 {
+        recorded as usize
+    } else {
+        RECENT_PRESENT_DELTAS
+    }
+}
+
+/// Copy the live entries of the present-interval history through `load`
+/// into `store`, returning how many were copied. A zero recorded count
+/// returns before the first load, so the common early snapshot never
+/// touches the history at all; a short history loads only its live
+/// entries instead of the whole ring.
+fn copy_present_history(
+    recorded: u64,
+    mut load: impl FnMut(usize) -> u64,
+    mut store: impl FnMut(usize, u64),
+) -> usize {
+    let sample_count = presented_history_sample_count(recorded);
+    for index in 0..sample_count {
+        store(index, load(index));
+    }
+    sample_count
 }
 
 /// Bucket index for an on-glass present gap, in nanoseconds:
@@ -621,7 +655,7 @@ impl PresentedTiming {
             delta_count: AtomicU64::new(0),
             over_100ms: AtomicU64::new(0),
             over_150ms: AtomicU64::new(0),
-            recent_deltas: [const { AtomicU64::new(0) }; 512],
+            recent_deltas: [const { AtomicU64::new(0) }; RECENT_PRESENT_DELTAS],
             delta_buckets: [
                 AtomicU64::new(0),
                 AtomicU64::new(0),
@@ -704,19 +738,33 @@ impl PresentedTiming {
     fn snapshot_into(&self, stats: &mut PresentationStats) {
         // Snapshotting is advisory while presented callbacks are active.
         // Keep sorting and allocation off the drawable callback.
-        let mut samples = self
-            .recent_deltas
-            .each_ref()
-            .map(|n| n.load(Ordering::Relaxed));
-        samples.sort_unstable();
-        let valid = &samples[samples.partition_point(|&n| n == 0)..];
-        stats.recent_present_percentiles_ns = [50, 95, 99].map(|p| {
-            if valid.is_empty() {
-                0
-            } else {
-                valid[(valid.len() * p).div_ceil(100) - 1]
-            }
-        });
+        //
+        // The history is a ring whose live length is the recorded count,
+        // and that count is usually small (or zero before the first
+        // presented callback). Read only the live entries: a zero count
+        // returns without touching the history at all, and a short history
+        // sorts a short slice instead of 512 entries that are all zero.
+        let recorded = self.delta_count.load(Ordering::Relaxed);
+        let mut samples = [0u64; RECENT_PRESENT_DELTAS];
+        let sample_count = copy_present_history(
+            recorded,
+            |index| self.recent_deltas[index].load(Ordering::Relaxed),
+            |index, value| samples[index] = value,
+        );
+        if sample_count == 0 {
+            stats.recent_present_percentiles_ns = [0; 3];
+        } else {
+            let samples = &mut samples[..sample_count];
+            samples.sort_unstable();
+            let valid = &samples[samples.partition_point(|&n| n == 0)..];
+            stats.recent_present_percentiles_ns = [50, 95, 99].map(|p| {
+                if valid.is_empty() {
+                    0
+                } else {
+                    valid[(valid.len() * p).div_ceil(100) - 1]
+                }
+            });
+        }
         stats.last_presented_time_secs =
             f64::from_bits(self.last_presented_time_bits.load(Ordering::Relaxed));
         stats.frames_presented_on_glass = self.frames_presented_on_glass.load(Ordering::Relaxed);
@@ -4361,6 +4409,81 @@ mod tests {
         }
         timing.snapshot_into(&mut stats);
         assert_eq!(stats.recent_present_percentiles_ns, [8_333_333; 3]);
+    }
+
+    #[test]
+    fn presented_history_snapshot_reads_only_recorded_intervals() {
+        // The live history length is the recorded count capped at the ring
+        // size, so the empty and short histories take a short path instead
+        // of copying and sorting the whole 512-entry ring.
+        assert_eq!(presented_history_sample_count(0), 0);
+        assert_eq!(presented_history_sample_count(1), 1);
+        assert_eq!(
+            presented_history_sample_count(RECENT_PRESENT_DELTAS as u64 - 1),
+            RECENT_PRESENT_DELTAS - 1
+        );
+        assert_eq!(
+            presented_history_sample_count(RECENT_PRESENT_DELTAS as u64),
+            RECENT_PRESENT_DELTAS
+        );
+        assert_eq!(
+            presented_history_sample_count(RECENT_PRESENT_DELTAS as u64 + 1),
+            RECENT_PRESENT_DELTAS
+        );
+        assert_eq!(
+            presented_history_sample_count(u64::MAX),
+            RECENT_PRESENT_DELTAS
+        );
+
+        // The early return performs no history read at all: the load
+        // counter stays at zero and nothing is stored. A recorded history
+        // loads exactly its live entries, in ring order.
+        let loads = std::cell::Cell::new(0usize);
+        let mut copied = Vec::new();
+        let count = copy_present_history(
+            0,
+            |_| {
+                loads.set(loads.get() + 1);
+                0
+            },
+            |index, value| copied.push((index, value)),
+        );
+        assert_eq!(count, 0);
+        assert_eq!(loads.get(), 0, "empty history must not be read");
+        assert!(copied.is_empty());
+        let count = copy_present_history(
+            3,
+            |index| {
+                loads.set(loads.get() + 1);
+                index as u64 * 10
+            },
+            |index, value| copied.push((index, value)),
+        );
+        assert_eq!(count, 3);
+        assert_eq!(loads.get(), 3);
+        assert_eq!(copied, [(0, 0), (1, 10), (2, 20)]);
+
+        // No interval recorded yet: the snapshot returns with zero
+        // percentiles without reading any history entry.
+        let timing = PresentedTiming::new();
+        let mut stats = PresentationStats::default();
+        assert_eq!(
+            presented_history_sample_count(timing.delta_count.load(Ordering::Relaxed)),
+            0
+        );
+        timing.snapshot_into(&mut stats);
+        assert_eq!(stats.recent_present_percentiles_ns, [0; 3]);
+
+        // One recorded interval: exactly one entry is live, and the
+        // percentile is that interval (the normal path is unchanged).
+        timing.record(1.0);
+        timing.record(1.01);
+        assert_eq!(
+            presented_history_sample_count(timing.delta_count.load(Ordering::Relaxed)),
+            1
+        );
+        timing.snapshot_into(&mut stats);
+        assert_eq!(stats.recent_present_percentiles_ns, [10_000_000; 3]);
     }
 
     #[test]

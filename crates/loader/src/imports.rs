@@ -12,7 +12,8 @@ use crate::memory::{GuestMemory, MemoryError, SharedMemory};
 use crate::pe::ParsedPe;
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// Base virtual address range reserved for synthetic guest import dispatch trampolines.
 pub const IMPORT_TRAMPOLINE_BASE_VA: u64 = 0x0000_0007_F000_0000;
@@ -298,22 +299,68 @@ pub struct ImportDiagnostic {
 
 /// Shareable log of structured import diagnostics. A caller can keep a handle
 /// while moving the registry into startup, then read what the loader observed.
+#[derive(Default)]
+struct ImportDiagnosticState {
+    entries: Vec<Arc<ImportDiagnostic>>,
+    /// One immutable diagnostic per stub service index. Its fields never
+    /// change, so repeats share the allocation instead of cloning both name
+    /// strings on every call.
+    stubs: HashMap<usize, Arc<ImportDiagnostic>>,
+}
+
 #[derive(Clone, Default)]
-pub struct ImportDiagnosticLog(Arc<Mutex<Vec<ImportDiagnostic>>>);
+pub struct ImportDiagnosticLog(Arc<Mutex<ImportDiagnosticState>>);
 
 impl ImportDiagnosticLog {
     /// Snapshot the recorded diagnostics in observation order.
     pub fn snapshot(&self) -> Vec<ImportDiagnostic> {
-        self.0.lock().expect("import diagnostics").clone()
+        self.0
+            .lock()
+            .expect("import diagnostics")
+            .entries
+            .iter()
+            .map(|diagnostic| (**diagnostic).clone())
+            .collect()
     }
 
     /// Remove recorded diagnostics; registrations are unaffected.
     pub fn clear(&self) {
-        self.0.lock().expect("import diagnostics").clear();
+        self.0.lock().expect("import diagnostics").entries.clear();
     }
 
     fn record(&self, diagnostic: ImportDiagnostic) {
-        self.0.lock().expect("import diagnostics").push(diagnostic);
+        self.record_shared(Arc::new(diagnostic));
+    }
+
+    /// Record an already built diagnostic. A repeated observation shares one
+    /// immutable entry, so the per-call path clones a refcount.
+    fn record_shared(&self, diagnostic: Arc<ImportDiagnostic>) {
+        self.0
+            .lock()
+            .expect("import diagnostics")
+            .entries
+            .push(diagnostic);
+    }
+
+    /// Record an explicit-unsupported-stub invocation. The diagnostic is
+    /// built on the first call for `index` and shared afterwards, so the hot
+    /// stub path performs no string allocation.
+    fn record_stub(&self, index: usize, descriptor: &ServiceDescriptor) {
+        let mut state = self.0.lock().expect("import diagnostics");
+        let diagnostic = {
+            let entry = state.stubs.entry(index).or_insert_with(|| {
+                Arc::new(ImportDiagnostic {
+                    module: descriptor.module.clone(),
+                    symbol: descriptor.symbol.clone(),
+                    kind: descriptor.kind,
+                    image: None,
+                    iat_rva: None,
+                    status: ImportDiagnosticStatus::UnsupportedStub,
+                })
+            });
+            Arc::clone(entry)
+        };
+        state.entries.push(diagnostic);
     }
 }
 
@@ -361,34 +408,35 @@ impl ServiceDescriptor {
 }
 
 #[derive(Clone, Default)]
-pub(crate) struct DynamicTrampolines(Arc<RwLock<TrampolineTable>>);
+pub(crate) struct DynamicTrampolines(Arc<TrampolineTable>);
 
 impl DynamicTrampolines {
     pub(crate) fn revoke(&self, indices: impl Iterator<Item = usize>) {
-        let mut entries = self.0.write().expect("dynamic service trampolines");
         for index in indices {
-            entries.revoke(index);
+            self.0.revoke(index);
         }
     }
 
     pub(crate) fn expose(&self, index: usize) -> u64 {
-        self.0
-            .write()
-            .expect("dynamic service trampolines")
-            .expose(index);
+        self.0.expose(index);
         trampoline_address(index)
     }
 
     fn contains_index(&self, index: usize) -> bool {
-        self.0
-            .read()
-            .expect("dynamic service trampolines")
-            .contains(index)
+        self.0.contains(index)
     }
 
     fn get(&self, address: u64) -> Option<usize> {
         let index = trampoline_index(address)?;
         self.contains_index(index).then_some(index)
+    }
+
+    /// Test hook: how many times a writer took the table's write lock.
+    #[cfg(test)]
+    pub(crate) fn write_acquisitions(&self) -> usize {
+        self.0
+            .write_acquisitions
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
@@ -397,28 +445,140 @@ impl DynamicTrampolines {
 /// Every trampoline address is `IMPORT_TRAMPOLINE_BASE_VA + index *
 /// IMPORT_TRAMPOLINE_STRIDE` for a service index, so the address is not
 /// stored: the index is derived from the offset and this dense table records
-/// whether that index was exposed. `handlers` only grows and indices are
-/// dense, so one byte per service replaces a hash lookup with a bounds check
-/// and a load on the per-block-entry and per-call paths.
-#[derive(Clone, Default)]
-pub(crate) struct TrampolineTable(Vec<bool>);
+/// whether that index was exposed. Service indices only grow, so the table is
+/// a bitmap that readers load without any lock; writers are serialized
+/// separately and publish bits with atomics.
+///
+/// Storage is a linked list of fixed chunks that are never freed while the
+/// table lives. A writer may append a chunk, but a reader that already holds
+/// a chunk pointer can always finish its lookup, and a bit it reads is either
+/// the old or the new value, never torn. Chunks are released only when the
+/// whole table drops, after every reader's `Arc` is gone.
+pub(crate) struct TrampolineTable {
+    head: AtomicPtr<TrampolineChunk>,
+    write: Mutex<WriterState>,
+    /// Test hook: writer lock acquisitions, so a test can prove that the
+    /// per-call lookup path never takes one.
+    #[cfg(test)]
+    write_acquisitions: std::sync::atomic::AtomicUsize,
+}
+
+struct WriterState {
+    /// Address of the last published chunk (0 when none), so appending is O(1).
+    tail: usize,
+    chunks: usize,
+}
+
+const TRAMPOLINE_CHUNK_WORDS: usize = 256;
+const TRAMPOLINE_CHUNK_BITS: usize = TRAMPOLINE_CHUNK_WORDS * 64;
+
+struct TrampolineChunk {
+    words: [AtomicU64; TRAMPOLINE_CHUNK_WORDS],
+    next: AtomicPtr<TrampolineChunk>,
+}
+
+impl TrampolineChunk {
+    fn allocate() -> *mut Self {
+        Box::into_raw(Box::new(Self {
+            words: std::array::from_fn(|_| AtomicU64::new(0)),
+            next: AtomicPtr::new(std::ptr::null_mut()),
+        }))
+    }
+}
+
+impl Default for TrampolineTable {
+    fn default() -> Self {
+        Self {
+            head: AtomicPtr::new(std::ptr::null_mut()),
+            write: Mutex::new(WriterState { tail: 0, chunks: 0 }),
+            #[cfg(test)]
+            write_acquisitions: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+}
+
+impl Drop for TrampolineTable {
+    fn drop(&mut self) {
+        let mut chunk = *self.head.get_mut();
+        while !chunk.is_null() {
+            // SAFETY: drop has exclusive access, so no reader or writer can
+            // still observe the list; each chunk was allocated by
+            // `TrampolineChunk::allocate` and is freed exactly once here.
+            let next = unsafe { (*chunk).next.load(Ordering::Relaxed) };
+            unsafe { drop(Box::from_raw(chunk)) };
+            chunk = next;
+        }
+    }
+}
 
 impl TrampolineTable {
-    fn expose(&mut self, index: usize) {
-        if self.0.len() <= index {
-            self.0.resize(index + 1, false);
-        }
-        self.0[index] = true;
+    fn lock_writer(&self) -> std::sync::MutexGuard<'_, WriterState> {
+        #[cfg(test)]
+        self.write_acquisitions
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.write.lock().expect("dynamic service trampolines")
     }
 
-    fn revoke(&mut self, index: usize) {
-        if let Some(exposed) = self.0.get_mut(index) {
-            *exposed = false;
+    /// The bit word holding `index`, if its chunk has been published.
+    fn word(&self, index: usize) -> Option<&AtomicU64> {
+        let word = index / 64;
+        let chunk_index = word / TRAMPOLINE_CHUNK_WORDS;
+        let mut chunk = self.head.load(Ordering::Acquire);
+        for _ in 0..chunk_index {
+            if chunk.is_null() {
+                return None;
+            }
+            // SAFETY: chunks live as long as the table, and `next` is
+            // published with a release store before a reader can reach it.
+            chunk = unsafe { (*chunk).next.load(Ordering::Acquire) };
+        }
+        if chunk.is_null() {
+            return None;
+        }
+        // SAFETY: as above; the chunk list is append-only until drop.
+        Some(unsafe { &(*chunk).words[word % TRAMPOLINE_CHUNK_WORDS] })
+    }
+
+    /// Append chunks until `index` has storage. Caller holds the write lock.
+    fn ensure_chunk(&self, index: usize, writer: &mut WriterState) {
+        let needed = index / TRAMPOLINE_CHUNK_BITS + 1;
+        while writer.chunks < needed {
+            let chunk = TrampolineChunk::allocate();
+            if writer.tail == 0 {
+                self.head.store(chunk, Ordering::Release);
+            } else {
+                // SAFETY: `tail` is a chunk owned by this table and the write
+                // lock keeps it alive while we link the new one.
+                unsafe {
+                    (*(writer.tail as *mut TrampolineChunk))
+                        .next
+                        .store(chunk, Ordering::Release)
+                };
+            }
+            writer.tail = chunk as usize;
+            writer.chunks += 1;
+        }
+    }
+
+    fn expose(&self, index: usize) {
+        {
+            let mut writer = self.lock_writer();
+            self.ensure_chunk(index, &mut writer);
+        }
+        let word = self.word(index).expect("chunk published for index");
+        word.fetch_or(1u64 << (index % 64), Ordering::Release);
+    }
+
+    fn revoke(&self, index: usize) {
+        let _writer = self.lock_writer();
+        if let Some(word) = self.word(index) {
+            word.fetch_and(!(1u64 << (index % 64)), Ordering::Release);
         }
     }
 
     fn contains(&self, index: usize) -> bool {
-        self.0.get(index).copied().unwrap_or(false)
+        self.word(index)
+            .is_some_and(|word| word.load(Ordering::Acquire) & (1u64 << (index % 64)) != 0)
     }
 
     fn get(&self, address: u64) -> Option<usize> {
@@ -638,6 +798,13 @@ impl ImportRegistry {
 
     fn record_diagnostic(&self, diagnostic: ImportDiagnostic) {
         self.diagnostics.record(diagnostic);
+    }
+
+    /// Record one explicit-unsupported-stub invocation. The diagnostic is
+    /// built once per service index and then shared, so the hot stub path
+    /// does no string allocation; only a snapshot materializes owned copies.
+    fn record_stub_diagnostic(&self, index: usize, descriptor: &ServiceDescriptor) {
+        self.diagnostics.record_stub(index, descriptor);
     }
 
     /// Snapshot of structured import diagnostics recorded by this registry, in

@@ -486,7 +486,7 @@ fn event_trace_filtered_budget() -> bool {
 /// boot sequence (the graph latch event is `0xa78` in wr47/wr48), while
 /// inner Arc pointers vary per run, so handle matching survives runs
 /// where the pointer filter cannot be preset.
-fn event_trace_handle_filter() -> Vec<u64> {
+fn event_trace_handle_filter() -> &'static [u64] {
     static FILTER: OnceLock<Vec<u64>> = OnceLock::new();
     FILTER
         .get_or_init(|| {
@@ -498,7 +498,7 @@ fn event_trace_handle_filter() -> Vec<u64> {
                 })
                 .unwrap_or_default()
         })
-        .clone()
+        .as_slice()
 }
 
 /// Log one transition of the handle-filtered waitable (own 100k budget:

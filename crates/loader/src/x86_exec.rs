@@ -12,7 +12,7 @@
 
 use std::ops::{Deref, DerefMut};
 
-use crate::cpu::xstate::PointerFormat;
+use crate::cpu::xstate::{ExtendedState, PointerFormat};
 use crate::cpu::{CpuState, ExitReason, MonitorState, RFlags, Register, cpuid};
 use crate::memory::{GuestMemory, MemoryError};
 use crate::x86_decode::{Encoding, Insn, MemOperand, RegOperand, RmOperand, Segment};
@@ -636,43 +636,39 @@ impl ScalarState {
     }
 }
 
-enum SavedState {
-    Scalar(ScalarState),
-    Full(CpuState),
-}
-
 /// Per-instruction fault rollback without cloning the whole [`CpuState`] on
 /// the common path. Beginning a transaction saves only the scalar fields,
 /// which every arm of [`execute_inner`] that never reaches the vector or x87
 /// state can change. An arm that does reach it calls [`Self::widen`] *before*
-/// the extended state changes, upgrading the save to a full [`CpuState`]; the
-/// scalar fields in that copy are taken from the original save, so a scalar
-/// write made earlier in the same instruction is rolled back too.
+/// the extended state changes. Keeping the original scalar snapshot in place
+/// avoids copying it again and preserves writes made before widening for rollback.
 struct CpuTransaction<'a> {
     cpu: &'a mut CpuState,
-    saved: SavedState,
+    scalar: ScalarState,
+    extended: Option<ExtendedState>,
 }
 
 impl<'a> CpuTransaction<'a> {
     fn begin(cpu: &'a mut CpuState) -> Self {
-        let saved = SavedState::Scalar(ScalarState::capture(cpu));
-        Self { cpu, saved }
+        Self {
+            scalar: ScalarState::capture(cpu),
+            extended: None,
+            cpu,
+        }
     }
 
-    /// Preserve the full state before an instruction touches vector, MXCSR or
-    /// x87 state.
+    /// Snapshot the extended registers once, before their first mutation.
+    #[inline]
     fn widen(&mut self) {
-        if let SavedState::Scalar(scalar) = self.saved {
-            let mut full = self.cpu.clone();
-            scalar.restore(&mut full);
-            self.saved = SavedState::Full(full);
+        if self.extended.is_none() {
+            self.extended = Some(self.cpu.extended_state());
         }
     }
 
     fn rollback(self) {
-        match self.saved {
-            SavedState::Scalar(scalar) => scalar.restore(self.cpu),
-            SavedState::Full(full) => *self.cpu = full,
+        self.scalar.restore(self.cpu);
+        if let Some(extended) = self.extended {
+            self.cpu.restore_extended_state(extended);
         }
     }
 }
@@ -2013,6 +2009,10 @@ mod fault_restart_tests {
             // register and then reaches the vector arm.
             transaction.widen();
             transaction.xmm[3] = 0;
+            transaction.ymm_high[7] = 42;
+            transaction.x87_st[5] = [0xab; 10];
+            transaction.widen();
+            transaction.x87_fip = 0x4567;
             transaction.rollback();
         }
         assert_eq!(cpu, before);

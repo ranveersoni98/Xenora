@@ -6,6 +6,10 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+### Changed
+
+- Vector instruction rollback reuses the saved scalar registers and captures extended registers once. Event tracing borrows its cached handle filter on each lookup.
+
 ### Fixed
 
 - Graphics submissions with flags `3` no longer signal unrelated guest events when a sequential submission token matches a handle. Explicit fence notifications remain unchanged. The full console token contract remains unverified.

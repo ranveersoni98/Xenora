@@ -494,7 +494,8 @@ impl GuestMemory {
             .retain(|store| live_stores.contains(&(Arc::as_ptr(store) as usize)));
     }
 
-    /// Map one complete attributed reservation using logical 64 KiB page
+    /// Map a page inside a demand-backed allocation, or one complete
+    /// attributed reservation using logical 64 KiB page
     /// tokens. Prior CXIV pages have no accessible backing until mapped.
     /// The destination reservation is installed exactly once, but its
     /// tokens need not be fresh: the guest streaming pager maps the same
@@ -524,17 +525,37 @@ impl GuestMemory {
         }
         let size = count.checked_mul(PAGE).ok_or(87u32)?;
         let end = base.checked_add(size).ok_or(87u32)?;
-        let Some(&(stop, Some(protect))) = self.cxxvi_placeholders.get(&base) else {
+        let (protect, index) = if let Some(&(stop, Some(protect))) =
+            self.cxxvi_placeholders.get(&base)
+        {
+            if stop != end || !matches!(protect, 0x1004 | 0x1404 | 0x8404 | 0x2404 | 0x2004) {
+                return Err(487);
+            }
+            let index = self.wave48_sparse.iter()
+                .position(|&range| range == (base, end))
+                .ok_or(487u32)?;
+            (protect, Some(index))
+        } else if let Some(i) = self.wave48_sparse.iter().position(|&(lo, hi)| {
+            count == 1 && lo <= base && end <= hi && !self.cxxvi_placeholders.contains_key(&lo)
+        }) {
+            let (lo, hi) = self.wave48_sparse[i];
+            eprintln!("[phoenix-cxxvii] pager base={base:#x} reservation={lo:#x}..{hi:#x}");
+            self.wave48_sparse.try_reserve(1).map_err(|_| 8u32)?;
+            (4, Some(i))
+        } else if count == 1 && self.wave48_gpu_count.is_some()
+            && base >= 0x10_0000_0000 && end <= 0x20_0000_0000
+            && !self.reservation_overlaps(base, end)
+            && !self.cxxvi_placeholders.contains_key(&base)
+        {
+            if self.first_region_overlap(base, end).is_some() {
+                return self.map_committed_page(base, end, array);
+            }
+            // A pager window can occupy free VA in an allocation alignment gap.
+            // No reservation needs consuming or restoring on failure.
+            (4, None)
+        } else {
             return Err(487);
         };
-        if stop != end || !matches!(protect, 0x1004 | 0x1404 | 0x8404 | 0x2404 | 0x2004) {
-            return Err(487);
-        }
-        let index = self
-            .wave48_sparse
-            .iter()
-            .position(|&range| range == (base, end))
-            .ok_or(487u32)?;
         let bytes = usize::try_from(count.checked_mul(8).ok_or(87u32)?).map_err(|_| 87u32)?;
         self.validate_access(array, bytes, "read")
             .map_err(|_| 998u32)?;
@@ -586,7 +607,7 @@ impl GuestMemory {
             return Err(8);
         }
         let len = usize::try_from(size).map_err(|_| 8u32)?;
-        self.wave48_sparse.remove(index);
+        let removed = index.map(|i| (i, self.wave48_sparse.remove(i)));
         if self
             .insert_region(
                 base,
@@ -597,8 +618,18 @@ impl GuestMemory {
             )
             .is_err()
         {
-            self.wave48_sparse.insert(index, (base, end));
+            if let Some((i, range)) = removed {
+                self.wave48_sparse.insert(i, range);
+            }
             return Err(8);
+        }
+        if let Some((i, (lo, hi))) = removed {
+            if end < hi {
+                self.wave48_sparse.insert(i, (end, hi));
+            }
+            if lo < base {
+                self.wave48_sparse.insert(i, (lo, base));
+            }
         }
         self.phoenix_physical_compact_stores();
         let views = self.phoenix_physical_views(&ordered);
@@ -612,6 +643,54 @@ impl GuestMemory {
         self.cxxvii_mapped_ranges
             .insert(base, (end, protect, ordered));
         self.cxxvii_mapped_tokens.extend(tokens);
+        Ok(base)
+    }
+
+    /// Replace only the requested software page. Its existing logical charge
+    /// covers a fresh token; an alias already has a charge in the pool.
+    fn map_committed_page(&mut self, base: u64, end: u64, array: u64) -> Result<u64, u32> {
+        let index = self.regions.iter().position(|r| {
+            r.allocation == AllocationKind::Wave49Committed
+                && matches!(r.data, RegionData::Wave49 { .. })
+                && !r.guard && r.permissions == MemoryPermissions::READ_WRITE
+                && r.base <= base && end <= r.base + r.data.len() as u64
+        }).ok_or(487u32)?;
+        let token = self.read_u64(array).map_err(|_| 998u32)?;
+        let page = self.cxiv_physical_pages.get(&token).ok_or(87u32)?;
+        if page.len() != end - base || page.allocated_bytes() != 0
+            || (self.cxxvii_mapped_tokens.contains(&token)
+                && !self.phoenix_physical_bindings.contains_key(&token))
+        {
+            return Err(50);
+        }
+        self.regions.try_reserve(2).map_err(|_| 8u32)?;
+        let views = self.phoenix_physical_views(&[token]);
+        let original = self.regions.remove(index);
+        let RegionData::Wave49 { len, mut pages } = original.data else {
+            unreachable!("validated sparse allocation")
+        };
+        let left = (base - original.base) as usize;
+        let right = (end - original.base) as usize;
+        let split = right / W49_PAGE;
+        let tail = pages.split_off(&split);
+        pages.split_off(&(left / W49_PAGE));
+        let piece = |base, data| MappedRegion {
+            base, data, permissions: original.permissions, guard: false,
+            allocation: original.allocation, allocation_base: original.allocation_base,
+            allocation_protect: original.allocation_protect,
+        };
+        if right < len {
+            self.regions.insert(index, piece(end, RegionData::Wave49 {
+                len: len - right,
+                pages: tail.into_iter().map(|(i, bytes)| (i - split, bytes)).collect(),
+            }));
+        }
+        self.regions.insert(index, piece(base, RegionData::PhoenixPhysical { views }));
+        if left != 0 {
+            self.regions.insert(index, piece(original.base, RegionData::Wave49 { len: left, pages }));
+        }
+        self.cxxvii_mapped_ranges.insert(base, (end, 4, vec![token]));
+        self.cxxvii_mapped_tokens.insert(token);
         Ok(base)
     }
 
@@ -1085,6 +1164,58 @@ mod pager_window_alias_tests {
         m.cxxvi_replace_placeholder(base, pages * PAGE, protect)
             .unwrap();
         base
+    }
+
+    #[test]
+    fn physical_page_in_alignment_gap() {
+        for count in [3, 4] {
+            let mut m = GuestMemory::new();
+            m.wave48_configure_gpu_va(count).unwrap();
+            m.map_region(SCRATCH, 4096, MemoryPermissions::READ_WRITE).unwrap();
+            m.write_u64(SCRATCH, 1).unwrap();
+            m.cxiv_allocate_pages(0x280, SCRATCH, TOKENS).unwrap();
+            let left = m.wave49_commit_gpu_va(0x100000).unwrap();
+            let right = m.wave49_commit_gpu_va(PAGE).unwrap();
+            let gap = left + 0x190000;
+            assert_eq!(right - gap, 7 * PAGE);
+            assert_eq!(m.cxxvii_map_physical_pages(gap, 1, PAGE_LIST), Err(87));
+            assert!(!m.can_read(gap, 1));
+            assert_eq!(m.cxxvii_map_physical_pages(gap, 1, TOKENS), Ok(gap));
+            assert!(!m.can_read(gap - 1, 1));
+            assert!(!m.can_read(gap + PAGE, 1));
+            m.write_u64(gap, 42).unwrap();
+            assert_eq!(m.cxxvii_map_physical_pages(gap, 1, TOKENS), Err(487));
+            assert_eq!(m.read_u64(gap).unwrap(), 42);
+        }
+    }
+
+    #[test]
+    fn committed_page_preserves_neighbors_and_aliases_pool() {
+        for count in [3, 4] {
+            let mut m = GuestMemory::new();
+            m.wave48_configure_gpu_va(count).unwrap();
+            m.map_region(SCRATCH, 4096, MemoryPermissions::READ_WRITE).unwrap();
+            m.write_u64(SCRATCH, 1).unwrap();
+            m.cxiv_allocate_pages(0x280, SCRATCH, TOKENS).unwrap();
+            let base = m.wave49_commit_gpu_va(3 * PAGE).unwrap();
+            let mid = base + PAGE;
+            m.write_u64(mid - 8, 11).unwrap();
+            m.write_u64(mid, 22).unwrap();
+            m.write_u64(mid + PAGE, 33).unwrap();
+            assert_eq!(m.cxxvii_map_physical_pages(mid, 1, PAGE_LIST), Err(87));
+            assert_eq!(m.read_u64(mid).unwrap(), 22);
+            let alias = placeholder(&mut m, 1, 0x2004);
+            m.cxxvii_map_physical_pages(alias, 1, TOKENS).unwrap();
+            m.write_u64(alias, 44).unwrap();
+            assert_eq!(m.cxxvii_map_physical_pages(mid, 1, TOKENS), Ok(mid));
+            assert_eq!(m.read_u64(mid).unwrap(), 44);
+            m.write_u64(mid, 55).unwrap();
+            assert_eq!(m.read_u64(alias).unwrap(), 55);
+            assert_eq!(m.read_u64(mid - 8).unwrap(), 11);
+            assert_eq!(m.read_u64(mid + PAGE).unwrap(), 33);
+            assert!(!m.wave49_release_gpu_va(base));
+            assert!(!m.wave49_release_gpu_va(mid + PAGE));
+        }
     }
 
     /// The pager order: scatter into the CPU window first, then the

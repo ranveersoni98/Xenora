@@ -342,6 +342,7 @@ impl ImportRegistry {
             && !self.is_context_service(index)
         {
             let memory = access.shared_memory();
+            let _service = crate::dbt::SharedServiceGuard::enter();
             let result = self.dispatch_shared(index, cpu, &memory);
             if matches!(
                 result,

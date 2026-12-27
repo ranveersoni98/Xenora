@@ -3203,7 +3203,8 @@ impl Scheduler {
         let shutdown = Arc::new(AtomicBool::new(false));
         let total_instructions = Arc::new(AtomicUsize::new(0));
         let peak_threads = Arc::new(AtomicUsize::new(1));
-        let spawned_ids = Arc::new(Mutex::new(BTreeSet::new()));
+        // Only the main loop admits workers and reads the heartbeat count.
+        let mut spawned_ids = BTreeSet::new();
         let spawned_handles: Arc<Mutex<Vec<std::thread::JoinHandle<()>>>> =
             Arc::new(Mutex::new(Vec::new()));
         let exited: Arc<Mutex<Vec<(u32, u32, CpuState)>>> = Arc::new(Mutex::new(Vec::new()));
@@ -3225,18 +3226,26 @@ impl Scheduler {
                              shutdown: &Arc<AtomicBool>,
                              total_instructions: &Arc<AtomicUsize>,
                              peak_threads: &Arc<AtomicUsize>,
-                             spawned_ids: &Arc<Mutex<BTreeSet<u32>>>,
+                             spawned: &mut BTreeSet<u32>,
                              spawned_handles: &Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>,
                              exited: &Arc<Mutex<Vec<(u32, u32, CpuState)>>>| {
             let candidates: Vec<(u32, CpuState, Option<u64>)> = {
                 let mut table = state.threads.lock().expect("guest thread table");
-                let mut spawned = spawned_ids.lock().expect("direct spawned ids");
-                let ids: Vec<u32> = table.direct_ids().collect();
+                // Both sets are ordered. Walk them together instead of doing a
+                // tree lookup per worker every turn. Retired IDs may still be
+                // in spawned, and suspended workers must remain candidates.
+                let mut started = spawned.iter().copied().peekable();
+                let ids: Vec<u32> = table
+                    .direct_ids()
+                    .filter(|id| {
+                        while started.peek().is_some_and(|seen| seen < id) {
+                            started.next();
+                        }
+                        *id != main_id && started.peek() != Some(id)
+                    })
+                    .collect();
                 let mut ready = Vec::new();
                 for id in ids {
-                    if id == main_id || spawned.contains(&id) {
-                        continue;
-                    }
                     let Some(thread) = table.threads.get_mut(&id) else {
                         continue;
                     };
@@ -3478,18 +3487,22 @@ impl Scheduler {
         }
         let mut last_direct_hb = std::time::Instant::now();
         let mut last_direct_stack_dump = std::time::Instant::now();
-        let mut last_direct_pump = std::time::Instant::now();
+        const PUMP_INTERVAL: std::time::Duration = std::time::Duration::from_millis(8);
+        let last_direct_pump = std::cell::Cell::new(std::time::Instant::now());
         let completed = std::cell::Cell::new(0usize);
         let build_hash = engagement_build_hash(&self.state, std::env::var("XENORA_BUILD_HASH").ok());
         self.state.set_engagement(false);
         let mut pump = |memory: &mut GuestMemory, engine: &DbtEngine, teb: u64| {
-            if last_direct_pump.elapsed() < std::time::Duration::from_millis(8) {
+            if last_direct_pump.get().elapsed() < PUMP_INTERVAL {
                 return Ok(());
             }
-            let Some(_window) = crate::dbt::ExclusiveWindow::enter() else {
+            // Charge the interval even when the optimistic window is skipped:
+            // otherwise the main loop retries immediately on every iteration
+            // while a shared service dispatch holds a permit.
+            last_direct_pump.set(std::time::Instant::now());
+            let Some(_window) = crate::dbt::ExclusiveWindow::enter_pump() else {
                 return Ok(());
             };
-            last_direct_pump = std::time::Instant::now();
             // Publish completed thread handles while their joiners can still run.
             let finished = std::mem::take(&mut *exited.lock().expect("direct exited"));
             completed.set(completed.get() + finished.len());
@@ -3538,17 +3551,18 @@ impl Scheduler {
                 &shutdown,
                 &total_instructions,
                 &peak_threads,
-                &spawned_ids,
+                &mut spawned_ids,
                 &spawned_handles,
                 &exited,
             );
             if let Err(reason) = pump(memory, main_engine, main_cpu.gs_base) {
+                eprintln!("[direct-fault] source=service-pump reason={reason:?}");
                 first_error = Some(reason);
                 break;
             }
             if self.cix_trace && last_direct_hb.elapsed().as_secs() >= 1 {
                 let done = total_instructions.load(Ordering::Relaxed);
-                let spawned = spawned_ids.lock().expect("direct spawned ids").len();
+                let spawned = spawned_ids.len();
                 let fin = completed.get();
                 let (live, main_state) = {
                     let table = self.state.threads.lock().expect("guest thread table");
@@ -3673,9 +3687,25 @@ impl Scheduler {
                     // Keep servicing callbacks while waiting. The guest import
                     // rechecks the pending wait against its original deadline.
                     set_direct_blocked(&self.state, main_id, true);
-                    let word = {
+                    let now = self.state.clock.performance_count();
+                    let (word, waiting_on_object) = {
                         let table = self.state.threads.lock().expect("guest thread table");
-                        address_park_word(memory, &table, main_id)
+                        let waiting = matches!(
+                            table.infinite_object_wait_probe_snapshot(main_id, now),
+                            crate::services::threads::InfiniteObjectWaitProbe::NotReady
+                        );
+                        (address_park_word(memory, &table, main_id), waiting)
+                    };
+                    // Object signals wake the park directly. Avoid replaying the
+                    // same infinite wait between callback pumps. Keep the short
+                    // retry if the last pump could not acquire its window.
+                    let retry = std::time::Duration::from_millis(2);
+                    let backstop = if waiting_on_object {
+                        PUMP_INTERVAL
+                            .checked_sub(last_direct_pump.get().elapsed())
+                            .unwrap_or(retry)
+                    } else {
+                        retry
                     };
                     park_blocked_slice_with_backstop(
                         &self.state,
@@ -3683,7 +3713,7 @@ impl Scheduler {
                         &shutdown,
                         None,
                         word,
-                        std::time::Duration::from_millis(2),
+                        backstop,
                     );
                     set_direct_blocked(&self.state, main_id, false);
                 }
@@ -3709,6 +3739,19 @@ impl Scheduler {
             let _ = handle.join();
         }
         let finished = std::mem::take(&mut *exited.lock().expect("direct exited"));
+        // Workers have stopped, but their stacks still exist until end_direct_thread.
+        if let Some(reason) = &first_error {
+            eprintln!("[direct-fault] main={main_id} reason={reason:?}");
+            crate::stack_walk::dump_context(memory, &main_cpu, "direct-main");
+        }
+        if let Some(Outcome::Fault { thread, reason, rip }) =
+            worker_stop.lock().expect("direct worker stop").as_ref()
+        {
+            eprintln!("[direct-fault] worker={thread} rip={rip:#x} reason={reason:?}");
+            if let Some((_, _, cpu)) = finished.iter().find(|(id, _, _)| id == thread) {
+                crate::stack_walk::dump_context(memory, cpu, "direct-worker");
+            }
+        }
         for (id, code, _cpu) in finished {
             let _ = self.state.end_direct_thread(id, code, memory);
         }

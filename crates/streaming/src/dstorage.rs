@@ -1571,8 +1571,6 @@ impl StorageFactory {
         if request.compression == Compression::None {
             return match &request.source {
                 RequestSource::File { file, offset } => {
-                    // Purely advisory; errors ignored, `pread` unchanged.
-                    file.file.advise_range(*offset, request.source_len as u64);
                     file.file
                         .read_range(*offset, request.source_len)
                         .map_err(StorageFailure::Read)
@@ -1590,10 +1588,6 @@ impl StorageFactory {
         }
         match &request.source {
             RequestSource::File { file, offset } => {
-                // Re-advise immediately before the read: pages primed at
-                // submit may have aged out while the request waited.
-                // Purely advisory; errors ignored, `pread` unchanged.
-                file.file.advise_range(*offset, request.source_len as u64);
                 // The encoded bytes only have to outlive the decode, so a
                 // worker's warm read buffer serves every job it runs.
                 FILE_READ_BUFFER.with(|buffer| {

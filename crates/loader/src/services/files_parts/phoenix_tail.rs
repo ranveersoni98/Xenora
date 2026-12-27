@@ -330,6 +330,14 @@ mod streamed_async_offset_tests {
         fixture.resize(16 + MAX_TRANSFER, 0x5a);
         fixture.extend_from_slice(b"TAIL");
         std::fs::write(&path, &fixture).unwrap();
+        const LARGE: u32 = 271_044_608;
+        const OFFSET: u64 = 0x9000;
+        {
+            use std::io::{Seek, SeekFrom, Write};
+            let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            file.seek(SeekFrom::Start(OFFSET + u64::from(LARGE) - 4)).unwrap();
+            file.write_all(b"LAST").unwrap();
+        }
 
         let state = Arc::new(
             ServicesState::new(Arc::new(MockClock::new(0)))
@@ -402,5 +410,37 @@ mod streamed_async_offset_tests {
         assert_eq!(mem.read_u32(0x1100).unwrap(), count);
         assert_eq!(mem.read_u64(ov + 16).unwrap(), 16);
         assert_eq!(mem.read_u32(0x110000).unwrap(), u32::from_le_bytes(*b"TAIL"));
+
+        let dst = 0x200000;
+        mem.map_region(dst, LARGE as usize, MemoryPermissions::READ_WRITE).unwrap();
+        mem.write_u64(ov + 16, OFFSET).unwrap();
+        assert_eq!(
+            read_write_file_typed(&state, 0, &mut mem, h, dst, LARGE, 0x1100, ov, false),
+            Ok(1)
+        );
+        assert_eq!(mem.read_u32(0x1100).unwrap(), LARGE);
+        assert_eq!(mem.read_u64(ov + 8).unwrap(), u64::from(LARGE));
+        assert_eq!(mem.read_u64(ov + 16).unwrap(), OFFSET);
+        assert_eq!(mem.read_u32(dst).unwrap(), 0x5a5a5a5a);
+        assert_eq!(
+            mem.read_u32(dst + u64::from(LARGE) - 4).unwrap(),
+            u32::from_le_bytes(*b"LAST")
+        );
+
+        let sync = create_file_typed(
+            &state, 0, &mut mem, 0x1000, READ, 1, 0, 3, 0, 0, false
+        ).unwrap();
+        assert_ne!(sync, INVALID_HANDLE);
+        let first = MAX_TRANSFER as u32 + 16;
+        assert_eq!(
+            read_write_file_typed(&state, 0, &mut mem, sync, dst, first, 0x1100, 0, false),
+            Ok(1)
+        );
+        assert_eq!(mem.read_u32(0x1100).unwrap(), first);
+        assert_eq!(
+            read_write_file_typed(&state, 0, &mut mem, sync, dst, 4, 0x1100, 0, false),
+            Ok(1)
+        );
+        assert_eq!(mem.read_u32(dst).unwrap(), u32::from_le_bytes(*b"TAIL"));
     }
 }

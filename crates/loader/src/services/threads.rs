@@ -2580,6 +2580,11 @@ impl ServicesState {
             }
             !asleep.is_empty()
         };
+        if super::synch::sync_trace_wanted(variable) {
+            eprintln!(
+                "[sync] wake var={variable:#x} all={all} woken={woken} ticket_hint"
+            );
+        }
         if woken {
             self.hooks.signal();
         }

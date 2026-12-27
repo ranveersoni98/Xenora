@@ -1125,7 +1125,29 @@ fn present_plane_content_hash(pixels: &[u8]) -> (u64, bool) {
     (hash, varied)
 }
 
-/// [`present_plane_content_hash`] plus the count of texels whose RGB
+/// FNV-1a over verified zero bytes reduces to one modular power. Leave
+/// the first mixed chunk intact so the suffix starts on a texel boundary.
+fn hash_zero_prefix(bytes: &[u8]) -> (u64, &[u8]) {
+    const OFFSET: u64 = 0xcbf29ce484222325;
+    if bytes.len() > u32::MAX as usize {
+        return (OFFSET, bytes);
+    }
+    let (chunks, tail) = bytes.as_chunks::<256>();
+    let len = match chunks.iter().position(|chunk| *chunk != [0; 256]) {
+        Some(index) => index * 256,
+        None if tail.iter().any(|&b| b != 0) => bytes.len() - tail.len(),
+        None => bytes.len(),
+    };
+    let hash = OFFSET.wrapping_mul(0x100000001b3u64.wrapping_pow(len as u32));
+    (hash, &bytes[len..])
+}
+
+pub(crate) fn zero_frame_hash(bytes: &[u8]) -> Option<u64> {
+    let (hash, suffix) = hash_zero_prefix(bytes);
+    suffix.is_empty().then_some(hash)
+}
+
+/// FNV-1a hash, variation flag and count of complete texels whose RGB
 /// channels are not all zero (alpha ignored, so opaque black
 /// `[0, 0, 0, 255]` counts as black). The hash/varied pair alone
 /// cannot tell a mostly-black frame with a small varied region from
@@ -1134,12 +1156,12 @@ fn present_plane_content_hash(pixels: &[u8]) -> (u64, bool) {
 /// frames were black — so the sampled traces carry this count too.
 /// Only computed on the sampled/trace-gated paths that call it, never
 /// as an unconditional per-present walk.
-fn present_plane_content_stats(pixels: &[u8]) -> (u64, bool, usize) {
-    let mut hash = 0xcbf29ce484222325u64;
+pub fn present_plane_content_stats(pixels: &[u8]) -> (u64, bool, usize) {
+    let (mut hash, suffix) = hash_zero_prefix(&pixels[..pixels.len() & !3]);
     let mut varied = false;
     let mut nonblack = 0usize;
     if let Some(first) = pixels.get(..4) {
-        for p in pixels.chunks_exact(4) {
+        for p in suffix.chunks_exact(4) {
             varied |= p != first;
             nonblack += usize::from(p[0] | p[1] | p[2] != 0);
             for &b in p {
@@ -6197,6 +6219,42 @@ mod multiplane_present_tests {
                     colour_space: 0,
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn zero_prefix_preserves_mixed_frame_statistics() {
+        for index in [255, 256, 259, 511, 512, 515, 516] {
+            let mut bytes = [0u8; 517];
+            bytes[index] = 127;
+            let hash = bytes[..516].iter().fold(0xcbf29ce484222325u64, |h, &b| {
+                (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
+            });
+            let nonblack = usize::from(index < 516 && index % 4 != 3);
+            assert_eq!(
+                present_plane_content_stats(&bytes),
+                (hash, index < 516, nonblack)
+            );
+        }
+    }
+
+    #[test]
+    fn zero_frame_hash_matches_bytewise_fnv_and_checks_boundaries() {
+        for len in [0, 1, 4, 255, 256, 257, 511, 512, 1025] {
+            let mut bytes = vec![0u8; len];
+            let expected = bytes.iter().fold(0xcbf29ce484222325u64, |h, &b| {
+                (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
+            });
+            assert_eq!(super::zero_frame_hash(&bytes), Some(expected));
+            for index in 0..len {
+                bytes[index] = 1;
+                assert_eq!(super::zero_frame_hash(&bytes), None);
+                bytes[index] = 0;
+            }
+        }
+        assert_eq!(
+            present_plane_content_stats(&[0, 0, 0, 0, 1]),
+            present_plane_content_stats(&[0; 4])
         );
     }
 

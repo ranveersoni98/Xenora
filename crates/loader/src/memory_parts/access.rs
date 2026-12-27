@@ -119,6 +119,16 @@ impl GuestMemory {
         #[cfg(test)]
         FIRST_ENDING_AFTER_CALLS.with(|calls| calls.set(calls.get() + 1));
         let regions = &self.regions;
+        // A distinct following base bounds every region in the prefix.
+        // Skip all four length loads for higher addresses. Equal bases
+        // across the boundary still need the ordered scan for precedence.
+        if regions.len() > FRONT_SCAN
+            && address >= regions[FRONT_SCAN].base
+            && regions[FRONT_SCAN - 1].base < regions[FRONT_SCAN].base
+        {
+            let index = self.search_ending_after(address)?;
+            return Some((index, &regions[index]));
+        }
         let front = regions.len().min(FRONT_SCAN);
         let found = regions[..front]
             .iter()
@@ -514,6 +524,16 @@ impl GuestMemory {
         required: Option<&'static str>,
     ) -> Result<(), MemoryError> {
         let pieces = self.resolve_stacked(address, src.len(), required)?;
+        // A single region needs no heap-allocated list of write plans.
+        // Keep the sparse budget check before touching any backing bytes.
+        if let &[(index, offset, take)] = pieces.as_slice() {
+            debug_assert_eq!(take, src.len());
+            let plan = self.regions[index].data.plan_write(offset, src);
+            self.wave50_check_new_pages(plan.needed_pages)?;
+            self.regions[index].data.write_planned(offset, src, &plan);
+            crate::graphics::note_cpu_store(self, address, src.len());
+            return Ok(());
+        }
         // One planning pass per piece, all before the budget charge
         // and any mutation: a refused charge leaves every byte as it
         // was, exactly as the old preflight scan did.
@@ -1249,6 +1269,40 @@ mod alias_tests {
     }
 
     #[test]
+    fn shared_physical_stores_preserve_residency_and_aliases() {
+        let (mut memory, gpu, cpu) = aliased_memory();
+        memory.write_bytes(cpu, &[1, 2]).unwrap();
+        let before = memory.wave50_xmem_usage();
+        let shared = super::SharedMemory::new(&memory);
+        shared.write_bytes(cpu, &[0]).unwrap();
+        shared.write_bytes(gpu + 1, &[3]).unwrap();
+        assert_eq!(memory.read_u16(cpu).unwrap(), 0x300);
+        assert!(shared.write_bytes(cpu + 1, &[0]).is_err());
+        assert!(shared.write_bytes(cpu + PAGE, &[1]).is_err());
+        shared.write_bytes(cpu + PAGE, &[0]).unwrap();
+        assert!(shared.write_bytes(cpu + 4095, &[7, 8]).is_err());
+        assert_eq!(memory.read_u16(gpu + 4095).unwrap(), 0);
+        assert_eq!(memory.read_u16(gpu).unwrap(), 0x300);
+        assert_eq!(memory.wave50_xmem_usage(), before);
+    }
+
+    #[test]
+    fn physical_zero_write_preserves_unaligned_neighbors_and_aliases() {
+        let (mut memory, gpu, cpu) = aliased_memory();
+        let mut bytes = vec![0; PAGE as usize];
+        for offset in [0, 1, PAGE, PAGE + 1] {
+            memory.guest_write_u8(cpu + offset, 77).unwrap();
+        }
+        memory.write_bytes(cpu + 1, &bytes).unwrap();
+        for (offset, value) in [(0, 77), (1, 0), (PAGE, 0), (PAGE + 1, 77)] {
+            assert_eq!(memory.guest_read_u8(gpu + offset).unwrap(), value);
+        }
+        bytes[PAGE as usize - 1] = 42;
+        memory.write_bytes(cpu + 1, &bytes).unwrap();
+        assert_eq!(memory.guest_read_u8(gpu + PAGE).unwrap(), 42);
+    }
+
+    #[test]
     fn alias_physical_guest_accesses_cohere_between_windows() {
         let (mut memory, gpu_va, cpu_va) = aliased_memory();
 
@@ -1710,9 +1764,9 @@ mod guest_word_concurrency_tests {
 /// Reads are served for every backing kind: `RegionData::read` already takes
 /// `&self` and each backing's own synchronization (the dense per-region lock,
 /// the sparse/ physical store locks) protects it. Writes are served for dense
-/// regions through their per-region lock ([`DenseRegion::write`]); any other
-/// backing is refused by name instead of being mutated without its
-/// storage-specific rules, which stay on the exclusive path.
+/// regions through their per-region lock ([`DenseRegion::write`]) and for
+/// single sparse or physical pages under their own locks when residency
+/// cannot change. Other writes require the exclusive path.
 ///
 /// The region table itself must not change while this handle is in use: the
 /// exclusive executor mutates mappings, and the concurrent executor's mapping
@@ -1724,7 +1778,7 @@ pub(crate) struct SharedMemory<'a> {
 
 /// Shared-memory view passed to the interpreter fallback semantics from a
 /// shared slice, so fallback instructions execute without a global exclusive
-/// window. Writes that need non-dense backing (or guard-page consumption) are
+/// window. Writes that need backing changes (or guard-page consumption) are
 /// refused with a typed error; the caller then retries under an exclusive
 /// window.
 pub(crate) struct SharedExecMemory<'a> {
@@ -1776,9 +1830,66 @@ impl crate::x86_exec::ExecMemory for SharedExecMemory<'_> {
     }
 }
 
+enum SharedSpan<'a> {
+    Dense(&'a DenseRegion, usize),
+    Single(usize, usize),
+    Pieces(ResolvedPieces),
+}
+
 impl<'a> SharedMemory<'a> {
     pub(crate) fn new(memory: &'a GuestMemory) -> Self {
         Self { memory }
+    }
+
+    /// A single-region hit uses the same first region as the checked walk. For
+    /// split or faulting spans resume at that index so the fallback
+    /// never repeats the lookup. Empty accesses retain the endpoint rules.
+    #[inline]
+    fn shared_span(
+        &self,
+        address: u64,
+        len: usize,
+        required: &'static str,
+    ) -> Result<SharedSpan<'_>, MemoryError> {
+        let pieces = if len == 0 {
+            self.memory.resolve_validated(address, 0, Some(required))?;
+            ResolvedPieces::new()
+        } else {
+            let end = address
+                .checked_add(len as u64)
+                .ok_or(MemoryError::Overflow)?;
+            let (index, region) = self
+                .memory
+                .first_ending_after(address)
+                .ok_or(MemoryError::UnmappedAddress(address))?;
+            let want = want_for(Some(required));
+            if region.base <= address
+                && end <= region.base + region.data.len() as u64
+                && !region.guard
+                && want.is_some_and(|kind| permission_granted(region, kind))
+            {
+                let offset = (address - region.base) as usize;
+                #[cfg(debug_assertions)]
+                self.oracle(address, len, &[(index, offset, len)]);
+                return Ok(match &region.data {
+                    RegionData::Dense(bytes) => SharedSpan::Dense(bytes, offset),
+                    _ => SharedSpan::Single(index, offset),
+                });
+            }
+            let mut pieces = ResolvedPieces::new();
+            self.memory.walk_pieces_from(
+                index,
+                address,
+                end,
+                want,
+                Some(required),
+                |i, offset, take| pieces.push((i, offset, take)),
+            )?;
+            pieces
+        };
+        #[cfg(debug_assertions)]
+        self.oracle(address, len, pieces.as_slice());
+        Ok(SharedSpan::Pieces(pieces))
     }
 
     /// Read `dst.len()` bytes at `address`, taking each touched region's own
@@ -1786,11 +1897,17 @@ impl<'a> SharedMemory<'a> {
     /// threads at once; the whole span is resolved (and faults exactly like
     /// the exclusive path) before any byte is copied.
     pub(crate) fn read_bytes(&self, address: u64, dst: &mut [u8]) -> Result<(), MemoryError> {
-        let pieces = self
-            .memory
-            .resolve_stacked(address, dst.len(), Some("read"))?;
-        #[cfg(debug_assertions)]
-        self.oracle(address, dst.len(), pieces.as_slice());
+        let pieces = match self.shared_span(address, dst.len(), "read")? {
+            SharedSpan::Single(index, offset) => {
+                self.memory.regions[index].data.read(offset, dst);
+                return Ok(());
+            }
+            SharedSpan::Dense(bytes, offset) => {
+                bytes.read(offset..offset + dst.len(), dst);
+                return Ok(());
+            }
+            SharedSpan::Pieces(pieces) => pieces,
+        };
         let mut done = 0;
         for &(index, offset, take) in pieces.as_slice() {
             self.memory.regions[index]
@@ -1801,20 +1918,187 @@ impl<'a> SharedMemory<'a> {
         Ok(())
     }
 
-    /// Write `src` at `address` through each touched dense region's write
-    /// lock. The span is resolved first, so an unmapped or read-only byte
-    /// faults before anything is written; a span touching non-dense backing
-    /// is refused whole rather than half written. Reports the store to the
+    /// Resolve the entire span before taking the backing's write lock.
+    /// Unsupported spans are refused before mutation. Reports the store to the
     /// counted guest-write scope and the interpreter watch exactly as
     /// [`GuestMemory::write_bytes`] does.
     pub(crate) fn write_bytes(&self, address: u64, src: &[u8]) -> Result<(), MemoryError> {
-        let pieces = self
-            .memory
-            .resolve_stacked(address, src.len(), Some("write"))?;
-        #[cfg(debug_assertions)]
-        self.oracle(address, src.len(), pieces.as_slice());
+        match self.shared_span(address, src.len(), "write")? {
+            SharedSpan::Dense(bytes, offset) => bytes.write(offset..offset + src.len(), src),
+            SharedSpan::Single(index, offset) => {
+                self.write_shared_pieces(address, src, &[(index, offset, src.len())])?;
+            }
+            SharedSpan::Pieces(pieces) => self.write_shared_pieces(address, src, pieces.as_slice())?,
+        }
+        crate::graphics::note_cpu_store(self.memory, address, src.len());
+        crate::host_threads::note_guest_store(address, src.len() as u64);
+        if interp_va_watch_possible() {
+            crate::dbt::watch_interp_access("store", address, src);
+        }
+        Ok(())
+    }
+
+    /// Fill a guest span under per-region/page locks without a bounce buffer.
+    /// Dense spans, zero fills of absent or resident sparse pages, and fills of
+    /// already-resident sparse pages need no exclusive window. Any operation
+    /// that would allocate or reclaim a page is refused whole before mutation
+    /// so the dispatcher retries under an exclusive window.
+    pub(crate) fn fill_bytes(&self, address: u64, byte: u8, len: usize) -> Result<(), MemoryError> {
+        match self.shared_span(address, len, "write")? {
+            SharedSpan::Dense(bytes, offset) => bytes.fill(offset..offset + len, byte),
+            SharedSpan::Single(index, offset) => {
+                self.fill_shared_pieces(address, byte, &[(index, offset, len)])?;
+            }
+            SharedSpan::Pieces(pieces) => {
+                self.fill_shared_pieces(address, byte, pieces.as_slice())?;
+            }
+        }
+        crate::graphics::note_cpu_store(self.memory, address, len);
+        crate::host_threads::note_guest_store(address, len as u64);
+        if interp_va_watch_possible() {
+            let bytes = vec![byte; len];
+            crate::dbt::watch_interp_access("store", address, &bytes);
+        }
+        Ok(())
+    }
+
+    fn fill_shared_pieces(
+        &self,
+        address: u64,
+        byte: u8,
+        pieces: &[(usize, usize, usize)],
+    ) -> Result<(), MemoryError> {
+        let refuse = || MemoryError::PermissionViolation {
+            address,
+            required: "dense-shared",
+        };
+        // Check every non-dense piece before writing anything: allocation and
+        // reclamation are the exclusive window's job, not a partial shared
+        // mutation followed by a retry.
+        for &(index, offset, take) in pieces {
+            let data = &self.memory.regions[index].data;
+            match data {
+                RegionData::Dense(_) => {}
+                RegionData::Wave49 { pages, .. } => {
+                    let end = offset.checked_add(take).ok_or(MemoryError::Overflow)?;
+                    if take == 0 {
+                        continue;
+                    }
+                    let first = offset / W49_PAGE;
+                    let last = (end - 1) / W49_PAGE;
+                    if byte != 0
+                        && pages.range(first..=last).count() != last - first + 1
+                    {
+                        return Err(refuse());
+                    }
+                    for (&key, page) in pages.range(first..=last) {
+                        let start = key * W49_PAGE;
+                        let lo = offset.saturating_sub(start);
+                        let hi = (end - start).min(W49_PAGE);
+                        if byte == 0 {
+                            let bytes = page.0.read().unwrap_or_else(|e| e.into_inner());
+                            let remains = page_has_data(&bytes[..lo])
+                                || page_has_data(&bytes[hi..]);
+                            if !remains {
+                                if lo == 0 && hi == W49_PAGE && !page_has_data(&bytes[..]) {
+                                    continue;
+                                }
+                                return Err(refuse());
+                            }
+                        }
+                    }
+                }
+                _ => return Err(refuse()),
+            }
+        }
+        for &(index, offset, take) in pieces {
+            if take == 0 {
+                continue;
+            }
+            let region = &self.memory.regions[index];
+            match &region.data {
+                RegionData::Dense(bytes) => bytes.fill(offset..offset + take, byte),
+                RegionData::Wave49 { pages, .. } => {
+                    let end = offset + take;
+                    let first = offset / W49_PAGE;
+                    let last = (end - 1) / W49_PAGE;
+                    for (&key, page) in pages.range(first..=last) {
+                        let start = key * W49_PAGE;
+                        let lo = offset.saturating_sub(start);
+                        let hi = (end - start).min(W49_PAGE);
+                        let mut bytes = page.0.write().unwrap_or_else(|e| e.into_inner());
+                        // The preflight above already refused every fill
+                        // that would empty a page; an already-zero full
+                        // page is a no-op that keeps its resident slot.
+                        if byte == 0
+                            && lo == 0
+                            && hi == W49_PAGE
+                            && !page_has_data(&bytes[..])
+                        {
+                            continue;
+                        }
+                        Arc::make_mut(&mut *bytes)[lo..hi].fill(byte);
+                    }
+                }
+                _ => unreachable!("checked non-dense backings above"),
+            }
+        }
+        Ok(())
+    }
+
+    fn write_shared_pieces(
+        &self,
+        address: u64,
+        src: &[u8],
+        pieces: &[(usize, usize, usize)],
+    ) -> Result<(), MemoryError> {
+        // Partial zero writes on private pages preserve residency. A full
+        // zero page must still be reclaimed under exclusive access.
+        if let &[(index, offset, take)] = pieces
+            && let RegionData::Wave49 { pages, .. } = &self.memory.regions[index].data
+            && take > 0
+            && take <= W49_PAGE - offset % W49_PAGE
+        {
+            let within = offset % W49_PAGE;
+            match pages.get(&(offset / W49_PAGE)) {
+                Some(page) if take < W49_PAGE || page_has_data(src) => {
+                    let mut bytes = page.0.write().unwrap();
+                    Arc::make_mut(&mut *bytes)[within..within + take].copy_from_slice(src);
+                    return Ok(());
+                }
+                None if !page_has_data(src) => return Ok(()),
+                _ => {}
+            }
+        }
+        // All aliases use the same mutex. Keep allocation and last-byte
+        // reclamation exclusive so the resident budget cannot change here.
+        if let &[(index, offset, take)] = pieces
+            && let RegionData::PhoenixPhysical { views } = &self.memory.regions[index].data
+            && take > 0
+            && take <= PHOENIX_PHYSICAL_PAGE - offset % PHOENIX_PHYSICAL_PAGE
+        {
+            let view = &views[offset / PHOENIX_PHYSICAL_PAGE];
+            let pos = view.offset + (offset % PHOENIX_PHYSICAL_PAGE) as u64;
+            let within = (pos % W49_PAGE as u64) as usize;
+            if take <= W49_PAGE - within {
+                let mut store = view.store.lock().expect("physical backing");
+                let key = pos / W49_PAGE as u64;
+                let nonzero = page_has_data(src);
+                match store.pages.get_mut(&key) {
+                    None if !nonzero => return Ok(()),
+                    Some(page)
+                        if nonzero
+                            || page_has_data(&page[..within])
+                            || page_has_data(&page[within + take..]) =>
+                    {
+                        page[within..within + take].copy_from_slice(src);
+                        return Ok(());
+                    }
+                    _ => {}
+                }
+            }
+        }
         if pieces
-            .as_slice()
             .iter()
             .any(|&(index, _, _)| !matches!(self.memory.regions[index].data, RegionData::Dense(_)))
         {
@@ -1824,17 +2108,12 @@ impl<'a> SharedMemory<'a> {
             });
         }
         let mut done = 0;
-        for &(index, offset, take) in pieces.as_slice() {
+        for &(index, offset, take) in pieces {
             let RegionData::Dense(bytes) = &self.memory.regions[index].data else {
                 unreachable!("checked dense above")
             };
             bytes.write(offset..offset + take, &src[done..done + take]);
             done += take;
-        }
-        crate::graphics::note_cpu_store(self.memory, address, src.len());
-        crate::host_threads::note_guest_store(address, src.len() as u64);
-        if interp_va_watch_possible() {
-            crate::dbt::watch_interp_access("store", address, src);
         }
         Ok(())
     }
@@ -1985,6 +2264,27 @@ fn exact_pieces(memory: &GuestMemory, address: u64, len: usize) -> Vec<(usize, u
 #[cfg(test)]
 mod shared_memory_tests {
     use super::{GuestMemory, MemoryPermissions, SharedMemory};
+
+    #[test]
+    fn shared_dense_hit_and_split_fault_each_search_once() {
+        use super::FIRST_ENDING_AFTER_CALLS;
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(0x1000, 4, MemoryPermissions::READ_WRITE, &[1, 2, 3, 4])
+            .unwrap();
+        let shared = SharedMemory::new(&memory);
+        let mut bytes = [0; 4];
+        FIRST_ENDING_AFTER_CALLS.with(|calls| {
+            calls.set(0);
+            shared.write_bytes(0x1002, &[5, 6]).unwrap();
+            assert_eq!(calls.replace(0), 1);
+            assert!(shared.write_bytes(0x1003, &[7, 8]).is_err());
+            assert_eq!(calls.replace(0), 1);
+            shared.read_bytes(0x1000, &mut bytes).unwrap();
+            assert_eq!(calls.get(), 1);
+        });
+        assert_eq!(bytes, [1, 2, 5, 6]);
+    }
 
     #[test]
     fn shared_reads_run_from_two_host_threads() {

@@ -94,6 +94,7 @@ impl ChunkPlans {
 struct RegionWritePlan {
     needed_pages: u64,
     chunks: ChunkPlans,
+    physical_zero_fill: bool,
 }
 
 impl SparsePageStorage {
@@ -147,7 +148,7 @@ impl SparsePageStorage {
             let page = pos / SPARSE_PAGE_SIZE as u64;
             let within = (pos % SPARSE_PAGE_SIZE as u64) as usize;
             let take = (SPARSE_PAGE_SIZE - within).min(src.len() - done);
-            if !self.pages.contains_key(&page) && src[done..done + take].iter().any(|&b| b != 0) {
+            if !self.pages.contains_key(&page) && page_has_data(&src[done..done + take]) {
                 needed += 1;
             }
             done += take;
@@ -175,7 +176,7 @@ impl SparsePageStorage {
             let take = (SPARSE_PAGE_SIZE - within).min(src.len() - done);
             let chunk = &src[done..done + take];
             let present = self.pages.contains_key(&page);
-            let nonzero = chunk.iter().any(|&b| b != 0);
+            let nonzero = page_has_data(chunk);
             chunk_plans.push(WriteChunk { nonzero, present });
             if !present && nonzero {
                 let mut buf = Vec::new();
@@ -505,6 +506,21 @@ enum AllocationKind {
 // The logical span participates in the existing overlap and permission checks;
 // absent backing pages read as zero. Clone owns independent page copies.
 const W49_PAGE: usize = 4096;
+
+/// Compare long zero runs in bulk, retaining early exit for short writes
+/// and pages that start with data. Both sparse stores split at page edges.
+#[inline]
+fn page_has_data(bytes: &[u8]) -> bool {
+    let Some((prefix, rest)) = bytes.split_first_chunk::<32>() else {
+        return bytes.iter().any(|&b| b != 0);
+    };
+    if bytes[0] != 0 || *prefix != [0; 32] {
+        return true;
+    }
+    let (words, tail) = rest.as_chunks::<8>();
+    words.iter().fold(0u64, |acc, word| acc | u64::from_ne_bytes(*word)) != 0
+        || tail.iter().any(|&b| b != 0)
+}
 const W49_ALIGN: u64 = 2 * 1024 * 1024;
 const W49_MAX_COMMITTED: u64 = 16 * 1024 * 1024 * 1024;
 const W50_MIB: u64 = 1024 * 1024;
@@ -582,6 +598,14 @@ const PHOENIX_PHYSICAL_PAGE: usize = 65536;
 fn phoenix_physical_fill(view: &PhoenixPhysicalSlice, offset: usize, len: usize, byte: u8) {
     debug_assert!(offset + len <= PHOENIX_PHYSICAL_PAGE);
     let mut backing = view.store.lock().expect("physical backing");
+    if byte == 0 && len >= W49_PAGE * 2 {
+        let start = view.offset + offset as u64;
+        let first = start / W49_PAGE as u64;
+        let last = (start + len as u64 - 1) / W49_PAGE as u64;
+        if backing.pages.range(first..=last).next().is_none() {
+            return;
+        }
+    }
     let mut done = 0;
     while done < len {
         let pos = view.offset + (offset + done) as u64;
@@ -723,6 +747,15 @@ impl DenseRegion {
         self.bytes.write().unwrap_or_else(|e| e.into_inner())[range].copy_from_slice(src);
     }
 
+    /// Fill `range` under the same per-region write lock, without a bounce
+    /// buffer. Used by shared guest fills of dense memory.
+    pub(crate) fn fill(&self, range: std::ops::Range<usize>, byte: u8) {
+        self.bytes
+            .write()
+            .unwrap_or_else(|e| e.into_inner())[range]
+            .fill(byte);
+    }
+
     /// Whether `range` equals `expected` (one shared read).
     pub(crate) fn equals(&self, range: std::ops::Range<usize>, expected: &[u8]) -> bool {
         self.guard()[range] == *expected
@@ -819,12 +852,34 @@ impl DenseRegion {
     }
 }
 
+// Each snapshot owns its lock. Readers and writers of the same live
+// page synchronize here; snapshots share bytes only until the next write.
+struct ResidentPage(std::sync::RwLock<Arc<[u8; W49_PAGE]>>);
+
+impl Clone for ResidentPage {
+    fn clone(&self) -> Self {
+        Self(std::sync::RwLock::new(Arc::clone(&self.0.read().unwrap())))
+    }
+}
+
+impl ResidentPage {
+    fn zeroed() -> Self {
+        Self(std::sync::RwLock::new(Arc::new([0; W49_PAGE])))
+    }
+
+    fn exclusive(&mut self) -> &mut [u8; W49_PAGE] {
+        Arc::make_mut(self.0.get_mut().unwrap())
+    }
+}
+
 #[derive(Clone)]
 enum RegionData {
     Dense(DenseRegion),
     Wave49 {
         len: usize,
-        pages: std::collections::BTreeMap<usize, Box<[u8; W49_PAGE]>>,
+        // Snapshots own their page tables and resident charges. Only immutable
+        // payloads are shared; every in-place write detaches the touched page.
+        pages: BTreeMap<usize, ResidentPage>,
     },
     PhoenixPhysical {
         views: Vec<PhoenixPhysicalSlice>,
@@ -864,7 +919,7 @@ impl RegionData {
                     let take = (W49_PAGE - within).min(dst.len() - done);
                     let out = &mut dst[done..done + take];
                     if let Some(page) = pages.get(&(pos / W49_PAGE)) {
-                        out.copy_from_slice(&page[within..within + take]);
+                        out.copy_from_slice(&page.0.read().unwrap()[within..within + take]);
                     } else {
                         out.fill(0);
                     }
@@ -943,7 +998,7 @@ impl RegionData {
                     let pos = offset + done;
                     let take = (W49_PAGE - pos % W49_PAGE).min(src.len() - done);
                     let present = pages.contains_key(&(pos / W49_PAGE));
-                    let nonzero = src[done..done + take].iter().any(|&b| b != 0);
+                    let nonzero = page_has_data(&src[done..done + take]);
                     if nonzero && !present {
                         plan.needed_pages += 1;
                     }
@@ -952,6 +1007,18 @@ impl RegionData {
                 }
             }
             Self::PhoenixPhysical { views } => {
+                // A zero write needs no resident charge. Check the first
+                // page separately so ordinary uploads exit early. Apply
+                // the fill in view order, under the same backing locks.
+                if src.len() >= PHOENIX_PHYSICAL_PAGE
+                    && !page_has_data(&src[..W49_PAGE])
+                    && src[W49_PAGE..]
+                        .chunks(PHOENIX_PHYSICAL_PAGE)
+                        .all(|chunk| !page_has_data(chunk))
+                {
+                    plan.physical_zero_fill = true;
+                    return plan;
+                }
                 let mut done = 0;
                 while done < src.len() {
                     let pos = offset + done;
@@ -966,7 +1033,7 @@ impl RegionData {
                         let take = (W49_PAGE - page_within).min(seg_take - seg_done);
                         let src_off = done + seg_done;
                         let present = backing.pages.contains_key(&(abs / W49_PAGE as u64));
-                        let nonzero = src[src_off..src_off + take].iter().any(|&b| b != 0);
+                        let nonzero = page_has_data(&src[src_off..src_off + take]);
                         if nonzero && !present {
                             plan.needed_pages += 1;
                         }
@@ -988,6 +1055,10 @@ impl RegionData {
     /// copy itself is unchanged.
     fn write_planned(&mut self, offset: usize, src: &[u8], plan: &RegionWritePlan) {
         debug_assert!(offset <= self.len() && src.len() <= self.len() - offset);
+        if plan.physical_zero_fill {
+            self.wave51_fill(offset, src.len(), 0);
+            return;
+        }
         match self {
             Self::Dense(bytes) => bytes.get_mut()[offset..offset + src.len()].copy_from_slice(src),
             Self::Wave49 { pages, .. } => {
@@ -1004,15 +1075,15 @@ impl RegionData {
                     // Do not instantiate untouched all-zero pages. Full-page
                     // zeroing also releases already materialized backing.
                     if planned.nonzero {
-                        let page = pages.entry(key).or_insert_with(|| Box::new([0; W49_PAGE]));
-                        page[within..within + take].copy_from_slice(input);
+                        let page = pages.entry(key).or_insert_with(ResidentPage::zeroed);
+                        page.exclusive()[within..within + take].copy_from_slice(input);
                     } else if within == 0 && take == W49_PAGE {
                         if planned.present {
                             pages.remove(&key);
                         }
                     } else if planned.present {
                         if let Some(page) = pages.get_mut(&key) {
-                            page[within..within + take].fill(0);
+                            page.exclusive()[within..within + take].fill(0);
                         }
                     }
                     done += take;
@@ -1178,19 +1249,20 @@ impl RegionData {
                 // needs neither a temporary buffer nor new backing pages.
                 let first = offset / W49_PAGE;
                 let last = (end - 1) / W49_PAGE;
-                pages.retain(|&key, page| {
-                    if key < first || key > last {
-                        return true;
-                    }
+                // Small clears in a large heap must not walk unrelated pages
+                // while the executor holds exclusive memory access.
+                let removed = pages.extract_if(first..=last, |&key, page| {
                     let start = key * W49_PAGE;
                     let lo = offset.saturating_sub(start);
                     let hi = (end - start).min(W49_PAGE);
                     if lo == 0 && hi == W49_PAGE {
-                        return false;
+                        return true;
                     }
+                    let page = page.exclusive();
                     page[lo..hi].fill(0);
-                    page.iter().any(|&b| b != 0)
+                    !page_has_data(&page[..])
                 });
+                removed.for_each(drop);
             }
             Self::Wave49 { pages, .. } => {
                 let first = offset / W49_PAGE;
@@ -1199,8 +1271,8 @@ impl RegionData {
                     let start = key * W49_PAGE;
                     let lo = offset.saturating_sub(start);
                     let hi = (end - start).min(W49_PAGE);
-                    let page = pages.entry(key).or_insert_with(|| Box::new([0; W49_PAGE]));
-                    page[lo..hi].fill(byte);
+                    let page = pages.entry(key).or_insert_with(ResidentPage::zeroed);
+                    page.exclusive()[lo..hi].fill(byte);
                 }
             }
         }

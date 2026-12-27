@@ -965,19 +965,7 @@ fn present_seam_enabled() -> bool {
 }
 
 fn present_seam_content_stats(pixels: &[u8]) -> (u64, bool, usize) {
-    let mut hash = 0xcbf29ce484222325u64;
-    let mut varied = false;
-    let mut nonblack = 0usize;
-    if let Some(first) = pixels.get(..4) {
-        for p in pixels.chunks_exact(4) {
-            varied |= p != first;
-            nonblack += usize::from(p[0] | p[1] | p[2] != 0);
-            for &b in p {
-                hash = (hash ^ u64::from(b)).wrapping_mul(0x100000001b3);
-            }
-        }
-    }
-    (hash, varied, nonblack)
+    xenora_loader::graphics::present_plane_content_stats(pixels)
 }
 
 /// Whether a present at `sequence` (the loader present numbering the

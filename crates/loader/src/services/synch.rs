@@ -23,6 +23,17 @@ use std::time::Duration;
 const ERROR_GEN_FAILURE: u32 = 31;
 const ERROR_TIMEOUT: u32 = 1460;
 
+/// Env-gated diagnostic for critical-section transitions in the guest Bink
+/// heap range. Off in normal runs; set `XENORA_SYNC_TRACE=1` to capture the
+/// first 2000 events for sections in `0x18070_0000..=0x18090_0000`.
+pub(super) fn sync_trace_wanted(address: u64) -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    *ENABLED.get_or_init(|| std::env::var_os("XENORA_SYNC_TRACE").is_some())
+        && (0x18070_0000..=0x18090_0000).contains(&address)
+        && COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 2000
+}
+
 /// `RTL_CRITICAL_SECTION` on x64 (winnt.h): DebugInfo, LockCount,
 /// RecursionCount, OwningThread, LockSemaphore, SpinCount.
 pub(super) const CS_SIZE: usize = 40;
@@ -359,6 +370,9 @@ pub(super) fn initialize_section(
         None if synch.sections.len() >= MAX_CRITICAL_SECTIONS => return Ok(false),
         _ => {}
     }
+    if sync_trace_wanted(address) {
+        eprintln!("[sync] init addr={address:#x} spin={spin}");
+    }
     let mut image = [0u8; CS_SIZE];
     image[CS_LOCK_COUNT as usize..CS_RECURSION as usize].copy_from_slice(&(-1i32).to_le_bytes());
     image[CS_SPIN as usize..].copy_from_slice(&(spin & CS_SPIN_MASK).to_le_bytes());
@@ -482,6 +496,12 @@ fn enter_section_locked_shared(
     let section = synch.section(address)?;
     match section.owner {
         Some(owner) if owner != teb => {
+            if sync_trace_wanted(address) {
+                eprintln!(
+                    "[sync] enter-contended addr={address:#x} teb={teb:#x} owner={owner:#x} rec={}",
+                    section.recursion
+                );
+            }
             return Ok(SectionEnter::Contended { spin: section.spin });
         }
         Some(_) if section.recursion >= i32::MAX as u32 => return unsupported(),
@@ -495,6 +515,12 @@ fn enter_section_locked_shared(
     mirror_section_shared(memory, address, &mirror, thread_id)?;
     section.owner = Some(teb);
     section.recursion += 1;
+    if sync_trace_wanted(address) {
+        eprintln!(
+            "[sync] enter addr={address:#x} teb={teb:#x} rec={}",
+            section.recursion
+        );
+    }
     Ok(SectionEnter::Acquired)
 }
 
@@ -1276,6 +1302,12 @@ pub(super) fn leave_critical_section_shared(
     let mut synch = state.synch.lock().expect("guest synchronization state");
     let section = synch.section(address)?;
     if section.owner != Some(teb) {
+        if sync_trace_wanted(address) {
+            eprintln!(
+                "[sync] leave-unowned addr={address:#x} teb={teb:#x} owner={:?} rec={}",
+                section.owner, section.recursion
+            );
+        }
         return unsupported();
     }
     let next_recursion = section.recursion - 1;
@@ -1289,6 +1321,11 @@ pub(super) fn leave_critical_section_shared(
     mirror_section_shared(memory, address, &mirror, thread_id)?;
     section.recursion = next_recursion;
     section.owner = next_owner;
+    if sync_trace_wanted(address) {
+        eprintln!(
+            "[sync] leave addr={address:#x} teb={teb:#x} freed={freed} rec={next_recursion}"
+        );
+    }
     drop(synch);
     if freed {
         state.wake_blocked();
@@ -1426,10 +1463,34 @@ pub(super) fn sleep_condition_variable_cs_shared(
     timeout: u32,
 ) -> Result<u64, ExitReason> {
     if let Some(result) = resume_sleep_section_shared(state, memory, teb, variable) {
+        if sync_trace_wanted(section) || sync_trace_wanted(variable) {
+            eprintln!(
+                "[sync] sleep-resume var={variable:#x} sec={section:#x} teb={teb:#x} result={result:?}"
+            );
+        }
         return result;
+    }
+    if sync_trace_wanted(section) || sync_trace_wanted(variable) {
+        let state_of_section = {
+            let synch = state.synch.lock().expect("guest synchronization state");
+            synch
+                .sections
+                .get(&section)
+                .map(|s| (s.owner, s.recursion))
+        };
+        let pending = {
+            let table = state.threads.lock().expect("guest thread table");
+            table.waits.contains_key(&teb)
+        };
+        eprintln!(
+            "[sync] sleep-enter var={variable:#x} sec={section:#x} teb={teb:#x} timeout={timeout} pending={pending} section={state_of_section:?}"
+        );
     }
     check_word_shared(memory, variable)?;
     if section_recursion(state, section, teb).is_none() {
+        eprintln!(
+            "[sync] sleep-unowned var={variable:#x} sec={section:#x} teb={teb:#x}"
+        );
         return unsupported();
     }
     if timeout == 0 {
@@ -1453,6 +1514,11 @@ pub(super) fn sleep_condition_variable_cs_shared(
             ticket: table.ticket(),
         };
         table.waits.insert(teb, Pending::Condition(sleep));
+        if sync_trace_wanted(section) || sync_trace_wanted(variable) {
+            eprintln!(
+                "[sync] sleep-park var={variable:#x} sec={section:#x} teb={teb:#x} rec={recursion}"
+            );
+        }
     }
     state.wake_blocked();
     Err(ExitReason::GuestBlocked)
@@ -1485,6 +1551,12 @@ fn resume_sleep_section_shared(
             }
             sleep.phase = SleepPhase::TimedOut;
             sleep.ticket = table.end_sleep(teb, sleep.phase);
+        }
+        if sync_trace_wanted(variable) {
+            eprintln!(
+                "[sync] sleep-retry var={variable:#x} teb={teb:#x} phase={:?}",
+                sleep.phase
+            );
         }
         sleep
     };

@@ -195,8 +195,9 @@ pub(super) fn crt_memset(
 }
 
 /// Shared-memory variant of `memset` for concurrent direct-thread dispatch.
-/// Falls back to exclusive dispatch when `count` exceeds `SCAN_BUDGET` or the
-/// destination touches non-dense (e.g. sparse) backing.
+/// Fills dense spans and resident sparse pages under their own locks; only
+/// operations needing page allocation or reclamation fall back to exclusive
+/// dispatch.
 pub(super) fn crt_memset_shared(
     memory: &crate::memory::SharedMemory<'_>,
     dest: u64,
@@ -204,18 +205,26 @@ pub(super) fn crt_memset_shared(
     count: u64,
 ) -> Result<u64, ExitReason> {
     if count != 0 {
-        if count > SCAN_BUDGET {
-            return Err(ExitReason::MemoryFault(MemoryError::PermissionViolation {
-                address: dest,
-                required: "dense-shared",
-            }));
-        }
-        let buffer = transfer_buffer(count, value as u8)?;
+        let len =
+            usize::try_from(count).map_err(|_| ExitReason::MemoryFault(MemoryError::Overflow))?;
         memory
-            .write_bytes(dest, &buffer)
+            .fill_bytes(dest, value as u8, len)
             .map_err(ExitReason::MemoryFault)?;
     }
     Ok(dest)
+}
+
+#[inline]
+fn with_copy_buffer(
+    count: u64,
+    copy: impl FnOnce(&mut [u8]) -> Result<(), MemoryError>,
+) -> Result<(), ExitReason> {
+    match count {
+        0 => return Ok(()),
+        1..=16 => copy(&mut [0; 16][..count as usize]),
+        _ => copy(&mut transfer_buffer(count, 0)?),
+    }
+    .map_err(ExitReason::MemoryFault)
 }
 
 /// memcpy and memmove copy through a bounce buffer, so overlap resolves as
@@ -226,38 +235,109 @@ pub(super) fn crt_memcpy(
     source: u64,
     count: u64,
 ) -> Result<u64, ExitReason> {
-    if count != 0 {
-        let mut buffer = transfer_buffer(count, 0)?;
-        memory
-            .read_bytes(source, &mut buffer)
-            .map_err(ExitReason::MemoryFault)?;
-        memory
-            .write_bytes(dest, &buffer)
-            .map_err(ExitReason::MemoryFault)?;
-    }
+    with_copy_buffer(count, |buffer| {
+        memory.read_bytes(source, buffer)?;
+        memory.write_bytes(dest, buffer)
+    })?;
     Ok(dest)
 }
 
 /// Shared-memory variant of `memcpy` and `memmove` for concurrent
 /// direct-thread dispatch. Uses a bounce buffer so overlap resolves as
 /// `memmove` requires, and falls back to exclusive dispatch when the
-/// destination touches non-dense (e.g. sparse) backing.
+/// destination requires a change in backing storage.
 pub(super) fn crt_memcpy_shared(
     memory: &crate::memory::SharedMemory<'_>,
     dest: u64,
     source: u64,
     count: u64,
 ) -> Result<u64, ExitReason> {
-    if count != 0 {
-        let mut buffer = transfer_buffer(count, 0)?;
-        memory
-            .read_bytes(source, &mut buffer)
-            .map_err(ExitReason::MemoryFault)?;
-        memory
-            .write_bytes(dest, &buffer)
-            .map_err(ExitReason::MemoryFault)?;
-    }
+    with_copy_buffer(count, |buffer| {
+        memory.read_bytes(source, buffer)?;
+        memory.write_bytes(dest, buffer)
+    })?;
     Ok(dest)
+}
+
+#[test]
+fn small_memcpy_preserves_overlap_and_checked_boundaries() {
+    use crate::memory::{MemoryPermissions, SharedMemory};
+    for count in [0, 1, 15, 16, 17] {
+        for shared in [false, true] {
+            let mut memory = GuestMemory::new();
+            let mut expected = std::array::from_fn::<_, 32, _>(|i| i as u8);
+            memory
+                .map_region_with_data(0x8000, 32, MemoryPermissions::READ_WRITE, &expected)
+                .unwrap();
+            let mut copy = |source, len| {
+                if shared {
+                    crt_memcpy_shared(&SharedMemory::new(&memory), 0x8001, source, len)
+                } else {
+                    crt_memcpy(&mut memory, 0x8001, source, len)
+                }
+            };
+            assert_eq!(copy(0x8000, count).unwrap(), 0x8001);
+            assert_eq!(copy(u64::MAX, 0).unwrap(), 0x8001);
+            assert!(matches!(copy(0x8011, 16), Err(ExitReason::MemoryFault(_))));
+            expected.copy_within(..count as usize, 1);
+            let mut actual = [0; 32];
+            memory.read_bytes(0x8000, &mut actual).unwrap();
+            assert_eq!(actual, expected);
+        }
+    }
+}
+
+#[test]
+fn shared_memset_handles_large_dense_and_sparse_zero_spans() {
+    use crate::memory::{MemoryPermissions, SharedMemory};
+    let len = SCAN_BUDGET as usize + 17;
+    let mut memory = GuestMemory::new();
+    memory
+        .map_region_with_data(0x200000, len, MemoryPermissions::READ_WRITE, &vec![0; len])
+        .unwrap();
+    let shared = SharedMemory::new(&memory);
+    assert_eq!(
+        crt_memset_shared(&shared, 0x200004, 0x7b, SCAN_BUDGET + 3).unwrap(),
+        0x200004
+    );
+    let mut bytes = vec![0; len];
+    memory.read_bytes(0x200000, &mut bytes).unwrap();
+    assert_eq!(&bytes[..4], &[0; 4]);
+    assert!(bytes[4..4 + SCAN_BUDGET as usize + 3]
+        .iter()
+        .all(|&b| b == 0x7b));
+    assert!(bytes[4 + SCAN_BUDGET as usize + 3..].iter().all(|&b| b == 0));
+
+    let mut sparse = GuestMemory::new();
+    sparse.wave48_configure_gpu_va(4).unwrap();
+    let base = sparse.wave49_commit_gpu_va(2 * 1024 * 1024).unwrap();
+    let shared = SharedMemory::new(&sparse);
+    assert_eq!(crt_memset_shared(&shared, base, 0, 4096).unwrap(), base);
+
+    // An already-zero resident page is a no-op for a full-page shared zero
+    // fill, and a partial zero fill that would empty a page is refused
+    // before mutating any byte.
+    sparse.write_bytes(base + 10, &[0x5a]).unwrap();
+    {
+        let shared = SharedMemory::new(&sparse);
+        shared.write_bytes(base + 10, &[0]).unwrap();
+        assert_eq!(crt_memset_shared(&shared, base, 0, 4096).unwrap(), base);
+    }
+    sparse.write_bytes(base + 10, &[0x5a]).unwrap();
+    sparse.write_bytes(base + 100, &[0xa5]).unwrap();
+    let shared = SharedMemory::new(&sparse);
+    assert!(matches!(
+        shared.fill_bytes(base, 0, 200),
+        Err(crate::memory::MemoryError::PermissionViolation {
+            required: "dense-shared",
+            ..
+        })
+    ));
+    let mut kept = [0u8; 1];
+    shared.read_bytes(base + 10, &mut kept).unwrap();
+    assert_eq!(kept, [0x5a]);
+    shared.read_bytes(base + 100, &mut kept).unwrap();
+    assert_eq!(kept, [0xa5]);
 }
 
 /// memcmp compares byte-wise and answers the zero-extended difference of the

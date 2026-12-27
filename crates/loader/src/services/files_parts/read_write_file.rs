@@ -1,3 +1,30 @@
+/// The caller has validated the destination and clamped the range to EOF.
+/// Keep host reads and scratch space bounded for the full u32 request range.
+fn read_stream_chunks(
+    memory: &mut GuestMemory,
+    file: &std::fs::File,
+    buffer: u64,
+    position: u64,
+    transferred: usize,
+) -> std::io::Result<CxiiiGuestRead> {
+    let mut scratch = Vec::new();
+    for done in (0..transferred).step_by(MAX_TRANSFER) {
+        let len = (transferred - done).min(MAX_TRANSFER);
+        let dst = buffer + done as u64;
+        let offset = position + done as u64;
+        if cxiii_read_into_guest(memory, dst, len, Some(file), None, offset)?
+            == CxiiiGuestRead::NotDense
+        {
+            scratch.resize(len, 0);
+            cxiii_read_exact_inner(Some(file), None, offset, &mut scratch)?;
+            memory.write_bytes(dst, &scratch).map_err(|_| {
+                std::io::Error::other("failed to write validated guest stream destination")
+            })?;
+        }
+    }
+    Ok(CxiiiGuestRead::Landed)
+}
+
 /// Transfers file or pipe bytes, including the supported immediate IOCP form.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn read_write_file_typed(
@@ -12,11 +39,8 @@ pub(super) fn read_write_file_typed(
     writing: bool,
 ) -> Result<u64, ExitReason> {
     let count = count as usize;
-    // Large offset reads are limited to admitted, read-only host files.
-    // Bound the non-dense staging allocation as well as the time spent
-    // servicing one request under the object table lock.
-    const MAX_STREAM_READ: usize = 32 * 1024 * 1024;
-    if count > MAX_TRANSFER && (writing || overlapped == 0 || count > MAX_STREAM_READ) {
+    // Large reads are limited to admitted, read-only host files.
+    if count > MAX_TRANSFER && writing {
         return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
     }
     let pipe_end = {
@@ -232,7 +256,7 @@ pub(super) fn read_write_file_typed(
                 return state.fail(teb, ERROR_NOACCESS, 0);
             }
             let landed = if let Some(file) = stream {
-                cxiii_read_into_guest(&memory, buffer, transferred, Some(file), None, position)
+                read_stream_chunks(memory, file, buffer, position, transferred)
             } else {
                 let data = data.lock().expect("synthetic file");
                 cxiii_read_into_guest(&memory, buffer, transferred, None, Some(&data), position)
@@ -241,11 +265,9 @@ pub(super) fn read_write_file_typed(
                 Ok(CxiiiGuestRead::Landed) => None,
                 Ok(CxiiiGuestRead::NotDense) => {
                     let mut output = vec![0; transferred];
-                    let read = if let Some(file) = stream {
-                        cxiii_read_exact_inner(Some(file), None, position, &mut output)
-                    } else {
+                    let read = {
                         let data = data.lock().expect("synthetic file");
-                        cxiii_read_exact(stream, &data, position, &mut output)
+                        cxiii_read_exact(None, &data, position, &mut output)
                     };
                     if let Err(error) = read {
                         Some(error)
@@ -437,7 +459,15 @@ pub(super) fn read_write_file_typed(
             .unwrap_or(usize::MAX)
             .min(count);
         if transferred != 0 {
-            let landed = if let Some(file) = stream {
+            let landed = if transferred > MAX_TRANSFER {
+                let Some(file) = stream else {
+                    return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
+                };
+                if buffer == 0 || memory.check_write(buffer, transferred).is_err() {
+                    return state.fail(teb, ERROR_NOACCESS, 0);
+                }
+                read_stream_chunks(memory, file, buffer, position, transferred)
+            } else if let Some(file) = stream {
                 cxiii_read_into_guest(&memory, buffer, transferred, Some(file), None, position)
             } else {
                 let file_data = data.lock().expect("synthetic file");

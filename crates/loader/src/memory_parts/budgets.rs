@@ -75,7 +75,10 @@ impl GuestMemory {
                 used = used
                     .checked_add(region.data.len() as u64)
                     .ok_or(MemoryError::Overflow)?;
-                if !self.scatter_regions.contains(&region.base) {
+                // Mapping a page splits the backing, not the allocation.
+                if region.base == region.allocation_base
+                    && !self.scatter_regions.contains(&region.base)
+                {
                     count += 1;
                 }
             }
@@ -233,7 +236,13 @@ impl GuestMemory {
 
     /// Explicit fixture release only; native Xbox release flags remain unknown.
     pub(crate) fn wave49_release_gpu_va(&mut self, base: u64) -> bool {
-        if self.cxxvii_mapped_ranges.contains_key(&base) {
+        if self.cxxvii_mapped_ranges.contains_key(&base)
+            || self.regions.iter().any(|r| {
+                r.allocation == AllocationKind::Wave49Committed
+                    && (r.base == base || r.allocation_base == base)
+                    && r.base != r.allocation_base
+            })
+        {
             return false;
         }
         self.release_dynamic_allocation(base, AllocationKind::Wave49Committed)

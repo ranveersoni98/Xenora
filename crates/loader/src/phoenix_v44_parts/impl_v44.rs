@@ -1019,6 +1019,17 @@ impl GraphicsContext {
             &p_immediate_samplers,
         )
         .map_err(|e| phoenix_v61_context("PS texture plan", ps, layout, e))?;
+        if !pairs.is_empty() && texture_abi.is_empty() {
+            eprintln!(
+                "[PHOENIX-TEXTURE-PLAN-EMPTY] pairs={} census_used={} dynamic_srvs={} loads={} origins={} immediate_samplers={} root={root:?}",
+                pairs.len(),
+                ps_texture_record.used.len(),
+                pdynamic_srvs.len(),
+                ploads.len(),
+                ps_texture_origins.len(),
+                p_immediate_samplers.len(),
+            );
+        }
         p.descriptor_origin_slots.extend(texture_origin_slots);
         for &(r, s) in &pairs {
             for (base, len) in [(u16::from(r), 8u16), (u16::from(s), 4u16)] {
@@ -2356,18 +2367,19 @@ impl GraphicsContext {
         if seq > 6 && seq % 120 != 0 {
             return;
         }
-        let mut hash = 0xcbf29ce484222325u64;
         let mut varied = false;
         let mut nonzero = 0usize;
-        if let Some(first) = pixels.get(..4) {
-            for p in pixels.chunks_exact(4) {
-                varied |= p != first;
-                nonzero += usize::from(p.iter().any(|&b| b != 0));
+        let hash = crate::graphics::zero_frame_hash(pixels).unwrap_or_else(|| {
+            if let Some(first) = pixels.get(..4) {
+                for p in pixels.chunks_exact(4) {
+                    varied |= p != first;
+                    nonzero += usize::from(p.iter().any(|&b| b != 0));
+                }
             }
-        }
-        for &b in pixels {
-            hash = (hash ^ u64::from(b)).wrapping_mul(0x100000001b3);
-        }
+            pixels.iter().fold(0xcbf29ce484222325u64, |h, &b| {
+                (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
+            })
+        });
         eprintln!(
             "[PHOENIX-V44-DRAW-CONTENT] seq={seq} color={color} vertices={vertices} hash={hash:016x} varied={varied} nonzero_texels={nonzero} first_texel={:?} bytes={}",
             pixels.get(..4),

@@ -25,6 +25,8 @@ fn parse_watch_ranges(spec: &str) -> Option<Vec<std::ops::RangeInclusive<u64>>> 
         .collect()
 }
 
+static WATCH_STARTED: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
 fn watch_state() -> Option<&'static WatchState> {
     static WATCH: std::sync::OnceLock<Option<WatchState>> = std::sync::OnceLock::new();
     WATCH.get_or_init(|| {
@@ -247,9 +249,12 @@ impl WatchState {
             .take(32)
             .map(|b| format!("{b:02x}"))
             .collect::<String>();
+        let thread = std::thread::current();
+        let thread_name = thread.name().unwrap_or("?");
+        let elapsed_ms = WATCH_STARTED.get_or_init(std::time::Instant::now).elapsed().as_millis();
         let _ = writeln!(
             out,
-            "[watch-va] pc={pc:#x} kind={kind} size={} ea={ea:#x} bytes={hex} via={via}",
+            "[watch-va] ms={elapsed_ms} thread={thread_name} pc={pc:#x} kind={kind} size={} ea={ea:#x} bytes={hex} via={via}",
             bytes.len()
         );
         if left == 1 {

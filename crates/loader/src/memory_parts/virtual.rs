@@ -107,10 +107,10 @@ impl GuestMemory {
     /// destination page boundaries, so any offset works; virtual-commit
     /// and decommit boundaries are page-aligned in practice.
     pub(super) fn virtual_wave49_slice(
-        pages: &std::collections::BTreeMap<usize, Box<[u8; W49_PAGE]>>,
+        pages: &BTreeMap<usize, ResidentPage>,
         offset: usize,
         len: usize,
-    ) -> std::collections::BTreeMap<usize, Box<[u8; W49_PAGE]>> {
+    ) -> BTreeMap<usize, ResidentPage> {
         let mut sliced = std::collections::BTreeMap::new();
         let mut done = 0usize;
         while done < len {
@@ -123,9 +123,9 @@ impl GuestMemory {
                 let dest_within = done % W49_PAGE;
                 let piece = sliced
                     .entry(done / W49_PAGE)
-                    .or_insert_with(|| Box::new([0u8; W49_PAGE]));
-                piece[dest_within..dest_within + take]
-                    .copy_from_slice(&page[source_within..source_within + take]);
+                    .or_insert_with(ResidentPage::zeroed);
+                piece.exclusive()[dest_within..dest_within + take]
+                    .copy_from_slice(&page.0.read().unwrap()[source_within..source_within + take]);
             }
             done += take;
         }

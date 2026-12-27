@@ -137,26 +137,13 @@ impl GateState {
             .map_or(0, |o| o.permits)
     }
 
-    /// Live shared permits held by threads other than `owner`.
-    fn permits_excluding(&self, owner: std::thread::ThreadId) -> usize {
+    /// The requester has already incremented `waiting`, so its own permits
+    /// and those of every other queued writer are blocked. Other owners
+    /// must have parked every live permit, even between native blocks.
+    fn all_permits_blocked(&self) -> bool {
         self.owners
             .iter()
-            .filter(|o| o.thread != owner)
-            .map(|o| o.permits)
-            .sum()
-    }
-
-    /// Permits on other threads that are provably blocked in the gate: parked
-    /// at a block entry, or held by a thread that is itself waiting for a
-    /// window (it cannot run code until that wait ends). A body that is merely
-    /// cycling through blocks is never counted here: it is blocked only while
-    /// it is actually parked or waiting.
-    fn blocked_permits_excluding(&self, owner: std::thread::ThreadId) -> usize {
-        self.owners
-            .iter()
-            .filter(|o| o.thread != owner)
-            .map(|o| if o.waiting > 0 { o.permits } else { o.parked })
-            .sum()
+            .all(|owner| owner.waiting > 0 || owner.parked == owner.permits)
     }
 
     /// Total live shared permits (the `in_block` invariant).
@@ -208,11 +195,20 @@ impl ExecutorGate {
             .store(u32::from(closed), std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// All queued writers already count as blocked, so they share the same
+    /// admission predicate. Wake one only once every other slice has parked
+    /// or exited. The winner still checks the block counters under the lock.
+    fn wake_ready_writer(&self, state: &GateState) {
+        if !state.exclusive && state.window_has_priority() && state.all_permits_blocked() {
+            self.quiesced.notify_one();
+        }
+    }
+
     /// Wake a queued window after the last in-flight block left. Taking the
     /// mutex closes the check-then-sleep window on the waiter side.
     fn notify_block_exit(&self) {
-        let _state = self.lock();
-        self.quiesced.notify_all();
+        let state = self.lock();
+        self.wake_ready_writer(&state);
     }
 }
 
@@ -220,9 +216,40 @@ use std::sync::atomic::Ordering as AtomicOrdering;
 
 static EXECUTOR_GATE: ExecutorGate = ExecutorGate::new();
 
+/// Shared service dispatches running outside translated blocks on a
+/// [`SharedPermit`]. The scheduler pump checks this before queuing an
+/// exclusive window so a long GPU or file service does not close the gate and
+/// park every direct worker until it returns.
+static SHARED_SERVICE_ACTIVE: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+pub(crate) struct SharedServiceGuard;
+
+impl SharedServiceGuard {
+    pub(crate) fn enter() -> Self {
+        SHARED_SERVICE_ACTIVE.fetch_add(1, AtomicOrdering::AcqRel);
+        Self
+    }
+}
+
+impl Drop for SharedServiceGuard {
+    fn drop(&mut self) {
+        SHARED_SERVICE_ACTIVE.fetch_sub(1, AtomicOrdering::Release);
+    }
+}
+
+pub(crate) fn shared_service_active() -> bool {
+    SHARED_SERVICE_ACTIVE.load(AtomicOrdering::Acquire) != 0
+}
+
 /// How long a shared slice waits for quiescence before it retries the
 /// instruction on a later slice ([`ExclusiveWindow::enter`]).
 const EXCLUSIVE_WINDOW_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// How long the scheduler pump waits for quiescence before skipping its
+/// periodic turn. Short enough that a racing config/mapping operation never
+/// freezes direct workers for long.
+const PUMP_WINDOW_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(2);
 
 /// How long any body waits on the gate before giving up. Every wait related
 /// to an exclusive window (admission, block entry, and resuming after a window
@@ -339,9 +366,7 @@ impl SharedPermit {
                 // a body looping through blocks is credited only while it is
                 // actually parked here, never while it runs.
                 state.owner_mut(self.owner).parked += 1;
-                if !state.exclusive {
-                    EXECUTOR_GATE.quiesced.notify_all();
-                }
+                EXECUTOR_GATE.wake_ready_writer(&state);
                 let remaining = deadline.saturating_duration_since(std::time::Instant::now());
                 if remaining.is_zero() {
                     state.owner_mut(self.owner).parked -= 1;
@@ -381,12 +406,7 @@ impl Drop for SharedPermit {
         let mut state = EXECUTOR_GATE.lock();
         state.owner_mut(self.owner).permits -= 1;
         state.release_owner_if_idle(self.owner);
-        // A queued window waits for other threads' permits to become idle or
-        // disappear, so wake it on every drop while one is queued, not only
-        // at zero.
-        if state.total_permits() == 0 || state.window_has_priority() {
-            EXECUTOR_GATE.quiesced.notify_all();
-        }
+        EXECUTOR_GATE.wake_ready_writer(&state);
     }
 }
 
@@ -439,6 +459,24 @@ impl ExclusiveWindow {
     /// a service callout must not wait on itself, and the window is reentrant
     /// for it.
     pub(crate) fn enter() -> Option<Self> {
+        Self::enter_bounded(EXCLUSIVE_WINDOW_TIMEOUT, false)
+    }
+
+    /// Optimistic window for the scheduler pump. It skips when another
+    /// window is already queued or a shared service dispatch is active, and
+    /// withdraws after at most [`PUMP_WINDOW_TIMEOUT`] instead of parking
+    /// every direct worker behind a long service call.
+    pub(crate) fn enter_pump() -> Option<Self> {
+        if shared_service_active() {
+            return None;
+        }
+        Self::enter_bounded(PUMP_WINDOW_TIMEOUT, true)
+    }
+
+    fn enter_bounded(
+        timeout: std::time::Duration,
+        pump: bool,
+    ) -> Option<Self> {
         let depth = EXCLUSIVE_DEPTH.with(std::cell::Cell::get);
         if depth > 0 {
             EXCLUSIVE_DEPTH.with(|d| d.set(depth + 1));
@@ -446,29 +484,29 @@ impl ExclusiveWindow {
         }
         let owner = std::thread::current().id();
         let mut state = EXECUTOR_GATE.lock();
+        if pump
+            && (state.exclusive
+                || state.window_has_priority()
+                || shared_service_active())
+        {
+            return None;
+        }
         state.owner_mut(owner).waiting += 1;
         state.window_waiters.push_back(owner);
         // Close the fast path before checking `in_block`, so a block that has
         // not yet started sees the window and parks.
         EXECUTOR_GATE.publish_closed(&state);
-        // An earlier waiter may now be able to proceed: this thread's permits
-        // count as blocked while it waits. Re-evaluate it instead of letting
-        // it sleep to its timeout.
-        if !state.exclusive && state.window_waiters.len() > 1 {
-            EXECUTOR_GATE.quiesced.notify_all();
-        }
-        let deadline = std::time::Instant::now() + EXCLUSIVE_WINDOW_TIMEOUT;
+        // If this request blocked the last live slice, it can acquire the
+        // window itself below. Release or withdrawal wakes the next writer.
+        let deadline = std::time::Instant::now() + timeout;
+        // Avoid reading every stripe while another slice is still active.
+        // Once parked, retain the SeqCst check paired with fast block entry.
         while state.exclusive
+            || !state.all_permits_blocked()
             || EXECUTOR_GATE.in_block_sum() > 0
-            // A continuously running body is a live permit: it counts here
-            // only once it is provably blocked in the gate (parked at a block
-            // entry, or waiting for a window itself), never because a block
-            // boundary was assumed. Both counts are per owning thread, so a
-            // body that is cycling blocks in a loop is never over-credited.
-            || state.permits_excluding(owner) != state.blocked_permits_excluding(owner)
         {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            if remaining.is_zero() {
+            if remaining.is_zero() || (pump && shared_service_active()) {
                 // Give up: withdraw this request from both accounts.
                 state.owner_mut(owner).waiting -= 1;
                 state.window_waiters.retain(|waiter| *waiter != owner);
@@ -497,6 +535,7 @@ impl ExclusiveWindow {
                 if state.window_has_priority() {
                     EXECUTOR_GATE.quiesced.notify_all();
                 } else {
+                    drop(state);
                     EXECUTOR_GATE.resumed.notify_all();
                 }
                 return None;
@@ -536,10 +575,17 @@ impl Drop for ExclusiveWindow {
         let mut state = EXECUTOR_GATE.lock();
         state.exclusive = false;
         EXECUTOR_GATE.publish_closed(&state);
+        let resume_readers = !state.window_has_priority();
+        if !resume_readers {
+            EXECUTOR_GATE.wake_ready_writer(&state);
+        }
+        // Release the mutex before broadcasting so the first awakened
+        // reader can enter while the remaining readers are being woken.
+        // Both wait loops recheck their predicates under this mutex if
+        // another window queues or acquires it before the broadcast.
+        drop(state);
         EXECUTOR_GATE.holder_released.notify_all();
-        if state.window_has_priority() {
-            EXECUTOR_GATE.quiesced.notify_all();
-        } else {
+        if resume_readers {
             EXECUTOR_GATE.resumed.notify_all();
         }
     }

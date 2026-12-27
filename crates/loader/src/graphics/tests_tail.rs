@@ -1343,15 +1343,19 @@ fn phoenix_v36_6_sampler_address_modes() {
 }
 
 // Console field offsets cross-checked against ReVIctory sampler.rs.
-// Only plain point/bilinear modes are translated; no guessed anisotropy,
-// comparison, reduction, or alternate border semantics.
+// Startup traces pair anisotropic bilinear filters with linear mip selection
+// and observed ratios of 4:1 and 8:1. Admit these fields together, never
+// independently; other ratios remain unsupported until observed or derived.
+fn console_aniso(words: &[u32; 21]) -> bool {
+    words[1..=4] == [3, 3, 2, 2] && matches!(words[13], 4 | 8)
+}
+
 fn phoenix_v368_sampler(words: &[u32; 21]) -> Result<SamplerDesc, GraphicsError> {
+    let aniso = console_aniso(words);
     if words[0] != 0
-        || words[1] > 1
-        || words[2] > 1
+        || (!aniso && (words[1] > 1 || words[2] > 1 || words[13] != 1))
         || words[3] > 2
         || words[5] != 0
-        || words[13] != 1
         || !matches!(words[16], 0 | 1 | 8)
         || !words[6..9].iter().all(|x| (1..=5).contains(x))
         || words[11] != 0
@@ -1374,7 +1378,11 @@ fn phoenix_v368_sampler(words: &[u32; 21]) -> Result<SamplerDesc, GraphicsError>
         }
     }
     Ok(SamplerDesc {
-        filter: (words[2] << 4) | (words[1] << 2) | u32::from(words[3] == 2),
+        filter: if aniso {
+            0x55
+        } else {
+            (words[2] << 4) | (words[1] << 2) | u32::from(words[3] == 2)
+        },
         address_u: words[6],
         address_v: words[7],
         address_w: words[8],
@@ -1382,7 +1390,7 @@ fn phoenix_v368_sampler(words: &[u32; 21]) -> Result<SamplerDesc, GraphicsError>
         min_lod: 0.0,
         max_lod: if words[3] == 0 { 0.0 } else { max },
         border_color,
-        max_aniso_ratio_log2: 0,
+        max_aniso_ratio_log2: if aniso { words[13].ilog2() } else { 0 },
     })
 }
 #[cfg(test)]
@@ -1427,7 +1435,11 @@ fn clxxxiii_check_console_sampler(
         });
     }
 
+    let aniso = console_aniso(words);
     for (index, &word) in words.iter().enumerate() {
+        if aniso && matches!(index, 1 | 2 | 13) {
+            continue;
+        }
         if !clxxxiii_sampler_word_admitted(index, word)
             && !phoenix_v36_6_sampler_address_word(
                 index,
@@ -1460,6 +1472,31 @@ fn clxxxiii_validate_console_sampler(
 #[cfg(test)]
 mod phoenix_clxxxiii_tests {
     use super::*;
+
+    #[test]
+    fn observed_anisotropic_sampler_requires_matching_fields() {
+        for (ratio, log2) in [(4, 2), (8, 3)] {
+            let mut words = [
+                0, 3, 3, 2, 2, 0, 1, 1, 1, 0, 0x4140_0000, 0, 0, ratio, 0, 0, 1, 0, 0, 0, 0,
+            ];
+            clxxxiii_validate_console_sampler(&words, 1, 3, 104).unwrap();
+            let desc = phoenix_v368_sampler(&words).unwrap();
+            assert_eq!(desc.filter, 0x55);
+            assert_eq!(desc.max_aniso_ratio_log2, log2);
+            assert_eq!(desc.max_lod, 12.0);
+            assert!(clxxxiii_validate_console_sampler(&words, 1, 3, 2).is_err());
+            words[13] = 16;
+            assert!(clxxxiii_validate_console_sampler(&words, 1, 3, 104).is_err());
+            assert!(phoenix_v368_sampler(&words).is_err());
+            words[13] = ratio;
+            for index in [1, 2, 3, 4, 5, 13] {
+                let mut invalid = words;
+                invalid[index] = 1;
+                assert!(clxxxiii_validate_console_sampler(&invalid, 1, 3, 104).is_err());
+                assert!(phoenix_v368_sampler(&invalid).is_err());
+            }
+        }
+    }
 
     /// The two runtime observations with the arguments and destination
     /// slots they were observed with.

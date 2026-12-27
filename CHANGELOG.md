@@ -8,10 +8,12 @@ exact revision and known limitations.
 
 ### Added
 
-- `XENORA_CXI_IO_TRACE` reports failed `ReadFile` requests with the guest error and offset. Streamed assets now accept offset reads up to 32 MiB without a completion port. Writes and pipes retain their 1 MiB limit.
+- `XENORA_CXI_IO_TRACE` reports failed `ReadFile` requests with the guest error and offset. Streamed assets without a completion port now handle sequential and offset reads across the full 32-bit byte-count range in 1 MiB chunks. Writes and pipes retain their 1 MiB limit.
 
 - The executor gate now wakes waiting readers when queued writers finish,
-  with a separate wakeup for writers recovering from a timeout.
+  with a separate wakeup for writers recovering from a timeout. During
+  normal handoffs it wakes one writer once all other slices are idle.
+  Writers defer scanning native block counters until all slices are blocked.
 
 - The experimental direct executor runs guest workers on dedicated host threads.
   Workers run DLL thread notifications, park
@@ -139,6 +141,46 @@ exact revision and known limitations.
 
 ### Changed
 
+- Guest `memcpy` and `memmove` use a stack buffer for copies up to 16 bytes in both shared and exclusive dispatch.
+- Shared `memset` fills dense memory and resident sparse pages without a bounce buffer or stopping other guest workers. Allocation and page reclamation still use an exclusive window.
+- Zeroing part of a sparse guest heap now visits only resident pages in the requested range, reducing work while other guest threads wait.
+- Direct workers can update a resident private sparse page under a page lock. Snapshot writes detach the shared bytes, and changes to page residency still require exclusive access.
+
+- Direct guest threads can update a single physical backing page under its shared store lock without stopping other workers. Allocation, reclamation and cross-page writes still require exclusive access.
+
+- Large zero writes to physical guest memory skip per-page allocation planning and skip empty backing ranges during writeback.
+
+- Guest memory snapshots share private sparse page contents until a write or fill changes them. Each snapshot keeps its own page table and resident budget accounting.
+
+- Sparse writes and partial page clears compare long zero runs in bulk before allocating or releasing backing storage.
+
+- Guest memory lookups skip the first four regions when a distinct following base proves none can contain the address. Equal-base mappings retain their original precedence.
+
+- Graphics pipeline creation now reports when shader sample pairs produce an
+  empty texture plan, including the census and dynamic-resource counts, to
+  diagnose missing texture bindings without altering draw behavior.
+
+- DirectStorage file requests no longer repeat the same advisory range
+  prefetch immediately before every read; submission-time advice remains in
+  place, preserving read ordering and error behavior while avoiding redundant
+  host calls.
+
+- The executor gate releases its mutex before waking readers and timed-out writers after an exclusive window. Startup performance remains unmeasured for this change.
+
+- Guest writes contained in one region no longer allocate a list for a single write plan. Sparse memory checks still run before the write.
+
+- Direct worker discovery compares the ordered thread lists in one pass, retaining suspended workers for later starts.
+
+- The direct main thread can park on an unsignaled infinite object wait until the next callback pump. Object signals still wake it early; finite waits retain their deadlines.
+
+- Direct execution reports the failing thread and captures its guest stack before shutdown releases worker memory. Service-pump failures are identified separately.
+
+- Direct callback and audio worker discovery collects only unstarted IDs and keeps the started set on the main thread. Shared reads and writes use the first checked dense region directly when it covers the whole span. Startup and frame delivery effects remain unmeasured.
+
+- Sampled presentation diagnostics reuse the hash of verified zero-filled chunks before the first mixed chunk. Startup and frame delivery effects remain unmeasured.
+
+- Frame diagnostics now compute the same hash faster for buffers verified to contain only zeros. Local CPU measurements cover hashing only; the effect on frame rate remains unverified.
+
 - Expanded the guest memory region cache and changed address hashing to reduce collisions between regularly spaced allocations. Local lookup benchmarks improved for small working sets and regressed for 4,096 adjacent allocations. Startup performance remains unverified.
 
 - The persistent translation cache is now shared by every engine of a thread family (`Arc<PersistentTranslationCache>` plus the identity in `sibling()`) instead of staying per engine. Before, only the main engine ever consulted the on-disk cache, so the per-thread engines re-translated blocks the main engine had already stored. Verified by `sibling_shares_the_persistent_translation_cache` (Arc identity, identity clone, and detach isolation). It stays opt-in (`XENORA_DBT_CACHE_DIR`): the recorded microbenchmark measured a warm verified hit at about 1,778 ns, slower than plain translation, so defaulting it on needs a cold-versus-warm title measurement first.
@@ -178,6 +220,12 @@ exact revision and known limitations.
 - Prepared-pipeline recency stamps now live on the cached pipeline itself instead of a global side table, so a cache hit refreshes recency with one relaxed atomic store: the hit path no longer acquires a second mutex or re-hashes the full key right after the cache lookup hashed it. Eviction still chooses the least-recently-used entry, now by scanning the live cache under its lock, so stale side entries cannot exist. A randomized test drives 2,000 mixed insert/hit/evict steps against the previous stamp-map model and asserts the same victim at every eviction; the prepared-cache tests pass (8 passed, 1 ignored). A component microbenchmark of 1,000,000 refreshes over 8,192 keys measured 186.5 → 2.8 ns/touch (66.7×) in a release build and 1430.1 → 15.6 ns/touch (91.7×) in a debug build. Component cost only; no end-to-end frame-rate claim.
 
 ### Fixed
+
+- `CreateSamplerX` accepts the observed 4× and 8× anisotropic bilinear filter combinations and translates them for native sampling. Mismatched filter and ratio fields remain unsupported.
+
+- Audio allocations can exceed 32 MiB within the configured cached and uncached heap budgets, device address range and guest memory limits. Allocation failures now report the requested size and heap usage.
+
+- `XMemMapPhysicalPages` can map a single 64 KiB page inside an ordinary guest GPU reservation, in free guest GPU address space or over a writable demand-backed page. Adjacent reserved spans and data are preserved.
 
 - Menu detection reads the 32-bit event bucket count so adjacent data
   cannot hide a registered account-picker callback.

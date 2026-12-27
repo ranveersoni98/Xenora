@@ -373,6 +373,52 @@ mod tests {
     }
 
     #[test]
+    fn shared_sparse_writers_detach_from_snapshot_without_changing_residency() {
+        let mut live = GuestMemory::new();
+        live.wave48_configure_gpu_va(4).unwrap();
+        let base = live.wave49_commit_gpu_va(W49_ALIGN).unwrap();
+        live.write_u64(base, u64::MAX).unwrap();
+        let snapshot = live.clone();
+        let before = live.wave50_xmem_usage();
+        let shared = crate::memory::SharedMemory::new(&live);
+        std::thread::scope(|scope| {
+            for i in 0..8u8 {
+                scope.spawn(move || shared.write_bytes(base + u64::from(i), &[i]).unwrap());
+            }
+        });
+        assert_eq!(live.read_u64(base), Ok(0x0706_0504_0302_0100));
+        assert_eq!(snapshot.read_u64(base), Ok(u64::MAX));
+        assert!(shared.write_bytes(base, &[0; W49_PAGE]).is_err());
+        assert!(shared.write_bytes(base + W49_PAGE as u64, &[1]).is_err());
+        assert_eq!(live.wave50_xmem_usage(), before);
+    }
+
+    #[test]
+    fn sparse_snapshots_isolate_writes_fills_and_resident_charges() {
+        let mut live = GuestMemory::new();
+        live.wave50_limits = Some(Wave50Budget {
+            logical: W49_ALIGN,
+            resident: 2 * W49_PAGE as u64,
+        });
+        live.wave48_configure_gpu_va(4).unwrap();
+        let p = live.wave49_commit_gpu_va(W49_ALIGN).unwrap();
+        let second = p + W49_PAGE as u64;
+        live.write_u64(second - 4, u64::MAX).unwrap();
+        let mut snapshot = live.clone();
+        live.write_bytes(second - 4, &[0]).unwrap();
+        live.write_bytes(second, &[7]).unwrap();
+        assert_eq!(snapshot.read_u64(second - 4), Ok(u64::MAX));
+        let original = snapshot.clone();
+        snapshot.wave51_fill_bytes(second - 4, 4, 0).unwrap();
+        snapshot.wave51_fill_bytes(second, 4, 9).unwrap();
+        assert_eq!(original.read_u64(second - 4), Ok(u64::MAX));
+        assert_eq!(live.read_u64(second - 4), Ok(0xffff_ff07_ffff_ff00));
+        assert_eq!(snapshot.read_u64(second - 4), Ok(0x0909_0909_0000_0000));
+        assert_eq!(snapshot.wave50_xmem_usage().1, W49_PAGE as u64);
+        assert_eq!(original.wave50_xmem_usage().1, 2 * W49_PAGE as u64);
+    }
+
+    #[test]
     fn wave103_decommit_preserves_address_and_reclaims_payload() {
         let mut m = GuestMemory::new();
         m.wave50_limits = Some(Wave50Budget {
@@ -2859,5 +2905,56 @@ mod planned_write_tests {
         assert_eq!(resolves(), 1);
         assert!(memory.dense_read_span(0x20_0000, 8).is_some());
         assert!(!memory.can_write(0x20_0000, 8));
+    }
+
+    #[test]
+    fn shared_fill_handles_dense_sparse_zero_and_alloc_boundaries() {
+        use crate::memory::{MemoryError, SharedMemory};
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(0x8000, 32, MemoryPermissions::READ_WRITE, &[7; 32])
+            .unwrap();
+        {
+            let shared = SharedMemory::new(&memory);
+            shared.fill_bytes(0x8004, 0, 16).unwrap();
+            shared.fill_bytes(0x8000, 3, 4).unwrap();
+            assert!(matches!(
+                shared.fill_bytes(0x8000, 3, 33),
+                Err(MemoryError::UnmappedAddress(_))
+            ));
+        }
+        let mut dense = [0; 32];
+        memory.read_bytes(0x8000, &mut dense).unwrap();
+        assert_eq!(&dense[..4], &[3; 4]);
+        assert_eq!(&dense[4..20], &[0; 16]);
+        assert_eq!(&dense[20..], &[7; 12]);
+
+        memory.wave48_configure_gpu_va(4).unwrap();
+        let base = memory.wave49_commit_gpu_va(W49_ALIGN).unwrap();
+        memory.write_u64(base, u64::MAX).unwrap();
+        let snapshot = memory.clone();
+        let before = memory.wave50_xmem_usage();
+        let shared = SharedMemory::new(&memory);
+        shared.fill_bytes(base + 8, 0, 8).unwrap();
+        assert_eq!(memory.read_u64(base), Ok(u64::MAX));
+        assert_eq!(memory.read_u64(base + 8), Ok(0));
+        assert!(matches!(
+            shared.fill_bytes(base, 0, W49_PAGE),
+            Err(MemoryError::PermissionViolation {
+                required: "dense-shared",
+                ..
+            })
+        ));
+        assert_eq!(memory.read_u64(base), Ok(u64::MAX));
+        assert!(matches!(
+            shared.fill_bytes(base + W49_PAGE as u64, 1, W49_PAGE),
+            Err(MemoryError::PermissionViolation { .. })
+        ));
+        shared.fill_bytes(base + 8, 9, 8).unwrap();
+        assert_eq!(memory.read_u64(base), Ok(u64::MAX));
+        assert_eq!(memory.read_u64(base + 8), Ok(0x0909_0909_0909_0909));
+        assert_eq!(snapshot.read_u64(base), Ok(u64::MAX));
+        assert_eq!(snapshot.read_u64(base + 8), Ok(0));
+        assert_eq!(memory.wave50_xmem_usage(), before);
     }
 }

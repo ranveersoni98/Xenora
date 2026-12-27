@@ -381,9 +381,17 @@ impl<V: EntryStamps + Clone> Stamped<V> {
     }
 }
 
+const CACHE_SHARDS: usize = 16;
+type CacheTable<K, V> = BlockCacheMap<K, Stamped<V>>;
+
+// Separate the reader counters so probes of unrelated shards don't write
+// the same cache line.
+#[repr(align(128))]
+struct CacheShard<K, V>(std::sync::RwLock<CacheTable<K, V>>);
+
 /// A block cache shareable by concurrently running guest engines.
 ///
-/// The slot table sits behind an `RwLock`: structural changes (insert,
+/// Each slot table sits behind an `RwLock`: structural changes (insert,
 /// growth, eviction) take it exclusively, while a dispatcher probe of an
 /// existing entry takes it shared and restamps that entry's atomics. A
 /// translation is published exactly once per key - a second inserter
@@ -391,7 +399,7 @@ impl<V: EntryStamps + Clone> Stamped<V> {
 /// execute different code for the same guest block. Values are cloned out;
 /// the map keeps its own copy.
 struct SharedBlockCache<K, V> {
-    inner: std::sync::Arc<std::sync::RwLock<BlockCacheMap<K, Stamped<V>>>>,
+    inner: std::sync::Arc<[CacheShard<K, V>; CACHE_SHARDS]>,
 }
 
 impl<K, V> Clone for SharedBlockCache<K, V> {
@@ -405,12 +413,36 @@ impl<K, V> Clone for SharedBlockCache<K, V> {
 impl<K: BlockCacheKey, V> SharedBlockCache<K, V> {
     fn new() -> Self {
         Self {
-            inner: std::sync::Arc::new(std::sync::RwLock::new(BlockCacheMap::new())),
+            inner: std::sync::Arc::new(std::array::from_fn(|_| {
+                CacheShard(std::sync::RwLock::new(BlockCacheMap::new()))
+            })),
         }
     }
 
+    #[inline]
+    fn shard(&self, key: &K) -> &std::sync::RwLock<CacheTable<K, V>> {
+        // Use the high bits before fx_index's second multiplication. Using
+        // the table index itself would cluster every shard's linear probes.
+        let index = key.fx_hash() >> (64 - CACHE_SHARDS.ilog2());
+        &self.inner[index as usize].0
+    }
+
+    // Whole-cache operations acquire every shard in ascending order and
+    // keep the guards together, preserving a single snapshot across keys.
+    fn read_all(&self) -> [std::sync::RwLockReadGuard<'_, CacheTable<K, V>>; CACHE_SHARDS] {
+        self.inner
+            .each_ref()
+            .map(|s| s.0.read().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    fn write_all(&self) -> [std::sync::RwLockWriteGuard<'_, CacheTable<K, V>>; CACHE_SHARDS] {
+        self.inner
+            .each_ref()
+            .map(|s| s.0.write().unwrap_or_else(|e| e.into_inner()))
+    }
+
     fn len(&self) -> usize {
-        self.inner.read().unwrap_or_else(|e| e.into_inner()).len()
+        self.read_all().iter().map(|map| map.len()).sum()
     }
 }
 
@@ -419,7 +451,7 @@ impl<K: BlockCacheKey, V: EntryStamps> SharedBlockCache<K, V> {
     where
         V: Clone,
     {
-        self.inner
+        self.shard(key)
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .get(key)
@@ -432,7 +464,7 @@ impl<K: BlockCacheKey, V: EntryStamps> SharedBlockCache<K, V> {
     where
         V: Clone,
     {
-        let mut map = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let mut map = self.shard(&key).write().unwrap_or_else(|e| e.into_inner());
         match map.get(&key) {
             Some(existing) => existing.merged(),
             None => {
@@ -443,14 +475,11 @@ impl<K: BlockCacheKey, V: EntryStamps> SharedBlockCache<K, V> {
     }
 
     fn is_empty(&self) -> bool {
-        self.inner
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_empty()
+        self.read_all().iter().all(|map| map.is_empty())
     }
 
     fn contains_key(&self, key: &K) -> bool {
-        self.inner
+        self.shard(key)
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .contains_key(key)
@@ -461,7 +490,7 @@ impl<K: BlockCacheKey, V: EntryStamps> SharedBlockCache<K, V> {
     /// never excludes other readers. The closure must not call back into
     /// the cache.
     fn with_entry<R>(&self, key: &K, f: impl FnOnce(&Stamped<V>) -> R) -> Option<R> {
-        self.inner
+        self.shard(key)
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .get(key)
@@ -469,7 +498,7 @@ impl<K: BlockCacheKey, V: EntryStamps> SharedBlockCache<K, V> {
     }
 
     fn insert(&self, key: K, value: V) -> Option<V> {
-        self.inner
+        self.shard(&key)
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .insert(key, Stamped::new(value))
@@ -477,24 +506,23 @@ impl<K: BlockCacheKey, V: EntryStamps> SharedBlockCache<K, V> {
     }
 
     fn clear(&self) {
-        self.inner
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+        for map in &mut self.write_all() {
+            map.clear();
+        }
     }
 
     fn shrink_to_fit(&self) {
-        self.inner
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .shrink_to_fit();
+        for map in &mut self.write_all() {
+            map.shrink_to_fit();
+        }
     }
 
     /// Visit every value under a shared lock (read-only; hot-block stats).
     fn for_each(&self, mut f: impl FnMut(&V)) {
-        let map = self.inner.read().unwrap_or_else(|e| e.into_inner());
-        for entry in map.values() {
-            f(&entry.value);
+        for map in &self.read_all() {
+            for entry in map.values() {
+                f(&entry.value);
+            }
         }
     }
 
@@ -502,12 +530,17 @@ impl<K: BlockCacheKey, V: EntryStamps> SharedBlockCache<K, V> {
     /// back into the values first, so a caller ranking survivors sees every
     /// restamp a probe recorded.
     fn drain_entries(&self) -> Vec<(K, V)> {
-        let mut map = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        std::mem::replace(&mut *map, BlockCacheMap::new())
-            .drain_entries()
-            .into_iter()
-            .map(|(key, entry)| (key, entry.into_value()))
-            .collect()
+        let mut maps = self.write_all();
+        let mut entries = Vec::with_capacity(maps.iter().map(|map| map.len()).sum());
+        for map in &mut maps {
+            let mut old = std::mem::replace(&mut **map, BlockCacheMap::new());
+            entries.extend(
+                old.drain_entries()
+                    .into_iter()
+                    .map(|(key, entry)| (key, entry.into_value())),
+            );
+        }
+        entries
     }
 }
 
@@ -976,6 +1009,45 @@ mod shared_block_cache_tests {
     }
 
     #[test]
+    fn independent_shards_and_whole_cache_operations() {
+        let cache = SharedBlockCache::<(u64, usize), u64>::new();
+        let keys: Vec<_> = (0..256u64)
+            .map(|i| (i << 12, 1 + i as usize % 64))
+            .collect();
+        for (i, &key) in keys.iter().enumerate() {
+            cache.insert(key, i as u64);
+        }
+        let first = cache.shard(&keys[0]);
+        let other = keys
+            .iter()
+            .find(|key| !std::ptr::eq(first, cache.shard(key)))
+            .unwrap();
+        {
+            let _guard = first.write().unwrap();
+            assert!(cache.shard(other).try_read().is_ok());
+        }
+        cache.shrink_to_fit();
+        assert_eq!(cache.len(), keys.len());
+        let mut seen = Vec::new();
+        cache.for_each(|&value| seen.push(value));
+        seen.sort_unstable();
+        assert_eq!(seen, (0..256).collect::<Vec<u64>>());
+        let mut drained = cache.drain_entries();
+        drained.sort_by_key(|&(_, value)| value);
+        assert_eq!(
+            drained,
+            keys.iter().copied().zip(0u64..).collect::<Vec<_>>()
+        );
+        assert!(cache.is_empty());
+        for key in keys {
+            assert_eq!(cache.insert_if_absent(key, 42), 42);
+            assert!(cache.contains_key(&key));
+        }
+        cache.clear();
+        assert_eq!(cache.len(), 0);
+    }
+
+    #[test]
     fn one_translation_per_key_under_contention() {
         let cache: SharedBlockCache<u64, u64> = SharedBlockCache::new();
         let mut handles = Vec::new();
@@ -1143,7 +1215,7 @@ mod shared_block_cache_tests {
         // Hold the table shared while another thread probes an epoch-fresh
         // entry. A hit that restamped through the exclusive lock could not
         // make progress here.
-        let guard = cache.inner.read().unwrap();
+        let guard = cache.shard(&0x4000).read().unwrap();
         let (sender, receiver) = std::sync::mpsc::channel();
         let probe = {
             let cache = cache.clone();

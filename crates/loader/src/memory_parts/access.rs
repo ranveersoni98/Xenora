@@ -1962,12 +1962,18 @@ impl<'a> SharedMemory<'a> {
         Ok(())
     }
 
+    // Compare stores and fills independently using the same binary.
+    fn shared_store_enabled(name: &'static str, setting: &'static std::sync::OnceLock<bool>) -> bool {
+        *setting.get_or_init(|| std::env::var(name).as_deref() != Ok("0"))
+    }
+
     fn fill_shared_pieces(
         &self,
         address: u64,
         byte: u8,
         pieces: &[(usize, usize, usize)],
     ) -> Result<(), MemoryError> {
+        static FILLS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let refuse = || MemoryError::PermissionViolation {
             address,
             required: "dense-shared",
@@ -1979,6 +1985,11 @@ impl<'a> SharedMemory<'a> {
             let data = &self.memory.regions[index].data;
             match data {
                 RegionData::Dense(_) => {}
+                RegionData::Wave49 { .. }
+                    if !Self::shared_store_enabled("XENORA_SHARED_SPARSE_FILLS", &FILLS) =>
+                {
+                    return Err(refuse());
+                }
                 RegionData::Wave49 { pages, .. } => {
                     let end = offset.checked_add(take).ok_or(MemoryError::Overflow)?;
                     if take == 0 {
@@ -2052,10 +2063,13 @@ impl<'a> SharedMemory<'a> {
         src: &[u8],
         pieces: &[(usize, usize, usize)],
     ) -> Result<(), MemoryError> {
+        static SPARSE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        static PHYSICAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         // Partial zero writes on private pages preserve residency. A full
         // zero page must still be reclaimed under exclusive access.
         if let &[(index, offset, take)] = pieces
             && let RegionData::Wave49 { pages, .. } = &self.memory.regions[index].data
+            && Self::shared_store_enabled("XENORA_SHARED_SPARSE_STORES", &SPARSE)
             && take > 0
             && take <= W49_PAGE - offset % W49_PAGE
         {
@@ -2074,6 +2088,7 @@ impl<'a> SharedMemory<'a> {
         // reclamation exclusive so the resident budget cannot change here.
         if let &[(index, offset, take)] = pieces
             && let RegionData::PhoenixPhysical { views } = &self.memory.regions[index].data
+            && Self::shared_store_enabled("XENORA_SHARED_PHYSICAL_STORES", &PHYSICAL)
             && take > 0
             && take <= PHOENIX_PHYSICAL_PAGE - offset % PHOENIX_PHYSICAL_PAGE
         {

@@ -1318,6 +1318,16 @@ mod select_block_hit_timing {
     #[test]
     #[ignore = "manual select_block hit-path timing run; release build on an otherwise idle host"]
     fn select_block_fresh_hit_timing() {
+        time_selection(false);
+    }
+
+    #[test]
+    #[ignore = "manual select_block verification timing; use a release build"]
+    fn select_block_verified_hit_timing() {
+        time_selection(true);
+    }
+
+    fn time_selection(reverify: bool) {
         use std::hint::black_box;
         use std::time::Instant;
 
@@ -1352,9 +1362,13 @@ mod select_block_hit_timing {
         let expected: u64 = (0..accesses).map(|step| codes[step & mask]).sum();
         let mut timings = Vec::with_capacity(9);
         for sample in 0..11 {
+            let before = engine.profile.verified_cache_bytes;
             let started = Instant::now();
             let mut sum = 0u64;
             for step in 0..accesses {
+                if reverify && step & mask == 0 {
+                    engine.advance_epoch();
+                }
                 let rip = black_box(BASE + (step as u64 & mask as u64) * 0x1000);
                 let selected = engine
                     .select_block(rip, &memory, MAX_BLOCK_INSTRUCTIONS)
@@ -1363,13 +1377,18 @@ mod select_block_hit_timing {
             }
             let elapsed = started.elapsed();
             assert_eq!(sum, expected, "sample {sample}");
+            assert_eq!(
+                engine.profile.verified_cache_bytes - before,
+                if reverify { accesses as u64 * 6 } else { 0 }
+            );
             if sample >= 2 {
                 timings.push(elapsed.as_nanos() as f64 / accesses as f64);
             }
         }
         timings.sort_by(f64::total_cmp);
+        let kind = if reverify { "verified" } else { "fresh" };
         println!(
-            "select-block-fresh-hit blocks={BLOCKS} accesses={accesses} samples=9 median_ns_per_select={:.3}",
+            "select-block-{kind}-hit blocks={BLOCKS} accesses={accesses} samples=9 median_ns_per_select={:.3} timings={timings:?}",
             timings[timings.len() / 2]
         );
     }

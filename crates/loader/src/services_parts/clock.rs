@@ -19,11 +19,14 @@ pub trait Clock: Send + Sync {
         ticks.min(MAX_PERFORMANCE_COUNT)
     }
 
+    /// Host wait duration corresponding to a remaining guest tick count.
+    fn park_duration(&self, intervals: u64) -> std::time::Duration {
+        std::time::Duration::from_nanos(intervals.saturating_mul(100))
+    }
+
     /// Suspend the calling guest thread for `intervals` 100-nanosecond ticks.
     fn sleep(&self, intervals: u64) {
-        std::thread::sleep(std::time::Duration::from_nanos(
-            intervals.saturating_mul(100),
-        ));
+        std::thread::sleep(self.park_duration(intervals));
     }
 }
 
@@ -236,10 +239,8 @@ impl<C: Clock> Clock for ScaledClock<C> {
             .min(MAX_PERFORMANCE_COUNT)
     }
 
-    /// Really sleep for `intervals / factor` (see [`ScaledClock`]); this
-    /// always waits in real time, even around a deterministic inner clock.
-    fn sleep(&self, intervals: u64) {
-        std::thread::sleep(scaled_sleep_duration(intervals, self.factor));
+    fn park_duration(&self, intervals: u64) -> std::time::Duration {
+        scaled_sleep_duration(intervals, self.factor)
     }
 }
 
@@ -346,6 +347,15 @@ mod scaled_clock_tests {
             Duration::from_nanos(123_456 * 100)
         );
         assert_eq!(scaled_sleep_duration(0, 0.5), Duration::ZERO);
+    }
+
+    #[test]
+    fn scheduler_park_tracks_guest_clock_rate() {
+        for (factor, micros) in [(0.1, 10_000), (1.0, 1_000), (2.0, 500)] {
+            let clock = ScaledClock::new(SystemClock, factor);
+            let clock: &dyn Clock = &clock;
+            assert_eq!(clock.park_duration(10_000), Duration::from_micros(micros));
+        }
     }
 
     #[test]

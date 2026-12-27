@@ -10289,7 +10289,7 @@ pub(crate) fn park_blocked_slice_with_backstop(
             return;
         }
         let now = state.clock.performance_count();
-        let (probe, rescued, deadline) = {
+        let (probe, rescued, deadline, direct_sleep) = {
             let mut table = state.threads.lock().expect("guest thread table");
             let Some(thread) = table.threads.get(&id) else {
                 return;
@@ -10304,6 +10304,7 @@ pub(crate) fn park_blocked_slice_with_backstop(
                 table.wait_probe_snapshot(id, now),
                 table.take_park_rescue(id),
                 table.pending_deadline(id),
+                table.direct_bodies() && table.cix_defer_sleep(id, now),
             )
         };
         if rescued {
@@ -10342,9 +10343,18 @@ pub(crate) fn park_blocked_slice_with_backstop(
         // Never sleep past the wait's own deadline: an expired timed wait is
         // completion (WAIT_TIMEOUT) and the next probe reports it Ready.
         let timeout = deadline.map_or(backstop, |deadline| {
-            std::time::Duration::from_nanos(deadline.saturating_sub(now).saturating_mul(100))
+            state
+                .clock
+                .park_duration(deadline.saturating_sub(now))
                 .min(backstop)
         });
+        // A finite, non-alertable Sleep cannot complete on another
+        // thread's event. Keep the pump/shutdown bound, but don't join
+        // the process-wide wake queue and replay the import on each signal.
+        if direct_sleep {
+            std::thread::sleep(timeout);
+            return;
+        }
         match &word {
             Some(word) => {
                 if crate::host_threads::park_on_word(

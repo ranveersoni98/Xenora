@@ -8,6 +8,8 @@ exact revision and known limitations.
 
 ### Added
 
+- Set `XENORA_SHARED_SPARSE_STORES`, `XENORA_SHARED_SPARSE_FILLS` or `XENORA_SHARED_PHYSICAL_STORES` to `0` to compare each operation independently against exclusive retries.
+
 - `XENORA_CXI_IO_TRACE` reports failed `ReadFile` requests with the guest error and offset. Streamed assets without a completion port now handle sequential and offset reads across the full 32-bit byte-count range in 1 MiB chunks. Writes and pipes retain their 1 MiB limit.
 
 - The executor gate now wakes waiting readers when queued writers finish,
@@ -141,6 +143,8 @@ exact revision and known limitations.
 
 ### Changed
 
+- Translated block lookups now use 16 independently locked cache shards so workers accessing different shards can proceed concurrently.
+
 - Guest `memcpy` and `memmove` use a stack buffer for copies up to 16 bytes in both shared and exclusive dispatch.
 - Shared `memset` fills dense memory and resident sparse pages without a bounce buffer or stopping other guest workers. Allocation and page reclamation still use an exclusive window.
 - Zeroing part of a sparse guest heap now visits only resident pages in the requested range, reducing work while other guest threads wait.
@@ -220,6 +224,9 @@ exact revision and known limitations.
 - Prepared-pipeline recency stamps now live on the cached pipeline itself instead of a global side table, so a cache hit refreshes recency with one relaxed atomic store: the hit path no longer acquires a second mutex or re-hashes the full key right after the cache lookup hashed it. Eviction still chooses the least-recently-used entry, now by scanning the live cache under its lock, so stale side entries cannot exist. A randomized test drives 2,000 mixed insert/hit/evict steps against the previous stamp-map model and asserts the same victim at every eviction; the prepared-cache tests pass (8 passed, 1 ignored). A component microbenchmark of 1,000,000 refreshes over 8,192 keys measured 186.5 → 2.8 ns/touch (66.7×) in a release build and 1430.1 → 15.6 ns/touch (91.7×) in a debug build. Component cost only; no end-to-end frame-rate claim.
 
 ### Fixed
+
+- Scheduler parks convert guest deadlines to host time using the configured clock rate, retaining the existing retry limit. This avoids premature retries with slow clocks and excessive waits with fast clocks.
+- Direct workers waiting in finite `Sleep` calls no longer retry on unrelated event signals. The scheduler still bounds each sleep to service callbacks and shutdown.
 
 - `CreateSamplerX` accepts the observed 4× and 8× anisotropic bilinear filter combinations and translates them for native sampling. Mismatched filter and ratio fields remain unsupported.
 

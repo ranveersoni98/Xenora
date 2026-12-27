@@ -994,7 +994,7 @@ fn guest_lock_parking_enabled() -> bool {
 impl ThreadTable {
     /// Whether created guest threads run on direct host bodies instead of
     /// the cooperative ready queue.
-    pub(super) fn direct_bodies(&self) -> bool {
+    pub(crate) fn direct_bodies(&self) -> bool {
         self.direct_bodies
     }
 

@@ -8,9 +8,15 @@ exact revision and known limitations.
 
 ### Changed
 
+- Shared dense memory reads select fixed-size copies for 1-, 2-, 4- and 8-byte loads before taking the region read lock. Writable regions retain the same synchronization.
+- Display composition skips blending fully zeroed overlay buffers after validating every plane. Nonzero premultiplied colors still contribute at zero alpha.
+
+- The default guest memory cache stores one atomic region index per slot and checks coverage and overlay precedence against the live mappings.
 - Vector instruction rollback reuses the saved scalar registers and captures extended registers once. Event tracing borrows its cached handle filter on each lookup.
 
 ### Fixed
+
+- Structured buffer views accept and retain extension word `1`, observed on a single 104-byte element. Range and backing checks still apply. The extension's shader semantics remain unknown.
 
 - Graphics submissions with flags `3` no longer signal unrelated guest events when a sequential submission token matches a handle. Explicit fence notifications remain unchanged. The full console token contract remains unverified.
 

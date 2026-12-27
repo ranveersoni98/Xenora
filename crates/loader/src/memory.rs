@@ -428,43 +428,15 @@ const FRONT_SCAN: usize = 4;
 /// costs the binary search below, never correctness.
 const REGION_HIT_SLOTS: usize = 256;
 
-/// One cached candidate resolution: a region-table index plus the
-/// fingerprint `(base, end, regions_len)` it was resolved under. This is a
-/// candidate only — every hit is revalidated against the live table in
-/// `search_ending_after` (spans the address, is the first spanning region
-/// of the highest-base group at or below the address), so insertion,
-/// removal, splitting and in-place resizing anywhere in the included
-/// region/heap/virtual parts need no cache invalidation: a stale or torn
-/// candidate fails the fingerprint or the revalidation and falls back to
-/// the binary search. Atomics because lookups take `&self` (and
-/// `GuestMemory` is shared behind locks on parallel paths); relaxed loads
-/// suffice because the table recheck, not the cache, is the authority.
-/// Cloning a memory copies the address space, not the cache.
-struct RegionHitSlot {
-    index: AtomicUsize,
-    base: AtomicU64,
-    end: AtomicU64,
-    regions_len: AtomicUsize,
-}
-
-impl Default for RegionHitSlot {
-    fn default() -> Self {
-        Self {
-            index: AtomicUsize::new(usize::MAX),
-            base: AtomicU64::new(0),
-            end: AtomicU64::new(0),
-            regions_len: AtomicUsize::new(0),
-        }
-    }
-}
-
-// Keep the larger hint table off the executor's stack.
-struct RegionHits(Box<[RegionHitSlot]>);
+/// Each slot is an index hint shared by concurrent readers. A relaxed load
+/// suffices because lookup checks the live region and its neighbours before
+/// accepting any index. Clones start with an empty cache.
+struct RegionHits(Box<[AtomicUsize]>);
 
 impl Default for RegionHits {
     fn default() -> Self {
         Self(
-            std::iter::repeat_with(RegionHitSlot::default)
+            std::iter::repeat_with(|| AtomicUsize::new(usize::MAX))
                 .take(REGION_HIT_SLOTS)
                 .collect(),
         )
@@ -738,7 +710,16 @@ impl DenseRegion {
 
     /// Shared read of `range` into `dst`, safe from several host threads.
     pub(crate) fn read(&self, range: std::ops::Range<usize>, dst: &mut [u8]) {
-        dst.copy_from_slice(&self.guard()[range]);
+        // Concurrent DBT probes supply a runtime width. Select a fixed-size
+        // copy before locking so scalar loads need no variable-size memcpy
+        // under the region lock. Keep the same range and length checks.
+        match dst.len() {
+            1 => dst[..1].copy_from_slice(&self.guard()[range]),
+            2 => dst[..2].copy_from_slice(&self.guard()[range]),
+            4 => dst[..4].copy_from_slice(&self.guard()[range]),
+            8 => dst[..8].copy_from_slice(&self.guard()[range]),
+            _ => dst.copy_from_slice(&self.guard()[range]),
+        }
     }
 
     /// Shared write of `src` into `range`, safe from several host threads

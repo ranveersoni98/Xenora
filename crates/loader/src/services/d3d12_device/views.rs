@@ -1,3 +1,17 @@
+fn structured_srv_extension_supported(extension: u32) -> bool {
+    matches!(extension, 0 | 1 | 0x800100)
+}
+
+#[test]
+fn structured_srv_extension_admits_observed_words_only() {
+    for word in [0, 1, 0x800100] {
+        assert!(structured_srv_extension_supported(word));
+    }
+    for word in [2, 3, 0x800101, u32::MAX] {
+        assert!(!structured_srv_extension_supported(word));
+    }
+}
+
 /// Bound-check a descriptor window `[offset, offset + need)` against a heap
 /// span of `capacity` bytes. On overread (including address wraparound) log
 /// the requested and remaining bytes and return `true`; callers map that to
@@ -1295,14 +1309,12 @@ fn cxliii_create_raw_srv_x(
             let count = read32(&view_desc, 24);
             let stride = read32(&view_desc, 28);
             let base = read64(&view_desc, 40);
-            // PHOENIX_V70_V23_EXT: rerun #31 carries extension word 0x800100
-            // (count=6/stride=32 shape); record it in the descriptor rather
-            // than rejecting or silently dropping it. Semantics beyond the
-            // recorded byte range remain unmodeled.
+            // Preserve the observed extension words as opaque metadata.
+            // They do not establish shader execution semantics.
             let extension = read32(&view_desc, 36);
             if read32(&view_desc, 8) != 5768
                 || read32(&view_desc, 32) != 0
-                || !matches!(extension, 0 | 0x800100)
+                || !structured_srv_extension_supported(extension)
                 || read32(&resource_desc, 48) != 0
             {
                 return Err("V23 structured SRV flags/mapping");

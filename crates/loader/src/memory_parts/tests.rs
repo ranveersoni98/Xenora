@@ -1935,6 +1935,35 @@ mod region_lookup_contract_tests {
     }
 
     #[test]
+    fn dense_unaligned_scalar_reads_observe_shared_writes_at_region_end() {
+        let bytes = DenseRegion::new(vec![0; 17]);
+        for width in [1, 2, 4, 8, 3, 16] {
+            let start = 17 - width;
+            let mut dst = [0xee; 17];
+            let src = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+            bytes.write(start..17, &src[..width]);
+            bytes.read(start..17, &mut dst[..width]);
+            assert_eq!(dst[..width], src[..width]);
+            assert_eq!(dst[width], 0xee);
+        }
+    }
+
+    #[test]
+    fn region_hint_survives_unrelated_growth_but_yields_to_new_overlay() {
+        let mut memory = GuestMemory::new();
+        pad_front(&mut memory, 8);
+        let base = 0x20_0000;
+        let address = base + 8;
+        insert_direct(&mut memory, direct_region(base, &[1; 16], P::READ_WRITE));
+        memory.store_region_hit(address, 8);
+        insert_direct(&mut memory, direct_region(base + 32, &[2], P::READ_WRITE));
+        assert_eq!(memory.region_hit(address), Some(8));
+        insert_direct(&mut memory, direct_region(address, &[3], P::READ_WRITE));
+        assert_eq!(memory.region_hit(address), None);
+        assert_eq!(memory.read_u8(address), Ok(3));
+    }
+
+    #[test]
     fn region_hit_returns_highest_base_overlay_not_enclosing_region() {
         const ENCLOSING: u64 = 0x20_0000;
         const OVERLAY: u64 = ENCLOSING + 0x800;
@@ -2007,7 +2036,7 @@ mod region_lookup_contract_tests {
         }
         // Splitting replaces the one region with prefix/guard, page and
         // suffix/guard pieces: the cached index now holds the prefix
-        // piece, whose end differs from the cached fingerprint.
+        // piece, which no longer spans the suffix.
         assert!(memory.consume_guard_page(SPLIT + 0x1010));
         let pieces: Vec<u64> = memory
             .regions

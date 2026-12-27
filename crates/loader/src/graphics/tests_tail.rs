@@ -2864,6 +2864,10 @@ fn phoenix_v23_structured_bounds_and_live_snapshot() {
         GraphicsContext::phoenix_v23_structured_range(base, 2048, 0, 1, 2048),
         Some((base, 2048))
     );
+    g.phoenix_v23_create_structured_srv(d, &m, base, 104, 0, 1, 104, 1, dst)
+        .unwrap();
+    let (elements, stride, data) = g.phoenix_v23_structured_snapshot(d, &m, dst).unwrap();
+    assert_eq!((elements, stride, data.len()), (1, 104, 104));
     g.phoenix_v23_create_structured_srv(d, &m, base, 4096, 1, 1, 2048, 0, dst)
         .unwrap();
     m.write_bytes(base + 2048, &[1, 2, 3, 4]).unwrap();

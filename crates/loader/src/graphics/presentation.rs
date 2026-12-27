@@ -1047,6 +1047,12 @@ fn compose_present_planes_owned(
     // Series S premultiplied shape. The win kept here is allocation
     // reuse (owned base in, no clone), not loop shape.
     for &(overlay_width, overlay_height, source) in overlays {
+        // A cleared RGBA plane contributes nothing in either alpha mode.
+        // Check all channels: premultiplied RGB can contribute at zero alpha.
+        let (blocks, tail) = source.as_chunks::<256>();
+        if blocks.iter().all(|block| *block == [0; 256]) && tail.iter().all(|&b| b == 0) {
+            continue;
+        }
         for dst_y in 0..base_height {
             let src_y = dst_y * overlay_height / base_height;
             for dst_x in 0..base_width {
@@ -4498,6 +4504,29 @@ mod multiplane_present_tests {
             .unwrap(),
             vec![1, 1, 1, 255, 3, 3, 3, 255]
         );
+    }
+
+    #[test]
+    fn compose_cleared_planes_preserve_base_and_nonzero_tail() {
+        let base = [7, 8, 9, 17].repeat(65);
+        let clear = [0; 260];
+        let mut overlay = clear;
+        overlay[256] = 11;
+        for premultiplied in [false, true] {
+            let result = compose_present_planes_with_alpha_mode(
+                65,
+                1,
+                &base,
+                &[(65, 1, &clear), (65, 1, &overlay), (65, 1, &clear)],
+                premultiplied,
+            )
+            .unwrap();
+            let mut expected = base.clone();
+            if premultiplied {
+                expected[256] = 18;
+            }
+            assert_eq!(result, expected);
+        }
     }
 
     #[test]

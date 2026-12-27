@@ -191,45 +191,13 @@ impl GuestMemory {
         (page ^ folded ^ (folded >> 8)) & (REGION_HIT_SLOTS - 1)
     }
 
-    /// The cached candidate for `address`, if it is provably the region
-    /// `search_ending_after`'s binary search resolves to:
-    ///
-    /// - the candidate spans `address`;
-    /// - the fingerprint still matches the live table: same index, same
-    ///   `base` and `end` at that index, and the same region count (the
-    ///   structural-generation check: any insertion, removal or split
-    ///   changes the count, any in-place resize changes the end);
-    /// - no earlier region of the candidate's same-base group spans
-    ///   `address` (the search returns the group's first spanning region);
-    /// - no later region has a higher base at or below `address` (the
-    ///   search resolves from the highest such base, so an overlay there
-    ///   pre-empts an enclosing candidate even when the candidate spans).
-    ///
-    /// The last two walks stop at the first region outside the group, so
-    /// in the common single-region-group case a hit inspects only the
-    /// candidate and its two neighbours instead of `log2(n)` scattered
-    /// table probes. Any mismatch is a miss and the caller searches;
-    /// torn relaxed reads between concurrent writers can only produce a
-    /// fingerprint or span mismatch, never a wrong acceptance, because
-    /// acceptance is re-derived from the live table above.
+    /// As in the radix cache, a stale index is usable only if the live
+    /// region spans the address and wins both group precedence checks.
     fn region_hit(&self, address: u64) -> Option<usize> {
-        use std::sync::atomic::Ordering::Relaxed;
-        let regions = &self.regions;
         let slot = &self.region_hits.0[Self::region_hit_slot(address)];
-        let index = slot.index.load(Relaxed);
-        let region = regions.get(index)?;
-        let base = region.base;
-        let end = base + region.data.len() as u64;
-        // Span first: a candidate left by an access to another region
-        // (the common miss) fails here after one atomic load, without
-        // loading the fingerprint fields it would mismatch anyway.
-        if !(base <= address && address < end) {
-            return None;
-        }
-        if slot.base.load(Relaxed) != base
-            || slot.end.load(Relaxed) != end
-            || slot.regions_len.load(Relaxed) != regions.len()
-        {
+        let index = slot.load(Ordering::Relaxed);
+        let region = self.regions.get(index)?;
+        if address < region.base || address - region.base >= region.data.len() as u64 {
             return None;
         }
         self.validate_candidate(address, index)
@@ -267,18 +235,7 @@ impl GuestMemory {
     /// group's first spanning region at store time; later hits still
     /// revalidate against the live table (see `region_hit`).
     fn store_region_hit(&self, address: u64, index: usize) {
-        use std::sync::atomic::Ordering::Relaxed;
-        let regions = &self.regions;
-        let region = &regions[index];
-        let slot = &self.region_hits.0[Self::region_hit_slot(address)];
-        slot.base.store(region.base, Relaxed);
-        slot.end
-            .store(region.base + region.data.len() as u64, Relaxed);
-        slot.regions_len.store(regions.len(), Relaxed);
-        // Index last: a reader that sees the new index then also sees the
-        // fingerprint stored with it (a torn interleave still just misses,
-        // per `region_hit`).
-        slot.index.store(index, Relaxed);
+        self.region_hits.0[Self::region_hit_slot(address)].store(index, Ordering::Relaxed);
     }
 
     pub(crate) fn check_write(&self, address: u64, size: usize) -> Result<(), MemoryError> {

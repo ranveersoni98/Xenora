@@ -152,9 +152,8 @@ impl GraphicsContext {
     /// Register a Win32 event handle to signal when `queue` has retired
     /// every list counted as submitted at the moment of registration.
     ///
-    /// This is the completion contract of a console `ExecuteCommandLists`
-    /// token: the guest waits on the handle, so the event must become
-    /// ready when the batch's work is actually done. Returns `Ok(true)`
+    /// Callers must obtain the event from an explicit registration.
+    /// Submission sequence numbers can alias unrelated handles. Returns `Ok(true)`
     /// when the queue has already retired that many lists (the caller
     /// should signal the handle immediately), `Ok(false)` when the
     /// registration was queued for [`Self::poll_ready_fence_events`].
@@ -238,8 +237,7 @@ impl GraphicsContext {
             }
         }
         self.fence_events = remaining;
-        // Submission-token events: a guest waiting on the handle an
-        // execute call named is released only once the queue has retired
+        // A registered event becomes ready once the queue has retired
         // every list that was submitted when it registered. A queue that
         // no longer exists can never retire, so its registrations are
         // dropped rather than left to stall.

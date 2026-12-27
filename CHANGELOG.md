@@ -6,7 +6,13 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+### Fixed
+
+- Graphics submissions with flags `3` no longer signal unrelated guest events when a sequential submission token matches a handle. Explicit fence notifications remain unchanged. The full console token contract remains unverified.
+
 ### Added
+
+- Filtered event traces identify the host signal caller and thread. Offset read traces include the completion event, request address and guest thread.
 
 - Set `XENORA_SHARED_SPARSE_STORES`, `XENORA_SHARED_SPARSE_FILLS` or `XENORA_SHARED_PHYSICAL_STORES` to `0` to compare each operation independently against exclusive retries.
 

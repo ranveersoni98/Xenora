@@ -320,7 +320,7 @@ pub(super) fn read_write_file_typed(
         }
         if std::env::var_os("XENORA_CXI_IO_TRACE").is_some() {
             eprintln!(
-                "[phoenix-cxi] ReadFile handle={handle:#x} path={:?} offset={position:#x} requested={count} transferred={transferred} next={next:#x}",
+                "[phoenix-cxi] ReadFile handle={handle:#x} path={:?} offset={position:#x} requested={count} transferred={transferred} next={next:#x} event={event:#x} overlapped={overlapped:#x} teb={teb:#x}",
                 file.path
             );
         }

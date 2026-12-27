@@ -4955,6 +4955,26 @@ mod phoenix_iv_tests {
         assert_eq!(err, Ok(0x8000_4005));
         assert_eq!(call(&r, PRIVATE, "ListReset", &mut m, [l1, alloc, 0, 0]), 0);
         assert_eq!(call(&r, PRIVATE, "ListClose", &mut m, [l1, 0, 0, 0]), 0);
+        // A submission counter can equal an unrelated auto-reset event.
+        // Submit the empty list and verify the waiter still times out.
+        use super::super::events;
+        let event = events::create_event_typed(&state, 0, 0, 0, 0, 0).unwrap();
+        assert_ne!(event, 0);
+        let args = Win64Args {
+            rcx: q,
+            rdx: 1,
+            r8: 0x10800,
+            r9: event,
+            rsp: 0x8000,
+        };
+        assert_eq!(
+            phoenix_v36_3_execute_x(&state, &objects, &args, &mut m, 3, true),
+            Ok(0)
+        );
+        assert_eq!(
+            events::wait_for_single(&state, &mut m, 0, event, 0, 0, false),
+            Ok(events::WAIT_TIMEOUT as u32)
+        );
         for ptr in [l2, l1, heap, tex, alloc, q, d] {
             assert_eq!(call(&r, PRIVATE, "Release", &mut m, [ptr, 0, 0, 0]), 0);
         }

@@ -2974,6 +2974,7 @@ pub(super) fn validate_event_handle(state: &ServicesState, handle: u64) -> bool 
     )
 }
 
+#[track_caller]
 pub(super) fn signal_event_handle(state: &ServicesState, handle: u64) -> bool {
     let objects = state.objects.lock().expect("guest object state");
     let Some(GuestObject::Waitable {
@@ -3006,13 +3007,20 @@ pub(super) fn signal_event_handle(state: &ServicesState, handle: u64) -> bool {
         *current = true;
     }
     // Sampled signal trace: first 200 per kind, then every 10,000th.
-    // Host-side landing (graphics fence poll): no guest signaler TEB.
-    trace_handle_transition(
-        "signal_handle_host",
-        handle,
-        0,
-        &format!("ptr={event_ptr:p} gen={}", state.hooks.wake_generation()),
-    );
+    // File, audio and graphics completions share this signal path.
+    if event_trace_handle_filter().contains(&handle) {
+        trace_handle_transition(
+            "signal_handle_host",
+            handle,
+            0,
+            &format!(
+                "ptr={event_ptr:p} gen={} source={} thread={:?}",
+                state.hooks.wake_generation(),
+                std::panic::Location::caller(),
+                std::thread::current().name()
+            ),
+        );
+    }
     if event_trace_wanted(EVENT_TRACE_SIGNAL_HANDLE, 0, || vec![event_ptr as u64]) {
         eprintln!(
             "[event-trace] signal_handle handle={handle:#x} ptr={event_ptr:p} signaler=host gen={}",

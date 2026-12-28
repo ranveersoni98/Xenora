@@ -900,6 +900,23 @@ struct BlockEntryHooks {
 }
 
 impl BlockEntryHooks {
+    fn traces_enabled(&self) -> bool {
+        self.node_trace.is_some()
+            || self.dep_trace.is_some()
+            || self.notify_trace.is_some()
+            || self.walk_trace.is_some()
+            || self.sing_trace.is_some()
+    }
+
+    #[cold]
+    fn trace(&self, cpu: &CpuState, memory: &GuestMemory) {
+        node_trace_before_block(cpu, memory, self.node_trace);
+        dep_trace_before_block(cpu, memory, self.dep_trace);
+        notify_trace_before_block(cpu, memory, self.notify_trace);
+        walk_trace_before_block(cpu, memory, self.walk_trace);
+        sing_trace_before_block(cpu, memory, self.sing_trace);
+    }
+
     fn capture() -> Self {
         Self {
             predicate_trace: phoenix_predicate_trace_enabled(),
@@ -922,6 +939,17 @@ fn watched_rip_range(
     watched: &[(u64, std::sync::Arc<std::sync::atomic::AtomicU64>)],
     rip: u64,
 ) -> (usize, usize) {
+    // Module watches cluster in a narrow address range. Reject unrelated
+    // blocks before searching the current sorted snapshot.
+    let Some((first, rest)) = watched.split_first() else {
+        return (0, 0);
+    };
+    if rip < first.0 {
+        return (0, 0);
+    }
+    if rip > rest.last().unwrap_or(first).0 {
+        return (watched.len(), watched.len());
+    }
     let start = watched.partition_point(|(r, _)| *r < rip);
     let mut end = start;
     while end < watched.len() && watched[end].0 == rip {
@@ -2585,6 +2613,7 @@ impl DbtEngine {
         // local bool test per hook instead of an atomic load or a
         // `OnceLock` acquire per block entry.
         let hooks = BlockEntryHooks::capture();
+        let traces_enabled = hooks.traces_enabled();
         // `links_enabled` is likewise only mutated by `&mut self`
         // setters between runs, never while a slice executes.
         let links_enabled = self.links_enabled();
@@ -2710,25 +2739,9 @@ impl DbtEngine {
                 crate::cpu::bink_writeback_before_block(cpu, access.read());
             }
 
-            // Graph node field trace at the traced block entry
-            // (diagnostic, see `node_trace_before_block`).
-            node_trace_before_block(cpu, access.read(), hooks.node_trace);
-
-            // Dependency-container trace at its own traced block entry
-            // (diagnostic, see `dep_trace_before_block`).
-            dep_trace_before_block(cpu, access.read(), hooks.dep_trace);
-
-            // Dependency-notification trace at its own traced block entry
-            // (diagnostic, see `notify_trace_before_block`).
-            notify_trace_before_block(cpu, access.read(), hooks.notify_trace);
-
-            // Dependent-walk trace at its own traced block entry
-            // (diagnostic, see `walk_trace_before_block`).
-            walk_trace_before_block(cpu, access.read(), hooks.walk_trace);
-
-            // Singleton-walk trace at its own traced block entry
-            // (diagnostic, see `sing_trace_before_block`).
-            sing_trace_before_block(cpu, access.read(), hooks.sing_trace);
+            if traces_enabled {
+                hooks.trace(cpu, access.read());
+            }
 
             // Lock-force A/B (`XENORA_FORCE_FREE_LOCK`, see
             // `cpu::force_free_lock_before_block`): a forcing diagnostic,

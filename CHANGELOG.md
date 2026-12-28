@@ -8,6 +8,10 @@ exact revision and known limitations.
 
 ### Changed
 
+- Translated execution skips disabled diagnostics and unnecessary address searches. Scalar stores use fixed-width copies under lock, and sequential accesses reuse validated 64 KiB region hints.
+
+- Experimental volume metadata can reference a single uncommitted GPU reservation without mapping pages. These views cannot supply raw buffer addresses or sampled pixels.
+
 - Full resource copies transfer the completed buffer into the destination shadow. Swapchain presentation skips cloning pixels for disabled frame history.
 
 - Volume metadata accepts readable, non-executable guest allocations and mapped views when one region covers the payload without physical overlays.

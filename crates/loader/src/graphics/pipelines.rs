@@ -2770,6 +2770,11 @@ impl GraphicsContext {
                     Descriptor::PhoenixV23Structured { base, .. } => base,
                     Descriptor::PhoenixV22Srgb1d { address, .. } => address,
                     Descriptor::SparseRawSrv { _address, .. } => _address,
+                    // A volume can describe reserved VA before any pages exist.
+                    // It cannot supply a buffer address or be sampled here.
+                    Descriptor::SparseTypedTextureSrv { _dimension: 4, _format: 10, .. } => {
+                        return Err(GraphicsError::InvalidDescriptor);
+                    }
                     Descriptor::SparseTypedTextureSrv { _address, .. } => _address,
                     _ => return Err(GraphicsError::InvalidDescriptor),
                 }

@@ -424,8 +424,8 @@ const FRONT_SCAN: usize = 4;
 /// Slots in the last-resolved-region cache consulted by
 /// `search_ending_after` (see `memory_parts/access.rs`). Slot choice is by
 /// guest page, so the alternating code/stack/heap pages of an executing
-/// guest do not evict each other from a single entry; a collision only
-/// costs the binary search below, never correctness.
+/// guest do not evict each other from a single entry. A second bank
+/// indexes 64 KiB windows for sequential accesses across guest pages.
 const REGION_HIT_SLOTS: usize = 256;
 
 /// Each slot is an index hint shared by concurrent readers. A relaxed load
@@ -437,7 +437,7 @@ impl Default for RegionHits {
     fn default() -> Self {
         Self(
             std::iter::repeat_with(|| AtomicUsize::new(usize::MAX))
-                .take(REGION_HIT_SLOTS)
+                .take(2 * REGION_HIT_SLOTS)
                 .collect(),
         )
     }
@@ -725,7 +725,17 @@ impl DenseRegion {
     /// Shared write of `src` into `range`, safe from several host threads
     /// (the per-region lock serializes conflicting accesses).
     pub(crate) fn write(&self, range: std::ops::Range<usize>, src: &[u8]) {
-        self.bytes.write().unwrap_or_else(|e| e.into_inner())[range].copy_from_slice(src);
+        // Keep runtime-width scalar stores off the general memcpy path,
+        // with the same range checks and one write lock per operation.
+        let mut guard = self.bytes.write().unwrap_or_else(|e| e.into_inner());
+        let dst = &mut guard[range];
+        match src.len() {
+            1 => dst.copy_from_slice(&src[..1]),
+            2 => dst.copy_from_slice(&src[..2]),
+            4 => dst.copy_from_slice(&src[..4]),
+            8 => dst.copy_from_slice(&src[..8]),
+            _ => dst.copy_from_slice(src),
+        }
     }
 
     /// Fill `range` under the same per-region write lock, without a bounce

@@ -1,6 +1,20 @@
 #[cfg(test)]
 mod tests {
     #[test]
+    fn uncommitted_gpu_span_requires_one_reservation_and_grants_no_access() {
+        use crate::memory::GuestMemory;
+        let mut memory = GuestMemory::new();
+        memory.wave48_configure_gpu_va(3).unwrap();
+        let base = memory.wave48_reserve_gpu_va(0, 65536).unwrap();
+        memory.wave48_reserve_gpu_va(base + 65536, 65536).unwrap();
+        assert!(memory.uncommitted_gpu_span(base + 4096, 39304));
+        assert!(!memory.uncommitted_gpu_span(base + 65535, 2));
+        assert!(!memory.uncommitted_gpu_span(base, 0));
+        assert!(!memory.uncommitted_gpu_span(u64::MAX, 2));
+        assert!(memory.read_u8(base + 4096).is_err());
+    }
+
+    #[test]
     fn volume_allocation_requires_live_bounded_storage() {
         use crate::memory::{GuestMemory, MemoryPermissions};
         let mut memory = GuestMemory::new();
@@ -1958,6 +1972,25 @@ mod region_lookup_contract_tests {
             assert_eq!(dst[..width], src[..width]);
             assert_eq!(dst[width], 0xee);
         }
+    }
+
+    #[test]
+    fn window_hint_promotes_adjacent_pages_and_rechecks_overlays() {
+        let mut memory = GuestMemory::new();
+        pad_front(&mut memory, 8);
+        let base = 0x20_0000;
+        insert_direct(
+            &mut memory,
+            direct_region(base, &[1; 0x4000], P::READ_WRITE),
+        );
+        assert_eq!(memory.refill_region_hit(base), Some(8));
+        assert_eq!(memory.region_hit(base + 0x1000), None);
+        assert_eq!(memory.refill_region_hit(base + 0x1000), Some(8));
+        assert_eq!(memory.region_hit(base + 0x1000), Some(8));
+        let overlay = base + 0x2000;
+        insert_direct(&mut memory, direct_region(overlay, &[2], P::READ_WRITE));
+        assert_eq!(memory.refill_region_hit(overlay), Some(9));
+        assert_eq!(memory.read_u8(overlay), Ok(2));
     }
 
     #[test]

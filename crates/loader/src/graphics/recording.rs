@@ -3033,17 +3033,17 @@ impl GraphicsContext {
         {
             return Err(GraphicsError::InvalidDescriptor);
         }
-        if !memory.cxxviii_is_physical_span(address, bytes)
-            && memory.clxxvii_sparse_backing(address, bytes).is_none()
-            && !(volume && memory.volume_allocation(address, bytes as usize))
-        {
-            if volume {
-                eprintln!("[volume-srv] rejected {address:#x}+{bytes:#x} start={:?} last={:?}",
-                    memory.query_memory(address), memory.query_memory(address + bytes - 1));
+        if volume && memory.uncommitted_gpu_span(address, bytes) {
+            eprintln!("[volume-srv] reserved metadata only {address:#x}+{bytes:#x}");
+        } else {
+            if !memory.cxxviii_is_physical_span(address, bytes)
+                && memory.clxxvii_sparse_backing(address, bytes).is_none()
+                && !(volume && memory.volume_allocation(address, bytes as usize))
+            {
+                return Err(GraphicsError::InvalidDescriptor);
             }
-            return Err(GraphicsError::InvalidDescriptor);
+            memory.validate_access(address, bytes as usize, "read")?;
         }
-        memory.validate_access(address, bytes as usize, "read")?;
         self.write_descriptor(
             dest,
             DescriptorHeapType::CbvSrvUav,

@@ -310,6 +310,16 @@ impl GuestMemory {
         Ok(base)
     }
 
+    /// Descriptor metadata only. No access rights or backing are implied.
+    pub(crate) fn uncommitted_gpu_span(&self, address: u64, size: u64) -> bool {
+        let Some(end) = address.checked_add(size) else { return false };
+        size != 0
+            && self.wave48_sparse.iter().any(|&(lo, hi)| lo <= address && end <= hi)
+            && self.query_memory(address).is_some_and(|info| {
+                info.state == 0x2000 && end <= info.base + info.region_size
+            })
+    }
+
     // These ranges remain in wave48_sparse until a physical mapping is
     // actually installed. None = placeholder, Some = replacement protection.
     pub(crate) fn cxxvi_reserve_placeholder(&mut self, size: u64) -> Result<u64, MemoryError> {

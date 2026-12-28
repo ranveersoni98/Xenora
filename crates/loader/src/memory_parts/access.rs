@@ -152,9 +152,22 @@ impl GuestMemory {
         if let Some(index) = self.region_hit(address) {
             return Some(index);
         }
+        self.refill_region_hit(address)
+    }
+
+    // Streaming through a large mapping used to repeat a binary search
+    // at each 4 KiB boundary. Check the wider hint only on page misses.
+    #[inline(never)]
+    fn refill_region_hit(&self, address: u64) -> Option<usize> {
+        let window = &self.region_hits.0[REGION_HIT_SLOTS + Self::region_hit_slot(address >> 4)];
+        if let Some(index) = self.checked_region_hit(address, window.load(Ordering::Relaxed)) {
+            self.store_region_hit(address, index);
+            return Some(index);
+        }
         let index = self.exact_ending_after(address)?;
         if self.regions[index].base <= address {
             self.store_region_hit(address, index);
+            window.store(index, Ordering::Relaxed);
         }
         Some(index)
     }
@@ -195,7 +208,11 @@ impl GuestMemory {
     /// region spans the address and wins both group precedence checks.
     fn region_hit(&self, address: u64) -> Option<usize> {
         let slot = &self.region_hits.0[Self::region_hit_slot(address)];
-        let index = slot.load(Ordering::Relaxed);
+        self.checked_region_hit(address, slot.load(Ordering::Relaxed))
+    }
+
+    #[inline]
+    fn checked_region_hit(&self, address: u64, index: usize) -> Option<usize> {
         let region = self.regions.get(index)?;
         if address < region.base || address - region.base >= region.data.len() as u64 {
             return None;
@@ -1557,6 +1574,7 @@ fn radix_enabled() -> bool {
 }
 
 impl GuestMemory {
+    #[inline(never)]
     fn radix_search(&self, address: u64) -> Option<usize> {
         if address >= 1 << 40 {
             return self.exact_ending_after(address);

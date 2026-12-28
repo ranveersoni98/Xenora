@@ -700,6 +700,12 @@ impl GuestMemory {
             return None;
         }
         if let RegionData::Dense(bytes) = &region.data {
+            if !region.permissions.write && region.allocation == AllocationKind::ImageOrStatic {
+                // SAFETY: as in instruction_bytes, shared stores and exclusive
+                // byte windows require write permission. Mapping changes and
+                // loader patches require exclusive access to GuestMemory.
+                return Some(unsafe { bytes.immutable_code_matches(range, expected) });
+            }
             return Some(bytes.equals(range, expected));
         }
         let mut scratch = [0; MAX];

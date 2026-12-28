@@ -8,6 +8,8 @@ exact revision and known limitations.
 
 ### Changed
 
+- Scatter unmapping now groups contiguous pages and compacts physical storage once per batch. First-fit allocation avoids rebuilding the full reservation list, and translated code validation reuses the read-only image pointer while still comparing instruction bytes. End-to-end startup gains remain unmeasured.
+
 - Plain DirectStorage enqueues skip the guest memory snapshot when no queue has held or deferred work. The first held page request still captures memory for the watchdog.
 
 - The first four DirectStorage enqueue failures include request sizes, offsets and the error code even when detailed tracing is disabled.

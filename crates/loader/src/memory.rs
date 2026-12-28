@@ -616,6 +616,9 @@ pub(crate) struct DenseRegion {
     /// explicit clones of the region deep-copy the bytes; the wrapper's
     /// keeper is the sole other holder of this `Arc`.
     bytes: Arc<std::sync::RwLock<Vec<u8>>>,
+    /// Lazily published only for non-writable code. Never cache a match:
+    /// every validation still compares the live instruction bytes.
+    code_base: std::sync::atomic::AtomicPtr<u8>,
     /// Cached `bytes` length, so a lookup reads it without taking the lock.
     /// Only [`Self::resize`] changes it, under exclusive `&mut self`, so it
     /// always equals the vector's length while any `&self` reader runs.
@@ -645,6 +648,7 @@ impl DenseRegion {
         Self {
             len: bytes.len(),
             bytes: Arc::new(std::sync::RwLock::new(bytes)),
+            code_base: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
             uma: Mutex::new(None),
         }
     }
@@ -658,6 +662,7 @@ impl DenseRegion {
     /// are copied into a fresh allocation first; the old allocation stays
     /// untouched for the wrapper and this region moves to the copy.
     fn exclusive_vec(&mut self) -> &mut Vec<u8> {
+        *self.code_base.get_mut() = std::ptr::null_mut();
         if Arc::strong_count(&self.bytes) > 1 {
             let copy = self.guard().clone();
             self.bytes = Arc::new(std::sync::RwLock::new(copy));
@@ -705,6 +710,8 @@ impl DenseRegion {
     /// concurrent shared reader and writer of the same region.
     pub(crate) fn with_exclusive<R>(&self, run: impl FnOnce(&mut Vec<u8>) -> R) -> R {
         let mut bytes = self.bytes.write().unwrap_or_else(|e| e.into_inner());
+        // The callback may replace the Vec even when its length is unchanged.
+        self.code_base.store(std::ptr::null_mut(), Ordering::Release);
         run(&mut bytes)
     }
 
@@ -727,29 +734,47 @@ impl DenseRegion {
     pub(crate) fn write(&self, range: std::ops::Range<usize>, src: &[u8]) {
         // Keep runtime-width scalar stores off the general memcpy path,
         // with the same range checks and one write lock per operation.
-        let mut guard = self.bytes.write().unwrap_or_else(|e| e.into_inner());
-        let dst = &mut guard[range];
-        match src.len() {
-            1 => dst.copy_from_slice(&src[..1]),
-            2 => dst.copy_from_slice(&src[..2]),
-            4 => dst.copy_from_slice(&src[..4]),
-            8 => dst.copy_from_slice(&src[..8]),
-            _ => dst.copy_from_slice(src),
-        }
+        self.with_exclusive(|bytes| {
+            let dst = &mut bytes[range];
+            match src.len() {
+                1 => dst.copy_from_slice(&src[..1]),
+                2 => dst.copy_from_slice(&src[..2]),
+                4 => dst.copy_from_slice(&src[..4]),
+                8 => dst.copy_from_slice(&src[..8]),
+                _ => dst.copy_from_slice(src),
+            }
+        });
     }
 
     /// Fill `range` under the same per-region write lock, without a bounce
     /// buffer. Used by shared guest fills of dense memory.
     pub(crate) fn fill(&self, range: std::ops::Range<usize>, byte: u8) {
-        self.bytes
-            .write()
-            .unwrap_or_else(|e| e.into_inner())[range]
-            .fill(byte);
+        self.with_exclusive(|bytes| bytes[range].fill(byte));
     }
 
     /// Whether `range` equals `expected` (one shared read).
     pub(crate) fn equals(&self, range: std::ops::Range<usize>, expected: &[u8]) -> bool {
         self.guard()[range] == *expected
+    }
+
+    /// # Safety
+    /// The mapping must exclude all writers for the duration of this call,
+    /// as for instruction decoding from `span`. Shared writes and fills
+    /// never resize; all paths exposing the Vec itself clear `code_base`.
+    unsafe fn immutable_code_matches(&self, range: std::ops::Range<usize>, expected: &[u8]) -> bool {
+        let mut base = self.code_base.load(Ordering::Acquire);
+        if base.is_null() {
+            let bytes = self.guard();
+            if bytes.len() != self.len {
+                return bytes[range] == *expected;
+            }
+            base = bytes.as_ptr().cast_mut();
+            self.code_base.store(base, Ordering::Release);
+        }
+        // SAFETY: the pointer covers self.len initialized bytes, the caller
+        // excludes mutation, and the slice does not escape this comparison.
+        let bytes = unsafe { std::slice::from_raw_parts(base, self.len) };
+        bytes[range] == *expected
     }
 
     /// Host pointer and remaining length from `start`. Valid while the

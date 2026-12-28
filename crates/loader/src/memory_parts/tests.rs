@@ -1,6 +1,39 @@
 #[cfg(test)]
 mod tests {
     #[test]
+    fn code_comparison_follows_replaced_storage_and_writable_windows() {
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(0x4000, 4, MemoryPermissions::READ_EXECUTE, &[1; 4])
+            .unwrap();
+        let matches = |m: &GuestMemory, byte| {
+            m.contiguous_code_matches::<4>(0x4000, &[byte; 4]) == Some(true)
+        };
+        assert!(matches(&memory, 1));
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    assert!(matches(&memory, 1));
+                    assert!(!matches(&memory, 2));
+                });
+            }
+        });
+        memory.regions[0].permissions.write = true;
+        memory
+            .with_dense_exclusive(0x4000, |v| *v = vec![2; 4])
+            .unwrap();
+        assert!(matches(&memory, 2));
+        memory.regions[0].permissions.write = false;
+        assert!(matches(&memory, 2));
+        let RegionData::Dense(bytes) = &mut memory.regions[0].data else {
+            panic!("expected dense code");
+        };
+        *bytes.get_mut() = vec![3; 4];
+        assert!(!matches(&memory, 2));
+        assert!(matches(&memory, 3));
+    }
+
+    #[test]
     fn uncommitted_gpu_span_requires_one_reservation_and_grants_no_access() {
         use crate::memory::GuestMemory;
         let mut memory = GuestMemory::new();
@@ -68,6 +101,37 @@ mod tests {
         );
         assert!(!base.is_null());
         drop(view);
+    }
+
+    #[test]
+    fn free_span_revisits_paused_streams_and_keeps_first_fit() {
+        let mut memory = GuestMemory::new();
+        for base in [16, 48, 96] {
+            memory
+                .map_region(base, 8, MemoryPermissions::READ_WRITE)
+                .unwrap();
+        }
+        memory.module_reservations = vec![(8, 16), (40, 48)];
+        memory.wave48_sparse = vec![(32, 40)];
+        memory.virtual_reservations.push(super::VirtualReservation {
+            base: 24,
+            end: 32,
+            allocation_protect: 0,
+        });
+        let occupied = memory.occupied_intervals();
+        for alignment in [1, 3, 8, 16] {
+            for size in [1, 8, 40, 41] {
+                for lower in 0..=96 {
+                    let expected = (lower..=104 - size)
+                        .find(|&b| {
+                            b % alignment == 0
+                                && occupied.iter().all(|&(s, e)| b + size <= s || b >= e)
+                        })
+                        .ok_or(MemoryError::AllocationFailed);
+                    assert_eq!(memory.find_free_span(size, lower, 104, alignment), expected);
+                }
+            }
+        }
     }
 
     #[test]

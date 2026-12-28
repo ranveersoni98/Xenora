@@ -900,6 +900,58 @@ impl GuestMemory {
         let mut base = lower
             .checked_next_multiple_of(alignment)
             .ok_or(MemoryError::Overflow)?;
+        if size != 0 {
+            // A collision rules out every aligned start up to the interval's
+            // end, regardless of the other streams. Walk the large region
+            // table without comparing three reservation heads per mapping.
+            // Revisit each paused stream whenever another advances the cursor.
+            // Empty requests still need the merged adjacency rules below.
+            let mut regions = self
+                .regions
+                .iter()
+                .map(|r| (r.base, r.base + r.data.len() as u64))
+                .peekable();
+            let mut modules = self.module_reservations.iter().copied().peekable();
+            let mut sparse = self.wave48_sparse.iter().copied().peekable();
+            let mut reservations = self
+                .virtual_reservations
+                .iter()
+                .map(|r| (r.base, r.end))
+                .peekable();
+            fn advance(
+                intervals: &mut std::iter::Peekable<impl Iterator<Item = (u64, u64)>>,
+                mut base: u64,
+                size: u64,
+                alignment: u64,
+            ) -> Result<u64, MemoryError> {
+                while let Some(&(start, end)) = intervals.peek() {
+                    if base.checked_add(size).ok_or(MemoryError::Overflow)? <= start {
+                        break;
+                    }
+                    if base < end {
+                        base = end
+                            .checked_next_multiple_of(alignment)
+                            .ok_or(MemoryError::Overflow)?;
+                    }
+                    intervals.next();
+                }
+                Ok(base)
+            }
+            loop {
+                base = advance(&mut regions, base, size, alignment)?;
+                let after_regions = base;
+                base = advance(&mut modules, base, size, alignment)?;
+                base = advance(&mut sparse, base, size, alignment)?;
+                base = advance(&mut reservations, base, size, alignment)?;
+                if base == after_regions {
+                    return if base.checked_add(size).ok_or(MemoryError::Overflow)? <= upper {
+                        Ok(base)
+                    } else {
+                        Err(MemoryError::AllocationFailed)
+                    };
+                }
+            }
+        }
         // Stream the same four base-sorted sources `occupied_intervals`
         // merges, coalescing overlapping and adjacent intervals on the
         // fly, and run the cursor walk over each completed interval as

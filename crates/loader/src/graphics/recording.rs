@@ -254,10 +254,25 @@ fn block_texture_payload_rounds_each_mip_and_rejects_typeless() {
 
 // Volume depth shrinks with each mip, unlike the layer count of a 2D array.
 fn reserved_volume_payload(width: u32, height: u32, depth: u16, levels: u16, format: u32) -> Option<u64> {
+    if matches!(format, 70..=84 | 94..=99) {
+        return None;
+    }
+    volume_mip_bytes(width, height, depth, levels, format)
+}
+
+fn compressed_volume_payload(width: u32, height: u32, depth: u16, levels: u16, format: u32) -> Option<u64> {
+    if !matches!(format, 70..=84 | 94..=99) || width % 4 != 0 || height % 4 != 0 {
+        return None;
+    }
+    volume_mip_bytes(width, height, depth, levels, format)
+}
+
+// BC blocks span 4x4 texels in one slice. Keep depth in slices, including
+// the mip tail where each slice occupies at least one complete block.
+fn volume_mip_bytes(width: u32, height: u32, depth: u16, levels: u16, format: u32) -> Option<u64> {
     let depth = u32::from(depth);
     if ![width, height, depth].iter().all(|n| (1..=2048).contains(n))
         || levels == 0 || u32::from(levels) > width.max(height).max(depth).ilog2() + 1
-        || matches!(format, 70..=84 | 94..=99)
     {
         return None;
     }
@@ -269,6 +284,34 @@ fn reserved_volume_payload(width: u32, height: u32, depth: u16, levels: u16, for
         bytes += reserved_texture_payload(w, h, 1, format)? * d;
     }
     Some(bytes)
+}
+
+#[test]
+fn compressed_volume_large_chains_and_non_cubic_extents() {
+    for (side, levels, bytes) in [
+        (256, 9, 19_174_000u64),
+        (512, 10, 153_391_728),
+        (1024, 11, 1_227_133_552),
+        (2048, 12, 9_817_068_144),
+    ] {
+        for format in [74, 75, 77, 78, 83, 84, 95, 96, 98, 99] {
+            assert_eq!(compressed_volume_payload(side, side, side as u16, levels, format), Some(bytes));
+        }
+        for format in [71, 72, 80, 81] {
+            assert_eq!(compressed_volume_payload(side, side, side as u16, levels, format), Some(bytes / 2));
+        }
+    }
+    assert_eq!(compressed_volume_payload(256, 64, 16, 1, 83), Some(262_144));
+    assert_eq!(compressed_volume_payload(4096, 64, 16, 1, 83), None);
+}
+
+#[test]
+fn compressed_volume_mip_bytes_keep_depth_in_slices() {
+    assert_eq!(compressed_volume_payload(128, 128, 128, 8, 83), Some(2_396_784));
+    assert_eq!(compressed_volume_payload(127, 128, 128, 8, 83), None);
+    assert_eq!(volume_mip_bytes(4, 4, 4, 3, 71), Some(56));
+    assert_eq!(volume_mip_bytes(128, 128, 128, 9, 83), None);
+    assert_eq!(volume_mip_bytes(128, 128, 128, 8, 82), None);
 }
 
 #[test]
@@ -320,8 +363,11 @@ impl GraphicsContext {
             if first_slice != 0 || view_count != 1 || first >= u32::from(levels) {
                 return Err(GraphicsError::InvalidDescriptor);
             }
-            let size = reserved_volume_payload(width, height, layers, levels, format)
-                .ok_or(GraphicsError::InvalidDescriptor)?;
+            let size = if matches!(format, 70..=84 | 94..=99) {
+                compressed_volume_payload(width, height, layers, levels, format)
+            } else {
+                reserved_volume_payload(width, height, layers, levels, format)
+            }.ok_or(GraphicsError::InvalidDescriptor)?;
             ((u32::from(layers) >> first).max(1), size)
         } else {
             let slices = reserved_texture_slices(dimension, layers, width, height, first_slice, view_count)

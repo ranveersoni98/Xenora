@@ -8,7 +8,7 @@ exact revision and known limitations.
 
 ### Changed
 
-- Reserved color views validate typed formats against their resource family. Volume metadata accounts for decreasing depth at each mip and rejects block-compressed volumes.
+- Reserved color views validate typed formats against their resource family. Volume metadata accounts for decreasing depth at each mip, including compressed volumes with independently rounded blocks per slice. Tiled sampling remains unsupported.
 
 - Reserved 2D descriptors now retain BGRA and BGRX formats, packed color formats and three-channel 32-bit components. Payload validation preserves the view’s format without enabling sampling.
 

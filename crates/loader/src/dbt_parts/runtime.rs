@@ -622,13 +622,9 @@ struct BlockContext {
     /// A translated PAUSE or MWAITX, or a taken polling-loop backedge,
     /// ended this chain.
     wait_hint: u64,
-    /// Per-class fallback counts for this native call (see
-    /// [`fallback_class`]); only incremented when `fallback_hist_enabled`.
-    fallback_hist: [u32; FALLBACK_HISTOGRAM_CLASSES],
-    /// Whether the fallback histogram is collected for this call. Stamped
-    /// from the `XENORA_DBT_FALLBACK_HIST` latch at dispatch; when false the
-    /// histogram costs one predictable branch per helper instruction.
-    fallback_hist_enabled: bool,
+    /// Per-call counts by [`fallback_class`]. Leave the payload uninitialized
+    /// when `XENORA_DBT_FALLBACK_HIST` is off.
+    fallback_hist: Option<[u32; FALLBACK_HISTOGRAM_CLASSES]>,
     /// 1 when this native call runs for a shared slice (concurrent executor):
     /// translated-code helpers then serve guest accesses through
     /// [`SharedMemory`] (each region's own lock) instead of an unchecked
@@ -1530,8 +1526,8 @@ extern "C" fn execute_helper<const PRESERVE_EPOCH: bool>(
 ) {
     unsafe {
         (*ctx).helper_instructions += 1;
-        if (*ctx).fallback_hist_enabled {
-            (*ctx).fallback_hist[fallback_class(&*insn)] += 1;
+        if let Some(hist) = (*ctx).fallback_hist.as_mut() {
+            hist[fallback_class(&*insn)] += 1;
         }
         if !PRESERVE_EPOCH {
             // The shared semantics can store guest memory without passing
@@ -2379,8 +2375,7 @@ mod fast_load_probe_tests {
             fast_host_base2: 0,
             fast_epoch: 0,
             wait_hint: 0,
-            fallback_hist: [0; FALLBACK_HISTOGRAM_CLASSES],
-            fallback_hist_enabled: false,
+            fallback_hist: None,
             rep_retired: 0,
             budget: u64::MAX,
         }

@@ -8,6 +8,8 @@ exact revision and known limitations.
 
 ### Changed
 
+- Direct scheduling scans a sorted list of started worker IDs. Translated blocks initialize fallback counters only when histogram collection is enabled.
+
 - Raw texture views resolve inherited formats and all-remaining mip counts before validation. Successful structured view logs now require descriptor tracing; errors remain visible.
 
 - Translated execution skips disabled diagnostics and unnecessary address searches. Scalar stores use fixed-width copies under lock, and sequential accesses reuse validated 64 KiB region hints.

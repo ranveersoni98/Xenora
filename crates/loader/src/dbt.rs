@@ -3010,8 +3010,11 @@ impl DbtEngine {
                 fast_host_base2: 0,
                 fast_epoch: 0,
                 wait_hint: 0,
-                fallback_hist: [0; FALLBACK_HISTOGRAM_CLASSES],
-                fallback_hist_enabled,
+                fallback_hist: if fallback_hist_enabled {
+                    Some([0; FALLBACK_HISTOGRAM_CLASSES])
+                } else {
+                    None
+                },
                 rep_retired: 0,
                 budget: remaining as u64,
             };
@@ -3064,12 +3067,8 @@ impl DbtEngine {
             instructions_count += executed;
             self.metrics.instructions_executed += executed;
             self.metrics.interpreter_fallbacks += ctx.helper_instructions as usize;
-            if ctx.fallback_hist_enabled {
-                for (total, delta) in self
-                    .fallback_histogram
-                    .iter_mut()
-                    .zip(ctx.fallback_hist.iter())
-                {
+            if let Some(hist) = &ctx.fallback_hist {
+                for (total, delta) in self.fallback_histogram.iter_mut().zip(hist) {
                     *total += u64::from(*delta);
                 }
                 crate::cpu::publish_dbt_fallback_histogram(&self.fallback_histogram);

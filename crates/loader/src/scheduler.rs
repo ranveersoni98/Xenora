@@ -3188,7 +3188,6 @@ impl Scheduler {
         main: &CpuState,
         budget: usize,
     ) -> Result<ScheduleReport, ExitReason> {
-        use std::collections::BTreeSet;
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
         struct DirectBodiesGuard<'a>(&'a ServicesState);
@@ -3204,7 +3203,9 @@ impl Scheduler {
         let total_instructions = Arc::new(AtomicUsize::new(0));
         let peak_threads = Arc::new(AtomicUsize::new(1));
         // Only the main loop admits workers and reads the heartbeat count.
-        let mut spawned_ids = BTreeSet::new();
+        // Scan on every turn, insert only once per worker. Keep the sorted
+        // IDs contiguous so admission only traverses the guest table's tree.
+        let mut spawned_ids = Vec::new();
         let spawned_handles: Arc<Mutex<Vec<std::thread::JoinHandle<()>>>> =
             Arc::new(Mutex::new(Vec::new()));
         let exited: Arc<Mutex<Vec<(u32, u32, CpuState)>>> = Arc::new(Mutex::new(Vec::new()));
@@ -3226,7 +3227,7 @@ impl Scheduler {
                              shutdown: &Arc<AtomicBool>,
                              total_instructions: &Arc<AtomicUsize>,
                              peak_threads: &Arc<AtomicUsize>,
-                             spawned: &mut BTreeSet<u32>,
+                             spawned: &mut Vec<u32>,
                              spawned_handles: &Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>,
                              exited: &Arc<Mutex<Vec<(u32, u32, CpuState)>>>| {
             let candidates: Vec<(u32, CpuState, Option<u64>)> = {
@@ -3258,7 +3259,9 @@ impl Scheduler {
                     let Some(cpu) = thread.cpu.take() else {
                         continue;
                     };
-                    spawned.insert(id);
+                    // A previously suspended worker can start out of order.
+                    let index = spawned.partition_point(|&seen| seen < id);
+                    spawned.insert(index, id);
                     ready.push((id, cpu, thread.attach_cutoff.take()));
                 }
                 if !ready.is_empty() {

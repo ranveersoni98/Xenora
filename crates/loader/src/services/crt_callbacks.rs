@@ -21,8 +21,10 @@ const CRT_RUNTIME_API: &str = "api-ms-win-crt-runtime-l1-1-0.dll";
 /// The legacy CRT, served with the ucrtbase implementations as the
 /// compatibility mapping documented in `xenora-import-gen`'s `apiset.rs`.
 const MSVCRT: &str = "msvcrt.dll";
-/// Largest array, in bytes, that sorting may permute.
-const SORT_BUDGET: u64 = 1_048_576;
+/// Bound the two permutation buffers separately from comparator work and
+/// the two index arrays. Wide records need more bytes, not more callbacks.
+const SORT_BUDGET: u64 = 64 * 1024 * 1024;
+const MAX_SORT_RECORDS: u64 = 1_048_576;
 /// Largest initializer table, in entries.
 const MAX_INITIALIZERS: u64 = 65_536;
 
@@ -104,9 +106,12 @@ impl Sort {
             return Ok(());
         }
 
-        let mut original = vec![0; len];
+        let mut original = Vec::new();
+        original.try_reserve_exact(len).map_err(|_| fault(MemoryError::AllocationFailed))?;
+        original.resize(len, 0);
         memory.read_bytes(self.base, &mut original).map_err(fault)?;
-        let mut ordered = Vec::with_capacity(original.len());
+        let mut ordered = Vec::new();
+        ordered.try_reserve_exact(len).map_err(|_| fault(MemoryError::AllocationFailed))?;
         for &index in &self.indices {
             let start = index as usize * width;
             ordered.extend_from_slice(&original[start..start + width]);
@@ -177,7 +182,7 @@ fn start_sort(
     }
     let Some(bytes) = count
         .checked_mul(width)
-        .filter(|&bytes| bytes <= SORT_BUDGET)
+        .filter(|&bytes| count <= MAX_SORT_RECORDS && bytes <= SORT_BUDGET)
     else {
         return unsupported();
     };
@@ -188,7 +193,7 @@ fn start_sort(
         base,
         width,
         compare,
-        // The byte budget and positive width also bound the index count.
+        // MAX_SORT_RECORDS bounds both index arrays and fits u32.
         indices: (0..count as u32).collect(),
         merged: Vec::with_capacity(count as usize),
         run_len: 1,
@@ -959,6 +964,35 @@ mod tests {
         context: None,
     };
     const RECORDS: [u8; 8] = [7, 0, 0x12, 0x34, 7, 0, 0x56, 0x78];
+
+    #[test]
+    fn qsort_wide_records_permute_after_guest_comparisons() {
+        let mut memory = GuestMemory::new();
+        let width = 564;
+        let count = 2341;
+        let mut records = vec![0u8; width * count];
+        records[0] = 1;
+        records[width - 1] = 91;
+        memory.map_region_with_data(BASE, records.len(), MemoryPermissions::READ_WRITE, &records).unwrap();
+        let CallbackStart::Call { mut task, mut args, .. } =
+            start_sort(&mut memory, BASE, count as u64, width as u64, COMPARE).unwrap()
+        else { panic!("expected guest comparator") };
+        loop {
+            let diff = i32::from(memory.read_u8(args[0]).unwrap())
+                - i32::from(memory.read_u8(args[1]).unwrap());
+            match task.resume(diff as u64, 0, &mut memory).unwrap() {
+                CallbackStep::Call { args: next, .. } => args = next,
+                CallbackStep::Return(0) => break,
+                _ => panic!("unexpected comparator continuation"),
+            }
+        }
+        let mut actual = vec![0; records.len()];
+        memory.read_bytes(BASE, &mut actual).unwrap();
+        records.rotate_left(width);
+        assert_eq!(actual, records);
+        assert!(start_sort(&mut memory, BASE, MAX_SORT_RECORDS + 1, 1, COMPARE).is_err());
+        assert!(start_sort(&mut memory, BASE, 2, u64::MAX, COMPARE).is_err());
+    }
 
     #[test]
     fn qsort_identity_keeps_equal_records_in_original_order() {

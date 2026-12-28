@@ -62,12 +62,25 @@ fn saturate_unsigned(value: i64, bits: u32) -> i64 {
 }
 
 /// Narrow the lanes of `a` then `b`, each `bits` wide, to half width.
-fn pack(a: u128, b: u128, bits: u32, narrow: impl Fn(i64, u32) -> i64) -> u128 {
+fn pack<const BITS: u32>(a: u128, b: u128, narrow: impl Fn(i64, u32) -> i64) -> u128 {
+    let bits = BITS;
     let count = 128 / bits;
     build(bits / 2, |index| {
         let source = if index < count { a } else { b };
         narrow(signed(lane(source, bits, index % count), bits), bits / 2) as u64
     })
+}
+
+#[test]
+fn packed_narrowing_clamps_both_inputs_in_order() {
+    let a = 0x0001_0000_ffff_ff80_ff7f_007f_0080_0100;
+    let b = 0x7fff_8000_00ff_00fe_0004_0003_0002_0001;
+    assert_eq!(packed(Op::Packsswb, a, b), 0x7f807f7f04030201_0100ff80807f7f7f);
+    assert_eq!(packed(Op::Packuswb, a, b), 0xff00fffe04030201_01000000007f80ff);
+    let a = 0x00010000_0000ffff_ffff8000_ffff7fff;
+    let b = 0x7fffffff_80000000_00008000_00007fff;
+    assert_eq!(packed(Op::Packssdw, a, b), 0x7fff80007fff7fff_7fff7fff80008000);
+    assert_eq!(packed(Op::Packusdw, a, b), 0xffff000080007fff_ffffffff00000000);
 }
 
 /// Interleave the low or high halves of `a` and `b`.
@@ -296,7 +309,7 @@ pub(crate) fn packed(op: Op, a: u128, b: u128) -> u128 {
             let low = |value| signed(lane(value, 32, 2 * index), 32);
             (low(a) * low(b)) as u64
         }),
-        Op::Packusdw => pack(a, b, 32, saturate_unsigned),
+        Op::Packusdw => pack::<32>(a, b, saturate_unsigned),
         Op::Phminposuw => smallest_word(b),
         Op::Pmovsxbw => widen(b, 8, 16, true),
         Op::Pmovsxbd => widen(b, 8, 32, true),
@@ -315,9 +328,9 @@ pub(crate) fn packed(op: Op, a: u128, b: u128) -> u128 {
                 .map(|at| lane(a, 8, 8 * half + at).abs_diff(lane(b, 8, 8 * half + at)))
                 .sum()
         }),
-        Op::Packsswb => pack(a, b, 16, saturate),
-        Op::Packssdw => pack(a, b, 32, saturate),
-        Op::Packuswb => pack(a, b, 16, saturate_unsigned),
+        Op::Packsswb => pack::<16>(a, b, saturate),
+        Op::Packssdw => pack::<32>(a, b, saturate),
+        Op::Packuswb => pack::<16>(a, b, saturate_unsigned),
         Op::Punpcklbw => unpack(a, b, 8, false),
         Op::Punpcklwd => unpack(a, b, 16, false),
         Op::Punpckldq => unpack(a, b, 32, false),

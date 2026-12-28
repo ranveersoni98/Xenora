@@ -8,6 +8,8 @@ exact revision and known limitations.
 
 ### Changed
 
+- Full resource copies transfer the completed buffer into the destination shadow. Swapchain presentation skips cloning pixels for disabled frame history.
+
 - Volume metadata accepts readable, non-executable guest allocations and mapped views when one region covers the payload without physical overlays.
 
 - Probe tests select exclusive execution explicitly when checking writable span caching, independent of the default thread mode.

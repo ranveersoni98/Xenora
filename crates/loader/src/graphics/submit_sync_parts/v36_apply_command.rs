@@ -442,7 +442,9 @@ impl GraphicsContext {
                     .get_mut(dst)
                     .ok_or(GraphicsError::InvalidResourceHandle)?;
                 ctx.memory_access.write_buffer(dst_resource, 0, &buf)?;
-                dst_resource.data.copy_from_slice(&buf);
+                // The read already produced a complete owned shadow. Keep
+                // the previous destination allocation for a bound frame.
+                std::mem::swap(&mut dst_resource.data, &mut buf);
                 // Copy-only operations are never genuine rendered frames.
                 dst_resource.draw_count_since_present = 0;
                 // A copy into the bound target replaces the target's
@@ -454,6 +456,7 @@ impl GraphicsContext {
                     st.pending_clear = false;
                     let width = dst_resource.desc.width as usize;
                     if width == st.viewport.0 && buf.len() == width * st.viewport.1 * 4 {
+                        buf.copy_from_slice(&dst_resource.data);
                         st.rendered_output = Some((st.viewport, buf));
                     } else {
                         st.capture_target(&dst_resource.data, width);

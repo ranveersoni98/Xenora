@@ -4249,7 +4249,9 @@ impl GraphicsContext {
         if let Ok(mut latest) = self.last_swapchain_presentation.lock() {
             *latest = Some(frame_record.clone());
         }
-        self.retain_presented_frame(frame_record.clone());
+        if self.presented_frame_history {
+            self.retain_presented_frame(frame_record.clone());
+        }
         if let Ok(mut pres) = self.last_presentation.lock() {
             pres.width = width;
             pres.height = height;

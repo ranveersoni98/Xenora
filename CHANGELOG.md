@@ -50,6 +50,8 @@ exact revision and known limitations.
 
 ### Fixed
 
+- Explicit-length runtime copies and comparisons can exceed the 1 MiB string scan limit. Copies validate both spans and preserve overlap with a snapshot capped at 512 MiB; comparisons use bounded chunks.
+
 - Structured buffer views accept and retain extension word `1`, observed on a single 104-byte element. Range and backing checks still apply. The extension's shader semantics remain unknown.
 
 - Graphics submissions with flags `3` no longer signal unrelated guest events when a sequential submission token matches a handle. Explicit fence notifications remain unchanged. The full console token contract remains unverified.

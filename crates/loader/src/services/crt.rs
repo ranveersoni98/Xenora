@@ -222,7 +222,26 @@ fn with_copy_buffer(
     match count {
         0 => return Ok(()),
         1..=16 => copy(&mut [0; 16][..count as usize]),
-        _ => copy(&mut transfer_buffer(count, 0)?),
+        17..=SCAN_BUDGET => copy(&mut transfer_buffer(count, 0)?),
+        _ => {
+            // Snapshot before writing: disjoint guest addresses can still
+            // alias the same physical pages. Bound temporary host storage
+            // independently of the unterminated string scan limit.
+            const MAX_SNAPSHOT: u64 = 512 * 1024 * 1024;
+            let len = usize::try_from(count)
+                .map_err(|_| ExitReason::MemoryFault(MemoryError::Overflow))?;
+            if count > MAX_SNAPSHOT {
+                eprintln!("[crt-copy] snapshot exceeds host limit bytes={count}");
+                return Err(ExitReason::MemoryFault(MemoryError::AllocationFailed));
+            }
+            static FIRST: std::sync::Once = std::sync::Once::new();
+            FIRST.call_once(|| eprintln!("[crt-copy] large snapshot bytes={count}"));
+            let mut buffer = Vec::new();
+            buffer.try_reserve_exact(len)
+                .map_err(|_| ExitReason::MemoryFault(MemoryError::AllocationFailed))?;
+            buffer.resize(len, 0);
+            copy(&mut buffer)
+        }
     }
     .map_err(ExitReason::MemoryFault)
 }
@@ -235,6 +254,10 @@ pub(super) fn crt_memcpy(
     source: u64,
     count: u64,
 ) -> Result<u64, ExitReason> {
+    if count > SCAN_BUDGET {
+        memory.validate_access(source, count as usize, "read").map_err(ExitReason::MemoryFault)?;
+        memory.validate_access(dest, count as usize, "write").map_err(ExitReason::MemoryFault)?;
+    }
     with_copy_buffer(count, |buffer| {
         memory.read_bytes(source, buffer)?;
         memory.write_bytes(dest, buffer)
@@ -252,11 +275,45 @@ pub(super) fn crt_memcpy_shared(
     source: u64,
     count: u64,
 ) -> Result<u64, ExitReason> {
+    if count > SCAN_BUDGET {
+        memory.validate_copy(source, dest, count as usize).map_err(ExitReason::MemoryFault)?;
+    }
     with_copy_buffer(count, |buffer| {
         memory.read_bytes(source, buffer)?;
         memory.write_bytes(dest, buffer)
     })?;
     Ok(dest)
+}
+
+#[test]
+fn large_crt_transfers_preserve_overlap_and_validate_before_mutation() {
+    use crate::memory::{MemoryPermissions, SharedMemory};
+    let count = SCAN_BUDGET + 17;
+    let base = 0x10000;
+    let other = 0x400000;
+    let len = count as usize;
+    let pattern: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+    for shared in [false, true] {
+        let mut memory = GuestMemory::new();
+        memory.map_region_with_data(base, len + 1, MemoryPermissions::READ_WRITE, &pattern).unwrap();
+        memory.map_region_with_data(other, len, MemoryPermissions::READ_WRITE, &pattern).unwrap();
+        let copy = |m: &mut GuestMemory, dest, src| {
+            if shared {
+                crt_memcpy_shared(&SharedMemory::new(m), dest, src, count)
+            } else {
+                crt_memcpy(m, dest, src, count)
+            }
+        };
+        assert_eq!(copy(&mut memory, base + 1, base).unwrap(), base + 1);
+        let mut actual = vec![0; len];
+        memory.read_bytes(base + 1, &mut actual).unwrap();
+        assert_eq!(actual, pattern);
+        assert!(copy(&mut memory, other + 1, base).is_err());
+        assert_eq!(crt_memcmp(&mut memory, base + 1, other, count).unwrap(), 0);
+        memory.write_bytes(other + count - 1, &[255]).unwrap();
+        assert_eq!(crt_memcmp(&mut memory, other, base + 1, count).unwrap(),
+            255 - u64::from(pattern[len - 1]));
+    }
 }
 
 #[test]
@@ -349,6 +406,21 @@ pub(super) fn crt_memcmp(
     count: u64,
 ) -> Result<u64, ExitReason> {
     if count == 0 {
+        return Ok(0);
+    }
+    if count > SCAN_BUDGET {
+        for address in [left, right] {
+            memory.validate_access(address, count as usize, "read").map_err(ExitReason::MemoryFault)?;
+        }
+        let mut offset = 0;
+        while offset < count {
+            let chunk = (count - offset).min(SCAN_BUDGET);
+            let result = crt_memcmp(memory, left + offset, right + offset, chunk)?;
+            if result != 0 {
+                return Ok(result);
+            }
+            offset += chunk;
+        }
         return Ok(0);
     }
     let mut left_bytes = transfer_buffer(count, 0)?;

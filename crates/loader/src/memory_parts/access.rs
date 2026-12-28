@@ -1817,6 +1817,11 @@ impl<'a> SharedMemory<'a> {
         Self { memory }
     }
 
+    pub(crate) fn validate_copy(&self, source: u64, dest: u64, len: usize) -> Result<(), MemoryError> {
+        self.memory.validate_access(source, len, "read")?;
+        self.memory.validate_access(dest, len, "write")
+    }
+
     /// A single-region hit uses the same first region as the checked walk. For
     /// split or faulting spans resume at that index so the fallback
     /// never repeats the lookup. Empty accesses retain the endpoint rules.

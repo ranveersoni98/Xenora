@@ -8,6 +8,8 @@ exact revision and known limitations.
 
 ### Changed
 
+- Raw array views resolve all-remaining slice counts before existing shape checks. Reserved block-compressed views can select a typed format from the matching typeless family.
+
 - Direct scheduling scans a sorted list of started worker IDs. Translated blocks initialize fallback counters only when histogram collection is enabled.
 
 - Raw texture views resolve inherited formats and all-remaining mip counts before validation. Successful structured view logs now require descriptor tracing; errors remain visible.

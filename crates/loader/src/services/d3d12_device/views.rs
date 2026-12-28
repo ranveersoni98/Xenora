@@ -557,6 +557,33 @@ fn clxxvi_buffer_relative_offset(
     relative.checked_add(element_offset)
 }
 
+/// Only a typeless BC resource may select between its two typed variants.
+fn block_view_compatible(resource: u32, view: u32) -> bool {
+    let family = match view {
+        71 | 72 => 70,
+        74 | 75 => 73,
+        77 | 78 => 76,
+        80 | 81 => 79,
+        83 | 84 => 82,
+        95 | 96 => 94,
+        98 | 99 => 97,
+        _ => return false,
+    };
+    resource == view || resource == family
+}
+
+#[test]
+fn block_view_rejects_cross_family_and_typeless_views() {
+    for family in [70, 73, 76, 79, 82, 94, 97] {
+        assert!(block_view_compatible(family, family + 1));
+        assert!(block_view_compatible(family, family + 2));
+        assert!(block_view_compatible(family + 1, family + 1));
+        assert!(!block_view_compatible(family, family));
+        assert!(!block_view_compatible(family + 1, family + 2));
+    }
+    assert!(!block_view_compatible(94, 98));
+}
+
 /// Resolve defaults in the local copy only. Buffer, multisample and
 /// acceleration-structure unions use these words for different purposes.
 fn resolve_texture_defaults(resource: &[u8; 52], view: &mut [u8; 48]) -> Result<(), &'static str> {
@@ -574,7 +601,44 @@ fn resolve_texture_defaults(resource: &[u8; 52], view: &mut [u8; 48]) -> Result<
             .ok_or("empty or undeclared texture mip range")?;
         view[20..24].copy_from_slice(&remaining.to_le_bytes());
     }
+    if matches!(dimension, 3 | 5 | 10) && read32(view, 28) == u32::MAX {
+        let slices = u32::from(read16(resource, 28))
+            .checked_sub(read32(view, 24))
+            .filter(|&count| count > 0)
+            .ok_or("empty texture array range")?;
+        let count = if dimension == 10 {
+            if slices % 6 != 0 {
+                return Err("incomplete cube array");
+            }
+            slices / 6
+        } else {
+            slices
+        };
+        view[28..32].copy_from_slice(&count.to_le_bytes());
+    }
     Ok(())
+}
+
+#[test]
+fn raw_srv_remaining_array_slices_and_cube_faces() {
+    let mut resource = [0; 52];
+    resource[0] = 3;
+    resource[28] = 12;
+    let mut view = [0; 48];
+    view[4] = 5;
+    view[24] = 6;
+    view[28..32].fill(255);
+    resolve_texture_defaults(&resource, &mut view).unwrap();
+    assert_eq!(read32(&view, 28), 6);
+    view[4] = 10;
+    view[28..32].fill(255);
+    resolve_texture_defaults(&resource, &mut view).unwrap();
+    assert_eq!(read32(&view, 28), 1);
+    for first in [1, 12, 13] {
+        view[24] = first;
+        view[28..32].fill(255);
+        assert!(resolve_texture_defaults(&resource, &mut view).is_err());
+    }
 }
 
 #[test]
@@ -999,11 +1063,11 @@ fn cxliii_create_raw_srv_x(
             let mut raw = [0u8; 56];
             raw[..52].copy_from_slice(&resource_desc);
 
-            let format = read32(&raw, 32);
-            if experimental && read32(&raw, 0) == 3 && matches!(format, 70..=84 | 94..=99)
+            let format = read32(&view_desc, 0);
+            if experimental && read32(&raw, 0) == 3 && block_view_compatible(read32(&raw, 32), format)
                 && read64(&raw, 8) == 0 && read16(&raw, 28) == 1
                 && read64(&raw, 36) == 1 && read32(&raw, 44) == 0x105
-                && read32(&raw, 48) == 0x300000 && read32(&view_desc, 0) == format
+                && read32(&raw, 48) == 0x300000
                 && read32(&view_desc, 4) == 4 && read32(&view_desc, 8) == 5768
                 && view_desc[24..40] == [0; 16]
             {

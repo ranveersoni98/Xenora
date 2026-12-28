@@ -3646,7 +3646,7 @@ enum Descriptor {
     /// Deferred metadata only. No address extraction or sampling until
     /// the tiled backing and its layout have been resolved.
     #[allow(dead_code)]
-    ReservedBlockTexture {
+    ReservedTexture2D {
         address: u64,
         format: u32,
         width: u32,

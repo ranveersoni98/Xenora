@@ -8,6 +8,8 @@ exact revision and known limitations.
 
 ### Changed
 
+- Reserved single-slice 2D views also retain matching typed color formats, including sRGB. Logical mip sizes use the existing format table; committed textures keep their normal validation path.
+
 - Packed integer narrowing now specializes the guest lane width at compile time for signed and unsigned saturation.
 
 - Raw array views resolve all-remaining slice counts before existing shape checks. Reserved block-compressed views can select a typed format from the matching typeless family.

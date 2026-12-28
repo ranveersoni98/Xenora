@@ -557,6 +557,53 @@ fn clxxvi_buffer_relative_offset(
     relative.checked_add(element_offset)
 }
 
+/// Resolve defaults in the local copy only. Buffer, multisample and
+/// acceleration-structure unions use these words for different purposes.
+fn resolve_texture_defaults(resource: &[u8; 52], view: &mut [u8; 48]) -> Result<(), &'static str> {
+    let dimension = read32(view, 4);
+    if !matches!((read32(resource, 0), dimension), (2, 2 | 3) | (3, 4 | 5 | 9 | 10) | (4, 8)) {
+        return Ok(());
+    }
+    if read32(view, 0) == 0 {
+        view[..4].copy_from_slice(&resource[32..36]);
+    }
+    if read32(view, 20) == u32::MAX {
+        let remaining = u32::from(read16(resource, 30))
+            .checked_sub(read32(view, 16))
+            .filter(|&count| count > 0)
+            .ok_or("empty or undeclared texture mip range")?;
+        view[20..24].copy_from_slice(&remaining.to_le_bytes());
+    }
+    Ok(())
+}
+
+#[test]
+fn raw_srv_texture_defaults_preserve_buffer_union_and_explicit_formats() {
+    let mut resource = [0; 52];
+    resource[0] = 3;
+    resource[30] = 7;
+    resource[32] = 41;
+    let mut view = [0; 48];
+    view[4] = 4;
+    view[16] = 2;
+    view[20..24].fill(255);
+    resolve_texture_defaults(&resource, &mut view).unwrap();
+    assert_eq!(read32(&view, 0), 41);
+    assert_eq!(read32(&view, 20), 5);
+    view[0] = 42;
+    resolve_texture_defaults(&resource, &mut view).unwrap();
+    assert_eq!(read32(&view, 0), 42);
+    view[16] = 7;
+    view[20..24].fill(255);
+    assert!(resolve_texture_defaults(&resource, &mut view).is_err());
+    resource[0] = 1;
+    view[4] = 1;
+    view[0] = 0;
+    let original = view;
+    resolve_texture_defaults(&resource, &mut view).unwrap();
+    assert_eq!(view, original);
+}
+
 fn cxliii_create_raw_srv_x(
     state: &ServicesState,
     objects: &Mutex<Objects>,
@@ -583,11 +630,13 @@ fn cxliii_create_raw_srv_x(
 
         m.read_bytes(a.r8, &mut view_desc)
             .map_err(|_| "unreadable extended SRV description")?;
+        resolve_texture_defaults(&resource_desc, &mut view_desc)?;
+        let experimental = super::xg_linear_computer::experimental_xg_enabled();
 
         // V22: distinct 1D sRGB SRV. No implicit 2D or UNORM conversion.
         let mut srgb_raw = [0u8; 56];
         srgb_raw[..52].copy_from_slice(&resource_desc);
-        if super::xg_linear_computer::experimental_xg_enabled()
+        if experimental
             && super::xg_linear_computer::phoenix_v22_1d_mode(&srgb_raw).is_some()
         {
             if read32(&view_desc, 0) != 29
@@ -630,7 +679,7 @@ fn cxliii_create_raw_srv_x(
         // from ordinary array views. Reject partial/multi-mip unions here.
         let mut array_raw = [0u8; 56];
         array_raw[..52].copy_from_slice(&resource_desc);
-        if super::xg_linear_computer::experimental_xg_enabled()
+        if experimental
             && super::xg_linear_computer::phoenix_v21_array_mode(&array_raw).is_some()
         {
             let layers = u32::from(read16(&array_raw, 28));
@@ -688,7 +737,7 @@ fn cxliii_create_raw_srv_x(
         // layout. This is descriptor admission, not a working cube sampler.
         let mut cube_raw = [0u8; 56];
         cube_raw[..52].copy_from_slice(&resource_desc);
-        if super::xg_linear_computer::experimental_xg_enabled()
+        if experimental
             && super::xg_linear_computer::phoenix_v19_cube_mode(&cube_raw).is_some()
         {
             if read16(&cube_raw, 28) == 12 {
@@ -815,7 +864,7 @@ fn cxliii_create_raw_srv_x(
         // #23). That is a null descriptor: install an unbound Texture2D SRV
         // (reads return zero on the executing path's null handling) instead
         // of rejecting the whole call. Bounded to the observed shape.
-        if super::xg_linear_computer::experimental_xg_enabled()
+        if experimental
             && read32(&resource_desc, 0) == 3
             && read32(&resource_desc, 32) == 67
             && read32(&resource_desc, 36) == 1
@@ -947,8 +996,6 @@ fn cxliii_create_raw_srv_x(
             // borrowed resource is bound to that base and live-read at
             // draw. The typed-format sub-path, which records a descriptor
             // over the span but binds no sampled backing, stays gated.
-            let experimental = super::xg_linear_computer::experimental_xg_enabled();
-
             let mut raw = [0u8; 56];
             raw[..52].copy_from_slice(&resource_desc);
 
@@ -1433,9 +1480,11 @@ fn cxliii_create_raw_srv_x(
                     CpuDescriptorHandle(a.r9),
                 )
                 .map_err(|_| "V23 structured view backing or destination rejected")?;
-            eprintln!(
-                "[PHOENIX-V23-STRUCTURED-SRV] base={base:#x} address={address:#x} bytes={bytes} stride={stride} count={count} extension={extension:#x} slot={slot:?} guest_execution=unsupported"
-            );
+            if trace {
+                eprintln!(
+                    "[PHOENIX-V23-STRUCTURED-SRV] base={base:#x} address={address:#x} bytes={bytes} stride={stride} count={count} extension={extension:#x} slot={slot:?} guest_execution=unsupported"
+                );
+            }
             return Ok(());
         }
 

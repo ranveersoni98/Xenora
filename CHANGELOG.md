@@ -8,6 +8,8 @@ exact revision and known limitations.
 
 ### Changed
 
+- Raw texture views resolve inherited formats and all-remaining mip counts before validation. Successful structured view logs now require descriptor tracing; errors remain visible.
+
 - Translated execution skips disabled diagnostics and unnecessary address searches. Scalar stores use fixed-width copies under lock, and sequential accesses reuse validated 64 KiB region hints.
 
 - Experimental volume metadata can reference a single uncommitted GPU reservation without mapping pages. These views cannot supply raw buffer addresses or sampled pixels.

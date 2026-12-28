@@ -8,6 +8,8 @@ exact revision and known limitations.
 
 ### Changed
 
+- User-service diagnostics distinguish sign-in requests from successful handle delivery. Neither event confirms that the picker is visible.
+
 - Reserved single-slice 2D views also retain matching typed color formats, including sRGB. Logical mip sizes use the existing format table; committed textures keep their normal validation path.
 
 - Packed integer narrowing now specializes the guest lane width at compile time for signed and unsigned saturation.

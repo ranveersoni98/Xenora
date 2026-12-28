@@ -879,10 +879,9 @@ fn add_async(
     if block == 0 {
         return Ok(E_INVALIDARG);
     }
-    // Picker-gate marker: this is the call the title makes when it is ready
-    // to show the account screen, so every run log names it exactly once
-    // per request. Diagnostic only; it changes no state.
-    eprintln!("[xuser-add] XUserAddAsync block={block:#x} options={options:#x}");
+    // AddDefaultUserSilently can precede the first content draws. A request
+    // proves neither delivery of the handle nor engagement with the UI.
+    eprintln!("[xuser-add] XUserAddAsync block={block:#x} options={options:#x} phase=request");
     let handle = {
         let mut users = state.xusers.lock().expect("XUser state");
         if users.add_results.contains_key(&block) {
@@ -937,6 +936,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &std::sync::Arc<Ser
             };
             write_u64(memory, output, handle).map_err(ExitReason::MemoryFault)?;
             users.add_results.remove(&block);
+            eprintln!("[xuser-add] XUserAddResult block={block:#x} phase=delivered");
             // The user reached the title. If the GameInput layer already
             // noted a gamepad device, this sign-in is the trigger that
             // associates it with the user: announce it to live

@@ -8,6 +8,10 @@ exact revision and known limitations.
 
 ### Changed
 
+- Reserved color views validate typed formats against their resource family. Volume metadata accounts for decreasing depth at each mip and rejects block-compressed volumes.
+
+- Reserved 2D descriptors now retain BGRA and BGRX formats, packed color formats and three-channel 32-bit components. Payload validation preserves the view’s format without enabling sampling.
+
 - User-service diagnostics distinguish sign-in requests from successful handle delivery. Neither event confirms that the picker is visible.
 
 - Reserved single-slice 2D views also retain matching typed color formats, including sRGB. Logical mip sizes use the existing format table; committed textures keep their normal validation path.

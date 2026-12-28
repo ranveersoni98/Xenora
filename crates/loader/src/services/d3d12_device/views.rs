@@ -557,6 +557,27 @@ fn clxxvi_buffer_relative_offset(
     relative.checked_add(element_offset)
 }
 
+fn reserved_color_pair(resource: u32, view: u32) -> bool {
+    // Exact matches still require a known payload size at installation.
+    resource == view || block_view_compatible(resource, view) || matches!(
+        (resource, view),
+        (1, 2..=4) | (5, 6..=8) | (9, 10..=14) | (15, 16..=18)
+        | (23, 24 | 25) | (27, 28..=32) | (33, 34..=38) | (39, 41..=43)
+        | (48, 49..=52) | (53, 54 | 56..=59) | (60, 61..=64)
+        | (90, 87 | 91) | (92, 88 | 93)
+    )
+}
+
+#[test]
+fn reserved_color_pair_preserves_channel_and_depth_boundaries() {
+    for pair in [(27, 29), (39, 41), (53, 56), (90, 87), (9, 10), (60, 61)] {
+        assert!(reserved_color_pair(pair.0, pair.1));
+    }
+    for pair in [(27, 87), (90, 28), (39, 40), (53, 55), (28, 29), (60, 65)] {
+        assert!(!reserved_color_pair(pair.0, pair.1));
+    }
+}
+
 /// Only a typeless BC resource may select between its two typed variants.
 fn block_view_compatible(resource: u32, view: u32) -> bool {
     let family = match view {
@@ -1066,13 +1087,13 @@ fn cxliii_create_raw_srv_x(
             let format = read32(&view_desc, 0);
             let resource_format = read32(&raw, 32);
             let dimension = read32(&view_desc, 4);
-            if experimental && read32(&raw, 0) == 3
-                && (block_view_compatible(resource_format, format)
-                    || (resource_format == format && TextureFormat::from_dxgi(format).is_some()))
+            if experimental
+                && matches!((read32(&raw, 0), dimension), (3, 4 | 5 | 9 | 10) | (4, 8))
+                && reserved_color_pair(resource_format, format)
                 && read64(&raw, 8) == 0
                 && read64(&raw, 36) == 1 && read32(&raw, 44) == 0x105
                 && read32(&raw, 48) == 0x300000
-                && matches!(dimension, 4 | 5 | 9 | 10) && read32(&view_desc, 8) == 5768
+                && read32(&view_desc, 8) == 5768
                 && view_desc[32..40] == [0; 8]
                 && m.uncommitted_gpu_span(read64(&view_desc, 40), 1)
             {
@@ -1086,7 +1107,7 @@ fn cxliii_create_raw_srv_x(
                     .ok_or("invalid reserved texture device")?.handle;
                 decode_view_heap_slot(&o, state, a.rcx, a.r9)
                     .ok_or("invalid reserved texture destination")?;
-                state.graphics.lock().unwrap().record_reserved_texture_2d(
+                state.graphics.lock().unwrap().record_reserved_texture(
                     device, m, read64(&view_desc, 40), format,
                     u32::try_from(read64(&raw, 16)).map_err(|_| "texture width overflow")?,
                     read32(&raw, 24), read16(&raw, 30), read32(&view_desc, 16),

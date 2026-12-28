@@ -234,6 +234,19 @@ impl GuestMemory {
         Some((region.base, region.data.len() as u64))
     }
 
+    /// Metadata-only volume views may reference ordinary guest allocations.
+    /// Require one readable allocation with no physical overlays.
+    pub(crate) fn volume_allocation(&self, base: u64, bytes: usize) -> bool {
+        let Some(end) = base.checked_add(bytes as u64) else { return false };
+        bytes != 0 && self.first_ending_after(base).is_some_and(|(index, r)| {
+            matches!(r.allocation, AllocationKind::Xmem | AllocationKind::Virtual | AllocationKind::Heap(_) | AllocationKind::MappedView)
+                && !r.guard && r.permissions.read && !r.permissions.execute
+                && r.contains(base, bytes)
+                && self.regions.get(index + 1).is_none_or(|next| next.base >= end)
+                && !self.cxxvii_mapped_ranges.iter().any(|(&lo, &(hi, _, _))| base < hi && lo < end)
+        })
+    }
+
     /// Explicit fixture release only; native Xbox release flags remain unknown.
     pub(crate) fn wave49_release_gpu_va(&mut self, base: u64) -> bool {
         if self.cxxvii_mapped_ranges.contains_key(&base)

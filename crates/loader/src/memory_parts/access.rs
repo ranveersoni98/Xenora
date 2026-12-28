@@ -1788,9 +1788,10 @@ impl crate::x86_exec::ExecMemory for SharedExecMemory<'_> {
 }
 
 enum SharedSpan<'a> {
-    Dense(&'a DenseRegion, usize),
+    Dense(&'a DenseRegion, usize, usize),
     Single(usize, usize),
-    Pieces(ResolvedPieces),
+    Walk(usize, u64),
+    Empty,
 }
 
 impl<'a> SharedMemory<'a> {
@@ -1808,9 +1809,11 @@ impl<'a> SharedMemory<'a> {
         len: usize,
         required: &'static str,
     ) -> Result<SharedSpan<'_>, MemoryError> {
-        let pieces = if len == 0 {
+        if len == 0 {
             self.memory.resolve_validated(address, 0, Some(required))?;
-            ResolvedPieces::new()
+            #[cfg(debug_assertions)]
+            self.oracle(address, 0, &[]);
+            Ok(SharedSpan::Empty)
         } else {
             let end = address
                 .checked_add(len as u64)
@@ -1829,24 +1832,36 @@ impl<'a> SharedMemory<'a> {
                 #[cfg(debug_assertions)]
                 self.oracle(address, len, &[(index, offset, len)]);
                 return Ok(match &region.data {
-                    RegionData::Dense(bytes) => SharedSpan::Dense(bytes, offset),
+                    RegionData::Dense(bytes) => SharedSpan::Dense(bytes, offset, index),
                     _ => SharedSpan::Single(index, offset),
                 });
             }
-            let mut pieces = ResolvedPieces::new();
-            self.memory.walk_pieces_from(
-                index,
-                address,
-                end,
-                want,
-                Some(required),
-                |i, offset, take| pieces.push((i, offset, take)),
-            )?;
-            pieces
-        };
+            Ok(SharedSpan::Walk(index, end))
+        }
+    }
+
+    // Keep the eight-piece buffer out of the common span result. Resume
+    // from the already resolved index and validate before touching bytes.
+    #[cold]
+    fn shared_walk(
+        &self,
+        index: usize,
+        address: u64,
+        end: u64,
+        required: &'static str,
+    ) -> Result<ResolvedPieces, MemoryError> {
+        let mut pieces = ResolvedPieces::new();
+        self.memory.walk_pieces_from(
+            index,
+            address,
+            end,
+            want_for(Some(required)),
+            Some(required),
+            |i, offset, take| pieces.push((i, offset, take)),
+        )?;
         #[cfg(debug_assertions)]
-        self.oracle(address, len, pieces.as_slice());
-        Ok(SharedSpan::Pieces(pieces))
+        self.oracle(address, (end - address) as usize, pieces.as_slice());
+        Ok(pieces)
     }
 
     /// Read `dst.len()` bytes at `address`, taking each touched region's own
@@ -1854,16 +1869,44 @@ impl<'a> SharedMemory<'a> {
     /// threads at once; the whole span is resolved (and faults exactly like
     /// the exclusive path) before any byte is copied.
     pub(crate) fn read_bytes(&self, address: u64, dst: &mut [u8]) -> Result<(), MemoryError> {
+        self.read_with_image_span::<false>(address, dst).map(|_| ())
+    }
+
+    /// A shared block permit pins the mapping table. Only expose a span for
+    /// an unambiguous read-only image region: guest stores require write
+    /// permission and loader patches or protection changes require exclusion.
+    #[inline]
+    pub(crate) fn read_with_image_span<const CACHE: bool>(
+        &self,
+        address: u64,
+        dst: &mut [u8],
+    ) -> Result<Option<(*const u8, u64, u64)>, MemoryError> {
         let pieces = match self.shared_span(address, dst.len(), "read")? {
             SharedSpan::Single(index, offset) => {
                 self.memory.regions[index].data.read(offset, dst);
-                return Ok(());
+                return Ok(None);
             }
-            SharedSpan::Dense(bytes, offset) => {
+            SharedSpan::Dense(bytes, offset, index) => {
+                if CACHE {
+                    let regions = &self.memory.regions;
+                    let region = &regions[index];
+                    let base = region.base;
+                    let end = base + bytes.len() as u64;
+                    if !region.permissions.write
+                        && region.allocation == AllocationKind::ImageOrStatic
+                        && (index == 0 || regions[index - 1].base < base)
+                        && regions.get(index + 1).is_none_or(|next| next.base >= end)
+                    {
+                        let guard = bytes.guard();
+                        dst.copy_from_slice(&guard[offset..offset + dst.len()]);
+                        return Ok(Some((guard.as_ptr(), base, end)));
+                    }
+                }
                 bytes.read(offset..offset + dst.len(), dst);
-                return Ok(());
+                return Ok(None);
             }
-            SharedSpan::Pieces(pieces) => pieces,
+            SharedSpan::Walk(index, end) => self.shared_walk(index, address, end, "read")?,
+            SharedSpan::Empty => return Ok(None),
         };
         let mut done = 0;
         for &(index, offset, take) in pieces.as_slice() {
@@ -1872,7 +1915,7 @@ impl<'a> SharedMemory<'a> {
                 .read(offset, &mut dst[done..done + take]);
             done += take;
         }
-        Ok(())
+        Ok(None)
     }
 
     /// Resolve the entire span before taking the backing's write lock.
@@ -1881,11 +1924,15 @@ impl<'a> SharedMemory<'a> {
     /// [`GuestMemory::write_bytes`] does.
     pub(crate) fn write_bytes(&self, address: u64, src: &[u8]) -> Result<(), MemoryError> {
         match self.shared_span(address, src.len(), "write")? {
-            SharedSpan::Dense(bytes, offset) => bytes.write(offset..offset + src.len(), src),
+            SharedSpan::Dense(bytes, offset, _) => bytes.write(offset..offset + src.len(), src),
             SharedSpan::Single(index, offset) => {
                 self.write_shared_pieces(address, src, &[(index, offset, src.len())])?;
             }
-            SharedSpan::Pieces(pieces) => self.write_shared_pieces(address, src, pieces.as_slice())?,
+            SharedSpan::Walk(index, end) => {
+                let pieces = self.shared_walk(index, address, end, "write")?;
+                self.write_shared_pieces(address, src, pieces.as_slice())?;
+            }
+            SharedSpan::Empty => self.write_shared_pieces(address, src, &[])?,
         }
         crate::graphics::note_cpu_store(self.memory, address, src.len());
         crate::host_threads::note_guest_store(address, src.len() as u64);
@@ -1902,13 +1949,15 @@ impl<'a> SharedMemory<'a> {
     /// so the dispatcher retries under an exclusive window.
     pub(crate) fn fill_bytes(&self, address: u64, byte: u8, len: usize) -> Result<(), MemoryError> {
         match self.shared_span(address, len, "write")? {
-            SharedSpan::Dense(bytes, offset) => bytes.fill(offset..offset + len, byte),
+            SharedSpan::Dense(bytes, offset, _) => bytes.fill(offset..offset + len, byte),
             SharedSpan::Single(index, offset) => {
                 self.fill_shared_pieces(address, byte, &[(index, offset, len)])?;
             }
-            SharedSpan::Pieces(pieces) => {
+            SharedSpan::Walk(index, end) => {
+                let pieces = self.shared_walk(index, address, end, "write")?;
                 self.fill_shared_pieces(address, byte, pieces.as_slice())?;
             }
+            SharedSpan::Empty => self.fill_shared_pieces(address, byte, &[])?,
         }
         crate::graphics::note_cpu_store(self.memory, address, len);
         crate::host_threads::note_guest_store(address, len as u64);

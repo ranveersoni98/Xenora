@@ -2243,6 +2243,7 @@ mod root_binding_tests {
                 _bytes: 4096,
                 _width: 64,
                 _height: 64,
+                _depth: 1,
             }),
             None
         );

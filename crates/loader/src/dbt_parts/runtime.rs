@@ -2096,11 +2096,8 @@ extern "C" fn fast_load_probe(ctx: *mut BlockContext, address: u64, size: u64) -
         if !check_guest_address(ctx, address, size as u8) {
             return 0;
         }
-        // Concurrent executor: the inline proof is a bare host pointer kept
-        // for the epoch with no region lock held, so it must never be cached
-        // while two guest threads can execute. Serve this access through the
-        // shared handle (the region's own lock) and leave the mirror cold, so
-        // every emitted inline check misses and comes back here.
+        // Concurrent writes still require the region lock. Only immutable
+        // image reads may populate the block-local read mirror.
         if crate::scheduler::guest_overlap_possible() || (*ctx).shared != 0 {
             return shared_probe_load(ctx, address, size);
         }
@@ -2184,14 +2181,28 @@ fn dense_write_span(
 }
 
 /// Checked scalar load through [`SharedMemory`] for the concurrent executor:
-/// the region's own lock protects the bytes, the span proof stays uncached,
+/// the region's own lock protects the bytes on a miss,
 /// and a fault is recorded exactly as the ordinary load helper records it.
 fn shared_probe_load(ctx: *mut BlockContext, address: u64, size: u64) -> u64 {
     let memory = unsafe { &*(*ctx).memory_ptr };
     let shared = SharedMemory::new(memory);
     let mut buf = [0u8; 8];
-    match shared.read_bytes(address, &mut buf[..size as usize]) {
-        Ok(()) => {
+    match shared.read_with_image_span::<true>(address, &mut buf[..size as usize]) {
+        Ok(span) => {
+            // The shared block permit covers this call and every linked
+            // block using this context. Its mirrors start empty and expire
+            // before the permit drops. Never set the writable tag or put a
+            // shared pointer in the thread-local exclusive probe cache.
+            if let Some((host, base, end)) = span {
+                unsafe {
+                    if (*ctx).shared != 0 && (*ctx).epoch != STOPPED_EPOCH {
+                        (*ctx).fast_guest_base = base;
+                        (*ctx).fast_guest_end = end;
+                        (*ctx).fast_host_base = host as u64;
+                        (*ctx).fast_epoch = (*ctx).epoch;
+                    }
+                }
+            }
             let value = u64::from_le_bytes(buf);
             watch_inline_load(ctx, address, value, size)
         }
@@ -2377,6 +2388,7 @@ mod fast_load_probe_tests {
 
     #[test]
     fn probe_fills_the_cache_and_returns_the_value() {
+        let _exclusive = crate::scheduler::ConcurrentOverride::set(false);
         let mut memory = GuestMemory::new();
         memory
             .map_region_with_data(
@@ -2471,6 +2483,7 @@ mod fast_load_probe_tests {
 
     #[test]
     fn store_probe_writes_marks_writable_and_caches_the_span() {
+        let _exclusive = crate::scheduler::ConcurrentOverride::set(false);
         let mut memory = GuestMemory::new();
         memory
             .map_region_with_data(0x2000, 16, MemoryPermissions::READ_WRITE, &[0u8; 16])
@@ -2503,6 +2516,7 @@ mod fast_load_probe_tests {
 
     #[test]
     fn alternating_spans_keep_independent_load_and_store_proofs() {
+        let _exclusive = crate::scheduler::ConcurrentOverride::set(false);
         let mut memory = GuestMemory::new();
         for base in [0x2000u64, 0x3000, 0x4000] {
             memory
@@ -2546,6 +2560,7 @@ mod fast_load_probe_tests {
 
     #[test]
     fn colliding_spans_evict_and_reprove_without_wrong_bytes() {
+        let _exclusive = crate::scheduler::ConcurrentOverride::set(false);
         let mut memory = GuestMemory::new();
         for base in [0x2000u64, 0xB000] {
             memory
@@ -2571,6 +2586,7 @@ mod fast_load_probe_tests {
 
     #[test]
     fn fresh_context_drops_the_previous_calls_entries() {
+        let _exclusive = crate::scheduler::ConcurrentOverride::set(false);
         let mut memory = GuestMemory::new();
         memory
             .map_region_with_data(0x2000, 16, MemoryPermissions::READ_WRITE, &[9u8; 16])
@@ -3206,7 +3222,29 @@ mod fast_load_probe_tests {
         assert!(!disabled.contains("[guest-word]"), "{disabled}");
     }
 
-    /// In concurrent mode the probes cache no inline span proof: the mirror
+    #[test]
+    fn shared_image_probe_only_mirrors_readable_immutable_bytes() {
+        let mut memory = GuestMemory::new();
+        memory.map_region_with_data(
+            0x2000, 16, MemoryPermissions::READ_EXECUTE, &[1, 2, 3, 4],
+        ).unwrap();
+        memory.map_region(0x2010, 16, MemoryPermissions::READ_WRITE).unwrap();
+        let mut ctx = ctx_for(&mut memory);
+        ctx.shared = 1;
+        assert_eq!(fast_load_probe(&mut ctx, 0x2000, 4), 0x04030201);
+        assert_eq!(ctx.fast_epoch, ctx.epoch);
+        assert_eq!((ctx.fast_guest_base, ctx.fast_guest_end), (0x2000, 0x2010));
+        assert_eq!(ctx.fast_host_base & FAST_WRITABLE_BIT, 0);
+        assert_eq!(fast_load_probe(&mut ctx, 0x2010, 4), 0);
+        assert_eq!(ctx.fast_guest_end, 0x2010);
+        let mut stopped = ctx_for(&mut memory);
+        stopped.shared = 1;
+        stopped.epoch = STOPPED_EPOCH;
+        assert_eq!(fast_load_probe(&mut stopped, 0x2000, 1), 1);
+        assert_eq!(stopped.fast_epoch, 0);
+    }
+
+    /// For writable memory the concurrent probes cache no inline span proof: the mirror
     /// stays cold (so every emitted inline check misses) while the access is
     /// still served correctly through the region-locked shared handle.
     #[test]
@@ -3232,6 +3270,7 @@ mod fast_load_probe_tests {
         }
         assert_eq!(memory.read_u32(0x2004).unwrap(), 0xaabb_ccdd);
         // The exclusive probe still caches, so the gate is what changed.
+        let _exclusive = crate::scheduler::ConcurrentOverride::set(false);
         assert_eq!(fast_load_probe(&mut ctx, 0x2000, 4), 0x4433_2211);
         assert_ne!(ctx.fast_epoch, 0);
     }

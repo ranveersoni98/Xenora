@@ -411,7 +411,7 @@ impl GraphicsContext {
                 return Err(e);
             }
         }
-        self.phoenix_v36_finish_list(
+        self.phoenix_v36_finish_list::<true>(
             queue,
             list,
             &mut st,
@@ -419,5 +419,6 @@ impl GraphicsContext {
             live_memory,
             submission_started_ns,
         )
+        .map(|frame| frame.expect("synchronous list returns its frame"))
     }
 }

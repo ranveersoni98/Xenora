@@ -2,7 +2,7 @@ impl GraphicsContext {
     /// Complete one executed (or cooperatively resumed) command list: publish
     /// its frame, update resource progress counters and retire its in-flight
     /// ownership. Shared by the synchronous executor and the V36 scheduler.
-    fn phoenix_v36_finish_list(
+    fn phoenix_v36_finish_list<const RETURN_FRAME: bool>(
         &mut self,
         queue: GraphicsHandle,
         list: GraphicsHandle,
@@ -10,35 +10,30 @@ impl GraphicsContext {
         backend_id: GraphicsBackendId,
         live_memory: bool,
         submission_started_ns: u64,
-    ) -> Result<ExecutionOutcome, GraphicsError> {
+    ) -> Result<Option<ExecutionOutcome>, GraphicsError> {
         // Each frame keeps the viewport of the draw that produced its pixels.
         let has_rendered_output = st.rendered_output.is_some();
-        let ((width, height), out) = st.rendered_output.take().unwrap_or_else(|| {
-            let total = st.viewport.0 * st.viewport.1;
-            (st.viewport, st.clear_color.repeat(total))
-        });
 
         // Store into last presentation only for offscreen/non-swapchain contexts;
         // swapchain contexts publish explicitly on SwapChain::Present/Present1.
         let publish_presentation = self.swapchains.is_empty()
             && (!live_memory || has_rendered_output)
             && (!st.phoenix_v18_attachment_work || has_rendered_output);
-        if publish_presentation {
-            // Refill the retained presentation buffer in place instead of
-            // cloning `out` (a fresh full-frame allocation: 33,177,600 bytes
-            // at 3840x2160, plus dropping the old buffer's allocation after
-            // assignment). Steady state this is one memcpy and no allocation;
-            // `out` still moves into the returned outcome below, so the one
-            // unavoidable copy into presentation storage remains. The copy
-            // runs under the lock (readers still only ever observe a complete
-            // old or new frame, exactly as the field-assignment version
-            // guaranteed); a poisoned lock leaves the presentation untouched
-            // exactly as before.
+        // Queue retirement alone needs no synthetic clear-color buffer.
+        let mut frame = st.rendered_output.take().or_else(|| {
+            (RETURN_FRAME || publish_presentation).then(|| {
+                (st.viewport, st.clear_color.repeat(st.viewport.0 * st.viewport.1))
+            })
+        });
+        if publish_presentation && let Some(((width, height), out)) = &mut frame {
             if let Ok(mut pres) = self.last_presentation.lock() {
-                pres.pixels.resize(out.len(), 0);
-                pres.pixels.copy_from_slice(&out);
-                pres.width = width;
-                pres.height = height;
+                if RETURN_FRAME {
+                    pres.pixels.clone_from(out);
+                } else {
+                    std::mem::swap(&mut pres.pixels, out);
+                }
+                pres.width = *width;
+                pres.height = *height;
                 pres.frame_index += 1;
                 pres.draw_count = st.draw_count;
                 pres.backend = Some(backend_id);
@@ -92,13 +87,17 @@ impl GraphicsContext {
         self.milestone_draws_total = self
             .milestone_draws_total
             .saturating_add(u64::try_from(st.draw_count).unwrap_or(u64::MAX));
-        Ok(ExecutionOutcome {
+        if !RETURN_FRAME {
+            return Ok(None);
+        }
+        let ((width, height), out) = frame.expect("synchronous submission retains its frame");
+        Ok(Some(ExecutionOutcome {
             backend: backend_id,
             pixels: out,
             width,
             height,
             draw_count: st.draw_count,
-        })
+        }))
     }
 }
 #[cfg(test)]

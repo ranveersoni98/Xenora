@@ -8,6 +8,18 @@ exact revision and known limitations.
 
 ### Changed
 
+- Volume metadata accepts readable, non-executable guest allocations and mapped views when one region covers the payload without physical overlays.
+
+- Probe tests select exclusive execution explicitly when checking writable span caching, independent of the default thread mode.
+
+- Direct execution can reuse a checked read-only image span within one translated block chain. Writable mappings and overlapping successors stay on the locked path.
+
+- Shared memory accesses now return a compact region result. Only split or faulting spans enter the full piece walk.
+
+- Full-viewport clears and copies reuse frame storage or transfer the copy buffer directly. Partial sources retain clear-color padding.
+
+- Queue retirement skips unused clear-color frames and moves rendered pixels into presentation storage when the caller needs no separate copy.
+
 - Shared dense memory reads select fixed-size copies for 1-, 2-, 4- and 8-byte loads before taking the region read lock. Writable regions retain the same synchronization.
 - Display composition skips blending fully zeroed overlay buffers after validating every plane. Nonzero premultiplied colors still contribute at zero alpha.
 
@@ -21,6 +33,8 @@ exact revision and known limitations.
 - Graphics submissions with flags `3` no longer signal unrelated guest events when a sequential submission token matches a handle. Explicit fence notifications remain unchanged. The full console token contract remains unverified.
 
 ### Added
+
+- Experimental single-mip RGBA16F volume views retain depth and validate the logical payload against live backing. Tiled volume layout and sampling remain unsupported.
 
 - Filtered event traces identify the host signal caller and thread. Offset read traces include the completion event, request address and guest thread.
 

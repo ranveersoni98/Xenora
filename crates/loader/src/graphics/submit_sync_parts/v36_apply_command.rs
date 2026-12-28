@@ -1,3 +1,38 @@
+impl PhoenixV36ExecState {
+    /// Copy only the visible rows. A full-width source covering the viewport
+    /// replaces every pixel, so no clear-color initialization is needed.
+    fn capture_target(&mut self, source: &[u8], width: usize) {
+        let (w, h) = self.viewport;
+        let bytes = w * h * 4;
+        let frame = if width == w && source.len() >= bytes {
+            let mut frame = self.rendered_output.take().map(|(_, v)| v).unwrap_or_default();
+            frame.clear();
+            frame.extend_from_slice(&source[..bytes]);
+            frame
+        } else {
+            let mut frame = self.clear_color.repeat(w * h);
+            GraphicsContext::copy_rgba_rows(source, width, &mut frame, w);
+            frame
+        };
+        self.rendered_output = Some((self.viewport, frame));
+    }
+}
+
+#[test]
+fn capture_target_reuses_full_frame_and_pads_short_rows() {
+    let mut state = PhoenixV36ExecState::new();
+    state.viewport = (2, 2);
+    state.clear_color = [9; 4];
+    state.capture_target(&[1; 24], 2);
+    let old = state.rendered_output.as_ref().unwrap().1.as_ptr();
+    state.capture_target(&[2; 16], 2);
+    let (_, pixels) = state.rendered_output.as_ref().unwrap();
+    assert_eq!(pixels.as_ptr(), old);
+    assert_eq!(pixels, &[2; 16]);
+    state.capture_target(&[3; 8], 1);
+    assert_eq!(state.rendered_output.unwrap().1, [[3; 4], [9; 4]].concat().repeat(2));
+}
+
 #[cfg(test)]
 std::thread_local! {
     /// Draw-arm active-pipeline resolutions, counted per thread so parallel
@@ -326,9 +361,7 @@ impl GraphicsContext {
                 if st.target_handle == Some(*target) {
                     st.pending_clear = false;
                     let width = resource.desc.width as usize;
-                    let mut frame = st.clear_color.repeat(st.viewport.0 * st.viewport.1);
-                    Self::copy_rgba_rows(&resource.data, width, &mut frame, st.viewport.0);
-                    st.rendered_output = Some((st.viewport, frame));
+                    st.capture_target(&resource.data, width);
                 }
             }
             GraphicsCommand::CopyBufferRegion {
@@ -420,9 +453,11 @@ impl GraphicsContext {
                 {
                     st.pending_clear = false;
                     let width = dst_resource.desc.width as usize;
-                    let mut frame = st.clear_color.repeat(st.viewport.0 * st.viewport.1);
-                    Self::copy_rgba_rows(&dst_resource.data, width, &mut frame, st.viewport.0);
-                    st.rendered_output = Some((st.viewport, frame));
+                    if width == st.viewport.0 && buf.len() == width * st.viewport.1 * 4 {
+                        st.rendered_output = Some((st.viewport, buf));
+                    } else {
+                        st.capture_target(&dst_resource.data, width);
+                    }
                 }
             }
             GraphicsCommand::CopyBufferToTextureMip {

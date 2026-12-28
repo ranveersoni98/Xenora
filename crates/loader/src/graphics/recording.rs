@@ -3001,6 +3001,7 @@ impl GraphicsContext {
         bytes: u64,
         width: u32,
         height: u32,
+        depth: u16,
         format: u32,
         dimension: u32,
         dest: CpuDescriptorHandle,
@@ -3013,9 +3014,13 @@ impl GraphicsContext {
         // bytes from the surface allocation, base at the Alloc2X-promised
         // 0x100 alignment) uses the same descriptor kind; backing existence
         // below still gates admission. The original 1x1 cases still pass.
+        let volume = dimension == 4 && format == 10
+            && (1..=2048).contains(&width) && (1..=2048).contains(&height)
+            && (1..=2048).contains(&depth)
+            && bytes == u64::from(width) * u64::from(height) * u64::from(depth) * 8;
         if !matches!(dimension, 3 | 4)
             || !(matches!(format, 29 | 30 | 41 | 42 | 43 | 87 | 91)
-                || (dimension == 4 && format == 28))
+                || (dimension == 4 && format == 28) || volume)
             || address == 0
             || address % 0x100 != 0
             || bytes == 0
@@ -3030,7 +3035,12 @@ impl GraphicsContext {
         }
         if !memory.cxxviii_is_physical_span(address, bytes)
             && memory.clxxvii_sparse_backing(address, bytes).is_none()
+            && !(volume && memory.volume_allocation(address, bytes as usize))
         {
+            if volume {
+                eprintln!("[volume-srv] rejected {address:#x}+{bytes:#x} start={:?} last={:?}",
+                    memory.query_memory(address), memory.query_memory(address + bytes - 1));
+            }
             return Err(GraphicsError::InvalidDescriptor);
         }
         memory.validate_access(address, bytes as usize, "read")?;
@@ -3044,6 +3054,7 @@ impl GraphicsContext {
                 _bytes: bytes,
                 _width: width,
                 _height: height,
+                _depth: depth,
             },
             Some(device),
         )

@@ -316,7 +316,7 @@ impl GraphicsContext {
                     // instead of poisoning the queue (see preflight).
                     let mut st = state.unwrap_or_else(PhoenixV36ExecState::new);
                     let backend_id = self.backend_id;
-                    if let Err(e) = self.phoenix_v36_finish_list(
+                    if let Err(e) = self.phoenix_v36_finish_list::<false>(
                         queue,
                         list,
                         &mut st,
@@ -404,7 +404,7 @@ impl GraphicsContext {
                             if cursor == len {
                                 drop(ctx);
                                 let backend_id = self.backend_id;
-                                if let Err(e) = self.phoenix_v36_finish_list(
+                                if let Err(e) = self.phoenix_v36_finish_list::<false>(
                                     queue,
                                     list,
                                     &mut st,

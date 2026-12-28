@@ -3735,6 +3735,7 @@ enum Descriptor {
         _bytes: u64,
         _width: u32,
         _height: u32,
+        _depth: u16,
     },
     SparseR16UintSrv {
         _allocation_base: u64,

@@ -1,3 +1,51 @@
+// A single-level RGBA16F volume has eight logical bytes per texel.
+// This validates metadata only; the console's tiled footprint is unknown.
+fn volume_srv_payload(raw: &[u8; 56], view: &[u8; 48]) -> Option<u64> {
+    let width = read64(raw, 16);
+    let height = u64::from(read32(raw, 24));
+    let depth = u64::from(read16(raw, 28));
+    if read32(raw, 0) != 4
+        || read64(raw, 8) != 0
+        || ![width, height, depth].iter().all(|v| (1..=2048).contains(v))
+        || read16(raw, 30) != 1
+        || read32(raw, 32) != 10
+        || read32(raw, 36) != 1
+        || read32(raw, 40) != 0
+        || read32(raw, 44) != 0x105
+        || read32(raw, 48) != 0x300000
+        || read32(view, 0) != 10
+        || read32(view, 4) != 8
+        || read32(view, 8) != 5768
+        || read32(view, 16) != 0
+        || read32(view, 20) != 1
+        || view[24..40] != [0; 16]
+        || read64(view, 40) == 0
+        || read64(view, 40) % 4096 != 0
+    {
+        return None;
+    }
+    Some(width * height * depth * 8)
+}
+
+#[test]
+fn volume_srv_counts_all_slices_and_rejects_extra_mips() {
+    let mut raw = [0; 56];
+    let mut view = [0; 48];
+    for (offset, value) in [(0, 4u32), (16, 17), (24, 17), (28, 0x10011),
+        (32, 10), (36, 1), (44, 0x105), (48, 0x300000)] {
+        raw[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    for (offset, value) in [(0, 10u32), (4, 8), (8, 5768), (20, 1), (40, 4096)] {
+        view[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    assert_eq!(volume_srv_payload(&raw, &view), Some(39304));
+    view[20] = 2;
+    assert_eq!(volume_srv_payload(&raw, &view), None);
+    view[20] = 1;
+    raw[28] = 0;
+    assert_eq!(volume_srv_payload(&raw, &view), None);
+}
+
 fn structured_srv_extension_supported(extension: u32) -> bool {
     matches!(extension, 0 | 1 | 0x800100)
 }
@@ -904,6 +952,23 @@ fn cxliii_create_raw_srv_x(
             let mut raw = [0u8; 56];
             raw[..52].copy_from_slice(&resource_desc);
 
+            if experimental && let Some(bytes) = volume_srv_payload(&raw, &view_desc) {
+                let o = objects.lock().unwrap();
+                let device = o.0.get(&a.rcx).filter(|x| x.kind == Kind::Device)
+                    .ok_or("invalid volume SRV device")?.handle;
+                decode_view_heap_slot(&o, state, a.rcx, a.r9)
+                    .ok_or("invalid volume SRV destination")?;
+                state.graphics.lock().unwrap().phoenix_v9_create_typed_texture_srv(
+                    device, m, read64(&view_desc, 40), bytes, read64(&raw, 16) as u32,
+                    read32(&raw, 24), read16(&raw, 28), 10, 4, CpuDescriptorHandle(a.r9),
+                ).map_err(|error| {
+                    eprintln!("[volume-srv] dest={:#x} error={error:?}", a.r9);
+                    "volume SRV backing or destination rejected"
+                })?;
+                eprintln!("[volume-srv] recorded base={:#x} bytes={bytes} sampling=unsupported", read64(&view_desc, 40));
+                return Ok(());
+            }
+
             let mode = super::xg_linear_computer::phoenix_v4_surface_mode(&raw)
                 .ok_or("unsupported address texture resource")?;
 
@@ -1038,6 +1103,7 @@ fn cxliii_create_raw_srv_x(
                         bytes,
                         width,
                         height,
+                        read16(&raw, 28),
                         guest_format,
                         read32(&raw, 0),
                         CpuDescriptorHandle(a.r9),

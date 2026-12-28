@@ -1,5 +1,17 @@
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn volume_allocation_requires_live_bounded_storage() {
+        use crate::memory::{GuestMemory, MemoryPermissions};
+        let mut memory = GuestMemory::new();
+        let base = memory.map_xmem_allocation(0, 65536, MemoryPermissions::READ_WRITE).unwrap();
+        assert!(memory.volume_allocation(base + 4096, 39304));
+        assert!(!memory.volume_allocation(base + 65535, 2));
+        assert!(!memory.volume_allocation(u64::MAX, 2));
+        assert!(memory.release_xmem_allocation(base));
+        assert!(!memory.volume_allocation(base, 39304));
+    }
+
     /// CPU proof for the dense-region UMA view: it aliases the region's own
     /// host bytes (no copy), and its keeper keeps those bytes alive after
     /// the whole `GuestMemory` is dropped.

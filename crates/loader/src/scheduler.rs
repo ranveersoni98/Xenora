@@ -1758,8 +1758,8 @@ fn threads_are_concurrent() -> bool {
 
 /// Public-in-crate spelling of [`threads_are_concurrent`] for the DBT runtime
 /// and emitter: while two guest threads may execute at once, lowering that
-/// bypasses `GuestMemory`'s synchronization (inline span proofs, inline
-/// CASAL) must not run.
+/// bypasses `GuestMemory`'s synchronization for writable regions (inline
+/// writable span proofs, inline CASAL) must not run.
 pub(crate) fn concurrent_execution() -> bool {
     #[cfg(test)]
     if let Some(value) = CONCURRENT_OVERRIDE.with(std::cell::Cell::get) {

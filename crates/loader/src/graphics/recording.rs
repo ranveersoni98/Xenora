@@ -242,14 +242,46 @@ fn block_texture_payload_rounds_each_mip_and_rejects_typeless() {
     assert_eq!(reserved_texture_payload(64, 256, 1, 21), None);
 }
 
+fn reserved_texture_slices(
+    dimension: u32, layers: u16, width: u32, height: u32, first: u32, count: u32,
+) -> Option<u32> {
+    if !(1..=2048).contains(&layers) || count == 0 {
+        return None;
+    }
+    let slices = match dimension {
+        4 if layers == 1 && first == 0 && count == 1 => 1,
+        5 => count,
+        9 if width == height && first == 0 && count == 1 => 6,
+        10 if width == height && first % 6 == 0 => count.checked_mul(6)?,
+        _ => return None,
+    };
+    (first.checked_add(slices)? <= u32::from(layers)).then_some(slices)
+}
+
+#[test]
+fn reserved_texture_array_bounds_and_cube_units() {
+    assert_eq!(reserved_texture_slices(5, 53, 32, 32, 0, 53), Some(53));
+    assert_eq!(reserved_texture_payload(32, 32, 4, 98), Some(1360));
+    assert_eq!(reserved_texture_slices(5, 53, 32, 32, 1, 53), None);
+    assert_eq!(reserved_texture_slices(5, 53, 32, 32, 0, 0), None);
+    assert_eq!(reserved_texture_slices(10, 18, 32, 32, 6, 2), Some(12));
+    assert_eq!(reserved_texture_slices(10, 12, 32, 32, 6, 2), None);
+    assert_eq!(reserved_texture_slices(10, 12, 32, 32, 0, u32::MAX), None);
+    assert_eq!(reserved_texture_slices(9, 6, 32, 16, 0, 1), None);
+}
+
 impl GraphicsContext {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_reserved_texture_2d(
         &mut self, device: GraphicsHandle, memory: &GuestMemory, address: u64,
         format: u32, width: u32, height: u32, levels: u16, first: u32, count: u32,
+        dimension: u32, layers: u16, first_slice: u32, view_count: u32,
         dest: CpuDescriptorHandle,
     ) -> Result<(), GraphicsError> {
+        let slice_count = reserved_texture_slices(dimension, layers, width, height, first_slice, view_count)
+            .ok_or(GraphicsError::InvalidDescriptor)?;
         let bytes = reserved_texture_payload(width, height, levels, format)
+            .and_then(|size| size.checked_mul(u64::from(layers)))
             .ok_or(GraphicsError::InvalidDescriptor)?;
         if !self.devices.contains_key(&device) || address == 0 || address % 4096 != 0
             || count == 0 || first.checked_add(count).is_none_or(|end| end > u32::from(levels))
@@ -258,7 +290,8 @@ impl GraphicsContext {
             return Err(GraphicsError::InvalidDescriptor);
         }
         self.write_descriptor(dest, DescriptorHeapType::CbvSrvUav,
-            Descriptor::ReservedTexture2D { address, format, width, height, levels, first, count },
+            Descriptor::ReservedTexture2D { address, format, width, height, levels, first, count,
+                dimension, layers, first_slice, slice_count },
             Some(device))
     }
 }

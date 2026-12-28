@@ -3647,6 +3647,10 @@ enum Descriptor {
     /// the tiled backing and its layout have been resolved.
     #[allow(dead_code)]
     ReservedTexture2D {
+        dimension: u32,
+        layers: u16,
+        first_slice: u32,
+        slice_count: u32,
         address: u64,
         format: u32,
         width: u32,

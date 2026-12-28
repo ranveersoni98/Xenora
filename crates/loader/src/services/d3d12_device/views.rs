@@ -1065,16 +1065,22 @@ fn cxliii_create_raw_srv_x(
 
             let format = read32(&view_desc, 0);
             let resource_format = read32(&raw, 32);
+            let dimension = read32(&view_desc, 4);
             if experimental && read32(&raw, 0) == 3
                 && (block_view_compatible(resource_format, format)
                     || (resource_format == format && TextureFormat::from_dxgi(format).is_some()))
-                && read64(&raw, 8) == 0 && read16(&raw, 28) == 1
+                && read64(&raw, 8) == 0
                 && read64(&raw, 36) == 1 && read32(&raw, 44) == 0x105
                 && read32(&raw, 48) == 0x300000
-                && read32(&view_desc, 4) == 4 && read32(&view_desc, 8) == 5768
-                && view_desc[24..40] == [0; 16]
+                && matches!(dimension, 4 | 5 | 9 | 10) && read32(&view_desc, 8) == 5768
+                && view_desc[32..40] == [0; 8]
                 && m.uncommitted_gpu_span(read64(&view_desc, 40), 1)
             {
+                let (first_slice, view_count) = match dimension {
+                    5 | 10 => (read32(&view_desc, 24), read32(&view_desc, 28)),
+                    _ if view_desc[24..32] == [0; 8] => (0, 1),
+                    _ => return Err("unsupported reserved texture plane or LOD"),
+                };
                 let o = objects.lock().unwrap();
                 let device = o.0.get(&a.rcx).filter(|x| x.kind == Kind::Device)
                     .ok_or("invalid reserved texture device")?.handle;
@@ -1084,7 +1090,8 @@ fn cxliii_create_raw_srv_x(
                     device, m, read64(&view_desc, 40), format,
                     u32::try_from(read64(&raw, 16)).map_err(|_| "texture width overflow")?,
                     read32(&raw, 24), read16(&raw, 30), read32(&view_desc, 16),
-                    read32(&view_desc, 20), CpuDescriptorHandle(a.r9),
+                    read32(&view_desc, 20), dimension, read16(&raw, 28), first_slice, view_count,
+                    CpuDescriptorHandle(a.r9),
                 ).map_err(|_| "reserved texture range or destination rejected")?;
                 return Ok(());
             }

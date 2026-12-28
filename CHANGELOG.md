@@ -52,6 +52,8 @@ exact revision and known limitations.
 
 ### Added
 
+- Reserved texture metadata retains 2D array slices and cube faces. Validation checks the full logical mip chain across all layers and rejects overflowing or out-of-range views.
+
 - Experimental single-slice BC1–BC7 texture descriptors retain typed mip ranges over reserved GPU addresses. Logical block sizes are checked per mip; tiled sampling remains unsupported.
 
 - Experimental single-mip RGBA16F volume views retain depth and validate the logical payload against live backing. Tiled volume layout and sampling remain unsupported.

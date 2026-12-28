@@ -999,6 +999,27 @@ fn cxliii_create_raw_srv_x(
             let mut raw = [0u8; 56];
             raw[..52].copy_from_slice(&resource_desc);
 
+            let format = read32(&raw, 32);
+            if experimental && read32(&raw, 0) == 3 && matches!(format, 70..=84 | 94..=99)
+                && read64(&raw, 8) == 0 && read16(&raw, 28) == 1
+                && read64(&raw, 36) == 1 && read32(&raw, 44) == 0x105
+                && read32(&raw, 48) == 0x300000 && read32(&view_desc, 0) == format
+                && read32(&view_desc, 4) == 4 && read32(&view_desc, 8) == 5768
+                && view_desc[24..40] == [0; 16]
+            {
+                let o = objects.lock().unwrap();
+                let device = o.0.get(&a.rcx).filter(|x| x.kind == Kind::Device)
+                    .ok_or("invalid block texture device")?.handle;
+                decode_view_heap_slot(&o, state, a.rcx, a.r9)
+                    .ok_or("invalid block texture destination")?;
+                state.graphics.lock().unwrap().record_reserved_block_texture(
+                    device, m, read64(&view_desc, 40), format,
+                    u32::try_from(read64(&raw, 16)).map_err(|_| "texture width overflow")?,
+                    read32(&raw, 24), read16(&raw, 30), read32(&view_desc, 16),
+                    read32(&view_desc, 20), CpuDescriptorHandle(a.r9),
+                ).map_err(|_| "reserved block texture range or destination rejected")?;
+                return Ok(());
+            }
             if experimental && let Some(bytes) = volume_srv_payload(&raw, &view_desc) {
                 let o = objects.lock().unwrap();
                 let device = o.0.get(&a.rcx).filter(|x| x.kind == Kind::Device)

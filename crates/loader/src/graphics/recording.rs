@@ -210,6 +210,53 @@ pub fn depth_bounds_allows_fragment(min_depth: f32, max_depth: f32, depth: f32) 
         && depth <= max_depth
 }
 
+fn block_texture_payload(width: u32, height: u32, levels: u16, format: u32) -> Option<u64> {
+    let block_bytes = match format {
+        71 | 72 | 80 | 81 => 8u64,
+        74 | 75 | 77 | 78 | 83 | 84 | 95 | 96 | 98 | 99 => 16,
+        _ => return None,
+    };
+    if !(1..=16384).contains(&width) || !(1..=16384).contains(&height)
+        || levels == 0 || u32::from(levels) > width.max(height).ilog2() + 1
+    {
+        return None;
+    }
+    Some((0..levels).map(|level| {
+        let blocks = |n: u32| u64::from((n >> level).max(1).div_ceil(4));
+        blocks(width) * blocks(height) * block_bytes
+    }).sum())
+}
+
+#[test]
+fn block_texture_payload_rounds_each_mip_and_rejects_typeless() {
+    assert_eq!(block_texture_payload(256, 256, 1, 98), Some(65536));
+    assert_eq!(block_texture_payload(5, 3, 3, 71), Some(32));
+    assert_eq!(block_texture_payload(5, 3, 4, 71), None);
+    assert_eq!(block_texture_payload(256, 256, 1, 97), None);
+    assert_eq!(block_texture_payload(0, 1, 1, 98), None);
+}
+
+impl GraphicsContext {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_reserved_block_texture(
+        &mut self, device: GraphicsHandle, memory: &GuestMemory, address: u64,
+        format: u32, width: u32, height: u32, levels: u16, first: u32, count: u32,
+        dest: CpuDescriptorHandle,
+    ) -> Result<(), GraphicsError> {
+        let bytes = block_texture_payload(width, height, levels, format)
+            .ok_or(GraphicsError::InvalidDescriptor)?;
+        if !self.devices.contains_key(&device) || address == 0 || address % 4096 != 0
+            || count == 0 || first.checked_add(count).is_none_or(|end| end > u32::from(levels))
+            || !memory.uncommitted_gpu_span(address, bytes)
+        {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        self.write_descriptor(dest, DescriptorHeapType::CbvSrvUav,
+            Descriptor::ReservedBlockTexture { address, format, width, height, levels, first, count },
+            Some(device))
+    }
+}
+
 impl GraphicsContext {
     /// Record resource barrier in command list.
     pub fn cmd_resource_barrier(

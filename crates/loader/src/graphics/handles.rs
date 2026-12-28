@@ -3643,6 +3643,18 @@ impl RootSignature {
 /// One filled descriptor.
 #[derive(Clone, Copy, Debug)]
 enum Descriptor {
+    /// Deferred metadata only. No address extraction or sampling until
+    /// the tiled backing and its layout have been resolved.
+    #[allow(dead_code)]
+    ReservedBlockTexture {
+        address: u64,
+        format: u32,
+        width: u32,
+        height: u32,
+        levels: u16,
+        first: u32,
+        count: u32,
+    },
     // V23 non-owning structured buffer view, distinct from raw/typed SRVs.
     PhoenixV23Structured {
         base: u64,

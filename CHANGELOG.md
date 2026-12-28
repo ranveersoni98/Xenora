@@ -42,6 +42,8 @@ exact revision and known limitations.
 
 ### Added
 
+- Experimental single-slice BC1–BC7 texture descriptors retain typed mip ranges over reserved GPU addresses. Logical block sizes are checked per mip; tiled sampling remains unsupported.
+
 - Experimental single-mip RGBA16F volume views retain depth and validate the logical payload against live backing. Tiled volume layout and sampling remain unsupported.
 
 - Filtered event traces identify the host signal caller and thread. Offset read traces include the completion event, request address and guest thread.

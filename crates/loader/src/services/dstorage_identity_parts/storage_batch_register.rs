@@ -875,6 +875,10 @@ pub(super) fn register(
         let service = Arc::clone(state);
         reg.register_with_status(PRIVATE,name,ServiceStatus::Partial,move|a,_,m|{
                 let mut f=shared.lock().expect("storage factory");
+                // The snapshot is shared across lanes. Refresh it on any enqueue
+                // while a lane can be replayed, including a different queue.
+                let replay_pending = !f.storage_batch.held_pages.is_empty()
+                    || !f.storage_batch.deferred_lanes.is_empty();
                 if matches!(slot, 3..=6 | 12) {
                     // Submit (slot 6) refreshes the watchdog capture only
                     // when it can release held page reads or retry a
@@ -887,7 +891,7 @@ pub(super) fn register(
                     // batch, not one per copy.
                     let forced =
                         slot == 6 && f.storage_batch.needs_watchdog_capture(a.rcx);
-                    if slot != 6 || forced {
+                    if (slot != 6 && replay_pending) || forced {
                         capture_watchdog_memory(m, forced);
                     }
                 }
@@ -1051,8 +1055,12 @@ pub(super) fn register(
                                 Command::Copy(transfer)
                             }
                             Err(hr) => {
-                                if ds_trace_enabled() && ds_trace_budget() {
-                                    eprintln!("[DS-ENQUEUE-FAILED] queue={p:#x} hr={hr:#x} tag={:#x}", q(&b, 56));
+                                // The general trace budget can expire before the first bad request.
+                                static FAILURES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                                if FAILURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4
+                                    || (ds_trace_enabled() && ds_trace_budget()) {
+                                    eprintln!("[DS-ENQUEUE-FAILED] queue={p:#x} hr={hr:#x} tag={:#x} options={:#x} destination={:#x} output={} source={:#x} offset={:#x} input={}",
+                                        q(&b, 56), q(&b, 0), q(&b, 8), w(&b, 24), q(&b, 32), q(&b, 40), w(&b, 48));
                                 }
                                 Command::Failed { hr, tag: q(&b, 56) }
                             }
@@ -1200,6 +1208,12 @@ pub(super) fn register(
                     was_empty
                 };
                 if queued_held_page {
+                    // First held request: the factory lock excludes the watchdog
+                    // until both the snapshot and the clock are installed.
+                    // A plain drain that defers captures at the deferral site.
+                    if !replay_pending {
+                        capture_watchdog_memory(m, false);
+                    }
                     f.storage_batch.note_held_page(p, Instant::now());
                 }
                 if let Some((status, index)) = queued_poll_to_clear {
@@ -2713,6 +2727,7 @@ fn ds_plain_submit_does_not_capture_watchdog_memory() {
     let (done, finished) = std::sync::mpsc::channel();
     let submitter = std::thread::spawn(move || {
         let (reg, _shared, _service, mut m) = ds_poll_fixture();
+        assert_eq!(ds_poll_invoke(&reg, &mut m, "QueueEnqueueStatus", 3, 2), Ok(0));
         let result = ds_poll_invoke(&reg, &mut m, "QueueSubmit", 3, 0);
         let _ = done.send(());
         result
@@ -2720,7 +2735,7 @@ fn ds_plain_submit_does_not_capture_watchdog_memory() {
     if finished.recv_timeout(Duration::from_secs(5)).is_err() {
         drop(slot);
         let _ = submitter.join();
-        panic!("Submit blocked on the watchdog slot: a plain Submit attempted a capture");
+        panic!("plain enqueue or Submit blocked on the watchdog slot");
     }
     assert!(
         slot.memory.is_none(),

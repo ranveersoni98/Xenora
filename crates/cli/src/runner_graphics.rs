@@ -2584,7 +2584,10 @@ fn install_metal_backend(
             // uploads natively as R8Unorm (samples as (r,0,0,1), identical
             // to the old [r,0,0,255] CPU expansion), and Rgba16Float decodes
             // only inside the cache-miss closure, so a hit expands nothing.
-            if !matches!(tex.format,TextureFormat::Rgba8Unorm|TextureFormat::R8Unorm|TextureFormat::Rgba16Float|TextureFormat::X32TypelessG8X24Uint|TextureFormat::Bc3Unorm|TextureFormat::Bc7Unorm){return Err(GraphicsError::Unsupported("V46 sampled format"));}
+            if tex.format == TextureFormat::A8Unorm && tex.bytes.len() != tex.format.level_size(tex.width, tex.height) {
+                return Err(GraphicsError::InvalidDescriptor);
+            }
+            if !matches!(tex.format,TextureFormat::Rgba8Unorm|TextureFormat::R8Unorm|TextureFormat::A8Unorm|TextureFormat::Rgba16Float|TextureFormat::X32TypelessG8X24Uint|TextureFormat::Bc3Unorm|TextureFormat::Bc7Unorm){return Err(GraphicsError::Unsupported("V46 sampled format"));}
             let key=sampled_texture_key_with_hash(tex.format,tex.width,tex.height,tex.bytes,tex.sampled_content_hash()).ok_or(GraphicsError::InvalidDescriptor)?;
             let texture=cached_sampled_rgba8_texture(&v44_texture_cache,key,||{
                 if tex.format==TextureFormat::R8Unorm{
@@ -2592,7 +2595,10 @@ fn install_metal_backend(
                 }
                 let expanded;
                 let bytes=match tex.format{
-                    // PHOENIX_V70_FMT10: unpack R10G10B10A2 to the RGBA8 upload format.
+                    TextureFormat::A8Unorm => {
+                        expanded = xenora_loader::graphics::decode_a8_rgba8(tex.bytes);
+                        expanded.as_slice()
+                    }
                     TextureFormat::Rgba16Float=>{expanded=xenora_loader::graphics::decode_rgba16f_rgba8(tex.bytes);expanded.as_slice()},
                     // Stencil plane: expand packed depth-stencil texels to
                     // (0, stencil, 0, 255) so the float-typed sample reads
@@ -3907,6 +3913,8 @@ fn sampled_texture_key_for_level(
         TextureFormat::X32TypelessG8X24Uint => 3,
         TextureFormat::Bc3Unorm => 4,
         TextureFormat::Bc7Unorm => 5,
+        // A8 and R8 have identical source sizes but different sampled channels.
+        TextureFormat::A8Unorm => 6,
         _ => return None,
     };
     let (hash_lo, hash_hi) =
@@ -4733,6 +4741,7 @@ fn sampled_texture_key_codes_stencil_plane_distinctly() {
         (TextureFormat::Rgba16Float, 2),
         (TextureFormat::Bc3Unorm, 4),
         (TextureFormat::Bc7Unorm, 5),
+        (TextureFormat::A8Unorm, 6),
     ] {
         let key = sampled_texture_key_with_hash(format, 2, 2, &bytes, None).unwrap();
         assert_eq!(key.format_code, code);

@@ -8,6 +8,10 @@ exact revision and known limitations.
 
 ### Changed
 
+- Plain DirectStorage enqueues skip the guest memory snapshot when no queue has held or deferred work. The first held page request still captures memory for the watchdog.
+
+- The first four DirectStorage enqueue failures include request sizes, offsets and the error code even when detailed tracing is disabled.
+
 - Reserved color views validate typed formats against their resource family. Volume metadata accounts for decreasing depth at each mip, including compressed volumes with independently rounded blocks per slice. Tiled sampling remains unsupported.
 
 - Reserved 2D descriptors now retain BGRA and BGRX formats, packed color formats and three-channel 32-bit components. Payload validation preserves the view’s format without enabling sampling.
@@ -49,6 +53,8 @@ exact revision and known limitations.
 - Vector instruction rollback reuses the saved scalar registers and captures extended registers once. Event tracing borrows its cached handle filter on each lookup.
 
 ### Fixed
+
+- Native sampled draws accept alpha-only A8 textures and expand them on cache misses. Their cache entries are distinct from red-channel R8 textures with identical bytes.
 
 - `qsort` and `qsort_s` accept arrays up to 64 MiB while retaining the existing 1,048,576-record ceiling. Permutation allocation failures now return a memory fault.
 

@@ -446,14 +446,20 @@ impl GuestMemory {
         if (size as u64) > logical_cap.saturating_sub(logical_used) {
             return Err(MemoryError::AllocationFailed);
         }
-        let sparse_regions = self
-            .regions
-            .iter()
-            .filter(|region| {
-                region.allocation == allocation && matches!(region.data, RegionData::Wave49 { .. })
-            })
-            .count();
-        if sparse_regions >= 262_144 {
+        // A subset cannot reach the cap before the full table does.
+        const SPARSE_LIMIT: usize = 262_144;
+        if self.regions.len() >= SPARSE_LIMIT
+            && self
+                .regions
+                .iter()
+                .filter(|region| {
+                    region.allocation == allocation
+                        && matches!(region.data, RegionData::Wave49 { .. })
+                })
+                .take(SPARSE_LIMIT)
+                .count()
+                == SPARSE_LIMIT
+        {
             return Err(MemoryError::AllocationFailed);
         }
         self.insert_region(
@@ -810,8 +816,10 @@ impl GuestMemory {
     ) -> Result<u64, MemoryError> {
         // Bound retained host storage independently for each allocation kind.
         let allocated = self.dynamic_bytes(allocation);
+        const HEAP_REGION_LIMIT: usize = 262_144;
         if size > clxviii_dynamic_budget(allocation).saturating_sub(allocated)
             || (matches!(allocation, AllocationKind::Heap(_))
+                && self.regions.len() >= HEAP_REGION_LIMIT
                 // PHOENIX_V70_CAPACITY: guest shader warmups materialize
                 // thousands of live COM objects (each a small heap-region
                 // vtable allocation); the former 4096-region count bound
@@ -824,8 +832,9 @@ impl GuestMemory {
                     .filter(|r| {
                         matches!(r.allocation, AllocationKind::Heap(_) | AllocationKind::HostCom)
                     })
+                    .take(HEAP_REGION_LIMIT)
                     .count()
-                    >= 262144)
+                    == HEAP_REGION_LIMIT)
         {
             return Err(MemoryError::AllocationFailed);
         }

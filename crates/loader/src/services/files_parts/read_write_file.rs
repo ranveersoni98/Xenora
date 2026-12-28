@@ -9,6 +9,22 @@ fn read_stream_chunks(
 ) -> std::io::Result<CxiiiGuestRead> {
     let mut scratch = Vec::new();
     for done in (0..transferred).step_by(MAX_TRANSFER) {
+        #[cfg(target_os = "macos")]
+        if let Some((start, length)) = stream_advice(done, transferred)
+            && let Ok(ra_offset) = i64::try_from(position + start as u64)
+        {
+            use std::os::fd::AsRawFd;
+            let advice = libc::radvisory {
+                ra_offset,
+                ra_count: length as i32,
+            };
+            // SAFETY: the borrowed descriptor and Darwin's input structure
+            // live through fcntl. Unsupported filesystems may reject this
+            // hint; only the exact preads below determine guest results.
+            unsafe {
+                libc::fcntl(file.as_raw_fd(), libc::F_RDADVISE, &advice);
+            }
+        }
         let len = (transferred - done).min(MAX_TRANSFER);
         let dst = buffer + done as u64;
         let offset = position + done as u64;
@@ -23,6 +39,19 @@ fn read_stream_chunks(
         }
     }
     Ok(CxiiiGuestRead::Landed)
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn stream_advice_stays_inside_request_and_covers_tail_once() {
+    let chunk = MAX_TRANSFER;
+    assert_eq!(stream_advice(0, chunk), None);
+    let total = 5 * chunk + 7;
+    let ranges: Vec<_> = (0..total)
+        .step_by(chunk)
+        .filter_map(|done| stream_advice(done, total))
+        .collect();
+    assert_eq!(ranges, [(chunk, 4 * chunk), (5 * chunk, 7)]);
 }
 
 /// Transfers file or pipe bytes, including the supported immediate IOCP form.
@@ -560,4 +589,17 @@ pub(super) fn read_write_file_typed(
         persist_guest_file_from_env_traced(&objects, &persisted_path);
     }
     Ok(1)
+}
+
+/// Advise only bytes already requested and validated. Keep at most four
+/// chunks ahead of the current read, including the short final chunk.
+#[cfg(target_os = "macos")]
+fn stream_advice(done: usize, transferred: usize) -> Option<(usize, usize)> {
+    const WINDOW: usize = 4 * MAX_TRANSFER;
+    if !done.is_multiple_of(WINDOW) {
+        return None;
+    }
+    let start = done.checked_add(MAX_TRANSFER)?;
+    let length = transferred.checked_sub(start)?.min(WINDOW);
+    (length != 0).then_some((start, length))
 }

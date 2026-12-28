@@ -1559,6 +1559,18 @@ impl GuestMemory {
     /// reservation spans. Runtime module loading needs the true state of the
     /// address space, not the startup-only static list.
     pub(crate) fn occupied_intervals(&self) -> Vec<(u64, u64)> {
+        let mut union = Vec::with_capacity(
+            self.regions.len()
+                + self.module_reservations.len()
+                + self.wave48_sparse.len()
+                + self.virtual_reservations.len(),
+        );
+        self.visit_occupied_intervals(|start, end| union.push((start, end)));
+        union
+    }
+
+    /// Stream the same union to consumers that only need a single pass.
+    pub(crate) fn visit_occupied_intervals(&self, mut visit: impl FnMut(u64, u64)) {
         // Every source stream is already sorted by start address: regions
         // by base (the table invariant in `memory_parts/access.rs`),
         // module reservations sorted on insert, Wave48 holes kept sorted
@@ -1566,15 +1578,11 @@ impl GuestMemory {
         // inserted by base. Merging the four sorted streams therefore
         // yields the same start order as collecting and sorting, ends
         // need not be sorted, so no collect-and-sort pass is needed.
-        let total = self.regions.len()
-            + self.module_reservations.len()
-            + self.wave48_sparse.len()
-            + self.virtual_reservations.len();
         // Coalesce overlapping and adjacent intervals into their union.
         // Committed module headers and sections lie inside their retained
         // reservation span by design, and the layout planner requires a
         // non-overlapping view of unusable memory.
-        let mut union: Vec<(u64, u64)> = Vec::with_capacity(total);
+        let mut pending: Option<(u64, u64)> = None;
         let (mut region_index, mut module_index, mut wave48_index, mut virtual_index) =
             (0, 0, 0, 0);
         loop {
@@ -1618,14 +1626,20 @@ impl GuestMemory {
                 2 => wave48_index += 1,
                 _ => virtual_index += 1,
             }
-            match union.last_mut() {
+            match pending.as_mut() {
                 Some((_, last_end)) if start <= *last_end => {
                     *last_end = (*last_end).max(end);
                 }
-                _ => union.push((start, end)),
+                _ => {
+                    if let Some((lo, hi)) = pending.replace((start, end)) {
+                        visit(lo, hi);
+                    }
+                }
             }
         }
-        union
+        if let Some((lo, hi)) = pending {
+            visit(lo, hi);
+        }
     }
 }
 

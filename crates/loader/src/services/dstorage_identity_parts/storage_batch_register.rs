@@ -139,6 +139,16 @@ fn ds_expired_scan_due(now: Instant) -> bool {
     }
 }
 
+// File-only zlib uses the staging budget for compressed input. Bound its
+// separate output allocation too; chained formats retain the smaller cap.
+fn request_limit(file_zlib: bool, staging: usize) -> usize {
+    if file_zlib {
+        staging.clamp(MAX_COPY, 32 * 1024 * 1024)
+    } else {
+        MAX_COPY
+    }
+}
+
 fn request(
     f: &mut Factory,
     memory: &GuestMemory,
@@ -200,10 +210,11 @@ fn request(
     // and range checks happen at execute time (`write_output`, and the
     // drain's range check), so a request whose destination is mapped
     // by Submit time succeeds instead of failing at enqueue.
+    let limit = request_limit(!mem && zlib && bcpack == 0, f.staging_size);
     if mem != lane.memory_source
         || q(b, 16) != 0
-        || !(1..=MAX_COPY).contains(&input)
-        || !(1..=MAX_COPY).contains(&output)
+        || !(1..=limit).contains(&input)
+        || !(1..=limit).contains(&output)
         || intermediate > MAX_COPY
         // A plain copy must fit its destination; a shorter source is a
         // successful short copy (the tail stays unwritten). Compressed
@@ -935,10 +946,9 @@ pub(super) fn register(
                 // only when no held read remains queued (or on
                 // clear after a draining release), so no clock
                 // means no held reads and the O(commands) count
-                // scan is skipped per enqueue while a plain batch
-                // is being built. The count still runs (and still
-                // decides) whenever a clock is open.
-                let mut held_pages_pending=f.storage_batch.held_pages.contains_key(&p)&&f.storage_batch.held_page_count(p)>0;
+                // scan is skipped for plain batches. With a clock,
+                // stop at the first held copy even on long lanes.
+                let mut held_pages_pending=f.storage_batch.held_pages.contains_key(&p)&&f.storage_batch.has_held_page(p);
                 if matches!(slot, 3..=5 | 12)
                     && held_pages_pending
                     && f.storage_batch.queues.get(&p).is_some_and(|lane|!lane.closed)
@@ -1298,10 +1308,10 @@ fn guest_memory_fingerprint(m: &GuestMemory) -> u64 {
         hash ^= value;
         hash = hash.wrapping_mul(PRIME);
     };
-    for (start, end) in m.occupied_intervals() {
+    m.visit_occupied_intervals(|start, end| {
         mix(start);
         mix(end);
-    }
+    });
     hash
 }
 
@@ -1992,6 +2002,18 @@ fn ds_status_observed_once_per_completion_and_reset_on_reenqueue() {
 /// >2 s poll release. BCPack requests (bits 1-4) enqueue normally and
 /// decode at execute; only the formats with no decoder (2 and 8-15)
 /// stay NOT_IMPL.
+#[cfg(test)]
+#[test]
+fn ds_file_zlib_limit_tracks_staging_up_to_32_mib() {
+    const MIB: usize = 1024 * 1024;
+    let limit = request_limit(true, 32 << 20);
+    assert!((1..=limit).contains(&18_412_913));
+    assert_eq!(limit, 32 * MIB);
+    assert_eq!(request_limit(true, 64 << 20), 32 * MIB);
+    assert_eq!(request_limit(true, 16 << 20), 16 * MIB);
+    assert_eq!(request_limit(false, 32 << 20), 16 * MIB);
+}
+
 #[cfg(test)]
 #[test]
 fn ds_page_requests_enqueue_held_and_bcpack_requests_enqueue() {

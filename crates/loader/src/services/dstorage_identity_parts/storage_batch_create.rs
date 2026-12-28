@@ -1026,6 +1026,14 @@
                 .or_insert(HeldPages { since: now });
         }
 
+        fn has_held_page(&self, queue: u64) -> bool {
+            self.queues.get(&queue).is_some_and(|lane| {
+                lane.commands.iter().any(|command| {
+                    matches!(command, Command::Copy(t) if t.is_held_page())
+                })
+            })
+        }
+
         /// Number of held page reads currently queued on `queue`,
         /// counted structurally from the queued commands.
         pub(super) fn held_page_count(&self, queue: u64) -> usize {
@@ -1056,7 +1064,7 @@
             if now.checked_duration_since(held.since).unwrap_or_default() < hold {
                 return false;
             }
-            self.held_page_count(queue) > 0
+            self.has_held_page(queue)
         }
 
         /// Queues whose held batch clock has expired by `now`:
@@ -1095,7 +1103,7 @@
             expiries.sort_unstable();
             expiries
                 .into_iter()
-                .find(|(_, queue)| self.held_page_count(*queue) > 0)
+                .find(|(_, queue)| self.has_held_page(*queue))
                 .map(|(expiry, _)| expiry)
         }
 
@@ -1107,7 +1115,7 @@
         /// them, the structural count stays nonzero, and the clock
         /// (correctly) survives with them.
         pub(super) fn forget_held_page_if_none_queued(&mut self, queue: u64) {
-            if self.held_page_count(queue) == 0 {
+            if !self.has_held_page(queue) {
                 self.held_pages.remove(&queue);
             }
         }
@@ -1294,7 +1302,7 @@
         /// for their release, or a deferred drain awaiting retry. A Submit
         /// with neither has no use for a fresh capture.
         pub(super) fn needs_watchdog_capture(&self, queue: u64) -> bool {
-            self.held_page_count(queue) > 0 || self.deferred_lanes.contains_key(&queue)
+            self.has_held_page(queue) || self.deferred_lanes.contains_key(&queue)
         }
 
         /// Forget a lane's deferred flag (queue removed, cancelled

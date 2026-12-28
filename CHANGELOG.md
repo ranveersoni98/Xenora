@@ -8,6 +8,10 @@ exact revision and known limitations.
 
 ### Changed
 
+- Large streamed reads on macOS request bounded read-ahead. Storage watchdog checks avoid temporary interval lists and stop at the first held page. Heap and sparse allocation checks skip redundant counts when the full region table is below the cap.
+
+- Native draws with a completely zeroed RGBA8 input use a transparent attachment clear instead of uploading the same pixels. The draw still executes.
+
 - Scatter unmapping now groups contiguous pages and compacts physical storage once per batch. First-fit allocation avoids rebuilding the full reservation list, and translated code validation reuses the read-only image pointer while still comparing instruction bytes. End-to-end startup gains remain unmeasured.
 
 - Plain DirectStorage enqueues skip the guest memory snapshot when no queue has held or deferred work. The first held page request still captures memory for the watchdog.
@@ -55,6 +59,8 @@ exact revision and known limitations.
 - Vector instruction rollback reuses the saved scalar registers and captures extended registers once. Event tracing borrows its cached handle filter on each lookup.
 
 ### Fixed
+
+- DirectStorage file requests using zlib alone can now accept up to 32 MiB of input and output with a matching staging configuration. Other copy formats retain the 16 MiB limit.
 
 - Native sampled draws accept alpha-only A8 textures and expand them on cache misses. Their cache entries are distinct from red-channel R8 textures with identical bytes.
 

@@ -2647,7 +2647,15 @@ fn install_metal_backend(
         let samplers:Vec<_>=native_samplers.iter().map(|(slot,sampler)|xenora_metal::MetalSamplerBinding{stage:xenora_metal::MetalResourceStage::Fragment,slot:*slot,sampler}).collect();
         let attachments: Vec<_> = std::iter::once(draw.initial)
             .chain(draw.additional.iter().copied().map(Some))
-            .map(|initial| xenora_metal::PreparedColorAttachment { clear: draw.clear, initial, retained: None })
+            .enumerate()
+            .map(|(index, initial)| {
+                let rgba8 = desc.color_formats.get(index) == Some(&xenora_metal::PreparedRenderTargetFormat::Rgba8Unorm);
+                if rgba8 && initial.is_some_and(|bytes| zero_rgba_seed(bytes, draw.viewport)) {
+                    xenora_metal::PreparedColorAttachment { clear: [0; 4], initial: None, retained: None }
+                } else {
+                    xenora_metal::PreparedColorAttachment { clear: draw.clear, initial, retained: None }
+                }
+            })
             .collect();
         v44_render_gpu.render_with_prepared_color_targets(prepared,&vertex,&constants,None,draw.vertex_count,1,
             [draw.viewport.0,draw.viewport.1],&attachments,&textures,&samplers,None,depth,stencil).map_err(backend_error)
@@ -4722,6 +4730,31 @@ fn phoenix_v39_explicit_abi_contract() {
     );
     assert!(phoenix_v39_exact_pixels(vec![0; 63], 64).is_err());
     assert!(phoenix_v39_exact_pixels(vec![0; 65], 64).is_err());
+}
+
+// A transparent clear initializes the same bytes as a full zero RGBA8 upload.
+// Leave malformed lengths to the backend's normal validation.
+fn zero_rgba_seed(bytes: &[u8], (width, height): (usize, usize)) -> bool {
+    const ZERO: [u8; 4096] = [0; 4096];
+    !bytes.is_empty()
+        && width.checked_mul(height).and_then(|n| n.checked_mul(4)) == Some(bytes.len())
+        && bytes.chunks(ZERO.len()).all(|chunk| chunk == &ZERO[..chunk.len()])
+}
+
+#[cfg(test)]
+#[test]
+fn zero_rgba_seed_requires_every_channel_and_exact_extent() {
+    let mut seed = vec![0; 4100];
+    assert!(zero_rgba_seed(&seed, (1025, 1)));
+    assert!(!zero_rgba_seed(&seed, (1024, 1)));
+    assert!(!zero_rgba_seed(&seed, (1026, 1)));
+    assert!(!zero_rgba_seed(&seed, (usize::MAX, 2)));
+    assert!(!zero_rgba_seed(&[], (0, 0)));
+    for i in [0, 2049, 4094, 4099] {
+        seed[i] = 1;
+        assert!(!zero_rgba_seed(&seed, (1025, 1)));
+        seed[i] = 0;
+    }
 }
 
 #[cfg(test)]

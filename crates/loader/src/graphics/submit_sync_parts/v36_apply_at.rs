@@ -10,13 +10,8 @@ impl GraphicsContext {
     /// `self.command_lists`, that borrow ends, and the (moved, unchanged)
     /// arm body runs on the owned payload — the same borrow split the
     /// callers' clone bought, without copying the whole command enum.
-    /// Every other variant keeps the historical clone-and-apply path in
-    /// `phoenix_v36_apply_command`: memory waits/writes, clears, copies
-    /// and resolves (their bodies interleave `ctx`, `self` and live
-    /// guest-memory access), root-signature/table binds, every draw,
-    /// and the `Vec`-carrying variants (`DrawAbiGeometry`,
-    /// `SetDescriptorHeaps`, `SetGraphicsRoot32BitConstants`), whose
-    /// clone allocates and is left exactly as it was.
+    /// Root bindings borrow the command directly. Remaining variants
+    /// use the owned clone path for mutable access to the context.
     fn phoenix_v36_apply_command_at(
         &mut self,
         ctx: &mut PhoenixV36ExecCtx<'_>,
@@ -40,6 +35,7 @@ impl GraphicsContext {
             }
         }
         enum CopyPayload {
+            BindingApplied,
             SetProvisionedDxilPipeline {
                 id: u32,
             },
@@ -131,6 +127,13 @@ impl GraphicsContext {
             let commands = &self.command_lists.get(&list).unwrap().commands;
             let cmd = &commands[command_index];
             let payload = match cmd {
+                GraphicsCommand::SetDescriptorHeaps { .. }
+                | GraphicsCommand::SetGraphicsRootSignature { .. }
+                | GraphicsCommand::SetGraphicsRootDescriptorTable { .. }
+                | GraphicsCommand::SetGraphicsRoot32BitConstants { .. } => {
+                    self.apply_root_binding(ctx, st, cmd)?;
+                    Some(CopyPayload::BindingApplied)
+                }
                 GraphicsCommand::SetProvisionedDxilPipeline { id } => {
                     Some(CopyPayload::SetProvisionedDxilPipeline { id: *id })
                 }
@@ -264,6 +267,7 @@ impl GraphicsContext {
         };
         if let Some(payload) = payload {
             match payload {
+                CopyPayload::BindingApplied => {}
                 CopyPayload::SetProvisionedDxilPipeline { id } => {
                     st.dxil_id = Some(id);
                 }

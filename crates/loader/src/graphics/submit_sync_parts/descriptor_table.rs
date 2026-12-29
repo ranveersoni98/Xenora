@@ -443,6 +443,20 @@ impl GraphicsContext {
                     // empty slots; an in-range miss has nothing to check.
                     continue;
                 };
+                if matches!(
+                    descriptor,
+                    Descriptor::Rgba16Float33VolumeUav { .. }
+                        | Descriptor::SparseTypedTextureSrv {
+                            _dimension: 4,
+                            _format: 10,
+                            _width: 33,
+                            _height: 33,
+                            _depth: 33,
+                            ..
+                        }
+                ) {
+                    return Err(GraphicsError::Unsupported("RGBA16F volume execution"));
+                }
                 let Some(resource) = Self::descriptor_view_resource(descriptor) else {
                     continue;
                 };
@@ -957,6 +971,32 @@ impl GraphicsContext {
 mod root_binding_tests {
     use super::*;
 
+    #[test]
+    fn volume_lut_requires_full_backing_and_cannot_execute() {
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        let heap = g.create_com_descriptor_heap_at(device, 0, 2, true, Some(0x20_000)).unwrap();
+        let mut memory = crate::memory::GuestMemory::new();
+        memory.wave48_configure_gpu_va(3).unwrap();
+        let base = memory.wave48_reserve_gpu_va(0, 5 * 65536).unwrap();
+        let dest = CpuDescriptorHandle(0x20_000);
+        g.record_lut_uav(device, &memory, base, 32, 1, dest).unwrap();
+        assert!(g.record_lut_uav(device, &memory, base + 65536, 0, 1, dest).is_err());
+        assert!(matches!(g.descriptor_heaps[&heap.id].slots.get(0),
+            Some(Descriptor::Rgba16Float33VolumeUav { _first_w: 32, _w_size: 1, .. })));
+        g.phoenix_v9_create_typed_texture_srv(
+            device, &memory, base, 287496, 33, 33, 33, 10, 4, CpuDescriptorHandle(0x20_020),
+        ).unwrap();
+        for (slot, kind) in [(0, 1), (1, 0)] {
+            let range = Rts0Range { kind, count: 1, register: 0, space: 0, flags: 0, offset: 0 };
+            assert!(matches!(
+                g.check_table_descriptors_live(&g.descriptor_heaps[&heap.id], &[range], slot),
+                Err(GraphicsError::Unsupported("RGBA16F volume execution"))
+            ));
+        }
+        assert!(memory.read_u8(base).is_err());
+    }
+
     fn root_table_and_constants_model(constant_count: u32) -> Rts0RootSignature {
         Rts0RootSignature {
             version: 2,
@@ -1011,6 +1051,22 @@ mod root_binding_tests {
         // One past the last slot and an address in no heap fail closed.
         assert_eq!(g.decode_root_table_base(0x20_000 + 4 * 32), None);
         assert_eq!(g.decode_root_table_base(0x60_000), None);
+    }
+
+    #[test]
+    fn pooled_root_lookup_reuses_decode_until_heap_destruction() {
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        let heap = g.create_com_descriptor_heap(device, 0, 4, true).unwrap();
+        let base = g.gpu_descriptor_handle_for_heap_start(heap).unwrap();
+        let before = remirror_decode_count();
+        for _ in 0..3 {
+            assert_eq!(g.decode_root_table_base(base.0), Some((heap.id, 0, base)));
+        }
+        assert_eq!(remirror_decode_count() - before, 1);
+        g.destroy_descriptor_heap(heap).unwrap();
+        assert_eq!(g.decode_root_table_base(base.0), None);
+        assert_eq!(remirror_decode_count() - before, 2);
     }
 
     /// End to end through the root-bind arms: a console-form table base is

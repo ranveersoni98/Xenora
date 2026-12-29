@@ -454,7 +454,7 @@ pub(crate) struct SampledHashCheckState {
     /// Observed content changes, monotonic.
     pub observed_writes: u64,
     /// `observed_writes` already published into the resource's
-    /// `guest_write_epoch` (see `publish_observed_guest_writes`).
+    /// `guest_write_epoch` (see `take_observed_guest_writes`).
     pub published_writes: u64,
     /// A descriptor heap named this resource through a UAV: a dispatch
     /// may rewrite it, so it is never treated as a movie plane again.
@@ -981,7 +981,7 @@ struct CpuWriteRange {
 
 struct CpuWriteScope {
     memory: usize,
-    ranges: Vec<CpuWriteRange>,
+    ranges: Arc<Vec<CpuWriteRange>>,
     dirty: bool,
 }
 
@@ -1011,52 +1011,18 @@ struct ParallelWriteRange {
     stores: std::sync::atomic::AtomicU64,
 }
 
-struct ParallelWriteTable {
+pub(crate) struct ParallelWriteTable {
     ranges: Vec<ParallelWriteRange>,
-}
-
-/// Latest counted-store table published by an exclusive slice. Parallel
-/// slices read it through the thread-local cache below.
-static PARALLEL_WRITE_TABLE: Mutex<Option<Arc<ParallelWriteTable>>> = Mutex::new(None);
-
-/// Bumped whenever [`PARALLEL_WRITE_TABLE`] is replaced, so a slice's cached
-/// table is refreshed instead of counting into an abandoned one.
-static PARALLEL_WRITE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-thread_local! {
-    /// `(epoch, table)` cached per slice thread: the epoch check is one
-    /// atomic load per store, and the mutex is taken only on a refresh.
-    static PARALLEL_WRITES: std::cell::RefCell<Option<(u64, Option<Arc<ParallelWriteTable>>)>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-/// The shared counted-store table for this slice thread, refreshing the
-/// thread-local cache when a newer table was published.
-fn parallel_write_table() -> Option<Arc<ParallelWriteTable>> {
-    let epoch = PARALLEL_WRITE_EPOCH.load(std::sync::atomic::Ordering::Acquire);
-    PARALLEL_WRITES.with_borrow_mut(|slot| {
-        if let Some((cached, table)) = slot
-            && *cached == epoch
-        {
-            return table.as_ref().map(Arc::clone);
-        }
-        let table = PARALLEL_WRITE_TABLE
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .as_ref()
-            .map(Arc::clone);
-        *slot = Some((epoch, table.clone()));
-        table
-    })
+    dirty: std::sync::atomic::AtomicBool,
 }
 
 /// Count one store from a parallel wave slice against the shared table.
 /// The overlap walk mirrors [`note_cpu_store`]'s exclusive-scope path: the
 /// prefix maxima reject gaps between disjoint spans, and only ranges the
 /// store actually overlaps are advanced.
-fn note_parallel_cpu_store(address: u64, len: u64) {
+fn note_parallel_cpu_store(memory: &GuestMemory, address: u64, len: u64) {
     use std::sync::atomic::Ordering::Relaxed;
-    let Some(table) = parallel_write_table() else {
+    let Some(table) = &memory.parallel_writes else {
         return;
     };
     let ranges = &table.ranges;
@@ -1077,8 +1043,8 @@ fn note_parallel_cpu_store(address: u64, len: u64) {
         if range.prefix_end <= address {
             break;
         }
-        if address < range.end {
-            range.stores.fetch_add(1, Relaxed);
+        if address < range.end && range.stores.fetch_add(1, Relaxed) == 0 {
+            table.dirty.store(true, std::sync::atomic::Ordering::Release);
         }
     }
 }
@@ -1086,8 +1052,9 @@ fn note_parallel_cpu_store(address: u64, len: u64) {
 /// Publish an exclusive slice's range snapshot for parallel slices to count
 /// into, replacing the previous table. The caller holds the graphics lock and
 /// has already folded the old counters, so no count is lost.
-fn publish_parallel_write_table(ranges: &[CpuWriteRange]) {
-    let table = ParallelWriteTable {
+fn parallel_write_table(ranges: &[CpuWriteRange]) -> Arc<ParallelWriteTable> {
+    Arc::new(ParallelWriteTable {
+        dirty: std::sync::atomic::AtomicBool::new(false),
         ranges: ranges
             .iter()
             .map(|range| ParallelWriteRange {
@@ -1100,11 +1067,7 @@ fn publish_parallel_write_table(ranges: &[CpuWriteRange]) {
                 stores: std::sync::atomic::AtomicU64::new(0),
             })
             .collect(),
-    };
-    *PARALLEL_WRITE_TABLE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::new(table));
-    PARALLEL_WRITE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
+    })
 }
 
 /// Publish `stores` counted by parallel slices against one table entry. The
@@ -1147,7 +1110,7 @@ pub(crate) fn note_cpu_store(memory: &GuestMemory, address: u64, len: usize) {
     // (they share one `&GuestMemory` view), so their stores count into the
     // shared table instead and are folded into epochs at the wave join.
     if CPU_WRITES.with_borrow(Option::is_none) {
-        note_parallel_cpu_store(address, len as u64);
+        note_parallel_cpu_store(memory, address, len as u64);
         return;
     }
     CPU_WRITES.with_borrow_mut(|slot| {
@@ -1169,7 +1132,10 @@ pub(crate) fn note_cpu_store(memory: &GuestMemory, address: u64, len: usize) {
         // Prefix maxima also reject gaps between disjoint spans. Overlapping
         // views can begin before the immediate predecessor of this write.
         let stop = ranges.partition_point(|r| r.base < end);
-        for r in ranges[..stop].iter_mut().rev() {
+        if stop == 0 || ranges[stop - 1].prefix_end <= address {
+            return;
+        }
+        for r in Arc::make_mut(ranges)[..stop].iter_mut().rev() {
             if r.prefix_end <= address {
                 break;
             }
@@ -1195,7 +1161,7 @@ impl Drop for PublishCpuWrites<'_> {
             return;
         }
         let mut graphics = self.graphics.lock().unwrap_or_else(|e| e.into_inner());
-        for range in scope.ranges {
+        for range in scope.ranges.iter() {
             if range.stores == 0 {
                 continue;
             }
@@ -1273,14 +1239,13 @@ impl GraphicsContext {
     /// re-based or destroyed since the table was published is not bumped.
     pub(crate) fn fold_parallel_cpu_stores(&mut self) {
         use std::sync::atomic::Ordering::Relaxed;
-        let table = PARALLEL_WRITE_TABLE
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .as_ref()
-            .map(Arc::clone);
-        let Some(table) = table else {
+        let Some(table) = self.parallel_writes.as_ref() else {
             return;
         };
+        if !table.dirty.swap(false, std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        let table = Arc::clone(table);
         for range in &table.ranges {
             let stores = range.stores.swap(0, Relaxed);
             if stores == 0 {
@@ -1299,21 +1264,26 @@ impl GraphicsContext {
         let nested = CPU_WRITES.with_borrow(Option::is_some);
         // The sorted table is rebuilt only when its version (or the
         // resource/heap counts) changed since the cached build;
-        // otherwise the cached table is cloned (entries carry
-        // `stores == 0`) and counted into per slice. The rebuild —
+        // otherwise the slice shares the zero-count snapshot until
+        // the first overlapping store needs a private copy. The rebuild —
         // snapshot, proven-mapping resolution per resource, heap
         // scan and sort — ran under the graphics lock on every
         // 1024-instruction scheduler slice.
-        let mut ranges: Vec<CpuWriteRange> = {
+        let ranges: Arc<Vec<CpuWriteRange>> = {
             let mut graphics = graphics.lock().unwrap_or_else(|e| e.into_inner());
             // Content changes the sampled-read check observed since the last
             // slice become epochs here, at the one &mut graphics point on the
             // guest execution path (the read path holds &self).
-            graphics.publish_observed_guest_writes();
+            let observed = graphics.take_observed_guest_writes();
             // Stores counted by parallel wave slices since the last fold join
             // here: the atomics are drained into the resources' epochs before
             // the table below is (re)published.
             graphics.fold_parallel_cpu_stores();
+            for (handle, observed_epoch) in observed {
+                if let Some(resource) = graphics.resources.get_mut(&handle) {
+                    resource.guest_write_epoch = resource.guest_write_epoch.max(observed_epoch);
+                }
+            }
             let key = (
                 graphics.range_table_version,
                 graphics.resources.len(),
@@ -1322,7 +1292,7 @@ impl GraphicsContext {
             let key_matches = graphics.range_table_cache.as_ref().is_some_and(
                 |(version, resources, heaps, _)| (*version, *resources, *heaps) == key,
             );
-            if key_matches {
+            let ranges = if key_matches {
                 graphics
                     .range_table_cache
                     .as_ref()
@@ -1390,12 +1360,17 @@ impl GraphicsContext {
                     max_end = max_end.max(range.end);
                     range.prefix_end = max_end;
                 }
+                let ranges = Arc::new(ranges);
                 graphics.range_table_cache = Some((key.0, key.1, key.2, ranges.clone()));
-                if !nested {
-                    publish_parallel_write_table(&ranges);
-                }
                 ranges
+            };
+            if !nested {
+                if !key_matches || graphics.parallel_writes.is_none() {
+                    graphics.parallel_writes = Some(parallel_write_table(&ranges));
+                }
+                memory.parallel_writes.clone_from(&graphics.parallel_writes);
             }
+            ranges
         };
         let scope = CpuWriteScope {
             memory: std::ptr::from_ref(memory) as usize,
@@ -1478,18 +1453,13 @@ impl GraphicsContext {
         Arc::as_ptr(&self.last_presentation) as usize
     }
 
-    /// Publish content changes observed at sampled reads into their
-    /// resources' `guest_write_epoch`. Runs at scheduler-slice entry
-    /// (`with_guest_write_epochs`, under the graphics lock) and only when
-    /// the pending counter says some observed change has not been
-    /// published. The epoch only ever advances: a change the counted-store
-    /// scope also saw is bumped twice at worst, never missed, and caches
-    /// keyed on `(handle, epoch)` invalidate either way. Entries for
-    /// destroyed resources are retired without touching a resource.
-    fn publish_observed_guest_writes(&mut self) {
+    /// Compute epoch floors before folding the parallel stores for this wave.
+    /// A sampled change can observe the same store. The join must cover both
+    /// counts without adding a second epoch for that observation.
+    fn take_observed_guest_writes(&mut self) -> Vec<(GraphicsHandle, u64)> {
         use std::sync::atomic::Ordering::Relaxed;
         if OBSERVED_WRITES_PENDING.load(Relaxed) == 0 {
-            return;
+            return Vec::new();
         }
         let context = self.sampled_registry_context();
         let mut publications: Vec<(GraphicsHandle, u64)> = Vec::new();
@@ -1517,9 +1487,11 @@ impl GraphicsContext {
             }
             published
         };
+        let mut floors = std::collections::HashMap::new();
         for (handle, pending) in publications {
-            if let Some(resource) = self.resources.get_mut(&handle) {
-                resource.guest_write_epoch = resource.guest_write_epoch.saturating_add(pending);
+            if let Some(resource) = self.resources.get(&handle) {
+                let floor = floors.entry(handle).or_insert(resource.guest_write_epoch);
+                *floor = floor.saturating_add(pending);
             }
         }
         OBSERVED_WRITES_PENDING
@@ -1527,6 +1499,7 @@ impl GraphicsContext {
                 Some(pending.saturating_sub(published))
             })
             .ok();
+        floors.into_iter().collect()
     }
 
     /// Freshness key for one level of a CPU-written (guest-backed) sampled
@@ -1616,6 +1589,29 @@ fn guest_write_epoch_cpu_stores_publish_once_per_overlap() {
     assert_eq!(g.guest_write_epoch(a), Some(4));
     assert_eq!(g.guest_write_epoch(b), Some(4));
     assert_eq!(g.guest_write_epoch(c), Some(0));
+}
+
+#[test]
+fn parallel_write_epochs_are_isolated_between_guest_address_spaces() {
+    let make = || {
+        let mut memory = GuestMemory::new();
+        memory.map_region(0x11000, 4096, crate::memory::MemoryPermissions::READ_WRITE).unwrap();
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        let plane = g.create_committed_texture2d(
+            device, 2, 2, 28, ResourceStates::COMMON, Some(0x11000),
+        ).unwrap();
+        let graphics = Mutex::new(g);
+        GraphicsContext::with_guest_write_epochs(&graphics, &mut memory, |_| {});
+        (graphics, memory, plane)
+    };
+    let (first, mut a, plane_a) = make();
+    let (second, mut b, plane_b) = make();
+    a.write_bytes(0x11000, &[1; 4]).unwrap();
+    GraphicsContext::with_guest_write_epochs(&second, &mut b, |_| {});
+    GraphicsContext::with_guest_write_epochs(&first, &mut a, |_| {});
+    assert_eq!(second.lock().unwrap().guest_write_epoch(plane_b), Some(0));
+    assert_eq!(first.lock().unwrap().guest_write_epoch(plane_a), Some(1));
 }
 
 #[test]
@@ -2229,7 +2225,11 @@ fn note_guest_write_cpu_misses_do_not_publish() {
         for addr in [0x100fc, 0x10110, 0x10800, 0x10dfc, 0x10e10] {
             m.guest_write_u32(addr, 42).unwrap();
         }
-        CPU_WRITES.with_borrow(|slot| assert!(!slot.as_ref().unwrap().dirty));
+        CPU_WRITES.with_borrow(|slot| {
+            let scope = slot.as_ref().unwrap();
+            assert!(!scope.dirty);
+            assert!(Arc::ptr_eq(&scope.ranges, &_held.range_table_cache.as_ref().unwrap().3));
+        });
     });
     CPU_WRITES.with_borrow(|slot| assert!(slot.is_none()));
 }
@@ -3752,6 +3752,12 @@ enum Descriptor {
         _width: u32,
         _height: u32,
         _depth: u16,
+    },
+    // Metadata only. Never expose the volume address as a buffer UAV.
+    Rgba16Float33VolumeUav {
+        _address: u64,
+        _first_w: u16,
+        _w_size: u16,
     },
     SparseR16UintSrv {
         _allocation_base: u64,
@@ -5868,7 +5874,8 @@ pub struct GraphicsContext {
     /// keyed by `(range_table_version, resources.len(),
     /// descriptor_heaps.len())`. Entries carry `stores == 0`; each
     /// slice clones the table and counts into its own copy.
-    range_table_cache: Option<(u64, usize, usize, Vec<CpuWriteRange>)>,
+    range_table_cache: Option<(u64, usize, usize, Arc<Vec<CpuWriteRange>>)>,
+    parallel_writes: Option<Arc<ParallelWriteTable>>,
     /// Descriptor heaps by handle ID, which descriptor handles encode.
     descriptor_heaps: HashMap<u32, DescriptorHeap>,
     /// Reverse index over every heap's `mirror_records`: guest record

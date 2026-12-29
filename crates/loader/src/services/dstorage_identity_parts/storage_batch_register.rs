@@ -1208,6 +1208,12 @@ pub(super) fn register(
                     }
                     _ => return Ok(NOT_IMPL),
                 };
+                #[cfg(target_os = "macos")]
+                if let Command::Copy(request) = &command
+                    && let Some(workers) = &f.storage_batch.workers
+                {
+                    workers.advise(request);
+                }
                 let lane_was_empty = {
                     let lane = f.storage_batch.queues.get_mut(&p).ok_or(LIMIT)?;
                     if let Command::Copy(request) = &command {

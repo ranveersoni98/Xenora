@@ -85,8 +85,8 @@ pub(crate) trait ExecMemory {
 
     fn can_write(&self, address: u64, len: usize) -> bool;
 
-    /// Deterministic guest TSC, or `None` when a shared view cannot mutate
-    /// the counter and the dispatcher must retry under an exclusive window.
+    /// Read and advance the deterministic guest TSC. Both shared and
+    /// exclusive views use the same address-space counter.
     fn read_time_stamp_counter(&mut self) -> Option<u64>;
 
     /// Exclusive guest memory, or `None` for a shared view (FXSAVE/FXRSTOR
@@ -638,9 +638,9 @@ impl ScalarState {
 
 /// Per-instruction fault rollback without cloning the whole [`CpuState`] on
 /// the common path. Beginning a transaction saves only the scalar fields,
-/// which every arm of [`execute_inner`] that never reaches the vector or x87
-/// state can change. An arm that does reach it calls [`Self::widen`] *before*
-/// the extended state changes. Keeping the original scalar snapshot in place
+/// which are sufficient when extended writes happen only after the last
+/// possible fault. Other arms call [`Self::widen`] before changing extended
+/// state. Keeping the original scalar snapshot in place
 /// avoids copying it again and preserves writes made before widening for rollback.
 struct CpuTransaction<'a> {
     cpu: &'a mut CpuState,
@@ -1590,7 +1590,12 @@ fn execute_inner<M: ExecMemory>(
             return Ok(Some(ExitReason::Syscall(cpu.gpr[RAX])));
         }
         _ => {
-            cpu.widen();
+            // Legacy and VEX packed moves finish alignment checks and the
+            // entire read before writing either register half. Memory stores
+            // never change extended state. Neither form updates MXCSR.
+            if !x86_simd::is_packed_move(insn) {
+                cpu.widen();
+            }
             x86_simd::execute(cpu, memory, insn)?;
         }
     }
@@ -1973,8 +1978,7 @@ mod fault_restart_tests {
 
     #[test]
     fn a_faulting_vector_load_leaves_the_pre_instruction_state() {
-        // movdqa xmm0, [rbx] with RBX unmapped: the vector arm widens the
-        // transaction, which must still restore the whole pre-instruction state.
+        // movdqa xmm0, [rbx] with RBX unmapped.
         let insn = decode_bytes(&[0x66, 0x0F, 0x6F, 0x03]);
         assert_eq!(insn.op, Op::Movdqa);
         let mut memory = memory();
@@ -1989,6 +1993,58 @@ mod fault_restart_tests {
             execute(&mut cpu, &mut memory, &insn),
             Err(ExitReason::MemoryFault(_))
         ));
+        assert_eq!(cpu, before);
+    }
+
+    #[test]
+    fn packed_moves_commit_without_an_extended_snapshot() {
+        let mut memory = memory();
+        for (code, upper) in [
+            (&[0x66, 0x0f, 0x6f, 0xc1][..], 42), // movdqa xmm0, xmm1
+            (&[0xc5, 0xfa, 0x7f, 0xc8], 0),      // vmovdqu xmm0, xmm1
+            (&[0xc5, 0xfc, 0x10, 0xc1], 99),     // vmovups ymm0, ymm1
+        ] {
+            let insn = decode_bytes(code);
+            let mut cpu = CpuState::new(0x1000, 0x8000);
+            cpu.xmm[1] = u128::MAX;
+            cpu.ymm_high[0] = 42;
+            cpu.ymm_high[1] = 99;
+            let mut expected = cpu.clone();
+            expected.xmm[0] = u128::MAX;
+            expected.ymm_high[0] = upper;
+            expected.rip += code.len() as u64;
+            let mut transaction = CpuTransaction::begin(&mut cpu);
+            assert_eq!(
+                execute_inner(&mut transaction, &mut memory, &insn),
+                Ok(None)
+            );
+            assert!(transaction.extended.is_none());
+            assert_eq!(cpu, expected);
+        }
+    }
+
+    #[test]
+    fn packed_move_faults_preserve_both_vector_halves() {
+        let mut memory = memory();
+        let mut cpu = CpuState::new(0x1000, 0x8000);
+        cpu.xmm[0] = 1;
+        cpu.ymm_high[0] = 2;
+        cpu.gpr[RBX] = 0x1ff0;
+        let before = cpu.clone();
+        // Only the first 16 bytes of the 32-byte operand are mapped.
+        for opcode in [0x10, 0x11] {
+            let insn = decode_bytes(&[0xc5, 0xfc, opcode, 0x03]);
+            assert!(matches!(
+                execute(&mut cpu, &mut memory, &insn),
+                Err(ExitReason::MemoryFault(_))
+            ));
+            assert_eq!(cpu, before);
+        }
+        let aligned = decode_bytes(&[0xc5, 0xfc, 0x28, 0x03]);
+        assert_eq!(
+            execute(&mut cpu, &mut memory, &aligned),
+            Err(ExitReason::GeneralProtection)
+        );
         assert_eq!(cpu, before);
     }
 

@@ -85,6 +85,17 @@ const IOSTREAM_IOS: u64 = 32;
 /// vbtable and vtordisp words remain guest owned.
 const ISTREAM_GCOUNT: u64 = 8;
 const ISTREAM_IOS: u64 = 24;
+
+pub(super) fn input_ios(memory: &GuestMemory, stream: u64) -> Result<u64, ExitReason> {
+    let table = memory.read_u64(stream).map_err(ExitReason::MemoryFault)?;
+    let offset = memory
+        .read_u32(field(table, 4)?)
+        .map_err(ExitReason::MemoryFault)? as i32;
+    if offset < ISTREAM_IOS as i32 || offset % 8 != 0 {
+        return Err(ExitReason::ServiceAbiViolation);
+    }
+    field(stream, offset as u64)
+}
 const LIMIT: ExitReason = ExitReason::IllegalInstruction(0xFE);
 /// Offset of the last `basic_ios` member, the fill character.
 pub(super) const BASIC_IOS_LAST_FIELD: u64 = 88;

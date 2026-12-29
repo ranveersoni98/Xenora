@@ -495,6 +495,10 @@ pub(crate) fn execute<M: ExecMemory>(
                 (None, RmOperand::Mem(_)) => return Err(ExitReason::IllegalInstruction(0)),
             }
         }
+        (Op::Movaps | Op::Movups | Op::Movdqa | Op::Movdqu | Op::Movntdqa | Op::Lddqu, _) => {
+            let source = read_source(cpu, memory, insn)?;
+            write_ymm(cpu, reg, source, length);
+        }
         (Op::Vextractf128 | Op::Vextracti128, _) => {
             let value = read_ymm(cpu, reg)[(insn.imm & 1) as usize];
             match (vector_address(cpu, insn)?, rm_operand(insn)?) {
@@ -566,10 +570,6 @@ pub(crate) fn execute<M: ExecMemory>(
                 return Ok(());
             }
             let result = match (op, encoding) {
-                (
-                    Op::Movaps | Op::Movups | Op::Movdqa | Op::Movdqu | Op::Movntdqa | Op::Lddqu,
-                    _,
-                ) => source,
                 (Op::Movddup, _) => source.map(|half| doubles(half, |_| 0)),
                 (Op::Movsldup, _) => source.map(|half| singles(half, |index| index & !1)),
                 (Op::Movshdup, _) => source.map(|half| singles(half, |index| index | 1)),
@@ -1300,6 +1300,42 @@ mod tests {
     use crate::dbt::DbtEngine;
     use crate::memory::{GuestMemory, MemoryError, MemoryPermissions};
     use crate::x86_exec::execute;
+
+    #[test]
+    fn translated_packed_moves_count_only_completed_instructions() {
+        let code = [
+            0xc5, 0xfc, 0x10, 0xc1, // vmovups ymm0, ymm1
+            0xc5, 0xfc, 0x11, 0x00, // vmovups [rax], ymm0
+            0xc5, 0xfc, 0x10, 0x50, 0x20, // vmovups ymm2, [rax+32] (unmapped)
+            0xf4,
+        ];
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(0x1000, code.len(), MemoryPermissions::READ_EXECUTE, &code)
+            .unwrap();
+        memory
+            .map_region_with_data(0x2000, 32, MemoryPermissions::READ_WRITE, &[0; 32])
+            .unwrap();
+        let mut cpu = CpuState::new(0x1000, 0);
+        cpu.set(Register::Rax, 0x2000);
+        cpu.xmm[1] = u128::from_le_bytes([3; 16]);
+        cpu.ymm_high[1] = u128::from_le_bytes([7; 16]);
+        cpu.xmm[2] = 11;
+        cpu.ymm_high[2] = 12;
+        let mut expected = cpu.clone();
+        expected.xmm[0] = cpu.xmm[1];
+        expected.ymm_high[0] = cpu.ymm_high[1];
+        expected.rip += 8;
+        let mut engine = DbtEngine::new(64 * 1024).unwrap();
+        let result = engine.run(&mut cpu, &mut memory, 16);
+        assert!(matches!(result.exit_reason, ExitReason::MemoryFault(_)));
+        assert_eq!(result.instructions_executed, 2);
+        assert_eq!(cpu, expected);
+        let mut stored = [0; 32];
+        memory.read_bytes(0x2000, &mut stored).unwrap();
+        assert_eq!(stored[..16], [3; 16]);
+        assert_eq!(stored[16..], [7; 16]);
+    }
 
     #[test]
     fn vex_masked_moves_reject_element_address_overflow() {

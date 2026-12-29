@@ -2252,6 +2252,12 @@ impl Emitter<'_> {
                 self.store_halves(reg, X9, XZR);
                 self.clear_upper(reg);
             }
+            (Op::Shufps, Encoding::XmmRmImm, Some(RmOperand::Reg(source))) => {
+                self.asm.ldr_q_uoff(0, X19, xmm_offset(source.index));
+                self.asm.dup_element(0, 0, 32, insn.imm as u32 & 3);
+                self.asm.str_q_uoff(0, X19, xmm_offset(reg));
+                self.clear_upper(reg);
+            }
             // Lane-wise operations: destination = op(VEX.vvvv, ModRM source).
             (op, _, _) => {
                 let (Some((base, swapped)), Some(first)) = (neon_operation(op), vex.source) else {
@@ -3965,6 +3971,7 @@ mod inline_load_tests {
 
     #[test]
     fn locked_cmpxchg_spin_keeps_no_polling_forcing_or_inline_load() {
+        let _exclusive = crate::scheduler::ConcurrentOverride::set(false);
         // L: lock cmpxchg [rcx], edx; jne L — not classified polling (the
         // LOCK prefix disqualifies the body), so nothing is forced shared
         // for freshness; the RMW itself takes the locked path: the
@@ -4208,6 +4215,7 @@ mod inline_load_tests {
 
     #[test]
     fn repeated_stores_then_a_load_round_trip_through_the_inline_cache() {
+        let _exclusive = crate::scheduler::ConcurrentOverride::set(false);
         // mov rax, 0x2000
         // mov dword [rax], 0x11223344     (first store: probe + mark)
         // mov dword [rax+4], 0x55667788   (inline hit)
@@ -4246,6 +4254,7 @@ mod inline_load_tests {
 
     #[test]
     fn indexed_store_load_store_round_trip_through_the_inline_cache() {
+        let _exclusive = crate::scheduler::ConcurrentOverride::set(false);
         // mov rax, 0x2000
         // mov dword [rax+rcx], 0x11223344   (rcx = 8; first store: probe)
         // mov edx, [rax+rcx]                (inline load hit)
@@ -4351,6 +4360,7 @@ mod inline_load_tests {
 
     #[test]
     fn push_then_pop_round_trips_through_the_inline_stack_paths() {
+        let _exclusive = crate::scheduler::ConcurrentOverride::set(false);
         // mov rax, 0x1122334455667788; push rax; pop rcx; hlt
         // The push probes and marks the stack span; the pop reads it back
         // through the inline load cache.
@@ -4664,6 +4674,7 @@ mod inline_load_tests {
 
     #[test]
     fn locked_rmw_forms_are_native_with_exact_results() {
+        let _exclusive = crate::scheduler::ConcurrentOverride::set(false);
         // lock xadd dword [rax], ecx on the probe path (first touch):
         // memory wraps, ecx receives the old value, flags are the add's.
         let (cpu, memory, fallbacks, calls) =
@@ -4830,6 +4841,7 @@ mod inline_load_tests {
 
     #[test]
     fn locked_cmpxchg_memory_match_and_mismatch_are_exact() {
+        let _exclusive = crate::scheduler::ConcurrentOverride::set(false);
         // Match on the CAS path (primed): source lands, accumulator and
         // its upper bits are untouched, ZF set by the comparison. RBX is
         // the address base so RAX can be the pure accumulator.
@@ -4974,6 +4986,7 @@ mod inline_load_tests {
 
     #[test]
     fn locked_hit_emission_contains_the_casal_word_and_no_shared_call() {
+        let _exclusive = crate::scheduler::ConcurrentOverride::set(false);
         // mov dword [rax], 0x41; lock xadd [rax], ecx; hlt — the hit path
         // carries the CASAL W word and the block needs no shared-semantics
         // instruction (the miss probe is the only helper call).
@@ -4983,6 +4996,11 @@ mod inline_load_tests {
         assert!(!shared, "{words:08x?}");
         assert!(words.contains(&0x88f1_fdd0), "{words:08x?}");
         assert!(words.iter().any(|word| word & 0xffff_fc1f == 0xd63f_0000));
+        let _concurrent = crate::scheduler::ConcurrentOverride::set(true);
+        let (concurrent, _) = emit_block(&[
+            0xC7, 0x00, 0x41, 0x00, 0x00, 0x00, 0xF0, 0x0F, 0xC1, 0x08, 0xF4,
+        ]);
+        assert!(!concurrent.contains(&0x88f1_fdd0), "{concurrent:08x?}");
     }
 
     #[test]

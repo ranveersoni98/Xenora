@@ -1,6 +1,6 @@
 // A single-level RGBA16F volume has eight logical bytes per texel.
 // This validates metadata only; the console's tiled footprint is unknown.
-fn volume_srv_payload(raw: &[u8; 56], view: &[u8; 48]) -> Option<u64> {
+fn volume_payload(raw: &[u8; 56]) -> Option<u64> {
     let width = read64(raw, 16);
     let height = u64::from(read32(raw, 24));
     let depth = u64::from(read16(raw, 28));
@@ -12,8 +12,16 @@ fn volume_srv_payload(raw: &[u8; 56], view: &[u8; 48]) -> Option<u64> {
         || read32(raw, 36) != 1
         || read32(raw, 40) != 0
         || read32(raw, 44) != 0x105
-        || read32(raw, 48) != 0x300000
-        || read32(view, 0) != 10
+        || !(read32(raw, 48) == 0x300000
+            || (read32(raw, 48) == 0x300004 && [width, height, depth] == [33; 3]))
+    {
+        return None;
+    }
+    Some(width * height * depth * 8)
+}
+
+fn volume_srv_payload(raw: &[u8; 56], view: &[u8; 48]) -> Option<u64> {
+    if read32(view, 0) != 10
         || read32(view, 4) != 8
         || read32(view, 8) != 5768
         || read32(view, 16) != 0
@@ -24,7 +32,87 @@ fn volume_srv_payload(raw: &[u8; 56], view: &[u8; 48]) -> Option<u64> {
     {
         return None;
     }
-    Some(width * height * depth * 8)
+    volume_payload(raw)
+}
+
+// Placed UAVs have no component mapping. The union starts at byte 8;
+// the extended GPU address follows at byte 40, as for placed SRVs.
+fn volume_uav_range(raw: &[u8; 56], view: &[u8; 48]) -> Option<(u16, u16)> {
+    volume_payload(raw)?;
+    if read32(raw, 48) != 0x300004
+        || !matches!(read32(view, 0), 0 | 10)
+        || read32(view, 4) != 8
+        || read32(view, 8) != 0
+        || view[20..40] != [0; 20]
+        || read64(view, 40) == 0
+        || read64(view, 40) % 4096 != 0
+    {
+        return None;
+    }
+    let first = read32(view, 12);
+    let remaining = u32::from(read16(raw, 28)).checked_sub(first)?;
+    let count = match read32(view, 16) {
+        u32::MAX => remaining,
+        n => n,
+    };
+    (count != 0 && count <= remaining).then_some((first as u16, count as u16))
+}
+
+fn create_raw_volume_uav(
+    state: &ServicesState,
+    objects: &Mutex<Objects>,
+    a: &Win64Args,
+    m: &GuestMemory,
+) -> Result<u64, ExitReason> {
+    if !super::xg_linear_computer::experimental_xg_enabled() || a.rdx == 0 || a.r8 == 0 {
+        return Err(FAULT);
+    }
+    let mut raw = [0; 56];
+    let mut view = [0; 48];
+    m.read_bytes(a.rdx, &mut raw[..52]).map_err(ExitReason::MemoryFault)?;
+    m.read_bytes(a.r8, &mut view).map_err(ExitReason::MemoryFault)?;
+    let (first, count) = volume_uav_range(&raw, &view).ok_or_else(|| {
+        eprintln!("[placed-uav] unsupported resource or view: resource_dim={} format={} view_dim={}",
+            read32(&raw, 0), read32(&raw, 32), read32(&view, 4));
+        FAULT
+    })?;
+    let o = objects.lock().map_err(|_| FAULT)?;
+    let device = o.0.get(&a.rcx).filter(|x| x.kind == Kind::Device).ok_or(FAULT)?.handle;
+    decode_uav_destination(&o, state, a.rcx, a.r9).map_err(|_| FAULT)?;
+    state.graphics.lock().map_err(|_| FAULT)?.record_lut_uav(
+        device, m, read64(&view, 40), first, count, CpuDescriptorHandle(a.r9),
+    ).map_err(|error| {
+        eprintln!("[placed-uav] rejected volume: {error:?}");
+        FAULT
+    })?;
+    Ok(0)
+}
+
+#[test]
+fn volume_lut_views_bound_w_slices_and_require_uav_flags() {
+    let mut raw = [0; 56];
+    for (offset, value) in [(0, 4u32), (16, 33), (24, 33), (28, 0x10021),
+        (32, 10), (36, 1), (44, 0x105), (48, 0x300004)] {
+        raw[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    let mut view = [0; 48];
+    for (offset, value) in [(0, 10u32), (4, 8), (8, 5768), (20, 1), (40, 4096)] {
+        view[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    assert_eq!(volume_srv_payload(&raw, &view), Some(287496));
+    assert_eq!(volume_uav_range(&raw, &view), None);
+    view[8..24].fill(0);
+    view[16] = 33;
+    assert_eq!(volume_uav_range(&raw, &view), Some((0, 33)));
+    view[12] = 1;
+    assert_eq!(volume_uav_range(&raw, &view), None);
+    view[16..20].fill(255);
+    assert_eq!(volume_uav_range(&raw, &view), Some((1, 32)));
+    view[12] = 33;
+    assert_eq!(volume_uav_range(&raw, &view), None);
+    view[12] = 0;
+    raw[48] = 0;
+    assert_eq!(volume_uav_range(&raw, &view), None);
 }
 
 #[test]

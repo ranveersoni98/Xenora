@@ -355,6 +355,9 @@ impl ImportRegistry {
             ) {
                 return access.with_exclusive(|memory| self.dispatch(rip, cpu, memory));
             }
+            if let Err(reason @ (ExitReason::MemoryFault(_) | ExitReason::IllegalInstruction(0xFE))) = &result {
+                self.log_dispatch_faults(index, cpu, access.read(), reason);
+            }
             return Some(result);
         }
         access.with_exclusive(|memory| self.dispatch(rip, cpu, memory))
@@ -638,15 +641,30 @@ impl ImportRegistry {
                 );
             }
             if let Err(reason) = &result {
-                self.log_dispatch_faults(service_idx, cpu, memory, reason);
+                self.log_exclusive_fault(service_idx, cpu, memory, reason);
             }
             return result;
         }
         let result = self.dispatch_service(service_idx, cpu, memory);
         if let Err(reason) = &result {
-            self.log_dispatch_faults(service_idx, cpu, memory, reason);
+            self.log_exclusive_fault(service_idx, cpu, memory, reason);
         }
         result
+    }
+
+    fn log_exclusive_fault(
+        &self,
+        service_idx: usize,
+        cpu: &CpuState,
+        memory: &mut GuestMemory,
+        reason: &ExitReason,
+    ) {
+        self.log_dispatch_faults(service_idx, cpu, memory, reason);
+        // The scheduler may collect the worker before reporting the stop.
+        // Walk the live return chain while the exclusive permit still holds.
+        if matches!(reason, ExitReason::MemoryFault(_)) && fault_trace_enabled() {
+            crate::stack_walk::dump_context(memory, cpu, "service-fault");
+        }
     }
 
     /// Name the Xenora service behind a failed dispatch: the unconditional

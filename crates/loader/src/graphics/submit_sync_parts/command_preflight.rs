@@ -53,7 +53,20 @@ impl GraphicsContext {
         // Shared-pool GPU handles carry only the shared slot index; resolve
         // them through the live heap ranges first (the stateless decode
         // below cannot map them back to an owning heap).
-        if let Some((handle, index)) = self.decode_gpu_descriptor_handle(value) {
+        // Share pooled ownership lookups with draw-time remirroring. Only
+        // ownership is cached; slot contents and liveness are checked live.
+        if value & GPU_DESCRIPTOR_SPACE != 0 && (value & !GPU_DESCRIPTOR_SPACE) >> 32 == 0 {
+            let decoded = REMIRROR_CACHE.with_borrow_mut(|cache| {
+                cache.enter(self.identity, self.range_table_version());
+                cache.decode_base(value, |raw| {
+                    self.decode_gpu_descriptor_handle(raw)
+                        .map(|(heap, index)| (heap.id, index as usize))
+                })
+            });
+            if let Some((id, index)) = decoded {
+                return Some((id, index, GpuDescriptorHandle(value)));
+            }
+        } else if let Some((handle, index)) = self.decode_gpu_descriptor_handle(value) {
             return Some((handle.id, index as usize, GpuDescriptorHandle(value)));
         }
         let (heap_id, index) = match Self::decode_descriptor_handle(value, true) {

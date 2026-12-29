@@ -130,7 +130,7 @@ impl SparsePageStorage {
             let take = (SPARSE_PAGE_SIZE - within).min(dst.len());
             let (head, tail) = dst.split_at_mut(take);
             match self.pages.get(&page) {
-                Some(bytes) => head.copy_from_slice(&bytes[within..within + take]),
+                Some(bytes) => copy_page_bytes(head, &bytes[within..within + take]),
                 None => head.fill(0),
             }
             cursor += take as u64;
@@ -421,12 +421,29 @@ pub(crate) fn trace_large_guest_allocation(
 /// fastest of 0, 4 and 8 in `region_lookup_timing` on an Apple M1 Max (#102).
 const FRONT_SCAN: usize = 4;
 
+// Keep the common copies fixed-size while the page lock is held.
+#[inline]
+fn copy_page_bytes(dst: &mut [u8], src: &[u8]) {
+    match dst.len() {
+        1 => dst[..1].copy_from_slice(src),
+        2 => dst[..2].copy_from_slice(src),
+        4 => dst[..4].copy_from_slice(src),
+        8 => dst[..8].copy_from_slice(src),
+        16 => dst[..16].copy_from_slice(src),
+        32 => dst[..32].copy_from_slice(src),
+        _ => dst.copy_from_slice(src),
+    }
+}
+
 /// Slots in the last-resolved-region cache consulted by
 /// `search_ending_after` (see `memory_parts/access.rs`). Slot choice is by
 /// guest page, so the alternating code/stack/heap pages of an executing
 /// guest do not evict each other from a single entry. A second bank
 /// indexes 64 KiB windows for sequential accesses across guest pages.
 const REGION_HIT_SLOTS: usize = 256;
+// Code verification often jumps between pages of one executable mapping.
+// Keep this hint separate from the data access hashes.
+const CODE_REGION_HINT: usize = 2 * REGION_HIT_SLOTS;
 
 /// Each slot is an index hint shared by concurrent readers. A relaxed load
 /// suffices because lookup checks the live region and its neighbours before
@@ -437,7 +454,7 @@ impl Default for RegionHits {
     fn default() -> Self {
         Self(
             std::iter::repeat_with(|| AtomicUsize::new(usize::MAX))
-                .take(2 * REGION_HIT_SLOTS)
+                .take(CODE_REGION_HINT + 1)
                 .collect(),
         )
     }
@@ -489,8 +506,12 @@ fn page_has_data(bytes: &[u8]) -> bool {
     if bytes[0] != 0 || *prefix != [0; 32] {
         return true;
     }
-    let (words, tail) = rest.as_chunks::<8>();
-    words.iter().fold(0u64, |acc, word| acc | u64::from_ne_bytes(*word)) != 0
+    // Stop after the first nonzero group. A small zero store often
+    // leaves data near the start of an otherwise large physical page.
+    let (groups, tail) = rest.as_chunks::<128>();
+    let (words, tail) = tail.as_chunks::<8>();
+    groups.iter().any(|group| *group != [0; 128])
+        || words.iter().any(|word| *word != [0; 8])
         || tail.iter().any(|&b| b != 0)
 }
 const W49_ALIGN: u64 = 2 * 1024 * 1024;
@@ -725,6 +746,8 @@ impl DenseRegion {
             2 => dst[..2].copy_from_slice(&self.guard()[range]),
             4 => dst[..4].copy_from_slice(&self.guard()[range]),
             8 => dst[..8].copy_from_slice(&self.guard()[range]),
+            16 => dst[..16].copy_from_slice(&self.guard()[range]),
+            32 => dst[..32].copy_from_slice(&self.guard()[range]),
             _ => dst.copy_from_slice(&self.guard()[range]),
         }
     }
@@ -741,6 +764,8 @@ impl DenseRegion {
                 2 => dst.copy_from_slice(&src[..2]),
                 4 => dst.copy_from_slice(&src[..4]),
                 8 => dst.copy_from_slice(&src[..8]),
+                16 => dst.copy_from_slice(&src[..16]),
+                32 => dst.copy_from_slice(&src[..32]),
                 _ => dst.copy_from_slice(src),
             }
         });
@@ -928,6 +953,16 @@ impl RegionData {
         match self {
             Self::Dense(bytes) => bytes.read(offset..offset + dst.len(), dst),
             Self::Wave49 { pages, .. } => {
+                let within = offset % W49_PAGE;
+                if !dst.is_empty() && dst.len() <= W49_PAGE - within {
+                    if let Some(page) = pages.get(&(offset / W49_PAGE)) {
+                        let guard = page.0.read().unwrap();
+                        copy_page_bytes(dst, &guard[within..within + dst.len()]);
+                    } else {
+                        dst.fill(0);
+                    }
+                    return;
+                }
                 let mut done = 0;
                 while done < dst.len() {
                     let pos = offset + done;
@@ -943,6 +978,28 @@ impl RegionData {
                 }
             }
             Self::PhoenixPhysical { views } => {
+                // Skip both chunk walks when one view and one backing page
+                // cover the load. Aliases still take the same store lock.
+                let within = offset % PHOENIX_PHYSICAL_PAGE;
+                if !dst.is_empty() && dst.len() <= PHOENIX_PHYSICAL_PAGE - within {
+                    let view = &views[offset / PHOENIX_PHYSICAL_PAGE];
+                    let pos = view.offset + within as u64;
+                    let start = (pos % SPARSE_PAGE_SIZE as u64) as usize;
+                    let store = view.store.lock().expect("physical backing");
+                    if dst.len() <= SPARSE_PAGE_SIZE - start
+                        && dst.len() as u64 <= store.len.saturating_sub(pos)
+                    {
+                        match store.pages.get(&(pos / SPARSE_PAGE_SIZE as u64)) {
+                            Some(page) => copy_page_bytes(dst, &page[start..start + dst.len()]),
+                            None => dst.fill(0),
+                        }
+                    } else {
+                        let n = store.read_at(pos, dst);
+                        debug_assert_eq!(n, dst.len());
+                        dst[n..].fill(0);
+                    }
+                    return;
+                }
                 let mut done = 0;
                 while done < dst.len() {
                     let pos = offset + done;
@@ -1397,9 +1454,20 @@ struct RuntimeTlsSlot {
     storage: Option<u64>,
 }
 
+#[derive(Default)]
+struct GuestCounter(AtomicU64);
+
+// Cloning guest memory takes a snapshot, including the next timestamp.
+impl Clone for GuestCounter {
+    fn clone(&self) -> Self {
+        Self(self.0.load(Ordering::SeqCst).into())
+    }
+}
+
 /// Guest virtual memory address space.
 #[derive(Default, Clone)]
 pub struct GuestMemory {
+    pub(crate) parallel_writes: Option<Arc<crate::graphics::ParallelWriteTable>>,
     regions: Vec<MappedRegion>,
     region_hits: RegionHits,
     cxiv_physical_pages: std::collections::BTreeMap<u64, SparsePageStorage>,
@@ -1483,7 +1551,7 @@ pub struct GuestMemory {
     /// counter serves every guest thread of the process. It lives here, not in
     /// `CpuState`, because exception dispatch restores earlier register
     /// snapshots, which would move a per-register counter backward.
-    time_stamp_counter: u64,
+    time_stamp_counter: GuestCounter,
 }
 
 impl GuestMemory {
@@ -1496,20 +1564,19 @@ impl GuestMemory {
     /// created. Only those instructions and
     /// [`GuestMemory::advance_time_stamp_counter_to`] change it; no host timer is read.
     pub fn time_stamp_counter(&self) -> u64 {
-        self.time_stamp_counter
+        self.time_stamp_counter.0.load(Ordering::SeqCst)
     }
 
     /// Move the guest time-stamp counter forward to `value`. A value at or
     /// below the current one changes nothing, so this never moves it backward.
     pub fn advance_time_stamp_counter_to(&mut self, value: u64) {
-        self.time_stamp_counter = self.time_stamp_counter.max(value);
+        let counter = self.time_stamp_counter.0.get_mut();
+        *counter = (*counter).max(value);
     }
 
     /// The counter for one RDTSC/RDTSCP, which then advances it by one, modulo 2^64.
-    pub(crate) fn read_time_stamp_counter(&mut self) -> u64 {
-        let value = self.time_stamp_counter;
-        self.time_stamp_counter = value.wrapping_add(1);
-        value
+    pub(crate) fn read_time_stamp_counter(&self) -> u64 {
+        self.time_stamp_counter.0.fetch_add(1, Ordering::SeqCst)
     }
 
     /// Run one exclusive window over the dense region containing `address`,

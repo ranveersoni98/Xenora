@@ -12,6 +12,100 @@ const SHARED_DATA: u64 = 0x20_0000;
 const DATA_LEN: usize = 0x1_0000;
 const SLICE_LIMIT: usize = 8_000_000;
 const CONTROL_SLICE: usize = 50_000;
+
+#[test]
+fn shared_timestamp_reads_stay_in_one_block_and_wrap() {
+    let mut memory = GuestMemory::new();
+    let code = [0x0f, 0x31, 0x0f, 0x01, 0xf9, 0xf4];
+    memory
+        .map_region_with_data(SHARED_CODE, code.len(), MemoryPermissions::READ_EXECUTE, &code)
+        .unwrap();
+    memory.advance_time_stamp_counter_to(u64::MAX - 1);
+    let snapshot = memory.clone();
+    let mut cpu = CpuState::new(SHARED_CODE, 0);
+    cpu.set(Register::Rcx, u64::MAX);
+    let mut engine = DbtEngine::new(1 << 20).unwrap();
+    let result = engine.run_slice(&mut cpu, GuestAccess::shared(&memory).unwrap(), 100);
+    assert_eq!(result.exit_reason, ExitReason::Halt);
+    assert_eq!(result.instructions_executed, 3);
+    assert_eq!(engine.metrics.dbt_dispatches, 1);
+    assert_eq!(cpu.get(Register::Rax), 0xffff_ffff);
+    assert_eq!(cpu.get(Register::Rdx), 0xffff_ffff);
+    assert_eq!(cpu.get(Register::Rcx), 0);
+    assert_eq!(memory.time_stamp_counter(), 0);
+    assert_eq!(snapshot.time_stamp_counter(), u64::MAX - 1);
+}
+
+#[test]
+fn shared_timestamp_reads_form_one_process_sequence() {
+    let memory = GuestMemory::new();
+    let mut values = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..4)
+            .map(|_| scope.spawn(|| {
+                (0..1024).map(|_| memory.read_time_stamp_counter()).collect::<Vec<_>>()
+            }))
+            .collect();
+        workers.into_iter().flat_map(|worker| worker.join().unwrap()).collect::<Vec<_>>()
+    });
+    values.sort_unstable();
+    assert!(values.into_iter().eq(0..4096));
+    assert_eq!(memory.time_stamp_counter(), 4096);
+}
+
+#[test]
+fn shared_repeat_resumes_at_budget_and_preserves_overlap_and_fault_prefix() {
+    for op in [0xa4, 0xaa] {
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(
+                SHARED_CODE, 3, MemoryPermissions::READ_EXECUTE, &[0xf3, op, 0xf4],
+            )
+            .unwrap();
+        memory
+            .map_region_with_data(SHARED_DATA, 132, MemoryPermissions::READ_WRITE, &[0x5a])
+            .unwrap();
+        let mut engine = DbtEngine::new(1 << 20).unwrap();
+        let mut cpu = CpuState::new(SHARED_CODE, 0);
+        cpu.set(Register::Rax, 0x5a);
+        cpu.set(Register::Rsi, SHARED_DATA);
+        cpu.set(Register::Rdi, SHARED_DATA + 1);
+        cpu.set(Register::Rcx, 132);
+        let first = engine.run_slice(&mut cpu, GuestAccess::shared(&memory).unwrap(), 73);
+        assert_eq!(first.instructions_executed, 73);
+        assert_eq!(cpu.rip, SHARED_CODE);
+        assert_eq!(cpu.get(Register::Rcx), 59);
+        assert_eq!(memory.read_u8(SHARED_DATA + 73).unwrap(), 0x5a);
+        assert_eq!(memory.read_u8(SHARED_DATA + 74).unwrap(), 0);
+        let second = engine.run_slice(&mut cpu, GuestAccess::shared(&memory).unwrap(), 100);
+        assert_eq!(second.instructions_executed, 58);
+        assert_eq!(cpu.get(Register::Rcx), 1);
+        assert_eq!(cpu.rip, SHARED_CODE);
+        assert_eq!(memory.read_u8(SHARED_DATA + 131).unwrap(), 0x5a);
+        assert!(matches!(second.exit_reason,
+            ExitReason::MemoryFault(MemoryError::UnmappedAddress(a)) if a == SHARED_DATA + 132));
+    }
+}
+
+#[test]
+fn shared_repeat_completes_in_bounded_batches() {
+    let mut memory = GuestMemory::new();
+    memory.map_region_with_data(SHARED_CODE, 3, MemoryPermissions::READ_EXECUTE,
+        &[0xf3, 0xaa, 0xf4]).unwrap();
+    memory.map_region(SHARED_DATA, 256, MemoryPermissions::READ_WRITE).unwrap();
+    let mut engine = DbtEngine::new(1 << 20).unwrap();
+    let mut cpu = CpuState::new(SHARED_CODE, 0);
+    cpu.set(Register::Rax, 0x6a);
+    cpu.set(Register::Rdi, SHARED_DATA);
+    cpu.set(Register::Rcx, 150);
+    let result = engine.run_slice(&mut cpu, GuestAccess::shared(&memory).unwrap(), 256);
+    assert_eq!(result.exit_reason, ExitReason::Halt);
+    assert_eq!(result.instructions_executed, 151);
+    assert_eq!(cpu.get(Register::Rcx), 0);
+    assert_eq!(cpu.get(Register::Rdi), SHARED_DATA + 150);
+    assert_eq!(memory.read_u8(SHARED_DATA + 149).unwrap(), 0x6a);
+    assert_eq!(memory.read_u8(SHARED_DATA + 150).unwrap(), 0);
+    assert!(engine.metrics.dbt_dispatches <= 4);
+}
 /// Sampling iterations each thread runs before giving up on observing the
 /// other. Large enough that two concurrently scheduled threads always
 /// overlap, small enough that one slice holds the whole loop.
@@ -315,6 +409,50 @@ fn shared_slice_keeps_a_memory_indirect_dispatch_target() {
     // Halt advances RIP past the `hlt` at +0x10; reaching it at all proves
     // the dispatch took the target word instead of falling into `int3`.
     assert_eq!(cpu.rip, SHARED_CODE + 0x11);
+}
+
+#[test]
+fn shared_indirect_call_through_rax_thunk_attributes_callee_fault() {
+    const CALL: u64 = 0x1555e2f19;
+    const STACK: u64 = 0x632040f90;
+    const THUNK: u64 = 0x150001000;
+    const CALLEE: u64 = 0x155ea5fe0;
+    let mut memory = GuestMemory::new();
+    for (address, bytes) in [
+        (CALL, &[0xff, 0x15, 0x39, 0xc7, 0x1a, 0x01][..]),
+        (THUNK, &[0xff, 0xe0]), // jmp rax
+        (CALLEE, &[0x0f, 0x28, 0x04, 0x24]), // movaps xmm0,[rsp] (misaligned after call)
+    ] {
+        memory
+            .map_region_with_data(address, bytes.len(), MemoryPermissions::READ_EXECUTE, bytes)
+            .unwrap();
+    }
+    memory
+        .map_region_with_data(0x15678f658, 8, MemoryPermissions::READ_ONLY, &THUNK.to_le_bytes())
+        .unwrap();
+    memory
+        .map_region(STACK - 0x80, 0x100, MemoryPermissions::READ_WRITE)
+        .unwrap();
+    let mut cpu = CpuState::new(CALL, STACK);
+    cpu.gs_base = 0x632f00000;
+    for (reg, value) in [
+        (Register::Rax, CALLEE),
+        (Register::Rbx, 2),
+        (Register::Rbp, 0x10),
+        (Register::Rsi, 0x3e75f0040),
+        (Register::Rdi, 0x3e75f0020),
+        (Register::R14, 0x3e75f0000),
+    ] {
+        cpu.set(reg, value);
+    }
+    let mut expected = cpu.clone();
+    expected.rip = CALLEE;
+    expected.set(Register::Rsp, STACK - 8);
+    let mut engine = DbtEngine::new(1 << 20).unwrap();
+    let result = engine.run_slice(&mut cpu, GuestAccess::shared(&memory).unwrap(), SLICE_LIMIT);
+    assert_eq!(result.exit_reason, ExitReason::GeneralProtection);
+    assert_eq!(cpu, expected);
+    assert_eq!(memory.read_u64(STACK - 8).unwrap(), CALL + 6);
 }
 
 /// The overlap proof: each thread only records an observation after the

@@ -711,15 +711,15 @@ fn shared_access_needs_exclusive(error: &MemoryError) -> bool {
     )
 }
 
-/// Fallback forms the shared view cannot run in place: the deterministic TSC
-/// and FXSAVE/FXRSTOR need the exclusive handle, and repeated string
+/// Fallback forms the shared view cannot run in place: FXSAVE/FXRSTOR
+/// need the exclusive handle, and repeated string
 /// operations need the bulk path (one-element steps leaving RIP on the
 /// instruction cannot continue inside the current translated block).
 fn shared_execution_exclusive_only(insn: &Insn) -> bool {
     // Any LOCK-prefixed form that reaches the shared semantics is one not
     // lowered natively; its read-modify-write pair must not run torn.
     insn.lock
-        || matches!(insn.op, Op::Rdtsc | Op::Rdtscp | Op::Fxsave | Op::Fxrstor)
+        || matches!(insn.op, Op::Fxsave | Op::Fxrstor)
         || (insn.rep
             && matches!(
                 insn.op,
@@ -1423,14 +1423,7 @@ fn move_rep_string(
     };
     let stored = cpu.gpr[Register::Rax as usize] & (u64::MAX >> (64 - 8 * u32::from(size)));
     let stored_bytes = stored.to_le_bytes();
-    // Only the `bytes` prefix of this buffer is ever used, and every byte of
-    // that prefix is written before it is read back for the guest write (the
-    // guest read fills it for MOVS, the lane fill for STOS). Leaving the rest
-    // uninitialised avoids zeroing all 512 bytes once per REP instruction,
-    // which was pure overhead for a short repeat (a 64-byte MOVSB paid 512
-    // bytes of zeroing; even a full MOVSQ chunk paid it on top of the copy).
-    let mut buffer =
-        [std::mem::MaybeUninit::<u8>::uninit(); REP_STRING_CHUNK_ELEMENTS as usize * 8];
+    let mut buffer = [0u8; REP_STRING_CHUNK_ELEMENTS as usize * 8];
     let mut retirement = RepRetirement {
         ctx,
         elements: 0,
@@ -1480,16 +1473,13 @@ fn move_rep_string(
             retirement.element(1);
             continue;
         }
-        // SAFETY: `bytes` never exceeds the buffer length, and both branches
-        // below write every one of those bytes before `guest_write_bytes`
-        // reads them.
-        let chunk = unsafe {
-            std::slice::from_raw_parts_mut(buffer.as_mut_ptr().cast::<u8>(), bytes)
-        };
+        let chunk = &mut buffer[..bytes];
         if insn.op == Op::Movs {
             memory
                 .guest_read_bytes(source_at, &mut chunk[..])
                 .map_err(ExitReason::MemoryFault)?;
+        } else if size == 1 {
+            chunk.fill(stored_bytes[0]);
         } else {
             for lane in chunk.chunks_mut(usize::from(size)) {
                 lane.copy_from_slice(&stored_bytes[..usize::from(size)]);
@@ -2028,6 +2018,22 @@ fn fast_span_remember(
     guest_end: u64,
     tagged_host_base: u64,
 ) {
+    mirror_span(ctx, guest_base, guest_end, tagged_host_base);
+    FAST_SPAN_CACHE.with(|cache| unsafe {
+        (*cache.get())[fast_span_slot_index(address)] = FastSpanSlot {
+            guest_base,
+            guest_end,
+            host_base: tagged_host_base,
+            epoch: (*ctx).epoch,
+            ctx: ctx as u64,
+        };
+    });
+}
+
+// Shared image spans expire with the block permit. Only exclusive probes
+// populate the separate thread-local cache above.
+#[inline]
+fn mirror_span(ctx: *mut BlockContext, guest_base: u64, guest_end: u64, tagged_host_base: u64) {
     unsafe {
         let epoch = (*ctx).epoch;
         if (*ctx).fast_epoch == epoch {
@@ -2043,15 +2049,6 @@ fn fast_span_remember(
         (*ctx).fast_guest_end = guest_end;
         (*ctx).fast_host_base = tagged_host_base;
         (*ctx).fast_epoch = epoch;
-        FAST_SPAN_CACHE.with(|cache| unsafe {
-            (*cache.get())[fast_span_slot_index(address)] = FastSpanSlot {
-                guest_base,
-                guest_end,
-                host_base: tagged_host_base,
-                epoch,
-                ctx: ctx as u64,
-            }
-        });
     }
 }
 
@@ -2192,10 +2189,7 @@ fn shared_probe_load(ctx: *mut BlockContext, address: u64, size: u64) -> u64 {
             if let Some((host, base, end)) = span {
                 unsafe {
                     if (*ctx).shared != 0 && (*ctx).epoch != STOPPED_EPOCH {
-                        (*ctx).fast_guest_base = base;
-                        (*ctx).fast_guest_end = end;
-                        (*ctx).fast_host_base = host as u64;
-                        (*ctx).fast_epoch = (*ctx).epoch;
+                        mirror_span(ctx, base, end, host as u64);
                     }
                 }
             }
@@ -3215,6 +3209,26 @@ mod fast_load_probe_tests {
 
         let disabled = run(false);
         assert!(!disabled.contains("[guest-word]"), "{disabled}");
+    }
+
+    #[test]
+    fn shared_image_mirrors_keep_two_spans_only_in_the_live_epoch() {
+        let mut memory = GuestMemory::new();
+        for address in [0x2000, 0x4000, 0x6000] {
+            memory
+                .map_region_with_data(address, 16, MemoryPermissions::READ_EXECUTE, &[7; 16])
+                .unwrap();
+        }
+        let mut ctx = ctx_for(&mut memory);
+        ctx.shared = 1;
+        assert_eq!(fast_load_probe(&mut ctx, 0x2000, 1), 7);
+        assert_eq!(fast_load_probe(&mut ctx, 0x4000, 1), 7);
+        assert_eq!((ctx.fast_guest_base, ctx.fast_guest_base2), (0x4000, 0x2000));
+        assert_eq!(ctx.fast_guest_end2, 0x2010);
+        assert_eq!((ctx.fast_host_base | ctx.fast_host_base2) & FAST_WRITABLE_BIT, 0);
+        ctx.epoch += 1;
+        assert_eq!(fast_load_probe(&mut ctx, 0x6000, 1), 7);
+        assert_eq!((ctx.fast_guest_end2, ctx.fast_host_base2), (0, 0));
     }
 
     #[test]

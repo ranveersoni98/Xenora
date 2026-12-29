@@ -496,9 +496,9 @@ impl Arm64Assembler {
             _ => unreachable!("DUP lane width is 8, 16, 32 or 64"),
         };
         assert!(index < 128 / lane, "DUP lane index is outside the vector");
-        let imm5 = (index << lane.trailing_zeros()) | size;
+        let imm5 = (2 * index + 1) * size;
         self.emit(
-            0x4e00_0420 | (imm5 << 16) | ((u32::from(vn) & 0x1f) << 5) | (u32::from(vd) & 0x1f),
+            0x4e00_0400 | (imm5 << 16) | ((u32::from(vn) & 0x1f) << 5) | (u32::from(vd) & 0x1f),
         );
     }
 

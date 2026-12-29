@@ -1024,38 +1024,12 @@ impl FilePipeline {
             in_flight,
             handed_total,
         } = self;
-        loop {
-            // Find the next fresh copy in queue order first, then
-            // choose its slot by locality among the free ones. The
-            // scan itself, the staging-refusal stop below and the
-            // one-outstanding-job-per-slot rule are unchanged; only
-            // which free slot carries the copy can differ from
-            // first-free (see `pick_locality_slot`).
-            let Some(position) = items.iter().position(|item| {
-                matches!(
-                    item,
-                    PipeItem::Copy {
-                        charged: false,
-                        submitted: false,
-                        submit_failed: false,
-                        ..
-                    }
-                )
-            }) else {
+        // No completion can free a slot during this pass. Each attempted
+        // copy becomes charged or failed, so visit the prefix only once.
+        for item in items.iter_mut() {
+            if *in_flight == workers.len() {
                 break;
-            };
-            let (source_id, offset) = match &items[position] {
-                PipeItem::Copy { transfer, .. } => transfer_source_locality(transfer),
-                _ => unreachable!("the scan only selects fresh copies"),
-            };
-            let Some(slot) =
-                pick_locality_slot(busy, slot_locality, workers.len(), source_id, offset)
-            else {
-                break;
-            };
-            let Some(item) = items.iter_mut().nth(position) else {
-                unreachable!("position was just found in items");
-            };
+            }
             let PipeItem::Copy {
                 transfer,
                 slot: item_slot,
@@ -1065,7 +1039,16 @@ impl FilePipeline {
                 submit_failed,
             } = item
             else {
-                unreachable!("the scan only selects fresh copies");
+                continue;
+            };
+            if *charged || *submitted || *submit_failed {
+                continue;
+            }
+            let (source_id, offset) = transfer_source_locality(transfer);
+            let Some(slot) =
+                pick_locality_slot(busy, slot_locality, workers.len(), source_id, offset)
+            else {
+                break;
             };
             let source_end = offset.saturating_add(transfer.input as u64);
             let staged_bytes = transfer.staging_bytes();
@@ -1970,7 +1953,8 @@ fn drain_lane_scoped(
             "[DS-SLOW-DRAIN] queue={p:#x} elapsed_ms={} completed={} failed={} cancelled={} \
              fence_signaled={} fence_failed={} output_bytes={} replay_copies={replay_copies} \
              staging_deferred={staging_deferred} publish_deferred={publish_deferred} \
-             lane_held={} lane_unsubmitted={} lane_running={}",
+             lane_held={} lane_unsubmitted={} lane_running={} worker_batch={} \
+             worker_read_bytes={} summed_worker_read_ms={} summed_worker_decode_ms={}",
             elapsed.as_millis(),
             stats.completed,
             stats.failed,
@@ -1981,6 +1965,10 @@ fn drain_lane_scoped(
             counts.held,
             counts.unsubmitted,
             counts.running,
+            stats.widest_batch,
+            stats.io.read_bytes,
+            stats.io.read_time.as_millis(),
+            stats.io.decode_time.as_millis(),
         );
     }
     if std::env::var_os("XENORA_DS_REQUEST_TRACE").is_some()

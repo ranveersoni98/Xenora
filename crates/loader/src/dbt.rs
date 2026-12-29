@@ -1531,9 +1531,6 @@ pub struct DbtEngine {
     fault_guard_scratch: Vec<usize>,
     /// Reused during cold decoding. Emitted code cannot borrow this storage.
     decode_scratch: Vec<Insn>,
-    /// Kept through the JIT epoch because emitted shared-semantics calls
-    /// hold pointers into these boxed slices.
-    decoded_blocks: Vec<Box<[Insn]>>,
     links: SharedLinkArena,
     /// Current verification epoch; see the type documentation.
     epoch: u64,
@@ -1714,7 +1711,6 @@ impl DbtEngine {
             assembler: Arm64Assembler::new(),
             fault_guard_scratch: Vec::new(),
             decode_scratch: Vec::new(),
-            decoded_blocks: Vec::new(),
             links,
             epoch: RETIRED_EPOCH,
             epoch_source: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -2091,7 +2087,7 @@ impl DbtEngine {
         };
         // Published code may call helpers through pointers into these
         // boxed slices; retain them for the life of this code epoch.
-        self.decoded_blocks.extend(helper_insns);
+        self.links.retain_operands(helper_insns);
 
         self.code_start = self.code_start.min(start_rip);
         self.code_end = self.code_end.max(rip);
@@ -2124,7 +2120,6 @@ impl DbtEngine {
         self.assembler.clear();
         self.fault_guard_scratch.clear();
         self.links = SharedLinkArena::new();
-        self.decoded_blocks.clear();
         self.code_pages = CodePages::default();
         // Force the next block entry to re-adopt the family's set (which is
         // never cleared here: a sibling may still execute its blocks).
@@ -2189,7 +2184,6 @@ impl DbtEngine {
             self.limited_block_cache.shrink_to_fit();
             self.assembler = Arm64Assembler::new();
             self.fault_guard_scratch = Vec::new();
-            self.decoded_blocks = Vec::new();
             match self.jit.discard_code() {
                 Ok(bytes) => advised_bytes = bytes,
                 Err(error) => eprintln!("[jit-cache] host declined code-page discard: {error}"),
@@ -2394,6 +2388,8 @@ impl DbtEngine {
             code_cache_publication_limit_bytes: self.jit.publication_limit(),
             cached_source_bytes,
             retained_instruction_bytes: self
+                .links
+                .records()
                 .decoded_blocks
                 .iter()
                 .map(|block| std::mem::size_of_val(block.as_ref()))
@@ -3028,6 +3024,15 @@ impl DbtEngine {
             } else {
                 None
             };
+            // Acquire before changing FPCR: a retry must leave the host
+            // floating-point environment untouched.
+            let Ok(block_permit) = access.enter_block() else {
+                return ExecutionResult {
+                    instructions_executed: instructions_count,
+                    final_state: cpu.clone(),
+                    exit_reason: ExitReason::GuestYield,
+                };
+            };
             // Mirror a non-reset guest MXCSR (FTZ/DAZ or non-nearest
             // rounding, typically enabled by physics/audio code after the
             // opening scene) into the host FPCR for this block call only,
@@ -3037,25 +3042,19 @@ impl DbtEngine {
             // mirror is per dispatch, not per instruction.
             let saved_fpcr = if cpu.mxcsr.0 & (MXCSR_FTZ | MXCSR_DAZ | MXCSR_RC_MASK) != 0 {
                 let host = host_fpcr();
-                set_host_fpcr(guest_fpcr(cpu.mxcsr.0, host));
-                Some(host)
+                let guest = guest_fpcr(cpu.mxcsr.0, host);
+                (guest != host).then(|| {
+                    set_host_fpcr(guest);
+                    host
+                })
             } else {
                 None
             };
-            let Ok(block_permit) = access.enter_block() else {
-                // A window held the gate past the bound: retry this slice
-                // later rather than run the block beside it.
-                return ExecutionResult {
-                    instructions_executed: instructions_count,
-                    final_state: cpu.clone(),
-                    exit_reason: ExitReason::GuestYield,
-                };
-            };
             let insns_in_block = unsafe { block_fn(cpu_raw_ptr, &mut ctx) };
-            drop(block_permit);
             if let Some(host) = saved_fpcr {
                 set_host_fpcr(host);
             }
+            drop(block_permit);
             if let Some(started) = dispatch_started {
                 self.profile.dispatch_ns += started.elapsed().as_nanos();
             }
@@ -3096,10 +3095,38 @@ impl DbtEngine {
                 // instruction at the block boundary, where the quiescence gate
                 // can hold every other slice out of its blocks, then resume.
                 let rip = cpu.rip;
+                let mut retired = 1;
+                ctx.rep_retired = 0;
                 let retried = access.with_exclusive(|memory| {
-                    let mut insns = Vec::new();
-                    decode_block(memory, rip, 1, &mut insns)?;
-                    let insn = insns[0];
+                    let insn = decode_exclusive_retry(memory, rip)?;
+                    // Keep the exclusive window bounded. A partial repeat
+                    // resumes at the same RIP with the remaining count.
+                    if insn.rep && !cpu.df
+                        && matches!(insn.op, Op::Movs | Op::Stos)
+                        && !traces_enabled && phoenix_xciii.is_none()
+                        && !va_watch_enabled() && !pc_watch_enabled()
+                        && !guest_word_watch_armed(memory)
+                        && insn.memory().is_none_or(|operand| operand.segment.is_none())
+                    {
+                        let count = cpu.get(Register::Rcx)
+                            .min(REP_STRING_CHUNK_ELEMENTS)
+                            .min(max_instructions.saturating_sub(instructions_count) as u64);
+                        let bytes = count * u64::from(insn.size);
+                        let dst = cpu.get(Register::Rdi);
+                        let src = cpu.get(Register::Rsi);
+                        // Keep faults, aliased physical pages, and writes to
+                        // the instruction being repeated on the scalar path.
+                        if count > 1
+                            && (dst >= insn.next_rip() || dst.saturating_add(bytes) <= rip)
+                            && memory.dense_write_span(dst, bytes).is_some()
+                            && (insn.op == Op::Stos || memory.dense_read_span(src, bytes).is_some())
+                            && let Some(result) = execute_rep_string(&mut ctx, count, cpu, memory, &insn)
+                        {
+                            retired = ctx.rep_retired as usize
+                                + usize::from(result.is_ok() && cpu.rip != rip);
+                            return result.map(|()| None);
+                        }
+                    }
                     // `execute` commits RIP itself: an ordinary instruction
                     // advances it (a repeated string instruction may leave it
                     // on the same RIP), while a branch, call or return
@@ -3111,11 +3138,16 @@ impl DbtEngine {
                 });
                 match retried {
                     Some(Ok(None)) => {
-                        instructions_count += 1;
+                        instructions_count += retired;
+                        self.metrics.instructions_executed += retired;
                         self.metrics.interpreter_fallbacks += 1;
                         continue;
                     }
                     Some(Ok(Some(reason))) | Some(Err(reason)) => {
+                        if ctx.rep_retired != 0 {
+                            instructions_count += ctx.rep_retired as usize;
+                            self.metrics.instructions_executed += ctx.rep_retired as usize;
+                        }
                         // The instruction itself ended the guest or faulted:
                         // hand the reason to the normal exit path below.
                         ctx.exit_reason = Some(reason);
@@ -3664,7 +3696,7 @@ impl DbtEngine {
         };
         // Once the bytes are published, their helper operands must stay live
         // through the code epoch, even if a later validation or cache step fails.
-        self.decoded_blocks.extend(helper_insns);
+        self.links.retain_operands(helper_insns);
         let emitted = emitted.map_err(|_| ExitReason::JitCacheExhausted)?;
         if let Some(started) = publish_started {
             self.profile.jit_publish_ns += started.elapsed().as_nanos();

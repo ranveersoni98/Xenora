@@ -111,6 +111,27 @@ pub(super) struct PhoenixReadSource {
 }
 
 impl PhoenixReadSource {
+    #[cfg(target_os = "macos")]
+    pub(super) fn advise(&self, offset: u64, len: usize) -> bool {
+        use std::os::fd::AsRawFd;
+        let (Some(file), Some(limit)) = (&self.stream, self.stream_len) else {
+            return false;
+        };
+        if len == 0 || offset.checked_add(len as u64).is_none_or(|end| end > limit) {
+            return false;
+        }
+        let Ok(ra_offset) = i64::try_from(offset) else {
+            return false;
+        };
+        let advice = libc::radvisory {
+            ra_offset,
+            ra_count: len.min(256 * 1024) as i32,
+        };
+        // SAFETY: the descriptor and input structure live through fcntl.
+        // Only read_at determines the guest's bytes and error result.
+        unsafe { libc::fcntl(file.as_raw_fd(), libc::F_RDADVISE, &advice) == 0 }
+    }
+
     pub(super) fn read_at(&self, offset: u64, output: &mut [u8]) -> std::io::Result<()> {
         let end = offset
             .checked_add(output.len() as u64)
@@ -316,6 +337,14 @@ mod phoenix_read_source_tests {
             stream: Some(std::fs::File::open(&path).unwrap()),
             stream_len: Some(admitted),
         });
+        #[cfg(target_os = "macos")]
+        {
+            assert!(!source.advise(admitted, 1));
+            assert!(!source.advise(u64::MAX, 2));
+            assert!(!source.advise(0, 0));
+            // Filesystems may reject advice. Exact reads below must still work.
+            let _ = source.advise(0, CHUNK);
+        }
 
         std::thread::scope(|scope| {
             for index in 0..CHUNKS {

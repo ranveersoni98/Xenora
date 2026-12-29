@@ -1,3 +1,27 @@
+/// A retry must observe the current instruction under the exclusive window.
+/// It never publishes a translation, so it needs neither a block nor a copy
+/// of the source bytes.
+fn decode_exclusive_retry(memory: &GuestMemory, rip: u64) -> Result<Insn, ExitReason> {
+    let insn = if let Some((code, len)) = memory.instruction_bytes(rip) {
+        // SAFETY: the exclusive window keeps the dense executable mapping
+        // alive and immutable for the decode. No pointer escapes the retry.
+        let bytes = unsafe { std::slice::from_raw_parts(code, len) };
+        decode(rip, |address| {
+            bytes
+                .get(address.wrapping_sub(rip) as usize)
+                .copied()
+                .ok_or(MemoryError::UnmappedAddress(address))
+        })
+    } else {
+        decode(rip, |address| memory.fetch_instruction_byte(address))
+    }
+    .map_err(ExitReason::from)?;
+    if !is_translatable(&insn) {
+        return Err(ExitReason::IllegalInstruction(0x05));
+    }
+    Ok(insn)
+}
+
 /// Decode one bounded block and keep the exact bytes the decoder consumed.
 ///
 /// The same routine serves cold translation and cache validation. The fetched
@@ -734,7 +758,7 @@ fn reg_offset(index: u8) -> u32 {
 }
 
 /// Whether a VEX vector form is lowered to NEON: the full-width moves, and the
-/// lane-wise operations whose legacy SSE form already has an exact NEON rule.
+/// lane-wise operations and register unpacks with exact legacy NEON rules.
 /// A 256-bit form is two independent 128-bit halves, low from XMM and high from
 /// the YMM upper half; a 128-bit form clears the destination's upper half
 /// (Intel SDM Vol. 1, 14.1.3). A memory operand must be the whole vector.
@@ -746,6 +770,12 @@ fn vex_vector_native(insn: &Insn) -> bool {
     // operand is narrower than the vector length. Both broadcast lengths are
     // lowered by `Emitter::vex_vector`; VMOVQ has only the 128-bit form.
     match (insn.op, insn.encoding) {
+        (Op::Shufps, Encoding::XmmRmImm) => {
+            // All four selectors must agree, and both halves must read the same register.
+            return vex.length == 16
+                && matches!(insn.imm, 0 | 0x55 | 0xaa | 0xff)
+                && matches!(insn.rm, Some(RmOperand::Reg(r)) if vex.source == Some(r.index));
+        }
         (Op::Vpbroadcastb, Encoding::XmmRm) => {
             return vex.source.is_none() && insn.rm_size == 1;
         }
@@ -777,7 +807,9 @@ fn vex_vector_native(insn: &Insn) -> bool {
             vex.source.is_none()
         }
         (op, Encoding::XmmRm) => {
-            vex.source.is_some() && lane_binary_rule(op).is_some_and(|rule| rule.neon.is_some())
+            vex.source.is_some()
+                && (lane_binary_rule(op).is_some_and(|rule| rule.neon.is_some())
+                    || (matches!(insn.rm, Some(RmOperand::Reg(_))) && neon_unpack(op).is_some()))
         }
         _ => false,
     }
@@ -1045,11 +1077,16 @@ pub fn is_native(insn: &Insn) -> bool {
 /// Lane-wise operations use the table generated from the x86 registry; the
 /// unpack forms below remain handwritten until the registry models lane
 /// permutation as its own rule family.
-#[rustfmt::skip]
 fn neon_operation(op: Op) -> Option<(u32, bool)> {
     if let Some(rule) = lane_binary_rule(op) {
         return rule.neon;
     }
+    neon_unpack(op)
+}
+
+// VPUNPCK interleaves within each 128-bit half, even for YMM operands.
+#[rustfmt::skip]
+fn neon_unpack(op: Op) -> Option<(u32, bool)> {
     Some(match op {
         Op::Punpcklbw => (0x4e00_3800, false), // zip1.16b
         Op::Punpcklwd => (0x4e40_3800, false), // zip1.8h

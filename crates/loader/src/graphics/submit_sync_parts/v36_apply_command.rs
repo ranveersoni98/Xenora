@@ -67,6 +67,199 @@ fn resolve_active_pipeline_entry<'a>(
 }
 
 impl GraphicsContext {
+    // These commands only mutate execution state. Borrow their vectors
+    // directly from the recorded list, including during replay.
+    fn apply_root_binding(
+        &self,
+        ctx: &PhoenixV36ExecCtx<'_>,
+        st: &mut PhoenixV36ExecState,
+        cmd: &GraphicsCommand,
+    ) -> Result<(), GraphicsError> {
+        match cmd {
+            GraphicsCommand::SetDescriptorHeaps { heaps } => {
+                let (mut srv_heap, mut sampler_heap) = (None, None);
+                for &heap in heaps {
+                    match self.descriptor_heap(heap)?.heap_type {
+                        DescriptorHeapType::CbvSrvUav => srv_heap = Some(heap.id),
+                        DescriptorHeapType::Sampler => sampler_heap = Some(heap.id),
+                    }
+                }
+                // Changing the heaps invalidates tables bound in the old
+                // ones; setting the same heaps again keeps them.
+                if (srv_heap, sampler_heap) != (st.bindings.srv_heap, st.bindings.sampler_heap) {
+                    st.bindings.clear_tables();
+                }
+                st.bindings.srv_heap = srv_heap;
+                st.bindings.sampler_heap = sampler_heap;
+            }
+            GraphicsCommand::SetGraphicsRootSignature { root_signature } => {
+                let layout = self
+                    .root_signatures
+                    .get(root_signature)
+                    .ok_or(GraphicsError::InvalidDescriptor)?
+                    .clone();
+                // Static sampler records were validated at creation and stay in
+                // the model; a draw that never references one is unaffected.
+                if layout.device != ctx.device {
+                    return Err(GraphicsError::Unsupported(
+                        "root signature belongs to another device",
+                    ));
+                }
+                // Console COM layouts preserve equivalent bindings. The
+                // authored texture ABI invalidates tables on identity change.
+                if !st
+                    .bindings
+                    .root_signature
+                    .as_ref()
+                    .is_some_and(|(handle, bound)| {
+                        handle == root_signature
+                            || (layout.preserve_equal_com_layout && bound == &layout)
+                    })
+                {
+                    st.bindings.clear_root_bindings();
+                }
+                st.bindings.root_signature = Some((*root_signature, layout));
+            }
+            GraphicsCommand::SetGraphicsRootDescriptorTable {
+                root_parameter_index,
+                base,
+            } => {
+                let (_, layout) = st
+                    .bindings
+                    .root_signature
+                    .as_ref()
+                    .ok_or(GraphicsError::InvalidDescriptor)?;
+                let parameter = layout
+                    .model
+                    .parameters
+                    .get(*root_parameter_index as usize)
+                    .ok_or(GraphicsError::InvalidDescriptor)?;
+                let Binding::Table(ranges) = &parameter.binding else {
+                    return Err(GraphicsError::InvalidDescriptor);
+                };
+                // The codec rejects empty and mixed-kind tables at creation
+                // (root_signature_codec.rs), so the first range decides the
+                // heap type; the guard keeps a directly constructed model
+                // from panicking here instead of failing closed.
+                let Some(first_range) = ranges.first() else {
+                    return Err(GraphicsError::InvalidDescriptor);
+                };
+                let sampler_table = first_range.kind == 3;
+                let bound_heap = if sampler_table {
+                    st.bindings.sampler_heap
+                } else {
+                    st.bindings.srv_heap
+                };
+                // The base must name an aligned slot of the bound heap of
+                // the table's type, and every descriptor in every range
+                // must fit that heap. Descriptor contents are read at the
+                // draw so destroying or rewriting a slot is observed then.
+                // Console guests pass the guest-address form of the base
+                // (see `decode_root_table_base`); the canonical GPU form is
+                // what gets stored, so draw-time resolution decodes it in
+                // the one space it expects.
+                let (heap_id, index, canonical_base) = self
+                    .decode_root_table_base(base.0)
+                    .ok_or(GraphicsError::InvalidDescriptor)?;
+                if bound_heap != Some(heap_id) {
+                    return Err(GraphicsError::InvalidDescriptor);
+                }
+                let heap = self
+                    .descriptor_heaps
+                    .get(&heap_id)
+                    .ok_or(GraphicsError::InvalidDescriptor)?;
+                if heap.device != ctx.device || layout.device != ctx.device {
+                    return Err(GraphicsError::Unsupported(
+                        "descriptor binding belongs to another device",
+                    ));
+                }
+                Self::validate_table_capacity(ranges, index, heap.slots.len())?;
+                // Filled descriptors must still view a live resource at bind
+                // time; a stale slot faults here instead of at the GPU.
+                self.check_table_descriptors_live(heap, ranges, index)?;
+                if std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
+                    // First 1024 binds log as before; past the cap, log only
+                    // wrap transitions (index below the last traced/sampled
+                    // index) and every 216th bind, so bind progression past
+                    // ~present 1007 stays visible without flooding. Diagnostic
+                    // only: no effect on the bind itself below.
+                    static TABLE_BIND_TRACE: std::sync::atomic::AtomicUsize =
+                        std::sync::atomic::AtomicUsize::new(0);
+                    static TABLE_BIND_LAST_INDEX: std::sync::atomic::AtomicUsize =
+                        std::sync::atomic::AtomicUsize::new(usize::MAX);
+                    static TABLE_BIND_WRAP_COUNT: std::sync::atomic::AtomicUsize =
+                        std::sync::atomic::AtomicUsize::new(0);
+                    let bind =
+                        TABLE_BIND_TRACE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    let prev = TABLE_BIND_LAST_INDEX.load(std::sync::atomic::Ordering::Relaxed);
+                    let is_wrap =
+                        prev != usize::MAX && table_bind_wrap_detected(prev, index);
+                    if is_wrap {
+                        let wraps =
+                            TABLE_BIND_WRAP_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                                + 1;
+                        eprintln!(
+                            "[PHOENIX-V44-TABLE-BIND-WRAP] bind={bind} from={prev} to={index} wraps={wraps}"
+                        );
+                    }
+                    let sampled = bind % 216 == 0;
+                    if bind <= 1024 || sampled {
+                        eprintln!(
+                            "[PHOENIX-V44-TABLE-BIND] parameter={} raw={:#x} heap={heap_id} index={index} canonical={canonical_base:?} ranges={}",
+                            *root_parameter_index as usize,
+                            base.0,
+                            ranges.len()
+                        );
+                    }
+                    if is_wrap || bind <= 1024 || sampled {
+                        TABLE_BIND_LAST_INDEX.store(index, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+                let parameter = *root_parameter_index as usize;
+                st.bindings.tables[parameter] = Some(canonical_base);
+                st.bindings.table_revisions[parameter] = Some(heap.revision);
+            }
+            GraphicsCommand::SetGraphicsRoot32BitConstants {
+                root_parameter_index,
+                dest_offset,
+                values,
+            } => {
+                let (_, layout) = st
+                    .bindings
+                    .root_signature
+                    .as_ref()
+                    .ok_or(GraphicsError::InvalidDescriptor)?;
+                let parameter = layout
+                    .model
+                    .parameters
+                    .get(*root_parameter_index as usize)
+                    .ok_or(GraphicsError::InvalidDescriptor)?;
+                let Binding::Constants { count, .. } = parameter.binding else {
+                    return Err(GraphicsError::InvalidDescriptor);
+                };
+                let end = dest_offset
+                    .checked_add(values.len() as u32)
+                    .filter(|&end| end <= count)
+                    .ok_or(GraphicsError::InvalidDescriptor)?;
+                let _ = end;
+                let slot = st
+                    .bindings
+                    .root_constants
+                    .entry(*root_parameter_index as usize)
+                    .or_insert_with(|| vec![0u32; count as usize]);
+                let start = *dest_offset as usize;
+                slot[start..start + values.len()].copy_from_slice(values);
+                st.bindings
+                    .phoenix_v44_written
+                    .entry(*root_parameter_index as usize)
+                    .or_default()
+                    .extend(*dest_offset..end);
+            }
+            _ => unreachable!("expected a root binding command"),
+        }
+        Ok(())
+    }
+
     /// Apply one recorded command to the executing list state.
     ///
     /// Returns `Ok(false)` only for an unmet `WaitValue`: the caller either
@@ -718,184 +911,11 @@ impl GraphicsContext {
                     pixels,
                 )?;
             }
-            GraphicsCommand::SetDescriptorHeaps { heaps } => {
-                let (mut srv_heap, mut sampler_heap) = (None, None);
-                for &heap in heaps {
-                    match self.descriptor_heap(heap)?.heap_type {
-                        DescriptorHeapType::CbvSrvUav => srv_heap = Some(heap.id),
-                        DescriptorHeapType::Sampler => sampler_heap = Some(heap.id),
-                    }
-                }
-                // Changing the heaps invalidates tables bound in the old
-                // ones; setting the same heaps again keeps them.
-                if (srv_heap, sampler_heap) != (st.bindings.srv_heap, st.bindings.sampler_heap) {
-                    st.bindings.clear_tables();
-                }
-                st.bindings.srv_heap = srv_heap;
-                st.bindings.sampler_heap = sampler_heap;
-            }
-            GraphicsCommand::SetGraphicsRootSignature { root_signature } => {
-                let layout = self
-                    .root_signatures
-                    .get(root_signature)
-                    .ok_or(GraphicsError::InvalidDescriptor)?
-                    .clone();
-                // Static sampler records were validated at creation and stay in
-                // the model; a draw that never references one is unaffected.
-                if layout.device != ctx.device {
-                    return Err(GraphicsError::Unsupported(
-                        "root signature belongs to another device",
-                    ));
-                }
-                // Console COM layouts preserve equivalent bindings. The
-                // authored texture ABI invalidates tables on identity change.
-                if !st
-                    .bindings
-                    .root_signature
-                    .as_ref()
-                    .is_some_and(|(handle, bound)| {
-                        handle == root_signature
-                            || (layout.preserve_equal_com_layout && bound == &layout)
-                    })
-                {
-                    st.bindings.clear_root_bindings();
-                }
-                st.bindings.root_signature = Some((*root_signature, layout));
-            }
-            GraphicsCommand::SetGraphicsRootDescriptorTable {
-                root_parameter_index,
-                base,
-            } => {
-                let (_, layout) = st
-                    .bindings
-                    .root_signature
-                    .as_ref()
-                    .ok_or(GraphicsError::InvalidDescriptor)?;
-                let parameter = layout
-                    .model
-                    .parameters
-                    .get(*root_parameter_index as usize)
-                    .ok_or(GraphicsError::InvalidDescriptor)?;
-                let Binding::Table(ranges) = &parameter.binding else {
-                    return Err(GraphicsError::InvalidDescriptor);
-                };
-                // The codec rejects empty and mixed-kind tables at creation
-                // (root_signature_codec.rs), so the first range decides the
-                // heap type; the guard keeps a directly constructed model
-                // from panicking here instead of failing closed.
-                let Some(first_range) = ranges.first() else {
-                    return Err(GraphicsError::InvalidDescriptor);
-                };
-                let sampler_table = first_range.kind == 3;
-                let bound_heap = if sampler_table {
-                    st.bindings.sampler_heap
-                } else {
-                    st.bindings.srv_heap
-                };
-                // The base must name an aligned slot of the bound heap of
-                // the table's type, and every descriptor in every range
-                // must fit that heap. Descriptor contents are read at the
-                // draw so destroying or rewriting a slot is observed then.
-                // Console guests pass the guest-address form of the base
-                // (see `decode_root_table_base`); the canonical GPU form is
-                // what gets stored, so draw-time resolution decodes it in
-                // the one space it expects.
-                let (heap_id, index, canonical_base) = self
-                    .decode_root_table_base(base.0)
-                    .ok_or(GraphicsError::InvalidDescriptor)?;
-                if bound_heap != Some(heap_id) {
-                    return Err(GraphicsError::InvalidDescriptor);
-                }
-                let heap = self
-                    .descriptor_heaps
-                    .get(&heap_id)
-                    .ok_or(GraphicsError::InvalidDescriptor)?;
-                if heap.device != ctx.device || layout.device != ctx.device {
-                    return Err(GraphicsError::Unsupported(
-                        "descriptor binding belongs to another device",
-                    ));
-                }
-                Self::validate_table_capacity(ranges, index, heap.slots.len())?;
-                // Filled descriptors must still view a live resource at bind
-                // time; a stale slot faults here instead of at the GPU.
-                self.check_table_descriptors_live(heap, ranges, index)?;
-                if std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
-                    // First 1024 binds log as before; past the cap, log only
-                    // wrap transitions (index below the last traced/sampled
-                    // index) and every 216th bind, so bind progression past
-                    // ~present 1007 stays visible without flooding. Diagnostic
-                    // only: no effect on the bind itself below.
-                    static TABLE_BIND_TRACE: std::sync::atomic::AtomicUsize =
-                        std::sync::atomic::AtomicUsize::new(0);
-                    static TABLE_BIND_LAST_INDEX: std::sync::atomic::AtomicUsize =
-                        std::sync::atomic::AtomicUsize::new(usize::MAX);
-                    static TABLE_BIND_WRAP_COUNT: std::sync::atomic::AtomicUsize =
-                        std::sync::atomic::AtomicUsize::new(0);
-                    let bind =
-                        TABLE_BIND_TRACE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                    let prev = TABLE_BIND_LAST_INDEX.load(std::sync::atomic::Ordering::Relaxed);
-                    let is_wrap =
-                        prev != usize::MAX && table_bind_wrap_detected(prev, index);
-                    if is_wrap {
-                        let wraps =
-                            TABLE_BIND_WRAP_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                                + 1;
-                        eprintln!(
-                            "[PHOENIX-V44-TABLE-BIND-WRAP] bind={bind} from={prev} to={index} wraps={wraps}"
-                        );
-                    }
-                    let sampled = bind % 216 == 0;
-                    if bind <= 1024 || sampled {
-                        eprintln!(
-                            "[PHOENIX-V44-TABLE-BIND] parameter={} raw={:#x} heap={heap_id} index={index} canonical={canonical_base:?} ranges={}",
-                            *root_parameter_index as usize,
-                            base.0,
-                            ranges.len()
-                        );
-                    }
-                    if is_wrap || bind <= 1024 || sampled {
-                        TABLE_BIND_LAST_INDEX.store(index, std::sync::atomic::Ordering::Relaxed);
-                    }
-                }
-                let parameter = *root_parameter_index as usize;
-                st.bindings.tables[parameter] = Some(canonical_base);
-                st.bindings.table_revisions[parameter] = Some(heap.revision);
-            }
-            GraphicsCommand::SetGraphicsRoot32BitConstants {
-                root_parameter_index,
-                dest_offset,
-                values,
-            } => {
-                let (_, layout) = st
-                    .bindings
-                    .root_signature
-                    .as_ref()
-                    .ok_or(GraphicsError::InvalidDescriptor)?;
-                let parameter = layout
-                    .model
-                    .parameters
-                    .get(*root_parameter_index as usize)
-                    .ok_or(GraphicsError::InvalidDescriptor)?;
-                let Binding::Constants { count, .. } = parameter.binding else {
-                    return Err(GraphicsError::InvalidDescriptor);
-                };
-                let end = dest_offset
-                    .checked_add(values.len() as u32)
-                    .filter(|&end| end <= count)
-                    .ok_or(GraphicsError::InvalidDescriptor)?;
-                let _ = end;
-                let slot = st
-                    .bindings
-                    .root_constants
-                    .entry(*root_parameter_index as usize)
-                    .or_insert_with(|| vec![0u32; count as usize]);
-                let start = *dest_offset as usize;
-                slot[start..start + values.len()].copy_from_slice(values);
-                st.bindings
-                    .phoenix_v44_written
-                    .entry(*root_parameter_index as usize)
-                    .or_default()
-                    .extend(*dest_offset..end);
+            GraphicsCommand::SetDescriptorHeaps { .. }
+            | GraphicsCommand::SetGraphicsRootSignature { .. }
+            | GraphicsCommand::SetGraphicsRootDescriptorTable { .. }
+            | GraphicsCommand::SetGraphicsRoot32BitConstants { .. } => {
+                self.apply_root_binding(ctx, st, cmd)?;
             }
             GraphicsCommand::DrawIndexedInstanced {
                 index_count_per_instance,

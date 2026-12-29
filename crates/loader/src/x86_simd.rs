@@ -722,13 +722,26 @@ pub(crate) fn execute<M: ExecMemory>(
     }
 }
 
+/// These bit copies must complete all fault checks before changing registers:
+/// the execution transaction omits its extended snapshot for these forms.
+#[inline]
+pub(crate) fn is_packed_move(insn: &Insn) -> bool {
+    matches!(
+        (insn.op, insn.encoding),
+        (
+            Op::Movaps | Op::Movups | Op::Movdqa | Op::Movdqu,
+            Encoding::XmmRm | Encoding::RmXmm
+        )
+    )
+}
+
 /// Execute a legacy instruction, or a VEX-encoded one whose result is not a vector.
 pub(crate) fn execute_legacy<M: ExecMemory>(
     cpu: &mut CpuState,
     memory: &mut M,
     insn: &Insn,
 ) -> Result<(), ExitReason> {
-    if x86_float::execute(cpu, memory, insn)? {
+    if !is_packed_move(insn) && x86_float::execute(cpu, memory, insn)? {
         return Ok(());
     }
     let reg = xmm(insn.reg);

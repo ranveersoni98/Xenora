@@ -1,6 +1,24 @@
 #[cfg(test)]
 mod tests {
     #[test]
+    fn image_verification_reuses_mapping_across_pages_and_rechecks_after_insert() {
+        let mut memory = GuestMemory::new();
+        let base = 0x10000;
+        memory
+            .map_region_with_data(base, 0x20000, MemoryPermissions::READ_EXECUTE, &vec![0x90; 0x20000])
+            .unwrap();
+        assert_eq!(memory.contiguous_code_matches::<4>(base, &[0x90; 4]), Some(true));
+        FIRST_ENDING_AFTER_CALLS.with(|calls| calls.set(0));
+        for page in 0..32 {
+            assert_eq!(memory.hot_image_code_matches(base + page * 4096, &[0x90; 4]), Some(true));
+        }
+        FIRST_ENDING_AFTER_CALLS.with(|calls| assert_eq!(calls.get(), 1));
+        memory.map_region(0x1000, 4096, MemoryPermissions::READ_WRITE).unwrap();
+        assert_eq!(memory.hot_image_code_matches(base, &[0xcc; 4]), Some(false));
+        assert_eq!(memory.hot_image_code_matches(base + 0x1ffff, &[0x90; 4]), None);
+    }
+
+    #[test]
     fn code_comparison_follows_replaced_storage_and_writable_windows() {
         let mut memory = GuestMemory::new();
         memory
@@ -9,7 +27,20 @@ mod tests {
         let matches = |m: &GuestMemory, byte| {
             m.contiguous_code_matches::<4>(0x4000, &[byte; 4]) == Some(true)
         };
+        assert_eq!(memory.hot_image_code_matches(0x4000, &[1; 4]), None);
         assert!(matches(&memory, 1));
+        assert_eq!(memory.hot_image_code_matches(0x4000, &[1; 4]), Some(true));
+        assert_eq!(memory.hot_image_code_matches(0x4000, &[2; 4]), Some(false));
+        assert_eq!(memory.hot_image_code_matches(0x4001, &[1; 4]), None);
+        let probe = |m: &GuestMemory, expected: u8, cached: bool| {
+            let mut dst = [0; 2];
+            let span = SharedMemory::new(m)
+                .read_with_image_span::<true>(0x4002, &mut dst)
+                .unwrap();
+            assert_eq!(dst, [expected; 2]);
+            assert_eq!(span.is_some(), cached);
+        };
+        probe(&memory, 1, true);
         std::thread::scope(|scope| {
             for _ in 0..4 {
                 scope.spawn(|| {
@@ -19,18 +50,23 @@ mod tests {
             }
         });
         memory.regions[0].permissions.write = true;
+        assert_eq!(memory.hot_image_code_matches(0x4000, &[1; 4]), None);
         memory
             .with_dense_exclusive(0x4000, |v| *v = vec![2; 4])
             .unwrap();
         assert!(matches(&memory, 2));
+        probe(&memory, 2, false);
         memory.regions[0].permissions.write = false;
+        assert_eq!(memory.hot_image_code_matches(0x4000, &[1; 4]), None);
         assert!(matches(&memory, 2));
+        assert_eq!(memory.hot_image_code_matches(0x4000, &[2; 4]), Some(true));
         let RegionData::Dense(bytes) = &mut memory.regions[0].data else {
             panic!("expected dense code");
         };
         *bytes.get_mut() = vec![3; 4];
         assert!(!matches(&memory, 2));
         assert!(matches(&memory, 3));
+        probe(&memory, 3, true);
     }
 
     #[test]
@@ -379,6 +415,20 @@ mod tests {
     }
 
     #[test]
+    fn page_data_check_covers_group_edges_and_unaligned_tails() {
+        let mut storage = [0u8; 323];
+        for len in [0, 1, 31, 32, 33, 159, 160, 161, 288, 322] {
+            let bytes = &mut storage[1..1 + len];
+            assert!(!page_has_data(bytes));
+            for i in 0..len {
+                bytes[i] = 1;
+                assert!(page_has_data(bytes), "len={len} i={i}");
+                bytes[i] = 0;
+            }
+        }
+    }
+
+    #[test]
     fn wave49_demand_backing_zero_cross_page_clone_release() {
         let mut m = GuestMemory::new();
         let large = 0x4940_0000u64;
@@ -396,6 +446,10 @@ mod tests {
         let at = c + W49_PAGE as u64 - 3;
         m.write_u64(at, 0x1234_5678_9abc_def0).unwrap();
         assert_eq!(m.read_u64(at), Ok(0x1234_5678_9abc_def0));
+        assert_eq!(m.read_u8(at + 2), Ok(0xbc));
+        assert_eq!(m.read_u16(at + 1), Ok(0xbcde));
+        assert_eq!(m.read_u32(at + 3), Ok(0x3456_789a));
+        assert_eq!(m.read_u64(at + 3), Ok(0x12_3456_789a));
         let r = m.regions.iter().find(|r| r.base == c).unwrap();
         match &r.data {
             RegionData::Wave49 { pages, .. } => assert_eq!(pages.len(), 2),
@@ -2025,6 +2079,20 @@ mod region_lookup_contract_tests {
     }
 
     #[test]
+    fn dense_vector_stores_preserve_unaligned_neighbors() {
+        for width in [16, 32] {
+            let bytes = DenseRegion::new(vec![0xaa; width + 2]);
+            let src: Vec<_> = (0..width as u8).collect();
+            bytes.write(1..width + 1, &src);
+            let mut dst = vec![0; width];
+            bytes.read(1..width + 1, &mut dst);
+            assert_eq!(dst, src);
+            let guard = bytes.guard();
+            assert_eq!((guard[0], guard[width + 1]), (0xaa, 0xaa));
+        }
+    }
+
+    #[test]
     fn dense_unaligned_scalar_reads_observe_shared_writes_at_region_end() {
         let bytes = DenseRegion::new(vec![0; 17]);
         for width in [1, 2, 4, 8, 3, 16] {
@@ -2036,6 +2104,34 @@ mod region_lookup_contract_tests {
             assert_eq!(dst[..width], src[..width]);
             assert_eq!(dst[width], 0xee);
         }
+    }
+
+    #[test]
+    fn streaming_window_refill_rechecks_live_mapping() {
+        let mut memory = GuestMemory::new();
+        pad_front(&mut memory, 8);
+        let base = 0x20_0000;
+        memory.map_region(base, 0x20_0000, P::READ_WRITE).unwrap();
+        EXACT_SEARCH_CALLS.set(0);
+        for window in 0..32 {
+            let address = base + window * 0x10000 + 13;
+            assert_eq!(memory.refill_region_hit(address), Some(8));
+            assert_eq!(memory.region_hit(address), Some(8));
+        }
+        assert_eq!(EXACT_SEARCH_CALLS.get(), 1);
+        // Shift the cached index, then cross into a protected successor.
+        memory.map_region(0x80_000, 1, P::NO_ACCESS).unwrap();
+        assert_eq!(memory.refill_region_hit(base + 0x1f_0000), Some(9));
+        let end = base + 0x20_0000;
+        memory.map_region(end, 1, P::NO_ACCESS).unwrap();
+        assert_eq!(memory.refill_region_hit(end), Some(10));
+        assert_eq!(
+            memory.read_u8(end),
+            Err(MemoryError::PermissionViolation {
+                address: end,
+                required: "read",
+            })
+        );
     }
 
     #[test]

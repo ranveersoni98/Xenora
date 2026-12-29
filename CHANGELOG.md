@@ -8,6 +8,66 @@ exact revision and known limitations.
 
 ### Changed
 
+- Concurrent guest timestamp reads use one atomic counter per address space, preserving the synthetic sequence without requiring an exclusive memory window.
+
+- Direct workers batch up to 64 forward repeated move or fill elements per exclusive retry on checked dense memory. Remaining slice budget limits each batch, and watched accesses retain individual steps.
+
+- Shared workers reuse two read-only image ranges per native block chain. The dispatcher skips redundant floating-point control writes and acquires execution permission before changing the host rounding mode.
+
+- The native compute probe reports the FSPX resource count and first eight raw bindings. Malformed records produce a separate diagnostic while code inspection remains available. Guest compute execution remains unsupported.
+
+- Deferred pipelines share identical shader buffers through a bounded weak-reference cache. Full byte comparisons distinguish hash collisions.
+
+- Translated code verification reuses a validated mapping index across executable pages while checking live permissions and source bytes on every comparison.
+
+- Experimental placed views record shader resource and unordered access metadata for single-level 33³ RGBA16F volumes. They validate the full logical span and UAV slice range. Binding these views for execution remains unsupported.
+
+- Exclusive instruction retries decode directly from guest memory without allocating a temporary translation block and source buffer.
+
+- Shared translated blocks skip the gate mutex on exit while an exclusive request still needs live slices to park. Writers arm exit notifications before checking the in-flight block counters.
+
+- Same-source 128-bit VSHUFPS splats use ARM64 DUP. The encoder now handles nonzero lane indices and even source registers correctly.
+
+- Sequential guest memory lookups reuse the previous window’s mapping index after validating it against the current address space.
+
+- Register-only VEX integer unpack operations now use native ARM64 vector instructions for both vector widths.
+
+- Dense guest memory uses fixed-size copies for 16- and 32-byte vector accesses. Physical reads within one page avoid walking multiple views.
+
+- Parallel DirectStorage queues issue bounded asynchronous read-ahead hints on macOS while retaining ordered completion and exact reads.
+- Packed vector moves avoid unnecessary register snapshots and floating-point dispatch. Shared memory uses fixed-width vector copies and skips redundant zero writes when residency is unchanged.
+
+- Fault tracing captures the guest call chain on exclusive service memory faults before worker cleanup can discard the stack.
+
+- Physical page residency checks stop scanning once they find a nonzero group of bytes.
+
+- Direct threads record a blocked wait and inspect its parking address under one thread-table lock. The lock is released before parking.
+
+- Translation-cache verification rechecks the original slot before probing again, falling back to a key lookup if the entry moved.
+
+- The direct scheduler checks only workers awaiting startup each turn. Suspended workers remain pending until their CPU state is handed to a host thread.
+
+- DirectStorage fills available file workers in one pass over queued requests, retaining queue order and stopping at the first staging refusal. Slow batches report read volume and cumulative worker read and decode times.
+
+- Single-page guest reads skip the multi-page loop for page-backed allocations. Sparse storage uses fixed-size copies for common scalar widths.
+
+- CPU tests check locked instruction emission in both exclusive and concurrent modes and validate the thread and timestamp in shared watch traces.
+- Inline-cache tests explicitly select exclusive execution. The synchronization test waits for the holder to queue before releasing the worker, removing a race in the test setup.
+
+- Fault tracing records the depth format and stencil descriptor bytes when pipeline creation rejects stencil state.
+
+- Guest memory lookups skip the peer scan for cached mappings with a unique base and no competing successor.
+
+- Shared CPU reads of verified read-only image spans reuse the published byte pointer. Writable mappings still use the region lock.
+
+- Root-table binding reuses validated descriptor ownership. Four root-binding commands now borrow their recorded arguments instead of copying them at execution.
+
+- Direct worker faults now identify the registered import even after stack collection. Shared services also report memory faults through the existing fault trace.
+
+- Graphics slices share the cached address ranges until a store overlaps them, and skip scanning parallel write counters when the wave made no tracked stores.
+
+- Short translated blocks in read-only images can recheck their live bytes during one cache lookup once the image pointer is available. Writable and split mappings keep the existing verification path.
+
 - Large streamed reads on macOS request bounded read-ahead. Storage watchdog checks avoid temporary interval lists and stop at the first held page. Heap and sparse allocation checks skip redundant counts when the full region table is below the cap.
 
 - Native draws with a completely zeroed RGBA8 input use a transparent attachment clear instead of uploading the same pixels. The draw still executes.
@@ -59,6 +119,20 @@ exact revision and known limitations.
 - Vector instruction rollback reuses the saved scalar registers and captures extended registers once. Event tracing borrows its cached handle filter on each lookup.
 
 ### Fixed
+
+- Allocation queries size single-mip RGBA16F volumes in standard 4 KiB blocks, including partial blocks on all three axes. This covers allocation metadata only.
+
+- Formatted input and output resolve the shared `basic_ios` base through the guest virtual base table and use the stream buffer’s indirect cursor and count fields. This prevents error flags from corrupting embedded buffer ownership in derived streams.
+
+- A failed JIT publication now preserves newer records allocated by sibling workers and reports cache exhaustion without panicking.
+
+- Loader tests now check watch timestamps and thread names, verify exact memory helper counts in cooperative and direct modes, and exercise the hosted JIT cache override boundary at 1024 MiB.
+
+- Shared translations retain decoded helper operands after the translating worker exits, preventing sibling workers from reading freed instruction data.
+
+- Both depth/stencil descriptor layouts now ignore alignment padding after the stencil masks. Nonzero padding no longer rejects otherwise supported pipelines.
+
+- Parallel graphics write tracking is scoped to the guest address space. Independent sessions no longer overwrite one another’s counters, and a sampled change and parallel store in the same wave advance the resource epoch together.
 
 - DirectStorage file requests using zlib alone can now accept up to 32 MiB of input and output with a matching staging configuration. Other copy formats retain the 16 MiB limit.
 

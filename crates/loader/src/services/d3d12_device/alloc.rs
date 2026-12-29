@@ -15,7 +15,55 @@ fn dxgi_bytes_per_texel(fmt: u32) -> u64 {
     }
 }
 
+// GFX10 thick standard 4 KiB blocks at 64 bits per texel span 8x8x8.
+// Allocation metadata only: this does not define intra-block addressing.
+fn rgba16f_volume_allocation(raw: &[u8; 56]) -> Option<(u64, u64)> {
+    if read32(raw, 0) != 4
+        || !matches!(read64(raw, 8), 0 | 4096)
+        || read16(raw, 30) != 1
+        || read32(raw, 32) != 10
+        || read64(raw, 36) != 1
+        || read32(raw, 44) != 0x105
+        || !matches!(read32(raw, 48), 0x300000 | 0x300004)
+    {
+        return None;
+    }
+    let mut bytes = 4096u64;
+    for extent in [read64(raw, 16), u64::from(read32(raw, 24)), u64::from(read16(raw, 28))] {
+        if !(1..=2048).contains(&extent) {
+            return None;
+        }
+        bytes = bytes.checked_mul(extent.div_ceil(8))?;
+    }
+    Some((bytes, 4096))
+}
+
+#[test]
+fn rgba16f_volume_rounds_each_axis_to_a_whole_block() {
+    let mut raw = [0; 56];
+    for (offset, value) in [
+        (0, 4u32), (16, 33), (24, 33), (28, 0x10021), (32, 10),
+        (36, 1), (44, 0x105), (48, 0x300004),
+    ] {
+        raw[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    assert_eq!(phoenix_v11_shape(&raw), Some((512000, 4096)));
+    assert_eq!(resource_desc_size(&raw), 512000);
+    raw[16] = 8;
+    raw[24] = 9;
+    raw[28] = 1;
+    assert_eq!(phoenix_v11_shape(&raw), Some((8192, 4096)));
+    for (offset, value) in [(16, 0), (28, 0), (30, 2), (36, 2), (40, 1), (48, 8)] {
+        let mut bad = raw;
+        bad[offset] = value;
+        assert_eq!(phoenix_v11_shape(&bad), None);
+    }
+}
+
 fn resource_desc_size(raw: &[u8; 56]) -> u64 {
+    if let Some((bytes, _)) = rgba16f_volume_allocation(raw) {
+        return bytes;
+    }
     if super::xg_linear_computer::experimental_xg_enabled() {
         if let Some((size, alignment)) =
             super::xg_linear_computer::phoenix_v4_surface_allocation(raw)
@@ -301,6 +349,9 @@ fn phoenix_msaa_console_shape(raw: &[u8; 56]) -> Option<(u64, u64)> {
 // is allocation metadata, NOT an allocation, resource, GPU binding or PSO.
 // 72-byte DESC1 records, 24-byte {offset, alignment, size} records.
 fn phoenix_v11_shape(raw: &[u8; 56]) -> Option<(u64, u64)> {
+    if let Some(shape) = rgba16f_volume_allocation(raw) {
+        return Some(shape);
+    }
     let dim = read32(raw, 0);
     let align = read64(raw, 8);
     let w = read64(raw, 16);

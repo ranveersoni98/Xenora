@@ -91,6 +91,7 @@ thread_local! {
     /// Test-only count of first-region resolutions, so the access tests can
     /// assert one resolve per probe.
     static FIRST_ENDING_AFTER_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static EXACT_SEARCH_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl GuestMemory {
@@ -142,9 +143,9 @@ impl GuestMemory {
         Some((index, &regions[index]))
     }
 
-    /// [`Self::first_ending_after`] past the front of the table, kept out of
-    /// line so that the front scan inlines into every access.
-    #[inline(never)]
+    /// Keep the common page hit next to the front scan. Misses still
+    /// branch to the out-of-line window check and exact search.
+    #[inline(always)]
     fn search_ending_after(&self, address: u64) -> Option<usize> {
         if radix_enabled() {
             return self.radix_search(address);
@@ -164,7 +165,14 @@ impl GuestMemory {
             self.store_region_hit(address, index);
             return Some(index);
         }
-        let index = self.exact_ending_after(address)?;
+        // A forward stream often crosses many 64 KiB windows in one
+        // mapping. Revalidate the preceding window's index at the new
+        // address, including peer precedence, before searching the table.
+        let previous = address.checked_sub(0x1_0000).and_then(|prior| {
+            let slot = REGION_HIT_SLOTS + Self::region_hit_slot(prior >> 4);
+            self.checked_region_hit(address, self.region_hits.0[slot].load(Ordering::Relaxed))
+        });
+        let index = previous.or_else(|| self.exact_ending_after(address))?;
         if self.regions[index].base <= address {
             self.store_region_hit(address, index);
             window.store(index, Ordering::Relaxed);
@@ -174,6 +182,8 @@ impl GuestMemory {
 
     // No cached candidates here. Front scan has already failed on this address.
     fn exact_ending_after(&self, address: u64) -> Option<usize> {
+        #[cfg(test)]
+        EXACT_SEARCH_CALLS.with(|calls| calls.set(calls.get() + 1));
         let regions = &self.regions;
         let ends_after = |region: &MappedRegion| region.base + region.data.len() as u64 > address;
         let above = regions.partition_point(|region| region.base <= address);
@@ -206,6 +216,7 @@ impl GuestMemory {
 
     /// As in the radix cache, a stale index is usable only if the live
     /// region spans the address and wins both group precedence checks.
+    #[inline]
     fn region_hit(&self, address: u64) -> Option<usize> {
         let slot = &self.region_hits.0[Self::region_hit_slot(address)];
         self.checked_region_hit(address, slot.load(Ordering::Relaxed))
@@ -223,6 +234,12 @@ impl GuestMemory {
     fn validate_candidate(&self, address: u64, index: usize) -> Option<usize> {
         let regions = &self.regions;
         let base = regions[index].base;
+        // A unique base with no later candidate needs neither peer walk.
+        if (index == 0 || regions[index - 1].base < base)
+            && regions.get(index + 1).is_none_or(|next| next.base > address)
+        {
+            return Some(index);
+        }
         // First spanning region of the same-base group: an earlier peer
         // that also spans would be the search's answer instead.
         let mut peer = index;
@@ -248,7 +265,7 @@ impl GuestMemory {
     }
 
     /// Cache a resolved spanning region for its page. Only called with a
-    /// binary-search result, so the stored index was the highest-base
+    /// search result or revalidated hint, so the stored index was the highest-base
     /// group's first spanning region at store time; later hits still
     /// revalidate against the live table (see `region_hit`).
     fn store_region_hit(&self, address: u64, index: usize) {
@@ -680,6 +697,46 @@ impl GuestMemory {
             crate::dbt::watch_interp_access("load", address, dst);
         }
         Ok(())
+    }
+
+    /// Bounded verification while a translation cache shard is read-locked.
+    /// Never initialize a cold byte pointer or acquire a second lock here.
+    pub(crate) fn hot_image_code_matches(&self, address: u64, expected: &[u8]) -> Option<bool> {
+        if expected.is_empty() || expected.len() > 128 {
+            return None;
+        }
+        address.checked_add(expected.len() as u64)?;
+        let hint = &self.region_hits.0[CODE_REGION_HINT];
+        let index = self.checked_region_hit(address, hint.load(Ordering::Relaxed));
+        let (index, range) = if let Some(index) = index {
+            let start = (address - self.regions[index].base) as usize;
+            let end = start.checked_add(expected.len())?;
+            if end > self.regions[index].data.len() {
+                return None;
+            }
+            (index, start..end)
+        } else {
+            let span = self.contiguous_region(address, expected.len())?;
+            hint.store(span.0, Ordering::Relaxed);
+            span
+        };
+        let region = &self.regions[index];
+        if region.guard || !region.permissions.execute || !region.permissions.read
+            || region.permissions.write || region.allocation != AllocationKind::ImageOrStatic
+        {
+            return None;
+        }
+        let RegionData::Dense(bytes) = &region.data else {
+            return None;
+        };
+        let base = bytes.code_base.load(Ordering::Acquire);
+        if base.is_null() {
+            return None;
+        }
+        // SAFETY: same read-only mapping and lifetime as immutable_code_matches.
+        // The pointer is published only after checking the allocation length.
+        let live = unsafe { std::slice::from_raw_parts(base, bytes.len) };
+        Some(live[range] == *expected)
     }
 
     /// Compare dense code directly in its validated mapping. Sparse and
@@ -1249,6 +1306,25 @@ mod alias_tests {
     }
 
     #[test]
+    fn shared_vector_reads_follow_physical_aliases_across_page_and_view_edges() {
+        let (mut memory, gpu, cpu) = aliased_memory();
+        let pattern = std::array::from_fn::<_, 32, _>(|i| i as u8 + 1);
+        for offset in [17, 4096 - 32, 8192 - 13, PAGE - 7] {
+            memory.write_bytes(cpu + offset, &pattern).unwrap();
+        }
+        let before = memory.wave50_xmem_usage();
+        let shared = super::SharedMemory::new(&memory);
+        let mut dst = [0xff; 32];
+        for offset in [17, 4096 - 32, 8192 - 13, PAGE - 7] {
+            shared.read_bytes(gpu + offset, &mut dst).unwrap();
+            assert_eq!(dst, pattern);
+        }
+        shared.read_bytes(gpu + 2 * PAGE + 5, &mut dst).unwrap();
+        assert_eq!(dst, [0; 32]);
+        assert_eq!(memory.wave50_xmem_usage(), before);
+    }
+
+    #[test]
     fn shared_physical_stores_preserve_residency_and_aliases() {
         let (mut memory, gpu, cpu) = aliased_memory();
         memory.write_bytes(cpu, &[1, 2]).unwrap();
@@ -1263,6 +1339,25 @@ mod alias_tests {
         assert!(shared.write_bytes(cpu + 4095, &[7, 8]).is_err());
         assert_eq!(memory.read_u16(gpu + 4095).unwrap(), 0);
         assert_eq!(memory.read_u16(gpu).unwrap(), 0x300);
+        assert_eq!(memory.wave50_xmem_usage(), before);
+    }
+
+    #[test]
+    fn shared_zero_stores_keep_distant_alias_data_and_refuse_last_byte_reclamation() {
+        let (mut memory, gpu, cpu) = aliased_memory();
+        memory.write_bytes(cpu + 4095, &[1]).unwrap();
+        let before = memory.wave50_xmem_usage();
+        let shared = super::SharedMemory::new(&memory);
+        for width in [1, 2, 4, 8, 16, 32, 33] {
+            shared.write_bytes(cpu + 3, &[7; 33][..width]).unwrap();
+            shared.write_bytes(gpu + 3, &[0; 33][..width]).unwrap();
+            shared.write_bytes(cpu + 3, &[0; 33][..width]).unwrap();
+            let mut bytes = [1; 33];
+            memory.read_bytes(gpu + 3, &mut bytes).unwrap();
+            assert_eq!(bytes, [0; 33]);
+        }
+        assert!(shared.write_bytes(gpu + 4095, &[0]).is_err());
+        assert_eq!(memory.guest_read_u8(cpu + 4095), Ok(1));
         assert_eq!(memory.wave50_xmem_usage(), before);
     }
 
@@ -1803,7 +1898,7 @@ impl crate::x86_exec::ExecMemory for SharedExecMemory<'_> {
     }
 
     fn read_time_stamp_counter(&mut self) -> Option<u64> {
-        None
+        Some(self.shared.memory.read_time_stamp_counter())
     }
 
     fn as_guest_memory_mut(&mut self) -> Option<&mut GuestMemory> {
@@ -1926,6 +2021,18 @@ impl<'a> SharedMemory<'a> {
                         && (index == 0 || regions[index - 1].base < base)
                         && regions.get(index + 1).is_none_or(|next| next.base >= end)
                     {
+                        // The same read-only image proof used for the inline
+                        // mirror covers this first load. Reuse the allocation
+                        // already published by instruction verification.
+                        let ptr = bytes.code_base.load(Ordering::Acquire);
+                        if !ptr.is_null() {
+                            // SAFETY: the shared permit excludes remapping, and
+                            // shared writers cannot modify a read-only image.
+                            // The checked span is inside the published length.
+                            let live = unsafe { std::slice::from_raw_parts(ptr, bytes.len()) };
+                            dst.copy_from_slice(&live[offset..offset + dst.len()]);
+                            return Ok(Some((ptr, base, end)));
+                        }
                         let guard = bytes.guard();
                         dst.copy_from_slice(&guard[offset..offset + dst.len()]);
                         return Ok(Some((guard.as_ptr(), base, end)));
@@ -2112,7 +2219,7 @@ impl<'a> SharedMemory<'a> {
             match pages.get(&(offset / W49_PAGE)) {
                 Some(page) if take < W49_PAGE || page_has_data(src) => {
                     let mut bytes = page.0.write().unwrap();
-                    Arc::make_mut(&mut *bytes)[within..within + take].copy_from_slice(src);
+                    copy_page_bytes(&mut Arc::make_mut(&mut *bytes)[within..within + take], src);
                     return Ok(());
                 }
                 None if !page_has_data(src) => return Ok(()),
@@ -2131,17 +2238,22 @@ impl<'a> SharedMemory<'a> {
             let pos = view.offset + (offset % PHOENIX_PHYSICAL_PAGE) as u64;
             let within = (pos % W49_PAGE as u64) as usize;
             if take <= W49_PAGE - within {
+                let nonzero = page_has_data(src);
                 let mut store = view.store.lock().expect("physical backing");
                 let key = pos / W49_PAGE as u64;
-                let nonzero = page_has_data(src);
                 match store.pages.get_mut(&key) {
                     None if !nonzero => return Ok(()),
+                    // Resident physical pages contain data. If the destination
+                    // is already zero, none of it can be the last live byte.
+                    Some(page) if !nonzero && !page_has_data(&page[within..within + take]) => {
+                        return Ok(());
+                    }
                     Some(page)
                         if nonzero
                             || page_has_data(&page[..within])
                             || page_has_data(&page[within + take..]) =>
                     {
-                        page[within..within + take].copy_from_slice(src);
+                        copy_page_bytes(&mut page[within..within + take], src);
                         return Ok(());
                     }
                     _ => {}

@@ -928,6 +928,8 @@ pub(crate) struct ThreadTable {
     /// pending state the scheduler and wake pass can consult instead of
     /// inferring it from a missing CPU. `end_thread` removes the entry.
     direct: BTreeSet<u32>,
+    /// Direct threads whose CPU has not yet been taken by a host worker.
+    pub(crate) pending_direct: BTreeSet<u32>,
     /// Threads whose DLL notification is owned by a live
     /// [`NotificationStep`]. APCs stay queued while an id is here, even at
     /// nested block boundaries inside the notification's callbacks.
@@ -2221,6 +2223,7 @@ impl ServicesState {
         table.threads.clear();
         table.queue.clear();
         table.direct.clear();
+        table.pending_direct.clear();
         table.waits.clear();
         drop(table);
         self.hooks.switch.store(SWITCH_NONE, Ordering::SeqCst);
@@ -2365,6 +2368,7 @@ impl ServicesState {
             let mut thread = table.threads.remove(&id)?;
             table.queue.retain(|&queued| queued != id);
             table.direct.remove(&id);
+            table.pending_direct.remove(&id);
             table.waits.remove(&thread.teb);
             table.apcs.remove(&id);
             table.alerted.remove(&id);
@@ -2900,6 +2904,7 @@ impl ServicesState {
         // (the default) is unchanged and queues every created thread.
         if table.direct_bodies() {
             table.direct.insert(id);
+            table.pending_direct.insert(id);
         } else {
             table.queue.push_back(id);
         }
@@ -5629,6 +5634,7 @@ mod phoenix_cix_tests {
             let table = state.threads.lock().unwrap();
             let thread = table.threads.get(&id).expect("direct thread");
             assert!(table.is_direct(id), "the direct thread was not marked");
+            assert!(table.pending_direct.contains(&id));
             assert!(
                 !table.queue.contains(&id),
                 "the direct thread was pushed to the ready queue"

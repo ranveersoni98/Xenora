@@ -2088,8 +2088,8 @@ static SLOT86_PARKED_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 struct Slot86DeferredRetrySnapshot {
     device_ptr: u64,
     dev_handle: GraphicsHandle,
-    vertex_code: Vec<u8>,
-    pixel_code: Vec<u8>,
+    vertex_code: Arc<Vec<u8>>,
+    pixel_code: Arc<Vec<u8>>,
     spec: crate::graphics_pipeline::PipelineSpec,
     numeric: Vec<crate::cci::PhoenixV3Program>,
     v36_root: Option<GraphicsHandle>,
@@ -2738,6 +2738,32 @@ struct Slot86SnapshotParts<'a> {
     pixel_code_digest: &'a [u8],
 }
 
+// Distinct pipeline states often retain the same linked stage. Index live
+// copies by the already computed code digest. Weak<Vec<_>> lets the byte
+// buffer go with the last snapshot, even if its slot is never reused.
+fn slot86_shared_code(code: &[u8], digest: &[u8]) -> Arc<Vec<u8>> {
+    const SLOTS: usize = 4096;
+    static INDEX: [Mutex<std::sync::Weak<Vec<u8>>>; SLOTS] =
+        [const { Mutex::new(std::sync::Weak::new()) }; SLOTS];
+    let [a, b, ..] = digest else {
+        return Arc::new(code.to_vec());
+    };
+    let index = usize::from(u16::from_le_bytes([*a, *b])) % SLOTS;
+    let mut slot = INDEX[index].lock().unwrap_or_else(|e| e.into_inner());
+    slot86_reuse_code(&mut slot, code)
+}
+
+fn slot86_reuse_code(slot: &mut std::sync::Weak<Vec<u8>>, code: &[u8]) -> Arc<Vec<u8>> {
+    if let Some(existing) = slot.upgrade()
+        && existing.as_slice() == code
+    {
+        return existing;
+    }
+    let owned = Arc::new(code.to_vec());
+    *slot = Arc::downgrade(&owned);
+    owned
+}
+
 /// Materializes the owned snapshot from borrowed parts, computing the
 /// used digest and the (memoized) lasting class outside any lock.
 /// Returns the snapshot with both values; the caller decides whether
@@ -2760,8 +2786,8 @@ fn slot86_build_snapshot(
     let snapshot = Arc::new(Slot86DeferredRetrySnapshot {
         device_ptr: parts.device_ptr,
         dev_handle: parts.dev_handle,
-        vertex_code: parts.vertex_code.to_vec(),
-        pixel_code: parts.pixel_code.to_vec(),
+        vertex_code: slot86_shared_code(parts.vertex_code, parts.vertex_code_digest),
+        pixel_code: slot86_shared_code(parts.pixel_code, parts.pixel_code_digest),
         spec: parts.spec.clone(),
         // Snapshot retention: retry compile and used-identity read
         // only `record`; the extracted `code` bytes are a third live
@@ -6324,6 +6350,20 @@ mod pso_tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use xenora_shader::{Architecture, CompileError, GraphicsAbi};
 
+    #[test]
+    fn pso_shared_code_checks_collisions_and_releases_unused_bytes() {
+        let mut slot = std::sync::Weak::new();
+        let first = slot86_reuse_code(&mut slot, b"abc");
+        let same = slot86_reuse_code(&mut slot, b"abc");
+        assert!(Arc::ptr_eq(&first, &same));
+        let different = slot86_reuse_code(&mut slot, b"abd");
+        assert_eq!(different.as_slice(), b"abd");
+        assert_eq!(first.as_slice(), b"abc");
+        drop(different);
+        assert!(slot.upgrade().is_none());
+        assert_eq!(slot86_reuse_code(&mut slot, b"abcd").as_slice(), b"abcd");
+    }
+
     const VERTEX_CODE: &[u8] = include_bytes!("../../../../../fixtures/rdna2/x9-varying-vs.bin");
     const PIXEL_CODE: &[u8] = include_bytes!("../../../../../fixtures/rdna2/x9-varying-ps.bin");
 
@@ -6896,7 +6936,7 @@ mod pso_tests {
             "sharing hit must reuse the shared snapshot Arc"
         );
         assert_eq!(after.vertex_code, original.vertex_code);
-        assert_ne!(after.vertex_code, poison_vs);
+        assert_ne!(after.vertex_code.as_slice(), poison_vs);
         assert_eq!(after.used_digest, original.used_digest);
         let _ = SLOT86_RETRY_SNAPSHOT_SHARING
             .lock()

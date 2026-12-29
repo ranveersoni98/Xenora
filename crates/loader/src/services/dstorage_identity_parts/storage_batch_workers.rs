@@ -683,9 +683,46 @@ impl Drop for FileWorker {
     }
 }
 
+// Keep potentially blocking filesystem advice off the factory lock. The
+// bounded queue holds no file handles, guest addresses or staging buffers.
+#[cfg(target_os = "macos")]
+struct ReadAhead {
+    send: SyncSender<(std::sync::Weak<ReadSource>, u64, usize)>,
+    thread: JoinHandle<()>,
+}
+
+#[cfg(target_os = "macos")]
+impl ReadAhead {
+    fn start() -> std::io::Result<Self> {
+        let (send, receive) = mpsc::sync_channel::<(std::sync::Weak<ReadSource>, u64, usize)>(128);
+        let thread = thread::Builder::new()
+            .name("xenora-storage-advice".into())
+            .spawn(move || {
+                while let Ok((source, offset, len)) = receive.recv() {
+                    if let Some(source) = source.upgrade() {
+                        let _ = source.advise(offset, len);
+                    }
+                }
+            })?;
+        Ok(Self { send, thread })
+    }
+}
+
 struct FileWorkers {
+    #[cfg(target_os = "macos")]
+    advice: Option<ReadAhead>,
     workers: Vec<FileWorker>,
     decoded_pool: Arc<DecodedPool>,
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for FileWorkers {
+    fn drop(&mut self) {
+        if let Some(advice) = self.advice.take() {
+            drop(advice.send);
+            let _ = advice.thread.join();
+        }
+    }
 }
 
 impl FileWorkers {
@@ -707,9 +744,24 @@ impl FileWorkers {
             }
         }
         Ok(Self {
+            #[cfg(target_os = "macos")]
+            advice: ReadAhead::start().ok(),
             workers,
             decoded_pool: Arc::new(DecodedPool::new()),
         })
+    }
+
+    #[cfg(target_os = "macos")]
+    fn advise(&self, transfer: &Transfer) {
+        if let Source::File(source, offset) = &transfer.source
+            && let Some(advice) = &self.advice
+        {
+            // Skip hints under backpressure. Never wait for a hint or
+            // change the staging or publication order.
+            let _ = advice
+                .send
+                .try_send((Arc::downgrade(source), *offset, transfer.input));
+        }
     }
 
     fn len(&self) -> usize {

@@ -72,6 +72,9 @@ impl BlockLinks {
 /// translating a block does not allocate.
 #[derive(Default)]
 struct LinkArena {
+    // Native helper calls embed pointers into these boxes. Any sibling
+    // can execute the code after the translating worker has exited.
+    decoded_blocks: Vec<Box<[Insn]>>,
     chunks: Vec<*mut [BlockLinks]>,
     /// Records handed out from the last chunk.
     used: usize,
@@ -95,6 +98,16 @@ struct SharedLinkArena {
 }
 
 impl SharedLinkArena {
+    fn records(&self) -> std::sync::MutexGuard<'_, LinkArena> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn retain_operands(&self, operands: Option<Box<[Insn]>>) {
+        if let Some(block) = operands {
+            self.records().decoded_blocks.push(block);
+        }
+    }
+
     fn new() -> Self {
         Self {
             inner: std::sync::Arc::new(std::sync::Mutex::new(LinkArena::default())),
@@ -169,10 +182,14 @@ impl LinkArena {
             if !links.is_null() {
                 let chunk = *self.chunks.last().expect("unpublished link chunk");
                 let index = self.used - 1;
-                // SAFETY: Allocation handed out this final slot and the
-                // failed emitter did not publish code referring to it.
+                // Allocation and publication lock separately. A sibling
+                // may already own the tail, even in a later chunk. Leave
+                // the unused slot in the arena until the epoch is retired.
+                if links != chunk.cast::<BlockLinks>().wrapping_add(index) {
+                    return ExitReason::JitCacheExhausted;
+                }
+                // SAFETY: Only the failed, unpublished tail is reclaimed.
                 unsafe {
-                    assert_eq!(links, chunk.cast::<BlockLinks>().add(index));
                     if index == 0 {
                         let chunk = self.chunks.pop().expect("tail link chunk");
                         drop(Box::from_raw(chunk));
@@ -489,12 +506,16 @@ impl<K: BlockCacheKey, V: EntryStamps> SharedBlockCache<K, V> {
     /// key is absent. A probe only restamps the entry's atomics, so this
     /// never excludes other readers. The closure must not call back into
     /// the cache.
-    fn with_entry<R>(&self, key: &K, f: impl FnOnce(&Stamped<V>) -> R) -> Option<R> {
-        self.shard(key)
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(key)
-            .map(f)
+    #[inline]
+    fn with_entry<R>(
+        &self,
+        key: &K,
+        hint: Option<usize>,
+        f: impl FnOnce(usize, &Stamped<V>) -> R,
+    ) -> Option<R> {
+        let table = self.shard(key).read().unwrap_or_else(|e| e.into_inner());
+        let (index, entry) = table.locate(key, hint)?;
+        Some(f(index, entry))
     }
 
     fn insert(&self, key: K, value: V) -> Option<V> {
@@ -570,17 +591,26 @@ impl<K: BlockCacheKey, V> BlockCacheMap<K, V> {
         self.len == 0
     }
 
-    fn find_slot(&self, key: &K, hash: u64) -> Option<usize> {
+    #[inline]
+    fn locate(&self, key: &K, hint: Option<usize>) -> Option<(usize, &V)> {
+        // A verifier releases the shard while reading guest memory. Reuse
+        // its probe position only if the current table still agrees.
+        if let Some(index) = hint
+            && let Some(BlockSlot::Full(existing, value)) = self.slots.get(index)
+            && existing == key
+        {
+            return Some((index, value));
+        }
         if self.slots.is_empty() {
             return None;
         }
         let mask = self.slots.len() - 1;
-        let mut index = fx_index(hash, self.shift);
+        let mut index = fx_index(key.fx_hash(), self.shift);
         loop {
             match &self.slots[index] {
                 BlockSlot::Empty => return None,
                 BlockSlot::Tombstone => {}
-                BlockSlot::Full(existing, _) if existing == key => return Some(index),
+                BlockSlot::Full(existing, value) if existing == key => return Some((index, value)),
                 BlockSlot::Full(..) => {}
             }
             index = (index + 1) & mask;
@@ -588,18 +618,14 @@ impl<K: BlockCacheKey, V> BlockCacheMap<K, V> {
     }
 
     fn get(&self, key: &K) -> Option<&V> {
-        let index = self.find_slot(key, key.fx_hash())?;
-        match &self.slots[index] {
-            BlockSlot::Full(_, value) => Some(value),
-            _ => unreachable!("find_slot only returns a matching full slot"),
-        }
+        self.locate(key, None).map(|(_, value)| value)
     }
 
     fn get_mut(&mut self, key: &K) -> Option<&mut V> {
-        let index = self.find_slot(key, key.fx_hash())?;
+        let (index, _) = self.locate(key, None)?;
         match &mut self.slots[index] {
             BlockSlot::Full(_, value) => Some(value),
-            _ => unreachable!("find_slot only returns a matching full slot"),
+            _ => unreachable!("locate only returns a matching full slot"),
         }
     }
 
@@ -648,13 +674,13 @@ impl<K: BlockCacheKey, V> BlockCacheMap<K, V> {
     }
 
     fn remove(&mut self, key: &K) -> Option<V> {
-        let index = self.find_slot(key, key.fx_hash())?;
+        let (index, _) = self.locate(key, None)?;
         let old = std::mem::replace(&mut self.slots[index], BlockSlot::Tombstone);
         self.len -= 1;
         self.tombstones += 1;
         match old {
             BlockSlot::Full(_, value) => Some(value),
-            _ => unreachable!("find_slot only returns a matching full slot"),
+            _ => unreachable!("locate only returns a matching full slot"),
         }
     }
 
@@ -898,16 +924,16 @@ fn stamp_link_epoch(target: *mut LinkTarget, epoch: u64) {
     }
 }
 
-/// What one locked probe pass decided: either the entry was epoch-fresh and
-/// is already settled, or its source must be compared with the lock released.
+/// A fresh entry or short, hot read-only image can settle in one pass.
+/// Other comparisons must run with the shard lock released.
 enum ProbeStep {
     Settled(BlockProbe),
-    Check(CachedBlock),
+    Check(usize, CachedBlock),
 }
 
 /// Probe `key` in `cache` for the dispatcher.
 ///
-/// One shared pass settles an epoch-fresh entry in place: it restamps the
+/// One shared pass settles a fresh or directly verified entry: it restamps the
 /// entry and its link target and takes the returned fields, without cloning
 /// the entry or releasing the lock. Restamping only raises atomics, so the
 /// pass never excludes other guest threads. Otherwise the pass snapshots the
@@ -925,36 +951,44 @@ fn probe_block<K: BlockCacheKey>(
     stamp: u64,
 ) -> Option<BlockProbe> {
     loop {
-        let step = cache.with_entry(key, |entry| {
+        let step = cache.with_entry(key, None, |index, entry| {
             let block = &entry.value;
             // Epoch 0 is RETIRED_EPOCH, never a live epoch: a block stamped 0
             // must still pay the comparison.
-            if epoch != RETIRED_EPOCH && entry.verified_epoch.load(Ordering::Acquire) == epoch {
-                entry.restamp(stamp, None);
-                if !block.links.is_null() {
-                    // SAFETY: the link record belongs to the shared arena and
-                    // this entry is still published. The stamp is an atomic
-                    // release publication that never resurrects a retired
-                    // target, so a concurrent retire or republish wins.
-                    let target = unsafe { std::ptr::addr_of_mut!((*block.links).target) };
-                    stamp_link_epoch(target, epoch);
+            let fresh = epoch != RETIRED_EPOCH && entry.verified_epoch.load(Ordering::Acquire) == epoch;
+            if !fresh {
+                match memory.hot_image_code_matches(block.start, &block.source) {
+                    None => return ProbeStep::Check(index, block.clone()),
+                    Some(false) => {
+                        entry.restamp(stamp, None);
+                        return ProbeStep::Settled(BlockProbe::Stale { links: block.links });
+                    }
+                    Some(true) => {}
                 }
-                return ProbeStep::Settled(BlockProbe::Hit {
-                    code: block.code,
-                    links: block.links,
-                    source_len: block.source.len(),
-                    native_bytes: block.native_bytes,
-                    compared: false,
-                });
             }
-            ProbeStep::Check(block.clone())
+            entry.restamp(stamp, (!fresh).then_some(epoch));
+            if !block.links.is_null() {
+                // SAFETY: the link record belongs to the shared arena and
+                // this entry is still published. The stamp is an atomic
+                // release publication that never resurrects a retired
+                // target, so a concurrent retire or republish wins.
+                let target = unsafe { std::ptr::addr_of_mut!((*block.links).target) };
+                stamp_link_epoch(target, epoch);
+            }
+            ProbeStep::Settled(BlockProbe::Hit {
+                code: block.code,
+                links: block.links,
+                source_len: block.source.len(),
+                native_bytes: block.native_bytes,
+                compared: !fresh,
+            })
         })?;
-        let cached = match step {
+        let (index, cached) = match step {
             ProbeStep::Settled(probe) => return Some(probe),
-            ProbeStep::Check(cached) => cached,
+            ProbeStep::Check(index, cached) => (index, cached),
         };
         let current = cached.is_current(memory);
-        let restamped = cache.with_entry(key, |entry| {
+        let restamped = cache.with_entry(key, Some(index), |_, entry| {
             let block = &entry.value;
             // Only the entry that was just checked may inherit the result:
             // a concurrent translation has its own source allocation.
@@ -1293,6 +1327,26 @@ mod shared_block_cache_tests {
 #[cfg(test)]
 mod block_cache_map_tests {
     use super::*;
+
+    #[test]
+    fn verification_slot_hint_survives_replacement_and_table_changes() {
+        let mut map = BlockCacheMap::<u64, u64>::new();
+        map.insert(1, 10);
+        map.insert(2, 20);
+        let (slot, _) = map.locate(&1, None).unwrap();
+        assert_eq!(map.locate(&2, Some(slot)).unwrap().1, &20);
+        map.insert(1, 11);
+        assert_eq!(map.locate(&1, Some(slot)), Some((slot, &11)));
+        map.remove(&1);
+        assert_eq!(map.locate(&1, Some(slot)), None);
+        for key in 3..512 {
+            map.insert(key, key);
+        }
+        assert_eq!(map.locate(&2, Some(slot)).unwrap().1, &20);
+        assert_eq!(map.locate(&2, Some(usize::MAX)).unwrap().1, &20);
+        map.clear();
+        assert_eq!(map.locate(&2, Some(slot)), None);
+    }
 
     #[test]
     fn insert_get_replace_and_remove() {

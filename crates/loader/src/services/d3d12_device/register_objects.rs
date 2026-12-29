@@ -3841,6 +3841,15 @@ pub(super) fn register_objects(
     );
     xbox_device[108] = trampoline(registry, "GetResourceAllocationInfo2X");
     xbox_device[70] = trampoline(registry, "CreateRawSrvX");
+    let uav_state = Arc::clone(&state);
+    let uav_objects = Arc::clone(&objects);
+    registry.register_with_status(
+        PRIVATE,
+        "CreateRawUavX",
+        ServiceStatus::Partial,
+        move |a, _, m| create_raw_volume_uav(&uav_state, &uav_objects, a, m),
+    );
+    xbox_device[71] = trampoline(registry, "CreateRawUavX");
     xbox_device[62] = trampoline(registry, "CreateComputePipelineStateX");
 
     // PHOENIX_GRAPHICS_BATCH_V5: the cache-specific PSO methods are not

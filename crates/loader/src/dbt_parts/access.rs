@@ -54,6 +54,10 @@ impl PaddedCounter {
     }
 }
 
+// Both closed states exclude new entries. Only a writer that has reached
+// the stripe check can need a wakeup from a block exit.
+const WAITING_FOR_BLOCKS: u32 = 2;
+
 struct ExecutorGate {
     state: std::sync::Mutex<GateState>,
     quiesced: std::sync::Condvar,
@@ -191,8 +195,24 @@ impl ExecutorGate {
     /// block never runs beside a granted window.
     fn publish_closed(&self, state: &GateState) {
         let closed = state.exclusive || state.window_has_priority();
-        self.closed
-            .store(u32::from(closed), std::sync::atomic::Ordering::SeqCst);
+        // Preserve an armed wakeup across queue changes until readers resume.
+        let value = if closed {
+            self.closed.load(AtomicOrdering::Relaxed).max(1)
+        } else {
+            0
+        };
+        self.closed.store(value, AtomicOrdering::SeqCst);
+    }
+
+    fn writer_must_wait(&self, state: &GateState) -> bool {
+        if state.exclusive || !state.all_permits_blocked() {
+            // Holder release, parking and permit drop already wake writers.
+            return true;
+        }
+        // Arm before scanning: either the scan sees the decrement or the
+        // last exit sees the arm and takes the mutex before notifying.
+        self.closed.store(WAITING_FOR_BLOCKS, AtomicOrdering::SeqCst);
+        self.in_block_sum() > 0
     }
 
     /// All queued writers already count as blocked, so they share the same
@@ -201,6 +221,14 @@ impl ExecutorGate {
     fn wake_ready_writer(&self, state: &GateState) {
         if !state.exclusive && state.window_has_priority() && state.all_permits_blocked() {
             self.quiesced.notify_one();
+        }
+    }
+
+    #[inline]
+    fn leave_block(&self, stripe: usize) {
+        let previous = self.in_block[stripe].0.fetch_sub(1, AtomicOrdering::SeqCst);
+        if previous == 1 && self.closed.load(AtomicOrdering::SeqCst) == WAITING_FOR_BLOCKS {
+            self.notify_block_exit();
         }
     }
 
@@ -335,12 +363,7 @@ impl SharedPermit {
         if !reentrant
             && EXECUTOR_GATE.closed.load(AtomicOrdering::SeqCst) != 0
         {
-            let previous = EXECUTOR_GATE.in_block[stripe]
-                .0
-                .fetch_sub(1, AtomicOrdering::SeqCst);
-            if previous == 1 && EXECUTOR_GATE.closed.load(AtomicOrdering::Acquire) != 0 {
-                EXECUTOR_GATE.notify_block_exit();
-            }
+            EXECUTOR_GATE.leave_block(stripe);
             return self.enter_block_slow();
         }
         Ok(BlockPermit {
@@ -423,12 +446,7 @@ impl Drop for BlockPermit {
         let Some(stripe) = self.stripe else {
             return;
         };
-        let previous = EXECUTOR_GATE.in_block[stripe]
-            .0
-            .fetch_sub(1, AtomicOrdering::SeqCst);
-        if previous == 1 && EXECUTOR_GATE.closed.load(AtomicOrdering::Acquire) != 0 {
-            EXECUTOR_GATE.notify_block_exit();
-        }
+        EXECUTOR_GATE.leave_block(stripe);
     }
 }
 
@@ -501,10 +519,7 @@ impl ExclusiveWindow {
         let deadline = std::time::Instant::now() + timeout;
         // Avoid reading every stripe while another slice is still active.
         // Once parked, retain the SeqCst check paired with fast block entry.
-        while state.exclusive
-            || !state.all_permits_blocked()
-            || EXECUTOR_GATE.in_block_sum() > 0
-        {
+        while EXECUTOR_GATE.writer_must_wait(&state) {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             if remaining.is_zero() || (pump && shared_service_active()) {
                 // Give up: withdraw this request from both accounts.
@@ -718,6 +733,61 @@ impl<'a> GuestAccess<'a> {
 
 #[cfg(test)]
 mod access_tests {
+    #[test]
+    fn writer_arms_block_wakeup_only_after_permits_quiesce() {
+        let gate = ExecutorGate::new();
+        let owner = std::thread::current().id();
+        let mut state = gate.lock();
+        state.owner_mut(owner).permits = 1;
+        state.window_waiters.push_back(owner);
+        gate.publish_closed(&state);
+        gate.in_block[0].0.fetch_add(1, AtomicOrdering::SeqCst);
+        assert!(gate.writer_must_wait(&state));
+        assert_eq!(gate.closed.load(Ordering::SeqCst), 1);
+        state.owner_mut(owner).parked = 1;
+        assert!(gate.writer_must_wait(&state));
+        gate.publish_closed(&state);
+        assert_eq!(gate.closed.load(Ordering::SeqCst), WAITING_FOR_BLOCKS);
+        std::thread::scope(|scope| {
+            scope.spawn(|| gate.leave_block(0));
+            let (state, timeout) = gate
+                .quiesced
+                .wait_timeout_while(state, Duration::from_secs(5), |s| gate.writer_must_wait(s))
+                .unwrap();
+            assert!(!timeout.timed_out());
+            assert_eq!(gate.in_block_sum(), 0);
+            drop(state);
+        });
+        let mut state = gate.lock();
+        state.window_waiters.clear();
+        gate.publish_closed(&state);
+        assert_eq!(gate.closed.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    #[ignore = "manual release timing of exits racing writer admission"]
+    fn closed_gate_exit_timing() {
+        let gate = ExecutorGate::new();
+        let owner = std::thread::current().id();
+        {
+            let mut state = gate.lock();
+            state.owner_mut(owner).permits = 1;
+            state.window_waiters.push_back(owner);
+            gate.publish_closed(&state);
+        }
+        let mut samples = Vec::new();
+        for _ in 0..11 {
+            let start = Instant::now();
+            for _ in 0..100_000 {
+                gate.in_block[0].0.fetch_add(1, AtomicOrdering::SeqCst);
+                gate.leave_block(0);
+            }
+            samples.push(start.elapsed().as_nanos() as f64 / 100_000.0);
+            assert_eq!(gate.in_block_sum(), 0);
+        }
+        samples.sort_by(f64::total_cmp);
+        println!("closed exit median {} ns", samples[5]);
+    }
     use super::*;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -1096,8 +1166,17 @@ mod access_tests {
             drop(window);
         });
 
-        // Let the body leave its block: its next entry parks for the queued
-        // window, which is then granted.
+        // A spawned holder may not have run yet. Re-entering before it
+        // queues would leave the body holding a second block during recv.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !EXECUTOR_GATE
+            .lock()
+            .window_waiters
+            .contains(&holder.thread().id())
+        {
+            assert!(Instant::now() < deadline, "the holder never queued");
+            std::thread::yield_now();
+        }
         release_tx.send(()).unwrap();
         assert!(
             window_rx

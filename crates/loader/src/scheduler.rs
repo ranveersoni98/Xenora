@@ -3205,7 +3205,7 @@ impl Scheduler {
         // Only the main loop admits workers and reads the heartbeat count.
         // Scan on every turn, insert only once per worker. Keep the sorted
         // IDs contiguous so admission only traverses the guest table's tree.
-        let mut spawned_ids = Vec::new();
+        let mut spawned_count = 0usize;
         let spawned_handles: Arc<Mutex<Vec<std::thread::JoinHandle<()>>>> =
             Arc::new(Mutex::new(Vec::new()));
         let exited: Arc<Mutex<Vec<(u32, u32, CpuState)>>> = Arc::new(Mutex::new(Vec::new()));
@@ -3221,29 +3221,27 @@ impl Scheduler {
         let worker_stop = Arc::new(Mutex::new(None));
 
         // Shared spawner closure invoked whenever a new direct guest thread is
-        // observed in `table.direct_ids()` with a ready `CpuState`.
+        // observed in `pending_direct` with a ready `CpuState`.
         let spawn_pending = |engine_src: &mut DbtEngine,
                              state: &Arc<ServicesState>,
                              shutdown: &Arc<AtomicBool>,
                              total_instructions: &Arc<AtomicUsize>,
                              peak_threads: &Arc<AtomicUsize>,
-                             spawned: &mut Vec<u32>,
+                             spawned: &mut usize,
                              spawned_handles: &Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>,
                              exited: &Arc<Mutex<Vec<(u32, u32, CpuState)>>>| {
             let candidates: Vec<(u32, CpuState, Option<u64>)> = {
                 let mut table = state.threads.lock().expect("guest thread table");
-                // Both sets are ordered. Walk them together instead of doing a
-                // tree lookup per worker every turn. Retired IDs may still be
-                // in spawned, and suspended workers must remain candidates.
-                let mut started = spawned.iter().copied().peekable();
+                // Started workers remain in direct_ids for wake bookkeeping.
+                // Only a successful CPU handoff removes a pending candidate.
+                if table.pending_direct.is_empty() {
+                    return;
+                }
                 let ids: Vec<u32> = table
-                    .direct_ids()
-                    .filter(|id| {
-                        while started.peek().is_some_and(|seen| seen < id) {
-                            started.next();
-                        }
-                        *id != main_id && started.peek() != Some(id)
-                    })
+                    .pending_direct
+                    .iter()
+                    .copied()
+                    .filter(|&id| id != main_id)
                     .collect();
                 let mut ready = Vec::new();
                 for id in ids {
@@ -3259,10 +3257,9 @@ impl Scheduler {
                     let Some(cpu) = thread.cpu.take() else {
                         continue;
                     };
-                    // A previously suspended worker can start out of order.
-                    let index = spawned.partition_point(|&seen| seen < id);
-                    spawned.insert(index, id);
+                    *spawned += 1;
                     ready.push((id, cpu, thread.attach_cutoff.take()));
+                    table.pending_direct.remove(&id);
                 }
                 if !ready.is_empty() {
                     let active = table.threads.len();
@@ -3423,17 +3420,17 @@ impl Scheduler {
                                         let locks = park_held_locks(mem_ref, &cpu);
                                         log_park_held_locks(mem_ref, id, &cpu, &locks);
                                     }
-                                    set_direct_blocked(&state, id, true);
                                     let word = {
-                                        let table =
+                                        let mut table =
                                             state.threads.lock().expect("guest thread table");
+                                        set_direct_blocked(&mut table, id, true);
                                         address_park_word(mem_ref, &table, id)
                                     };
                                     park_blocked_slice_with_backstop(
                                         &state, id, &shutdown, None, word,
                                         std::time::Duration::from_millis(8),
                                     );
-                                    set_direct_blocked(&state, id, false);
+                                    resume_direct_thread(&state, id);
                                 }
                                 ExitReason::GuestThreadExited if notification.is_none() => {
                                     let mut table = state.threads.lock().expect("guest thread table");
@@ -3554,7 +3551,7 @@ impl Scheduler {
                 &shutdown,
                 &total_instructions,
                 &peak_threads,
-                &mut spawned_ids,
+                &mut spawned_count,
                 &spawned_handles,
                 &exited,
             );
@@ -3565,7 +3562,7 @@ impl Scheduler {
             }
             if self.cix_trace && last_direct_hb.elapsed().as_secs() >= 1 {
                 let done = total_instructions.load(Ordering::Relaxed);
-                let spawned = spawned_ids.len();
+                let spawned = spawned_count;
                 let fin = completed.get();
                 let (live, main_state) = {
                     let table = self.state.threads.lock().expect("guest thread table");
@@ -3689,10 +3686,10 @@ impl Scheduler {
                 ExitReason::GuestBlocked => {
                     // Keep servicing callbacks while waiting. The guest import
                     // rechecks the pending wait against its original deadline.
-                    set_direct_blocked(&self.state, main_id, true);
                     let now = self.state.clock.performance_count();
                     let (word, waiting_on_object) = {
-                        let table = self.state.threads.lock().expect("guest thread table");
+                        let mut table = self.state.threads.lock().expect("guest thread table");
+                        set_direct_blocked(&mut table, main_id, true);
                         let waiting = matches!(
                             table.infinite_object_wait_probe_snapshot(main_id, now),
                             crate::services::threads::InfiniteObjectWaitProbe::NotReady
@@ -3718,7 +3715,7 @@ impl Scheduler {
                         word,
                         backstop,
                     );
-                    set_direct_blocked(&self.state, main_id, false);
+                    resume_direct_thread(&self.state, main_id);
                 }
                 ExitReason::Halt => {
                     outcome = Outcome::Halted;
@@ -3751,6 +3748,11 @@ impl Scheduler {
             worker_stop.lock().expect("direct worker stop").as_ref()
         {
             eprintln!("[direct-fault] worker={thread} rip={rip:#x} reason={reason:?}");
+            if let Some(label) = main_engine.import_registry.as_deref()
+                .and_then(|registry| registry.trampoline_label(*rip))
+            {
+                eprintln!("[direct-fault-import] worker={thread} service={label}");
+            }
             if let Some((_, _, cpu)) = finished.iter().find(|(id, _, _)| id == thread) {
                 crate::stack_walk::dump_context(memory, cpu, "direct-worker");
             }
@@ -10261,8 +10263,7 @@ fn park_blocked_slice(
     park_blocked_slice_with_backstop(state, id, shutdown, held_lock, word, HOST_PARK_BACKSTOP);
 }
 
-fn set_direct_blocked(state: &ServicesState, id: u32, blocked: bool) {
-    let mut table = state.threads.lock().expect("guest thread table");
+fn set_direct_blocked(table: &mut crate::services::threads::ThreadTable, id: u32, blocked: bool) {
     let ticket = blocked.then(|| table.ticket());
     if let Some(thread) = table.threads.get_mut(&id)
         && thread.exit.is_none()
@@ -10273,6 +10274,11 @@ fn set_direct_blocked(state: &ServicesState, id: u32, blocked: bool) {
             _ => {}
         }
     }
+}
+
+fn resume_direct_thread(state: &ServicesState, id: u32) {
+    let mut table = state.threads.lock().expect("guest thread table");
+    set_direct_blocked(&mut table, id, false);
 }
 
 /// [`park_blocked_slice`] with an injectable backstop, so the rescue can be

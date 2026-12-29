@@ -604,6 +604,7 @@ impl GraphicsContext {
             resources: HashMap::new(),
             range_table_version: 0,
             range_table_cache: None,
+            parallel_writes: None,
             descriptor_heaps: HashMap::new(),
             descriptor_mirror_index: HashMap::new(),
             cpu_heap_bases: Default::default(),

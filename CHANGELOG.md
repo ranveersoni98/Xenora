@@ -8,6 +8,14 @@ exact revision and known limitations.
 
 ### Changed
 
+- Depth32Float/Stencil8 pipelines validate front and back stencil operations separately and pass both faces to Metal. Invalid comparison and operation codes still reject the pipeline.
+
+- Extended graphics pipelines preserve RG16 float, RG8 normalized and R16 float render targets through native format selection and byte sizing.
+
+- Structured buffer shader-resource views retain the observed `0x18` extension as opaque metadata. Existing range and backing checks still apply.
+
+- Single-sample RGBA8 render targets with unordered access retain explicit mip counts through placement and native texture creation. Placement checks the entire allocation and rejects chains longer than the dimensions permit.
+
 - Experimental placement and unordered-access descriptors retain the observed 64³ RGBA16F texture size and validate slices against its full 2 MiB footprint. Guest shader writes remain unsupported.
 - Raw buffer views filter disjoint uploads before placement checks. Draw staging, descriptor refresh, translated block lookup, event waits and two-element guest sorts reduce repeated host work.
 

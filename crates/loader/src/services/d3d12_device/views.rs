@@ -229,15 +229,15 @@ fn volume_srv_counts_all_slices_and_rejects_extra_mips() {
 }
 
 fn structured_srv_extension_supported(extension: u32) -> bool {
-    matches!(extension, 0 | 1 | 0x800100)
+    matches!(extension, 0 | 1 | 0x18 | 0x800100)
 }
 
 #[test]
 fn structured_srv_extension_admits_observed_words_only() {
-    for word in [0, 1, 0x800100] {
+    for word in [0, 1, 0x18, 0x800100] {
         assert!(structured_srv_extension_supported(word));
     }
-    for word in [2, 3, 0x800101, u32::MAX] {
+    for word in [2, 3, 0x17, 0x19, 0x800101, u32::MAX] {
         assert!(!structured_srv_extension_supported(word));
     }
 }

@@ -215,7 +215,9 @@ impl NativeCompute {
         )
     }
 
-    /// Same checked shader ABI, with explicit D3D12 symmetric stencil state.
+    /// Stencil words: enable, read mask, write mask, fail, depth fail, pass,
+    /// compare. The last four use low 16 bits for front and high 16 bits
+    /// for back (zero inherits front).
     #[allow(clippy::too_many_arguments)]
     pub fn phoenix_v371_render_stencil_checked(
         &self,

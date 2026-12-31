@@ -1155,7 +1155,7 @@ impl GraphicsContext {
         }
         if formats
             .iter()
-            .any(|&fmt| !matches!(fmt, 28 | 87 | 10 | 24 | 29 | 61 | 65 | 91))
+            .any(|&fmt| !matches!(fmt, 28 | 87 | 10 | 24 | 29 | 34 | 49 | 54 | 61 | 65 | 91))
         {
             if std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
                 eprintln!(
@@ -3119,7 +3119,7 @@ impl GraphicsContext {
                 );
             }
         } else if plan.color != 28 {
-            // Raw-format targets (10/24/29/61/91): byte-exact writeback
+            // Raw-format targets: byte-exact writeback
             // without the RGBA8 presentable commit. The target must
             // carry the plan's DXGI format (loud reject otherwise).
             let pixels = {

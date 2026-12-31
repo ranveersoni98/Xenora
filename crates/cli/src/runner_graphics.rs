@@ -6058,7 +6058,7 @@ fn phoenix_v44_render_target_format(
     color: u32,
 ) -> Result<xenora_metal::PreparedRenderTargetFormat, GraphicsError> {
     match color {
-        28 | 87 | 10 | 24 | 29 | 61 | 65 | 91 => {
+        28 | 87 | 10 | 24 | 29 | 34 | 49 | 54 | 61 | 65 | 91 => {
             xenora_metal::PreparedRenderTargetFormat::from_dxgi(color)
                 .ok_or(GraphicsError::InvalidDescriptor)
         }
@@ -6154,6 +6154,9 @@ fn phoenix_v44_render_target_format_subset() {
         (10, F::Rgba16Float),
         (24, F::Rgb10A2Unorm),
         (29, F::Rgba8Srgb),
+        (34, F::Rg16Float),
+        (49, F::Rg8Unorm),
+        (54, F::R16Float),
         (61, F::R8Unorm),
         (65, F::A8Unorm),
         (91, F::Bgra8Srgb),

@@ -452,20 +452,23 @@ impl NativeCompute {
                         )
                     })?
             }
-            Some(ops) => {
+            Some([front, back]) => {
                 use objc2_metal::MTLStencilDescriptor;
-                let face = MTLStencilDescriptor::new();
-                face.setStencilCompareFunction(ops.compare.metal());
-                face.setStencilFailureOperation(ops.failure);
-                face.setDepthFailureOperation(ops.depth_failure);
-                face.setDepthStencilPassOperation(ops.pass);
-                face.setReadMask(ops.read_mask);
-                face.setWriteMask(ops.write_mask);
+                let face = |ops: &StencilStateOps| {
+                    let face = MTLStencilDescriptor::new();
+                    face.setStencilCompareFunction(ops.compare.metal());
+                    face.setStencilFailureOperation(ops.failure);
+                    face.setDepthFailureOperation(ops.depth_failure);
+                    face.setDepthStencilPassOperation(ops.pass);
+                    face.setReadMask(ops.read_mask);
+                    face.setWriteMask(ops.write_mask);
+                    face
+                };
                 let descriptor = MTLDepthStencilDescriptor::new();
                 descriptor.setDepthCompareFunction(state.compare.metal());
                 descriptor.setDepthWriteEnabled(state.write);
-                descriptor.setFrontFaceStencil(Some(&face));
-                descriptor.setBackFaceStencil(Some(&face));
+                descriptor.setFrontFaceStencil(Some(&face(front)));
+                descriptor.setBackFaceStencil(Some(&face(back)));
                 self.device
                     .newDepthStencilStateWithDescriptor(&descriptor)
                     .ok_or_else(|| {
@@ -574,15 +577,42 @@ struct StencilStateOps {
     write_mask: u32,
 }
 
-/// Validate the seven stencil words and resolve their operations.
-///
-/// This is the validation the V37.1 depth-state wrapper performed inline
-/// per draw (same errors, same accepted shapes: word 0 must be 1 here --
-/// the caller routes word 0 == 0 to the plain path -- masks must fit in a
-/// byte, operations and compare must be in their documented ranges).
-/// Factored out so `cached_depth_state` can reject invalid words before
-/// touching the cache.
-fn parse_stencil_state(stencil: [u32; 7]) -> Result<StencilStateOps, MetalError> {
+/// Resolve both faces before cache lookup. A zero upper half inherits
+/// the front value for that operation or comparison.
+fn parse_stencil_state(stencil: [u32; 7]) -> Result<[StencilStateOps; 2], MetalError> {
+    let mut front = stencil;
+    let mut back = stencil;
+    for i in 3..7 {
+        front[i] &= 0xffff;
+        if stencil[i] >> 16 != 0 {
+            back[i] = stencil[i] >> 16;
+        }
+    }
+    Ok([parse_stencil_face(front)?, parse_stencil_face(back)?])
+}
+
+#[cfg(test)]
+#[test]
+fn stencil_faces_resolve_independently() {
+    use objc2_metal::MTLStencilOperation as O;
+    let words = [1, 128, 128, 0x0002_0001, 0x0005_0004, 3, 0x0008_0003];
+    let [front, back] = parse_stencil_state(words).unwrap();
+    assert_eq!(front.compare, DepthCompare::Equal);
+    assert_eq!(back.compare, DepthCompare::Always);
+    assert_eq!(front.failure, O::Keep);
+    assert_eq!(back.failure, O::Zero);
+    assert_eq!(front.depth_failure, O::IncrementClamp);
+    assert_eq!(back.depth_failure, O::DecrementClamp);
+    assert_eq!(front.pass, O::Replace);
+    assert_eq!(back.pass, O::Replace);
+    for invalid in [0, 9, 0x0009_0001, 0x0001_0000] {
+        let mut bad = words;
+        bad[5] = invalid;
+        assert!(parse_stencil_state(bad).is_err());
+    }
+}
+
+fn parse_stencil_face(stencil: [u32; 7]) -> Result<StencilStateOps, MetalError> {
     use objc2_metal::MTLStencilOperation as O;
     let err = || MetalError::new("V37.1 stencil", "invalid stencil state");
     if stencil[0] != 1 || stencil[1] > 255 || stencil[2] > 255 {

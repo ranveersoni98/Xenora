@@ -13,13 +13,17 @@ fn phoenix_v368_placed_shape(raw: &[u8; 64], cv: &[u8; 20], layout: u64) -> Opti
     let fmt = read32(raw, 32);
     let flags = read32(raw, 48);
     let depth = matches!(fmt, 19 | 20);
+    let levels = u32::from(read16(raw, 30));
+    let longest = read64(raw, 16).max(u64::from(read32(raw, 24)));
+    let color_chain = fmt == 28 && flags == 0x300005 && read32(raw, 44) == 0
+        && (2..=64 - longest.leading_zeros()).contains(&levels);
     // PHOENIX_V70_PLACED_GENERAL: initial-state/layout values observed from
     // the guest are 3 and 6; extension word 56 must be zero (word 60 may
     // carry the same opaque extension byte as allocation-info descs).
     if read32(raw, 0) != 3
         || read64(raw, 8) != 0
         || read16(raw, 28) != 1
-        || read16(raw, 30) != 1
+        || (levels != 1 && !color_chain)
         || read32(raw, 36) != 1
         || read32(raw, 40) != 0
         || !matches!(read32(raw, 44), 0 | 0x100)
@@ -118,6 +122,17 @@ fn phoenix_v36_8_placed_shape() {
     );
     assert!(phoenix_v368_placed_shape(&r, &cv, 0).is_none());
     assert!(phoenix_v368_placed_shape(&r, &cv, 4).is_none());
+    let mut chain = r;
+    for (offset, value) in [(16, 512u32), (24, 512), (28, 0x60001), (32, 28), (48, 0x300005)] {
+        chain[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    let mut clear = [0; 20];
+    clear[0] = 28;
+    assert_eq!(phoenix_v368_placed_shape(&chain, &clear, 3), Some((0x160000, false)));
+    for levels in [0, 11] {
+        chain[30] = levels;
+        assert!(phoenix_v368_placed_shape(&chain, &clear, 3).is_none());
+    }
     // Guest color desc class: fmt10, flags 0x300005, extension byte at 63.
     let mut g = r;
     for (o, v) in [(32, 10u32), (48, 0x300005)] {
@@ -754,13 +769,14 @@ fn cxxviii_create_placed_resource_x(
         }
         let format = read32(&raw, 32);
         let height = read32(&raw, 24);
+        let levels = read16(&raw, 30);
         let desc = crate::graphics::PhoenixV16MsaaDesc {
             base: a.rdx,
             bytes: size,
             width: width as usize,
             height: height as usize,
             samples: 1,
-            mip_levels: 1,
+            mip_levels: u32::from(levels),
             depth,
             clear: cv,
         };
@@ -784,7 +800,7 @@ fn cxxviii_create_placed_resource_x(
                     dimension: ResourceDimension::Texture2D,
                     width,
                     height,
-                    mip_levels: 1,
+                    mip_levels: levels,
                     format,
                     initial_state: 0xc0,
                     flags,

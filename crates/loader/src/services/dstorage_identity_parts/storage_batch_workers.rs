@@ -337,13 +337,18 @@ struct ReadGroup {
 }
 
 impl ReadGroup {
-    // An eighth free slot always triggers the existing bulk refill. Below
-    // that threshold, one extra range tells us whether we'd split a span.
+    // Keep at least half the cohort available for outstanding work.
+    // Larger cohorts can collect longer runs without splitting at eight.
+    fn refill_limit(workers: usize) -> usize {
+        (workers / 2).clamp(8, 16)
+    }
+
     fn refill_ready(
         free: usize,
+        limit: usize,
         mut ranges: impl Iterator<Item = (u64, usize)>,
     ) -> bool {
-        if free == 0 || free >= 8 {
+        if free == 0 || free >= limit {
             return free != 0;
         }
         let Some((start, len)) = ranges.next() else {
@@ -416,13 +421,15 @@ fn grouped_read_fetches_once_and_keeps_failed_output_private() {
 
 #[test]
 fn grouped_read_refills_at_span_boundary_or_eight_slots() {
+    let limit = ReadGroup::refill_limit(16);
+    assert_eq!(limit, 8);
     let ranges = (0..3676).map(|i| (i * 38 * 1024, 36 * 1024));
-    assert!(!ReadGroup::refill_ready(5, ranges.clone()));
-    assert!(ReadGroup::refill_ready(6, ranges.clone()));
-    assert!(ReadGroup::refill_ready(2, ranges.take(2)));
+    assert!(!ReadGroup::refill_ready(5, limit, ranges.clone()));
+    assert!(ReadGroup::refill_ready(6, limit, ranges.clone()));
+    assert!(ReadGroup::refill_ready(2, limit, ranges.take(2)));
     let tiny = (0..32).map(|i| (i, 1));
-    assert!(!ReadGroup::refill_ready(7, tiny.clone()));
-    assert!(ReadGroup::refill_ready(8, tiny));
+    assert!(!ReadGroup::refill_ready(7, limit, tiny.clone()));
+    assert!(ReadGroup::refill_ready(8, limit, tiny));
 
     // Synthetic uniform spacing, six reads per 256 KiB span. Both
     // schedulers start with 64 slots and refill after ordered landings.
@@ -434,6 +441,7 @@ fn grouped_read_refills_at_span_boundary_or_eight_slots() {
                 .find(|&free| {
                     free == 8 || (adaptive && ReadGroup::refill_ready(
                         free,
+                        limit,
                         (0..remaining as u64).map(|i| (i * 38 * 1024, 36 * 1024)),
                     ))
                 })
@@ -446,6 +454,17 @@ fn grouped_read_refills_at_span_boundary_or_eight_slots() {
     };
     assert_eq!(spans(false), 914);
     assert_eq!(spans(true), 613);
+}
+
+#[test]
+fn grouped_read_large_cohort_collects_dense_runs_only() {
+    let limit = ReadGroup::refill_limit(64);
+    assert_eq!(limit, 16);
+    let dense = (0..32).map(|i| (i * 16384, 16384));
+    assert!(!ReadGroup::refill_ready(8, limit, dense.clone()));
+    assert!(ReadGroup::refill_ready(16, limit, dense));
+    assert!(ReadGroup::refill_ready(1, limit, [(0, 16), (8192, 16)].into_iter()));
+    assert!(ReadGroup::refill_ready(1, limit, [(0, 16)].into_iter()));
 }
 
 #[cfg(test)]
@@ -534,6 +553,9 @@ impl DecodedPool {
                 && best.is_none_or(|current| buf.capacity() < state.retained[current].capacity())
             {
                 best = Some(index);
+                if buf.capacity() == capacity {
+                    break;
+                }
             }
         }
         match best {
@@ -1304,6 +1326,19 @@ mod worker_copy_tests {
     fn pool_accounting(pool: &DecodedPool) -> (usize, usize) {
         let state = pool.lock_state();
         (state.retained.len(), state.bytes)
+    }
+
+    #[test]
+    fn decoded_pool_exact_fit_preserves_oldest_tie() {
+        let pool = DecodedPool::with_limits(1024, 512, 8);
+        pool.retain(sized_buffer(64));
+        let first = sized_buffer(32);
+        let address = first.as_ptr();
+        pool.retain(first);
+        pool.retain(sized_buffer(32));
+        let taken = pool.take(32);
+        assert_eq!(taken.as_ptr(), address);
+        assert_eq!(pool_accounting(&pool), (2, 96));
     }
 
     #[test]

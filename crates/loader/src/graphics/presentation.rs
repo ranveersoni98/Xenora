@@ -1037,42 +1037,45 @@ fn compose_present_planes_owned(
             return Err((GraphicsError::InvalidDescriptor, out));
         }
     }
-    // The blend loop stays in its branch-free form on purpose: a
-    // synthetic 1920x1080 microbench (4K overlay, both alpha modes)
-    // measured column-LUT and alpha-shortcut variants 1.3-2.5x slower
-    // than this loop on dense/mid-alpha overlays — the added branches
-    // stop the auto-vectorizer, and division by the constant 255 is
-    // already strength-reduced by the compiler. The shortcuts only won
-    // on mostly-transparent straight-alpha overlays, which is not the
-    // Series S premultiplied shape. The win kept here is allocation
-    // reuse (owned base in, no clone), not loop shape.
+    // Keep alpha shortcuts out of the dense loop. Each rounded product
+    // fits in u16 (255 * 255 + 127), and the sum is at most 510.
+    let blend = |dst: &mut [u8; 4], src: &[u8; 4]| {
+        let alpha = u16::from(src[3]);
+        let inverse = 255 - alpha;
+        for channel in 0..4 {
+            let value = u16::from(src[channel]);
+            let weighted = if premultiplied || channel == 3 {
+                value
+            } else {
+                (value * alpha + 127) / 255
+            };
+            let background = (u16::from(dst[channel]) * inverse + 127) / 255;
+            dst[channel] = (weighted + background).min(255) as u8;
+        }
+    };
     for &(overlay_width, overlay_height, source) in overlays {
         // A cleared RGBA plane contributes nothing in either alpha mode.
         // Check all channels: premultiplied RGB can contribute at zero alpha.
         if !crate::memory::page_has_data(source) {
             continue;
         }
-        for dst_y in 0..base_height {
+        for (dst_y, row) in out.chunks_exact_mut(base_width * 4).enumerate() {
             let src_y = dst_y * overlay_height / base_height;
-            for dst_x in 0..base_width {
-                let src_x = dst_x * overlay_width / base_width;
-                let src_index = (src_y * overlay_width + src_x) * 4;
-                let dst_index = (dst_y * base_width + dst_x) * 4;
-                let alpha = u32::from(source[src_index + 3]);
-                let inverse = 255 - alpha;
-                for channel in 0..3 {
-                    let source_channel = u32::from(source[src_index + channel]);
-                    let weighted = if premultiplied {
-                        source_channel
-                    } else {
-                        (source_channel * alpha + 127) / 255
-                    };
-                    let blended =
-                        weighted + (u32::from(out[dst_index + channel]) * inverse + 127) / 255;
-                    out[dst_index + channel] = blended.min(255) as u8;
+            let start = src_y * overlay_width * 4;
+            let src_row = &source[start..start + overlay_width * 4];
+            if !crate::memory::page_has_data(src_row) {
+                continue;
+            }
+            let src = src_row.as_chunks::<4>().0;
+            let dst = row.as_chunks_mut::<4>().0;
+            if overlay_width == base_width {
+                for (pixel, sample) in dst.iter_mut().zip(src) {
+                    blend(pixel, sample);
                 }
-                let blended_alpha = alpha + (u32::from(out[dst_index + 3]) * inverse + 127) / 255;
-                out[dst_index + 3] = blended_alpha.min(255) as u8;
+            } else {
+                for (x, pixel) in dst.iter_mut().enumerate() {
+                    blend(pixel, &src[x * overlay_width / base_width]);
+                }
             }
         }
     }
@@ -1352,39 +1355,44 @@ fn convert_present_plane_pixels(
     record_present_cpu_conversion(conversion);
     // A zeroed allocation can stay demand-paged for a cleared shadow.
     // Check every byte, including alpha and any trailing partial block.
-    if conversion == PresentPixelConversion::Rgba8 && !crate::memory::page_has_data(raw) {
-        return Some(vec![0; raw.len()]);
+    let len = texels.checked_mul(4)?;
+    if conversion != PresentPixelConversion::R8 && !crate::memory::page_has_data(raw) {
+        return Some(vec![0; len]);
     }
-    let mut out = Vec::with_capacity(texels.checked_mul(4)?);
+    if conversion == PresentPixelConversion::Rgba8 {
+        return Some(raw.to_vec());
+    }
+    let mut out = vec![0; len];
+    let pixels = out.as_chunks_mut::<4>().0;
     match conversion {
-        PresentPixelConversion::Rgba8 => out.extend_from_slice(raw),
+        PresentPixelConversion::Rgba8 => unreachable!(),
         PresentPixelConversion::Bgra8 => {
-            for px in raw.as_chunks::<4>().0 {
-                out.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+            for (dst, px) in pixels.iter_mut().zip(raw.as_chunks::<4>().0) {
+                *dst = [px[2], px[1], px[0], px[3]];
             }
         }
         PresentPixelConversion::Rgb10A2 => {
-            for px in raw.as_chunks::<4>().0 {
+            for (dst, px) in pixels.iter_mut().zip(raw.as_chunks::<4>().0) {
                 let v = u32::from_le_bytes(*px);
                 let scale10 = |c: u32| ((c * 255 + 511) / 1023) as u8;
-                out.push(scale10((v >> 20) & 0x3ff));
-                out.push(scale10((v >> 10) & 0x3ff));
-                out.push(scale10(v & 0x3ff));
-                out.push((((v >> 30) & 0x3) * 85) as u8);
+                *dst = [
+                    scale10((v >> 20) & 0x3ff),
+                    scale10((v >> 10) & 0x3ff),
+                    scale10(v & 0x3ff),
+                    ((v >> 30) * 85) as u8,
+                ];
             }
         }
         PresentPixelConversion::Rgba16Float => {
-            for px in raw.as_chunks::<8>().0 {
-                for half in px.as_chunks::<2>().0 {
-                    out.push(present_half_channel_to_unorm8(u16::from_le_bytes(*half)));
-                }
+            for (dst, half) in out.iter_mut().zip(raw.as_chunks::<2>().0) {
+                *dst = present_half_channel_to_unorm8(u16::from_le_bytes(*half));
             }
         }
         // Same expansion as the sampled R8 decode (`decode_helpers`):
         // the single channel lands in R, G/B zero, alpha opaque.
         PresentPixelConversion::R8 => {
-            for &px in raw {
-                out.extend_from_slice(&[px, 0, 0, 255]);
+            for (dst, &px) in pixels.iter_mut().zip(raw) {
+                *dst = [px, 0, 0, 255];
             }
         }
     }
@@ -4310,6 +4318,53 @@ impl GraphicsContext {
 #[cfg(test)]
 mod multiplane_present_tests {
     use super::*;
+
+    #[test]
+    fn converted_planes_keep_final_alpha_and_validate_clear_lengths() {
+        use PresentPixelConversion as C;
+        for (format, tail) in [
+            (C::Bgra8, &[0, 0, 0, 255][..]),
+            (C::Rgb10A2, &[0, 0, 0, 192]),
+            (C::Rgba16Float, &[0, 0, 0, 0, 0, 0, 0, 60]),
+        ] {
+            let mut raw = vec![0; 67 * tail.len()];
+            let convert = |bytes: &[u8]| convert_present_plane_pixels(format, bytes, 67, 1);
+            assert_eq!(convert(&raw[..raw.len() - 1]), None);
+            let mut expected = vec![0; 268];
+            assert_eq!(convert(&raw).unwrap(), expected);
+            raw[66 * tail.len()..].copy_from_slice(tail);
+            expected[267] = 255;
+            assert_eq!(convert(&raw).unwrap(), expected);
+        }
+        assert_eq!(
+            convert_present_plane_pixels(C::R8, &[0; 67], 67, 1).unwrap(),
+            [0, 0, 0, 255].repeat(67)
+        );
+    }
+
+    #[test]
+    fn compose_sparse_rows_keep_last_sample_after_vertical_scaling() {
+        let base = [10, 20, 30, 40].repeat(65 * 5);
+        let mut overlay = vec![0; 65 * 3 * 4];
+        overlay[65 * 3 * 4 - 4] = 250;
+        for premultiplied in [false, true] {
+            let mut expected = base.clone();
+            if premultiplied {
+                expected[65 * 5 * 4 - 4] = 255;
+            }
+            assert_eq!(
+                compose_present_planes_with_alpha_mode(
+                    65,
+                    5,
+                    &base,
+                    &[(65, 3, &overlay)],
+                    premultiplied,
+                )
+                .unwrap(),
+                expected
+            );
+        }
+    }
 
     #[test]
     fn rgba_shadow_preserves_clears_and_late_nonzero_channels() {

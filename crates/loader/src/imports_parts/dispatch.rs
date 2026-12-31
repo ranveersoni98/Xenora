@@ -242,9 +242,7 @@ impl ImportRegistry {
         // the dispatcher recognizes them when execution reaches them. Any
         // other entry must be backed by guest memory, exactly as jumping to
         // unmapped memory faults on Windows.
-        let trampoline = self.trampoline_to_service.get(entry).is_some()
-            || self.dynamic_trampolines.get(entry).is_some();
-        if !trampoline {
+        if self.trampoline_index(entry).is_none() {
             memory
                 .fetch_instruction_byte(entry)
                 .map_err(ExitReason::MemoryFault)?;
@@ -508,7 +506,7 @@ impl ImportRegistry {
                 return Ok(());
             };
             let result = cpu.get(Register::Rax);
-            // Borrow the frame's Arc and release the lock before moving the
+            // Borrow the task and release the lock before moving the
             // frame back into the table or locking it for stack arguments.
             let resumed = task
                 .lock()
@@ -553,9 +551,7 @@ impl ImportRegistry {
         memory: &mut GuestMemory,
     ) -> Result<(), ExitReason> {
         let service_idx = self
-            .trampoline_to_service
-            .get(rip)
-            .or_else(|| self.dynamic_trampolines.get(rip))
+            .trampoline_index(rip)
             .ok_or(ExitReason::IllegalInstruction(0xFF))?;
         let descriptor = &self.handlers[service_idx];
         log_park_trace(cpu, memory, descriptor);
@@ -666,6 +662,13 @@ impl ImportRegistry {
         memory: &mut GuestMemory,
         reason: &ExitReason,
     ) {
+        // Normal scheduler stops have no fault diagnostics, even with tracing.
+        if matches!(
+            reason,
+            ExitReason::GuestYield | ExitReason::GuestBlocked | ExitReason::ProcessExit(_)
+        ) {
+            return;
+        }
         self.log_dispatch_faults(service_idx, cpu, memory, reason);
         // The scheduler may collect the worker before reporting the stop.
         // Walk the live return chain while the exclusive permit still holds.
@@ -774,7 +777,6 @@ impl ImportRegistry {
         if self.is_context_service(service_idx) {
             return (descriptor.handler)(&args, cpu, memory).map(|_| ());
         }
-        let preserved = Nonvolatile::of(cpu);
         if let Some(start) = self.callback_task(service_idx) {
             let slot = after
                 .checked_sub(TASK_FRAME)
@@ -797,20 +799,23 @@ impl ImportRegistry {
                     return self.end_call();
                 }
                 CallbackStart::Call { task, entry, args } => {
-                    let mut preserved = preserved;
+                    // Task starters receive no CPU access. An immediate return
+                    // needs no saved registers.
+                    let mut preserved = Nonvolatile::of(cpu);
                     preserved.gpr[4] = slot + 8;
-                    let frame = CallbackFrame {
+                    let frame = Arc::new(CallbackState {
                         register_only: task.register_only(),
                         resume: ret_addr,
                         preserved,
-                        task: Some(Arc::new(Mutex::new(task))),
+                        task: Some(Mutex::new(task)),
                         after,
-                    };
+                    });
                     self.enter_task_callback(cpu, memory, frame, slot, entry, args)?;
                 }
             }
             return Ok(());
         }
+        let preserved = Nonvolatile::of(cpu);
         let value = (descriptor.handler)(&args, cpu, memory)?;
         if !preserved.matches(cpu) {
             return Err(ExitReason::ServiceAbiViolation);
@@ -849,13 +854,13 @@ mod shared_dispatch_tests {
     #[test]
     fn callback_depth_limit_counts_only_the_current_thread() {
         let mut memory = GuestMemory::new();
-        let frame = CallbackFrame {
+        let frame = Arc::new(CallbackState {
             register_only: false,
             resume: 0,
             preserved: Nonvolatile::of(&CpuState::new(0, 0)),
             task: None,
             after: 0,
-        };
+        });
         for slot in 0..MAX_CALLBACK_DEPTH as u64 - 1 {
             memory.callback_frames.insert((1, slot), frame.clone());
         }
@@ -875,13 +880,13 @@ mod shared_dispatch_tests {
             let mut cpu = CpuState::new(CALLBACK_RETURN, 0x1800);
             memory.callback_frames.insert(
                 (cpu.gs_base, 0x1800),
-                CallbackFrame {
+                Arc::new(CallbackState {
                     register_only: false,
                     resume: 0x4000,
                     preserved: Nonvolatile::of(&cpu),
                     task: None,
                     after: 0x1900,
-                },
+                }),
             );
             if vector {
                 cpu.xmm[15] ^= 1;
@@ -894,6 +899,58 @@ mod shared_dispatch_tests {
             ));
             assert!(memory.callback_frames.is_empty());
         }
+    }
+
+    #[test]
+    fn chained_callback_reuses_frame_and_revalidates_entry() {
+        struct Repeat(u64);
+        impl CallbackTask for Repeat {
+            fn resume(
+                &mut self,
+                result: u64,
+                _: u64,
+                _: &mut GuestMemory,
+            ) -> Result<CallbackStep, ExitReason> {
+                Ok(CallbackStep::Call {
+                    entry: self.0,
+                    args: [result, 2, 3, 4],
+                })
+            }
+        }
+
+        let mut registry = ImportRegistry::new();
+        registry.register("test.dll", "Compare", |_, _, _| Ok(0));
+        let index = registry.service_index("test.dll", "Compare").unwrap();
+        let table = registry.dynamic_trampolines();
+        let entry = table.expose(index);
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x1000, 0x1000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let mut cpu = CpuState::new(CALLBACK_RETURN, 0x1800);
+        cpu.set(Register::Rax, 41);
+        let key = (cpu.gs_base, 0x1800);
+        let frame = Arc::new(CallbackState {
+            register_only: true,
+            resume: 0x4000,
+            preserved: Nonvolatile::of(&cpu),
+            task: Some(Mutex::new(Box::new(Repeat(entry)))),
+            after: 0x1900,
+        });
+        memory.callback_frames.insert(key, Arc::clone(&frame));
+        registry.dispatch(CALLBACK_RETURN, &mut cpu, &mut memory).unwrap();
+        assert!(Arc::ptr_eq(&memory.callback_frames[&key], &frame));
+        assert_eq!(cpu.rip, entry);
+        assert_eq!(cpu.get(Register::Rcx), 41);
+        assert_eq!(cpu.get(Register::Rsp), 0x17f8);
+        assert_eq!(memory.read_u64(0x17f8).unwrap(), CALLBACK_RETURN);
+        registry.dispatch(entry, &mut cpu, &mut memory).unwrap();
+        table.revoke(std::iter::once(index));
+        assert!(matches!(
+            registry.dispatch(CALLBACK_RETURN, &mut cpu, &mut memory),
+            Err(ExitReason::MemoryFault(_))
+        ));
+        assert!(memory.callback_frames.is_empty());
     }
 
     #[test]
@@ -919,13 +976,13 @@ mod shared_dispatch_tests {
         cpu.set(Register::Rax, 41);
         memory.callback_frames.insert(
             (cpu.gs_base, 0x1800),
-            CallbackFrame {
+            Arc::new(CallbackState {
                 register_only: false,
                 resume: 0x4000,
                 preserved: Nonvolatile::of(&cpu),
-                task: Some(Arc::new(Mutex::new(Box::new(ParkOnce(false))))),
+                task: Some(Mutex::new(Box::new(ParkOnce(false)))),
                 after: 0x1900,
-            },
+            }),
         );
         assert!(matches!(
             registry.dispatch(CALLBACK_RETURN, &mut cpu, &mut memory),

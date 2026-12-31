@@ -2098,7 +2098,8 @@ extern "C" fn fast_load_probe(ctx: *mut BlockContext, address: u64, size: u64) -
         }
         // Concurrent writes still require the region lock. Only immutable
         // image reads may populate the block-local read mirror.
-        if crate::scheduler::guest_overlap_possible() || (*ctx).shared != 0 {
+        // A shared block already requires this path regardless of scheduler width.
+        if (*ctx).shared != 0 || crate::scheduler::guest_overlap_possible() {
             return shared_probe_load(ctx, address, size);
         }
         fast_span_cache_reset_if_fresh(ctx);
@@ -2280,7 +2281,7 @@ extern "C" fn fast_store_probe(ctx: *mut BlockContext, address: u64, value: u64,
         note_store(ctx, address, size);
         // Concurrent executor: no inline proof may be cached (see
         // `fast_load_probe`); write through the shared handle instead.
-        if crate::scheduler::guest_overlap_possible() || (*ctx).shared != 0 {
+        if (*ctx).shared != 0 || crate::scheduler::guest_overlap_possible() {
             shared_probe_store(ctx, address, value, size);
             return;
         }
@@ -3283,6 +3284,26 @@ mod fast_load_probe_tests {
 
         let disabled = run(false);
         assert!(!disabled.contains("[guest-word]"), "{disabled}");
+    }
+
+    #[test]
+    fn shared_scalar_probes_count_accesses_even_without_scheduler_overlap() {
+        let _exclusive = crate::scheduler::ConcurrentOverride::set(false);
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(0x2000, 16, MemoryPermissions::READ_WRITE, &[0xff; 16])
+            .unwrap();
+        let mut ctx = ctx_for(&mut memory);
+        ctx.shared = 1;
+        ctx.profile_helpers = true;
+        for size in [1, 2, 4, 8] {
+            fast_store_probe(&mut ctx, 0x2001, 0x42, size);
+            assert_eq!(fast_load_probe(&mut ctx, 0x2001, size), 0x42);
+            assert_eq!(fast_load_probe(&mut ctx, 0x2001 + size, 1), 0xff);
+        }
+        assert_eq!(ctx.guest_memory_calls, 12);
+        assert_eq!(ctx.fast_epoch, 0);
+        assert_eq!(ctx.faulted, 0);
     }
 
     #[test]

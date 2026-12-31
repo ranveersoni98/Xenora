@@ -1030,7 +1030,8 @@ impl FilePipeline {
         let grouped = workers.len() >= 16
             && *GROUP.get_or_init(|| std::env::var("XENORA_DS_GROUP_READS").as_deref() == Ok("1"));
         let free = workers.len() - *in_flight;
-        if grouped && free < 8 {
+        let refill_limit = ReadGroup::refill_limit(workers.len());
+        if grouped && free < refill_limit {
             if free == 0 {
                 return *in_flight;
             }
@@ -1050,7 +1051,7 @@ impl FilePipeline {
                 let (source, offset) = transfer_source_locality(transfer);
                 (source == id).then_some((offset, transfer.input))
             });
-            if !ReadGroup::refill_ready(free, ranges) {
+            if !ReadGroup::refill_ready(free, refill_limit, ranges) {
                 return *in_flight;
             }
         }
@@ -1097,7 +1098,9 @@ impl FilePipeline {
             }
             *staged = staged_bytes;
             *charged = true;
-            if grouped {
+            // A lone slot cannot form a group. Sparse runs frequently
+            // refill one slot at a time; skip allocating a pending list.
+            if grouped && free > 1 {
                 busy[slot] = true;
                 *in_flight += 1;
                 pending.push((segment, slot, &*transfer, item_slot, submitted, submit_failed));
@@ -1118,6 +1121,11 @@ impl FilePipeline {
                 Err(returned) => {
                     inputs[slot] = returned;
                     *submit_failed = true;
+                    if grouped {
+                        // The single-slot batch exhausted its admission
+                        // window even though dispatch failed.
+                        break;
+                    }
                 }
             }
         }

@@ -978,14 +978,9 @@ fn probe_block<K: BlockCacheKey>(
     probe_with_hint(cache, key, memory, epoch, stamp, &mut None)
 }
 
-enum ProbeStep {
-    Settled(BlockProbe),
-    Check(usize, CachedBlock),
-}
-
 impl SharedBlockCache<u64, CachedBlock> {
-    /// A sole owner can update stamps in place. A sibling, stale position
-    /// or non-image comparison goes through the ordinary shared probe.
+    /// A sole owner can verify any mapping in place without holding a lock.
+    /// A sibling or stale position goes through the ordinary shared probe.
     #[inline]
     fn probe_selection(
         &mut self,
@@ -1012,27 +1007,40 @@ impl SharedBlockCache<u64, CachedBlock> {
                 let block = &entry.value;
                 let verified = entry.verified_epoch.get_mut();
                 let fresh = epoch != RETIRED_EPOCH && *verified == epoch;
-                if fresh || memory.hot_image_code_matches(block.start, &block.source) == Some(true)
-                {
-                    let used = entry.last_used.get_mut();
-                    *used = (*used).max(stamp);
-                    *verified = (*verified).max(epoch);
-                    if !block.links.is_null() {
-                        // SAFETY: the matching entry remains published under exclusive access.
-                        let target = unsafe { std::ptr::addr_of_mut!((*block.links).target) };
-                        stamp_link_epoch(target, epoch);
-                    }
-                    return Some(BlockProbe::Hit {
-                        code: block.code,
-                        links: block.links,
-                        source_len: block.source.len(),
-                        native_bytes: block.native_bytes,
-                        compared: !fresh,
-                    });
+                let current = fresh
+                    || memory
+                        .hot_image_code_matches(block.start, &block.source)
+                        .unwrap_or_else(|| block.is_current(memory));
+                let used = entry.last_used.get_mut();
+                *used = (*used).max(stamp);
+                if !current {
+                    return Some(BlockProbe::Stale { links: block.links });
                 }
+                *verified = (*verified).max(epoch);
+                return Some(block.verified_hit(epoch, !fresh));
             }
         }
         probe_with_hint(self, &rip, memory, epoch, stamp, hint)
+    }
+}
+
+impl CachedBlock {
+    /// Called only while this entry is still published and verified.
+    #[inline]
+    fn verified_hit(&self, epoch: u64, compared: bool) -> BlockProbe {
+        if !self.links.is_null() {
+            // SAFETY: the published record lives in the shared link arena.
+            // The atomic stamp cannot resurrect a retired target.
+            let target = unsafe { std::ptr::addr_of_mut!((*self.links).target) };
+            stamp_link_epoch(target, epoch);
+        }
+        BlockProbe::Hit {
+            code: self.code,
+            links: self.links,
+            source_len: self.source.len(),
+            native_bytes: self.native_bytes,
+            compared,
+        }
     }
 }
 
@@ -1057,57 +1065,44 @@ fn probe_with_hint<K: BlockCacheKey>(
     stamp: u64,
     hint: &mut Option<usize>,
 ) -> Option<BlockProbe> {
+    let hash = key.fx_hash();
+    let shard = cache.shard_for_hash(hash);
     loop {
-        let step = cache.with_entry(key, *hint, |index, entry| {
-            if *hint != Some(index) {
-                *hint = Some(index);
-            }
-            let block = &entry.value;
-            // Epoch 0 is RETIRED_EPOCH, never a live epoch: a block stamped 0
-            // must still pay the comparison.
-            let verified = entry.verified_epoch.load(Ordering::Acquire);
-            let fresh = epoch != RETIRED_EPOCH && verified == epoch;
-            if !fresh {
-                match memory.hot_image_code_matches(block.start, &block.source) {
-                    None => return ProbeStep::Check(index, block.clone()),
-                    Some(false) => {
-                        entry.restamp(stamp, None);
-                        return ProbeStep::Settled(BlockProbe::Stale { links: block.links });
-                    }
-                    Some(true) => {}
-                }
-            }
-            // A newer sibling stamp still requires our byte comparison, but
-            // fetch_max cannot advance it. Avoid taking write ownership.
-            entry.restamp(stamp, (verified < epoch).then_some(epoch));
-            if !block.links.is_null() {
-                // SAFETY: the link record belongs to the shared arena and
-                // this entry is still published. The stamp is an atomic
-                // release publication that never resurrects a retired
-                // target, so a concurrent retire or republish wins.
-                let target = unsafe { std::ptr::addr_of_mut!((*block.links).target) };
-                stamp_link_epoch(target, epoch);
-            }
-            ProbeStep::Settled(BlockProbe::Hit {
-                code: block.code,
-                links: block.links,
-                source_len: block.source.len(),
-                native_bytes: block.native_bytes,
-                compared: !fresh,
-            })
-        })?;
-        let (index, cached) = match step {
-            ProbeStep::Settled(probe) => return Some(probe),
-            ProbeStep::Check(index, cached) => (index, cached),
-        };
-        if let Some(result) = verify_snapshot(cache, key, index, cached, memory, epoch, stamp) {
-            return Some(result);
+        let table = shard.read().unwrap_or_else(|e| e.into_inner());
+        let (index, entry) = table.locate_hashed(key, hash, *hint)?;
+        if *hint != Some(index) {
+            *hint = Some(index);
         }
+        let block = &entry.value;
+        let verified = entry.verified_epoch.load(Ordering::Acquire);
+        let fresh = epoch != RETIRED_EPOCH && verified == epoch;
+        if !fresh {
+            match memory.hot_image_code_matches(block.start, &block.source) {
+                None => {
+                    let cached = block.clone();
+                    drop(table);
+                    if let Some(result) =
+                        verify_snapshot(cache, key, index, cached, memory, epoch, stamp)
+                    {
+                        return Some(result);
+                    }
+                    continue;
+                }
+                Some(false) => {
+                    entry.restamp(stamp, None);
+                    return Some(BlockProbe::Stale { links: block.links });
+                }
+                Some(true) => {}
+            }
+        }
+        // A newer sibling stamp still requires comparison but cannot be raised.
+        entry.restamp(stamp, (verified < epoch).then_some(epoch));
+        return Some(block.verified_hit(epoch, !fresh));
     }
 }
 
 // None means publication changed during verification: retry the current entry.
-#[inline]
+#[inline(never)]
 fn verify_snapshot<K: BlockCacheKey>(
     cache: &SharedBlockCache<K, CachedBlock>,
     key: &K,
@@ -1127,18 +1122,7 @@ fn verify_snapshot<K: BlockCacheKey>(
         if !current {
             return Some(BlockProbe::Stale { links: block.links });
         }
-        if !block.links.is_null() {
-            // SAFETY: the matching entry is still published under the shard lock.
-            let target = unsafe { std::ptr::addr_of_mut!((*block.links).target) };
-            stamp_link_epoch(target, epoch);
-        }
-        Some(BlockProbe::Hit {
-            code: block.code,
-            links: block.links,
-            source_len: block.source.len(),
-            native_bytes: block.native_bytes,
-            compared: true,
-        })
+        Some(block.verified_hit(epoch, true))
     })?
 }
 

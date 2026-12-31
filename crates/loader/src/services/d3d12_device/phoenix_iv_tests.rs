@@ -2829,6 +2829,15 @@ mod phoenix_iv_tests {
             assert_eq!(call(&r, PRIVATE, "Release", &mut m, [ptr, 0, 0, 0]), 0);
             assert_eq!(m.read_u64(base), Ok(123));
         }
+        for (offset, value) in [(16, 64u32), (24, 64), (28, 0x10040)] {
+            raw[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        m.write_bytes(0x8200, &raw).unwrap();
+        assert_eq!(place(&mut m, base + 4096, 3), INVALID);
+        assert_eq!(place(&mut m, base, 3), 0);
+        let ptr = m.read_u64(0x8108).unwrap();
+        assert_eq!(objects.lock().unwrap().0[&ptr].resource.as_ref().unwrap().bytes, 2_097_152);
+        assert_eq!(call(&r, PRIVATE, "Release", &mut m, [ptr, 0, 0, 0]), 0);
         for (offset, value) in [(16, 30u32), (24, 17), (28, 0x10020), (32, 34)] {
             raw[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
         }

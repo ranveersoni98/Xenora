@@ -1866,6 +1866,8 @@ mod guest_word_concurrency_tests {
 pub(crate) struct SharedPageHint {
     entries: [Option<SharedMapping>; 4],
     next: usize,
+    // Keep evicted resident locks under the same permit and reset as entries.
+    sparse: [Option<SharedMapping>; 16],
 }
 
 #[derive(Clone, Copy)]
@@ -1884,8 +1886,19 @@ enum SharedBacking {
 
 impl SharedPageHint {
     fn insert(&mut self, mapping: SharedMapping) {
-        self.entries[self.next] = Some(mapping);
+        if let Some(old) = self.entries[self.next].replace(mapping)
+            && matches!(old.backing, SharedBacking::Page(_))
+            && old.base.is_multiple_of(W49_PAGE as u64)
+        {
+            let slot = self.sparse_slot(old.base);
+            self.sparse[slot] = Some(old);
+        }
         self.next = (self.next + 1) % self.entries.len();
+    }
+
+    fn sparse_slot(&self, address: u64) -> usize {
+        let page = address as usize / W49_PAGE;
+        (page ^ (page >> 4)) % self.sparse.len()
     }
 
     #[inline]
@@ -1899,6 +1912,12 @@ impl SharedPageHint {
             if address >= mapping.base && end <= mapping.end {
                 return Some((mapping, (address - mapping.base) as usize));
             }
+        }
+        // Only aligned pages enter this table, so any in-page address
+        // selects the same slot. Check both bounds even on a hash collision.
+        let mapping = self.sparse[self.sparse_slot(address)].as_ref()?;
+        if address >= mapping.base && end <= mapping.end {
+            return Some((mapping, (address - mapping.base) as usize));
         }
         None
     }
@@ -2969,6 +2988,43 @@ mod shared_memory_tests {
             assert!(unsafe { shared.write_scalar_with_hint(&mut hint, address, &[1, 2]) }.is_err());
             assert_eq!(memory.read_u8(address), Ok(0));
         }
+    }
+
+    #[test]
+    fn sparse_evictions_reuse_pinned_locks_and_reset_with_permit() {
+        let mut memory = GuestMemory::new();
+        memory.wave48_configure_gpu_va(4).unwrap();
+        let base = memory.wave49_commit_gpu_va(2 * 1024 * 1024).unwrap();
+        let page = super::W49_PAGE as u64;
+        for i in 0..8 {
+            memory.write_u8(base + i * page, 1).unwrap();
+        }
+        let shared = SharedMemory::new(&memory);
+        let mut hint = super::SharedPageHint::default();
+        for i in 0..8 {
+            shared
+                .write_resolved(base + i * page, &[2], Some(&mut hint))
+                .unwrap();
+        }
+        let snapshot = memory.clone();
+        assert!(hint.find(base + page - 1, 2).is_none());
+        assert!(hint.find(base + 0x100 * page, 1).is_none());
+        super::FIRST_ENDING_AFTER_CALLS.with(|calls| {
+            calls.set(0);
+            let mut exec = super::SharedExecMemory {
+                shared,
+                hint: &mut hint,
+            };
+            for i in 0..8 {
+                let at = base + i * page + 7;
+                crate::x86_exec::ExecMemory::guest_write_bytes(&mut exec, at, &[3]).unwrap();
+            }
+            assert_eq!(calls.get(), 0);
+        });
+        assert_eq!(memory.read_u8(base + 7), Ok(3));
+        assert_eq!(snapshot.read_u8(base + 7), Ok(0));
+        hint = super::SharedPageHint::default();
+        assert!(hint.find(base, 1).is_none());
     }
 
     #[test]

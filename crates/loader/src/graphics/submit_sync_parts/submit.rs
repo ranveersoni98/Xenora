@@ -62,17 +62,10 @@ impl GraphicsContext {
     /// it is one pass over the queues instead of one all-queues scan per
     /// list per preflight pass.
     fn in_flight_list_snapshot(&self) -> std::collections::HashSet<GraphicsHandle> {
-        let capacity = self
-            .queues
+        self.queues
             .values()
-            .fold(0usize, |total, queue| total.saturating_add(queue.in_flight.len()));
-        let mut snapshot = std::collections::HashSet::with_capacity(capacity);
-        for queue in self.queues.values() {
-            for submission in &queue.in_flight {
-                snapshot.insert(submission.list);
-            }
-        }
-        snapshot
+            .flat_map(|queue| queue.in_flight.iter().map(|submission| submission.list))
+            .collect()
     }
 
     /// `preflight_command_submission` with the in-flight membership test
@@ -338,7 +331,13 @@ impl GraphicsContext {
         // One map lookup for the whole scan instead of one per command.
         // Borrowed in place: nothing here needs `&mut self`, so the
         // historical clone only copied each command to walk it.
-        let mut in_flight_resources = Vec::with_capacity(command_count.min(32));
+        // Short marker lists need no resource storage. Keep the up-front
+        // reservation for longer lists with many bindings.
+        let mut in_flight_resources = if command_count <= 4 {
+            Vec::new()
+        } else {
+            Vec::with_capacity(command_count.min(32))
+        };
         for cmd in &cmd_list.commands {
             Self::collect_command_resources(cmd, &mut in_flight_resources);
         }

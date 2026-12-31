@@ -13,7 +13,8 @@ fn volume_payload(raw: &[u8; 56]) -> Option<u64> {
         || read32(raw, 40) != 0
         || read32(raw, 44) != 0x105
         || !(read32(raw, 48) == 0x300000
-            || (read32(raw, 48) == 0x300004 && [width, height, depth] == [33; 3]))
+            || (read32(raw, 48) == 0x300004
+                && matches!([width, height, depth], [33, 33, 33] | [64, 64, 64])))
     {
         return None;
     }
@@ -863,6 +864,42 @@ fn raw_srv_texture_defaults_preserve_buffer_union_and_explicit_formats() {
     let original = view;
     resolve_texture_defaults(&resource, &mut view).unwrap();
     assert_eq!(view, original);
+}
+
+// Walk independent B-tree leaves from both ends so the CPU can overlap
+// node loads. Only use for order-independent searches: first-match texture
+// resolution and diagnostics still require ascending COM address order.
+fn raw_srv_resources(objects: &Objects) -> impl Iterator<Item = (&Object, &ResourceInfo)> {
+    let mut entries = objects.0.values();
+    std::iter::from_fn(move || {
+        if entries.len() & 1 == 0 {
+            entries.next()
+        } else {
+            entries.next_back()
+        }
+    })
+    .filter_map(|obj| Some((obj, obj.resource.as_ref()?)))
+}
+
+fn raw_srv_upload_overlaps(lo: u64, bytes: usize, base: u64, end: u64) -> bool {
+    lo.checked_add(bytes as u64)
+        .is_none_or(|hi| base < hi && lo < end)
+}
+
+fn raw_srv_structured_conflict(objects: &Objects, device: u64, base: u64, end: u64) -> bool {
+    raw_srv_resources(objects).any(|(_, info)| {
+        info.upload.is_some_and(|lo| {
+            let Some(hi) = lo.checked_add(info.bytes as u64) else {
+                return true;
+            };
+            base < hi
+                && lo < end
+                && !(info.device_ptr == device
+                    && info.dimension == ResourceDimension::Buffer
+                    && lo <= base
+                    && end <= hi)
+        })
+    })
 }
 
 fn cxliii_create_raw_srv_x(
@@ -1732,21 +1769,7 @@ fn cxliii_create_raw_srv_x(
                 decode_view_heap_slot(&o, state, a.rcx, a.r9).ok_or("V23 invalid destination")?;
             // A borrowed view may refer to a containing same-device buffer,
             // but cannot overlap a texture, foreign resource or partial buffer.
-            if o.0.values().any(|obj| {
-                obj.resource.as_ref().is_some_and(|info| {
-                    info.upload.is_some_and(|lo| {
-                        let Some(hi) = lo.checked_add(info.bytes as u64) else {
-                            return true;
-                        };
-                        base < hi
-                            && lo < end
-                            && !(info.device_ptr == a.rcx
-                                && info.dimension == ResourceDimension::Buffer
-                                && lo <= base
-                                && end <= hi)
-                    })
-                })
-            }) {
+            if raw_srv_structured_conflict(&o, a.rcx, base, end) {
                 return Err("V23 structured buffer conflicts with live resource");
             }
             state
@@ -1833,13 +1856,15 @@ fn cxliii_create_raw_srv_x(
         let described_end = base.checked_add(width);
         let mut overlaps_resource = false;
         let mut candidate = None;
-        for obj in o.0.values() {
-            let Some(info) = obj.resource.as_ref() else { continue };
+        for (obj, info) in raw_srv_resources(&o) {
             let Some(parent_base) = info.upload else { continue };
-            if !overlaps_resource && let Some(end) = described_end {
-                overlaps_resource = parent_base.checked_add(info.bytes as u64)
-                    .is_none_or(|hi| base < hi && parent_base < end);
+            // A containing buffer must also overlap the described span.
+            // Overflow still blocks sparse fallback, even on another device.
+            let Some(end) = described_end else { continue };
+            if !raw_srv_upload_overlaps(parent_base, info.bytes, base, end) {
+                continue;
             }
+            overlaps_resource = true;
 
             if obj.cxxviii_placed_desc.is_none()
                 || info.device_ptr != a.rcx
@@ -2719,6 +2744,67 @@ mod view_resolve_cache_tests {
             device_ptr: device,
             maps: 0,
         }
+    }
+
+    #[test]
+    fn raw_srv_upload_overlaps_excludes_touching_edges_and_blocks_overflow() {
+        assert!(!raw_srv_upload_overlaps(64, 64, 128, 160));
+        assert!(!raw_srv_upload_overlaps(160, 64, 128, 160));
+        assert!(raw_srv_upload_overlaps(65, 64, 128, 160));
+        assert!(raw_srv_upload_overlaps(159, 64, 128, 160));
+        assert!(raw_srv_upload_overlaps(u64::MAX, 64, 128, 160));
+    }
+
+    #[test]
+    fn raw_srv_resources_visit_each_live_resource_once() {
+        let mut memory = GuestMemory::new();
+        let mut objects = Objects::default();
+        let mut expected = Vec::new();
+        for id in 1..=32 {
+            let handle = GraphicsHandle::from_u64(0x1_0000 + id);
+            let ptr = add_object(&mut memory, &mut objects, Kind::Resource, handle, None);
+            if id % 3 != 0 {
+                objects.0.get_mut(&ptr).unwrap().resource = Some(buffer_info(1, None, 64));
+                expected.push(handle.id);
+            }
+            let mut ids: Vec<_> = raw_srv_resources(&objects)
+                .map(|(obj, _)| obj.handle.id)
+                .collect();
+            ids.sort_unstable();
+            assert_eq!(ids, expected);
+        }
+    }
+
+    #[test]
+    fn raw_srv_structured_conflict_tracks_live_overlaps() {
+        let mut memory = GuestMemory::new();
+        let mut objects = Objects::default();
+        let mut insert = |objects: &mut Objects, id, device, base| {
+            let handle = GraphicsHandle::from_u64(id);
+            let ptr = add_object(&mut memory, objects, Kind::Resource, handle, None);
+            objects.0.get_mut(&ptr).unwrap().resource = Some(buffer_info(device, Some(base), 64));
+            ptr
+        };
+        insert(&mut objects, 0x1_0001, 1, 100);
+        let conflicts = |o: &Objects| raw_srv_structured_conflict(o, 1, 110, 150);
+        assert!(!conflicts(&objects));
+        let other = insert(&mut objects, 0x1_0002, 2, 100);
+        assert!(conflicts(&objects));
+        objects.0.remove(&other);
+        assert!(!conflicts(&objects));
+        let partial = insert(&mut objects, 0x1_0003, 1, 149);
+        assert!(conflicts(&objects));
+        let info = objects
+            .0
+            .get_mut(&partial)
+            .unwrap()
+            .resource
+            .as_mut()
+            .unwrap();
+        info.upload = Some(150);
+        assert!(!conflicts(&objects));
+        insert(&mut objects, 0x1_0004, 1, u64::MAX);
+        assert!(conflicts(&objects));
     }
 
     fn rtv_info(base: u64, slots: usize) -> RtvInfo {

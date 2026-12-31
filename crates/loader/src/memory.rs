@@ -961,6 +961,31 @@ enum RegionData {
     },
 }
 
+#[test]
+fn physical_plan_tracks_zero_prefix_across_unaligned_views() {
+    let store = Arc::new(Mutex::new(SparsePageStorage::default()));
+    let region = RegionData::PhoenixPhysical {
+        views: (0..2)
+            .map(|i| PhoenixPhysicalSlice {
+                store: store.clone(),
+                offset: (i * PHOENIX_PHYSICAL_PAGE) as u64,
+            })
+            .collect(),
+    };
+    let mut src = vec![0; PHOENIX_PHYSICAL_PAGE + 1];
+    assert!(region.plan_write(1, &src).physical_zero_fill);
+    for index in [0, 4095, 4096, 65534, 65535, 65536] {
+        src[index] = 1;
+        let plan = region.plan_write(1, &src);
+        assert!(!plan.physical_zero_fill);
+        assert_eq!(plan.needed_pages, 1);
+        for page in 0..17 {
+            assert_eq!(plan.chunks.get(page).nonzero, page == (index + 1) / 4096);
+        }
+        src[index] = 0;
+    }
+}
+
 impl RegionData {
     fn len(&self) -> usize {
         match self {
@@ -1107,18 +1132,17 @@ impl RegionData {
                 }
             }
             Self::PhoenixPhysical { views } => {
-                // A zero write needs no resident charge. Check the first
-                // page separately so ordinary uploads exit early. Apply
-                // the fill in view order, under the same backing locks.
-                if src.len() >= PHOENIX_PHYSICAL_PAGE
-                    && !page_has_data(&src[..W49_PAGE])
-                    && src[W49_PAGE..]
-                        .chunks(PHOENIX_PHYSICAL_PAGE)
-                        .all(|chunk| !page_has_data(chunk))
-                {
-                    plan.physical_zero_fill = true;
-                    return plan;
-                }
+                // Keep the proven zero prefix when a large write turns out
+                // to contain data. Source and backing pages may be unaligned.
+                let zero_prefix = if src.len() >= PHOENIX_PHYSICAL_PAGE {
+                    let Some(first) = src.chunks(W49_PAGE).position(page_has_data) else {
+                        plan.physical_zero_fill = true;
+                        return plan;
+                    };
+                    first * W49_PAGE
+                } else {
+                    0
+                };
                 let mut done = 0;
                 while done < src.len() {
                     let pos = offset + done;
@@ -1133,7 +1157,9 @@ impl RegionData {
                         let take = (W49_PAGE - page_within).min(seg_take - seg_done);
                         let src_off = done + seg_done;
                         let present = backing.pages.contains_key(&(abs / W49_PAGE as u64));
-                        let nonzero = page_has_data(&src[src_off..src_off + take]);
+                        let end = src_off + take;
+                        let nonzero = end > zero_prefix
+                            && page_has_data(&src[src_off.max(zero_prefix)..end]);
                         if nonzero && !present {
                             plan.needed_pages += 1;
                         }

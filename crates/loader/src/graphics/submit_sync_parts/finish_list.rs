@@ -51,13 +51,19 @@ impl GraphicsContext {
         // A later bind can change the current target. Retire every output
         // against the handle it actually wrote, once per submitted list.
         let single_draws = st.draw_count.saturating_sub(st.multi_draw_count);
+        let mut single_target = None;
         if single_draws > 0
             && has_rendered_output
             && let Some(th) = st.target_handle
         {
-            *st.color_draws.entry(th).or_default() += single_draws;
+            // Only mixed lists need to merge overlapping target counts.
+            if st.color_draws.is_empty() {
+                single_target = Some((th, single_draws));
+            } else {
+                *st.color_draws.entry(th).or_default() += single_draws;
+            }
         }
-        for (handle, draws) in st.color_draws.drain() {
+        for (handle, draws) in st.color_draws.drain().chain(single_target) {
             let Some(res) = self.resources.get_mut(&handle) else {
                 continue;
             };
@@ -103,6 +109,71 @@ impl GraphicsContext {
 #[cfg(test)]
 mod fence_wait_tests {
     use super::*;
+
+    #[test]
+    fn batch_snapshot_rejects_in_flight_list_on_another_queue_before_work() {
+        let mut g = GraphicsContext::new();
+        let d = g.create_device().unwrap();
+        let q = g.create_command_queue(d, CommandListType::Direct).unwrap();
+        let other = g.create_command_queue(d, CommandListType::Direct).unwrap();
+        let a = g.create_command_allocator(d, CommandListType::Direct).unwrap();
+        let first = g.create_command_list(d, a, CommandListType::Direct).unwrap();
+        g.close_command_list(first).unwrap();
+        let busy = g.create_command_list(d, a, CommandListType::Direct).unwrap();
+        g.close_command_list(busy).unwrap();
+        g.queues.get_mut(&other).unwrap().in_flight.push(InFlightSubmission {
+            list: busy,
+            resources: Vec::new(),
+        });
+        assert!(matches!(
+            g.execute_command_lists(q, &[first, busy], &GuestMemory::new()),
+            Err(GraphicsError::SubmissionFailed)
+        ));
+        assert!(g.queues[&q].submitted_lists.is_empty());
+        assert_eq!(g.queues[&other].in_flight.len(), 1);
+    }
+
+    #[test]
+    fn retirement_counts_single_and_overlapping_targets_once_per_list() {
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        let queue = g.create_command_queue(device, CommandListType::Direct).unwrap();
+        let allocator = g.create_command_allocator(device, CommandListType::Direct).unwrap();
+        let list = g.create_command_list(device, allocator, CommandListType::Direct).unwrap();
+        g.close_command_list(list).unwrap();
+        let target = g.create_committed_resource(
+            device,
+            ResourceDesc {
+                dimension: ResourceDimension::Texture2D,
+                width: 1,
+                height: 1,
+                depth_or_array_size: 1,
+                mip_levels: 1,
+                format_rgba8: true,
+            },
+            ResourceStates::RENDER_TARGET,
+            None,
+        ).unwrap();
+        let mut st = PhoenixV36ExecState::new();
+        st.target_handle = Some(target);
+        st.draw_count = 3;
+        for multi in [0, 1] {
+            st.rendered_output = Some(((1, 1), vec![0; 4]));
+            st.multi_draw_count = multi;
+            if multi > 0 {
+                st.color_draws.insert(target, multi);
+            }
+            g.phoenix_v36_finish_list::<false>(
+                queue, list, &mut st, GraphicsBackendId::SoftwareReference, true, 1,
+            ).unwrap();
+            assert!(st.color_draws.is_empty());
+            if multi == 0 {
+                assert_eq!(st.color_draws.capacity(), 0);
+            }
+        }
+        assert_eq!(g.resources[&target].rendered_epoch, 2);
+        assert_eq!(g.resources[&target].draw_count_since_present, 6);
+    }
 
     #[test]
     fn batch_publishes_each_occurrence_and_single_list_still_returns_pixels() {

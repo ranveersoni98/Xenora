@@ -695,17 +695,20 @@ pub(crate) fn callback_first_stack_argument(scratch: u64) -> Result<u64, MemoryE
         .ok_or(MemoryError::Overflow)
 }
 
-#[derive(Clone)]
-pub(crate) struct CallbackFrame {
+// Comparator callbacks repeatedly remove and reinsert the same frame. Keep
+// the saved registers in the task allocation so the tree moves one pointer.
+pub(crate) type CallbackFrame = Arc<CallbackState>;
+
+pub(crate) struct CallbackState {
     register_only: bool,
     resume: u64,
     preserved: Nonvolatile,
-    task: Option<Arc<Mutex<Box<dyn CallbackTask>>>>,
+    task: Option<Mutex<Box<dyn CallbackTask>>>,
     /// RSP to restore when a task returns to its caller.
     after: u64,
 }
 
-impl CallbackFrame {
+impl CallbackState {
     /// Diagnostics: the guest context this frame resumes and the RSP it
     /// restores, as the dispatcher applies them on a task return.
     pub(crate) fn resume_context(&self) -> (u64, u64) {

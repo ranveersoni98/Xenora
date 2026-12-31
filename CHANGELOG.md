@@ -8,6 +8,18 @@ exact revision and known limitations.
 
 ### Changed
 
+- Experimental placement and volume views accept the observed 64³ RGBA16F unordered-access texture, checking the full 2 MiB placement. Shader writes remain unverified.
+- Raw buffer views filter disjoint uploads before placement checks. Draw staging, descriptor refresh, translated block lookup, event waits and two-element guest sorts reduce repeated host work.
+
+- Direct workers avoid copying CPU state on permit retries. Translated execution reuses block context storage within a slice, resetting counters and image spans between calls.
+- Guest callback dispatch reuses saved frames across chained calls and avoids register snapshots for immediate returns.
+- Grouped storage reads can collect up to 16 nearby requests within existing span limits. Single-slot refills avoid a temporary list, and decoded buffer searches stop on an exact fit.
+
+- Presentation recognizes cleared BGRA8, RGB10A2 and RGBA16F planes and skips fully transparent zero rows during composition. Equal-width overlays avoid horizontal rescaling.
+
+- Shared execution retains evicted sparse page locks in a bounded secondary cache and avoids repeated parking updates while waiting for an exclusive window.
+- Vector helpers reuse floating-point classification and pack the two source halves separately. Graphics queue submission collects in-flight snapshots in one pass and avoids allocating a target set for single-target retirement.
+
 - Consecutive translated blocks in one shared slice reuse checked page mappings. Exclusive windows invalidate the mappings before the next block can access them.
 
 - Interpreter fallback accesses reuse validated scalar and vector mappings within the same shared execution permit, including dense memory first reached by a load.

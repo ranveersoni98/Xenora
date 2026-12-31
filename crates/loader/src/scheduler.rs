@@ -3354,18 +3354,14 @@ impl Scheduler {
                                 }
                                 continue;
                             }
-                            let result = match crate::dbt::GuestAccess::shared(mem_ref) {
-                                Ok(access) => engine.run_slice(&mut cpu, access, slice_limit),
-                                Err(_retry) => ExecutionResult {
-                                    instructions_executed: 0,
-                                    final_state: cpu.clone(),
-                                    exit_reason: ExitReason::GuestYield,
-                                },
-                            };
-                            cpu = result.final_state;
+                            let result = crate::dbt::GuestAccess::shared(mem_ref)
+                                .ok()
+                                .map(|access| engine.run_slice(&mut cpu, access, slice_limit));
+                            let (executed, reason) = finish_direct_slice(&mut cpu, result);
                             rip_slot.store(cpu.rip as usize, Ordering::Relaxed);
-                            total_instructions
-                                .fetch_add(result.instructions_executed, Ordering::Relaxed);
+                            if executed != 0 {
+                                total_instructions.fetch_add(executed, Ordering::Relaxed);
+                            }
                             if notification.is_some() && cpu.rip == crate::tls::TLS_CALLBACK_RETURN {
                                 continue;
                             }
@@ -3391,9 +3387,9 @@ impl Scheduler {
                                 }
                                 continue;
                             }
-                            match result.exit_reason {
+                            match reason {
                                 ExitReason::GuestYield | ExitReason::StepLimitExceeded => {
-                                    if result.instructions_executed == 0 {
+                                    if executed == 0 {
                                         std::thread::yield_now();
                                     }
                                 }
@@ -3648,20 +3644,17 @@ impl Scheduler {
                 continue;
             }
             let slice_limit = quantum.min(budget.saturating_sub(done).max(1));
-            let result = match crate::dbt::GuestAccess::shared(memory) {
-                Ok(access) => main_engine.run_slice(&mut main_cpu, access, slice_limit),
-                Err(_retry) => ExecutionResult {
-                    instructions_executed: 0,
-                    final_state: main_cpu.clone(),
-                    exit_reason: ExitReason::GuestYield,
-                },
-            };
-            main_cpu = result.final_state;
-            total_instructions.fetch_add(result.instructions_executed, Ordering::Relaxed);
+            let result = crate::dbt::GuestAccess::shared(memory)
+                .ok()
+                .map(|access| main_engine.run_slice(&mut main_cpu, access, slice_limit));
+            let (executed, reason) = finish_direct_slice(&mut main_cpu, result);
+            if executed != 0 {
+                total_instructions.fetch_add(executed, Ordering::Relaxed);
+            }
             turns = turns.saturating_add(1);
-            match result.exit_reason {
+            match reason {
                 ExitReason::GuestYield | ExitReason::StepLimitExceeded => {
-                    if result.instructions_executed == 0 {
+                    if executed == 0 {
                         std::thread::yield_now();
                     }
                 }
@@ -10273,6 +10266,16 @@ fn take_direct_workers(
     ready
 }
 
+// A failed permit acquisition leaves the CPU untouched. A real slice can
+// change registers even when it reports zero retired instructions.
+fn finish_direct_slice(cpu: &mut CpuState, result: Option<ExecutionResult>) -> (usize, ExitReason) {
+    let Some(result) = result else {
+        return (0, ExitReason::GuestYield);
+    };
+    *cpu = result.final_state;
+    (result.instructions_executed, result.exit_reason)
+}
+
 fn set_direct_blocked(table: &mut crate::services::threads::ThreadTable, id: u32, blocked: bool) {
     let ticket = blocked.then(|| table.ticket());
     if let Some(thread) = table.threads.get_mut(&id)
@@ -11869,6 +11872,31 @@ mod park_rescue_tests {
             rescue_chain_head(0, endless),
             RescueChain::Head(PARK_RESCUE_CHAIN_MAX as u32)
         );
+    }
+
+    #[test]
+    fn direct_permit_retry_yields_without_changing_cpu() {
+        let mut cpu = CpuState::new(0x1000, 0x2000);
+        let (count, reason) = super::finish_direct_slice(&mut cpu, None);
+        assert_eq!(count, 0);
+        assert!(matches!(reason, super::ExitReason::GuestYield));
+        assert_eq!(cpu.rip, 0x1000);
+    }
+
+    #[test]
+    fn direct_slice_keeps_blocked_state_even_without_retirement() {
+        for instructions_executed in [0, 17] {
+            let mut cpu = CpuState::new(0x1000, 0x2000);
+            let result = super::ExecutionResult {
+                instructions_executed,
+                final_state: CpuState::new(0x1010, 0x2000),
+                exit_reason: super::ExitReason::GuestBlocked,
+            };
+            let (count, reason) = super::finish_direct_slice(&mut cpu, Some(result));
+            assert_eq!(count, instructions_executed);
+            assert!(matches!(reason, super::ExitReason::GuestBlocked));
+            assert_eq!(cpu.rip, 0x1010);
+        }
     }
 
     #[test]

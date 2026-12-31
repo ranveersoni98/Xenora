@@ -410,6 +410,7 @@ fn reciprocal_square_root(source: u64) -> u64 {
 /// operation. Scalar operations keep the rest of `old`.
 fn lanes(
     op: Op,
+    classified: Option<(Kind, Format, bool)>,
     old: u128,
     source: u128,
     imm: u64,
@@ -468,7 +469,7 @@ fn lanes(
         }
         return Some(result);
     }
-    if let Some((kind, format, scalar)) = classify(op) {
+    if let Some((kind, format, scalar)) = classified {
         let mut result = old;
         let count = if scalar { 1 } else { 128 / format.bits };
         for index in 0..count {
@@ -556,8 +557,11 @@ pub(crate) fn vector(
         }
         return Ok(Some(result));
     }
-    let scalar = classify(op).is_some_and(|(_, _, scalar)| scalar)
-        || conversion(op).is_some_and(|(_, _, count)| count == 1);
+    let classified = classify(op);
+    let scalar = match classified {
+        Some((_, _, scalar)) => scalar,
+        None => conversion(op).is_some_and(|(_, _, count)| count == 1),
+    };
     let halves = if scalar { 1 } else { halves };
     let mut raised = Raised::default();
     for half in 0..halves {
@@ -566,7 +570,15 @@ pub(crate) fn vector(
             Op::Cvtps2pd | Op::Cvtdq2pd => source[0] >> (64 * half),
             _ => source[half],
         };
-        match lanes(op, first[half], value, imm, &control, &mut raised) {
+        match lanes(
+            op,
+            classified,
+            first[half],
+            value,
+            imm,
+            &control,
+            &mut raised,
+        ) {
             Some(value) => result[half] = value,
             None => return Ok(None),
         }
@@ -577,6 +589,18 @@ pub(crate) fn vector(
         result = [result[0] | result[1] << 64, 0];
     }
     Ok(Some(result))
+}
+
+#[test]
+fn vector_division_collects_exceptions_from_both_halves() {
+    let mut cpu = CpuState::new(0, 0);
+    let one = 0x3ff0_0000_0000_0000u128;
+    let pair = one << 64 | one;
+    let result = vector(&mut cpu, Op::Divpd, [pair, one], [one, one], 32, 0).unwrap();
+    let infinity = 0x7ff0_0000_0000_0000u128;
+    let indefinite = 0xfff8_0000_0000_0000u128;
+    assert_eq!(result, Some([infinity << 64 | one, indefinite << 64 | one]));
+    assert_eq!(cpu.mxcsr.0, crate::cpu::Mxcsr::RESET | 0x05);
 }
 
 /// The result of an F16C conversion, or `None` for another operation. The
@@ -647,13 +671,14 @@ pub(crate) fn execute<M: ExecMemory>(
         insn.op,
         Op::Addsubps | Op::Addsubpd | Op::Haddps | Op::Haddpd | Op::Hsubps | Op::Hsubpd
     );
-    if classify(insn.op).is_some() || conversion(insn.op).is_some() || horizontal {
+    let classified = classify(insn.op);
+    if classified.is_some() || conversion(insn.op).is_some() || horizontal {
         let source = read_rm(cpu, memory, insn)?;
         // Legacy encodings define only compare predicates 0-7.
-        let compares = matches!(classify(insn.op), Some((Kind::Compare, ..)));
+        let compares = matches!(classified, Some((Kind::Compare, ..)));
         let imm = if compares { insn.imm & 7 } else { insn.imm };
         let old = cpu.xmm[reg];
-        if let Some(result) = lanes(insn.op, old, source, imm, &control, &mut raised) {
+        if let Some(result) = lanes(insn.op, classified, old, source, imm, &control, &mut raised) {
             raised.commit(cpu)?;
             cpu.xmm[reg] = result;
         }

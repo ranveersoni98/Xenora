@@ -669,6 +669,7 @@ impl GraphicsContext {
             )
         };
 
+        let trace = std::cell::LazyCell::new(|| std::env::var_os("XENORA_SLOT86_TRACE").is_some());
         for heap_id in bound_heaps.into_iter().flatten() {
             let Some(heap) = self.descriptor_heaps.get(&heap_id) else {
                 continue;
@@ -688,6 +689,8 @@ impl GraphicsContext {
                 }
             }
             table_base_indices[..table_base_index_count].sort_unstable();
+            let bases = &table_base_indices[..table_base_index_count];
+            let trace_base = |slot: usize| *trace && bases.contains(&slot);
             // Candidate slots, written only as far as used: the head range
             // plus at most REMIRROR_HEAD_SLOTS per bound table, so the count
             // is fixed before dedup/cap. The uninitialized tail is never read.
@@ -697,7 +700,7 @@ impl GraphicsContext {
                 cache.checked_slots(
                     heap_id,
                     heap_len,
-                    &table_base_indices[..table_base_index_count],
+                    bases,
                     &mut candidates,
                 )
             });
@@ -719,7 +722,7 @@ impl GraphicsContext {
                     // never mapped): host slots stay authoritative.
                     continue;
                 }
-                if record.iter().all(|byte| *byte == 0) {
+                if record == [0; 32] {
                     // A bound-table base slot that is host-empty and reads
                     // all-zero is the splash failure shape (wr102): the
                     // guest record copy never landed, or landed at a VA
@@ -727,10 +730,7 @@ impl GraphicsContext {
                     // allocation owner so the next run can tell a missing
                     // record write from a wrong-VA read. No adoption is
                     // attempted: zero bytes name no source slot.
-                    if std::env::var_os("XENORA_SLOT86_TRACE").is_some()
-                        && table_bases
-                            .iter()
-                            .any(|&(_, th, bi)| th == heap_id && slot == bi)
+                    if trace_base(slot)
                         && self
                             .descriptor_heaps
                             .get(&heap_id)
@@ -753,11 +753,8 @@ impl GraphicsContext {
                     }
                     continue;
                 }
-                let mirrored = self
-                    .descriptor_heaps
-                    .get(&heap_id)
-                    .and_then(|heap| heap.mirror_records.get(&slot))
-                    .copied();
+                let heap = &self.descriptor_heaps[&heap_id];
+                let mirrored = heap.mirror_records.get(&slot).copied();
                 match mirrored {
                     None => {
                         // First observation: learn live bytes against the
@@ -778,16 +775,13 @@ impl GraphicsContext {
                         // verifies both, so no aliasing is invented).
                         // Tag-parse fills second for records no source
                         // slot lends (guest-store-only descriptors).
-                        let host_empty = self
-                            .descriptor_heaps
-                            .get(&heap_id)
-                            .is_some_and(|h| h.slots.get(slot).is_none());
+                        let host_empty = heap.slots.get(slot).is_none();
                         let mut resolved = false;
                         if host_empty
                             && let Some(descriptor) =
                                 self.descriptor_copy_source(&record, heap_id, slot, memory)
                         {
-                            if std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
+                            if *trace {
                                 static COPY_FILL_TRACE: std::sync::atomic::AtomicUsize =
                                     std::sync::atomic::AtomicUsize::new(0);
                                 if COPY_FILL_TRACE
@@ -808,28 +802,23 @@ impl GraphicsContext {
                             heap_changed = true;
                             resolved = true;
                         }
-                        if !resolved
+                        if host_empty && !resolved
                             && self.phoenix_try_fill_guest_record(
                                 heap_id,
                                 slot,
                                 &record,
-                                table_bases
-                                    .iter()
-                                    .any(|&(_, th, bi)| th == heap_id && slot == bi),
+                                trace_base(slot),
                                 "first",
                             )
                         {
                             heap_changed = true;
                             resolved = true;
                         }
-                        if std::env::var_os("XENORA_SLOT86_TRACE").is_some()
+                        if trace_base(slot)
                             && self
                                 .descriptor_heaps
                                 .get(&heap_id)
                                 .is_some_and(|h| h.slots.get(slot).is_none())
-                            && table_bases
-                                .iter()
-                                .any(|&(_, th, bi)| th == heap_id && slot == bi)
                         {
                             static RECORD_TRACE: std::sync::atomic::AtomicUsize =
                                 std::sync::atomic::AtomicUsize::new(0);
@@ -868,13 +857,11 @@ impl GraphicsContext {
                         // still be empty: the record was learned before
                         // its backing resource existed, so the first-
                         // observation parse failed then. Retry the fill.
-                        if self.phoenix_try_fill_guest_record(
+                        if heap.slots.get(slot).is_none() && self.phoenix_try_fill_guest_record(
                             heap_id,
                             slot,
                             &record,
-                            table_bases
-                                .iter()
-                                .any(|&(_, th, bi)| th == heap_id && slot == bi),
+                            trace_base(slot),
                             "unchanged",
                         ) {
                             heap_changed = true;
@@ -918,9 +905,7 @@ impl GraphicsContext {
                                 slot,
                                 &record,
                                 "changed",
-                                table_bases
-                                    .iter()
-                                    .any(|&(_, th, bi)| th == heap_id && slot == bi),
+                                trace_base(slot),
                             );
                         }
                         let heap = self

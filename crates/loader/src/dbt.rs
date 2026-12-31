@@ -2856,7 +2856,43 @@ impl DbtEngine {
         let mut missed_slot: *mut LinkSlot = std::ptr::null_mut();
         let monitor_pressure = self.cache_pressure.is_some();
         let mut next_pressure_poll = 0usize;
-        let mut shared_page = crate::memory::SharedPageHint::default();
+        // Keep the shared hint in place across dispatches. Generation checks
+        // still happen after gate entry, even on a consecutive block.
+        let mut ctx = BlockContext {
+            memory_ptr: std::ptr::null_mut(),
+            shared: u64::from(matches!(*access, GuestAccess::Shared { .. })),
+            pending_exclusive: 0,
+            faulted: 0,
+            epoch: self.epoch,
+            headroom: 0,
+            links_followed: 0,
+            missed_slot: 0,
+            code_start: self.code_start,
+            code_end: self.code_end,
+            code_pages: std::ptr::null(),
+            code_page_runs: 0,
+            exit_reason: None,
+            helper_instructions: 0,
+            guest_memory_calls: 0,
+            profile_helpers: self.profiling,
+            vector_scratch: [0; 2],
+            fast_guest_base: 0,
+            fast_guest_end: 0,
+            fast_host_base: 0,
+            fast_guest_base2: 0,
+            fast_guest_end2: 0,
+            fast_host_base2: 0,
+            fast_epoch: 0,
+            shared_page: Default::default(),
+            wait_hint: 0,
+            fallback_hist: if fallback_hist_enabled {
+                Some([0; FALLBACK_HISTOGRAM_CLASSES])
+            } else {
+                None
+            },
+            rep_retired: 0,
+            budget: 0,
+        };
         let mut mapping_generation = 0;
 
         // Env-gated guest watchpoints for the wave-38 descriptor-gate
@@ -3074,41 +3110,28 @@ impl DbtEngine {
             // A sibling may have translated a block since this engine's
             // last entry; the store test must cover its page too.
             self.refresh_code_pages();
-            let mut ctx = BlockContext {
-                memory_ptr: access.read() as *const GuestMemory as *mut GuestMemory,
-                shared: u64::from(matches!(*access, GuestAccess::Shared { .. })),
-                pending_exclusive: 0,
-                faulted: 0,
-                epoch: self.epoch,
-                headroom,
-                links_followed: 0,
-                missed_slot: 0,
-                code_start: self.code_start,
-                code_end: self.code_end,
-                code_pages: self.code_pages.runs.as_ptr(),
-                code_page_runs: self.code_pages.runs.len(),
-                exit_reason: None,
-                helper_instructions: 0,
-                guest_memory_calls: 0,
-                profile_helpers: self.profiling,
-                vector_scratch: [0; 2],
-                fast_guest_base: 0,
-                fast_guest_end: 0,
-                fast_host_base: 0,
-                fast_guest_base2: 0,
-                fast_guest_end2: 0,
-                fast_host_base2: 0,
-                fast_epoch: 0,
-                shared_page,
-                wait_hint: 0,
-                fallback_hist: if fallback_hist_enabled {
-                    Some([0; FALLBACK_HISTOGRAM_CLASSES])
-                } else {
-                    None
-                },
-                rep_retired: 0,
-                budget: remaining as u64,
-            };
+            ctx.memory_ptr = access.read() as *const GuestMemory as *mut GuestMemory;
+            ctx.pending_exclusive = 0;
+            ctx.faulted = 0;
+            ctx.epoch = self.epoch;
+            ctx.headroom = headroom;
+            ctx.links_followed = 0;
+            ctx.missed_slot = 0;
+            ctx.code_start = self.code_start;
+            ctx.code_end = self.code_end;
+            ctx.code_pages = self.code_pages.runs.as_ptr();
+            ctx.code_page_runs = self.code_pages.runs.len();
+            ctx.exit_reason = None;
+            ctx.helper_instructions = 0;
+            ctx.guest_memory_calls = 0;
+            // Vector operands overwrite scratch before reading it. Empty
+            // both dense ranges and force the first probe to reset its cache.
+            ctx.fast_guest_end = 0;
+            ctx.fast_guest_end2 = 0;
+            ctx.fast_epoch = 0;
+            ctx.wait_hint = 0;
+            ctx.rep_retired = 0;
+            ctx.budget = remaining as u64;
 
             self.metrics.dbt_dispatches += 1;
             let cpu_raw_ptr = cpu as *mut CpuState as *mut u64;
@@ -3166,9 +3189,9 @@ impl DbtEngine {
             instructions_count += executed;
             self.metrics.instructions_executed += executed;
             self.metrics.interpreter_fallbacks += ctx.helper_instructions as usize;
-            if let Some(hist) = &ctx.fallback_hist {
+            if let Some(hist) = &mut ctx.fallback_hist {
                 for (total, delta) in self.fallback_histogram.iter_mut().zip(hist) {
-                    *total += u64::from(*delta);
+                    *total += u64::from(std::mem::take(delta));
                 }
                 crate::cpu::publish_dbt_fallback_histogram(&self.fallback_histogram);
             }
@@ -3241,7 +3264,7 @@ impl DbtEngine {
                         instructions_count += retired;
                         self.metrics.instructions_executed += retired;
                         self.metrics.interpreter_fallbacks += 1;
-                        shared_page = Default::default();
+                        ctx.shared_page = Default::default();
                         continue;
                     }
                     Some(Ok(Some(reason))) | Some(Err(reason)) => {
@@ -3262,7 +3285,6 @@ impl DbtEngine {
                     }
                 }
             }
-            shared_page = ctx.shared_page;
             if let Some(exit) = ctx.exit_reason {
                 phoenix_xciii_dump(cpu);
                 // A guest instruction's fault may be caught by the guest's
@@ -3926,6 +3948,43 @@ mod tests {
 
     include!("dbt_parts/tests.rs");
     include!("dbt_parts/shared_tests.rs");
+
+    #[test]
+    fn dispatch_context_counts_rep_once_across_exact_block_boundaries() {
+        // REP STOSB; JMP next; NOP; JMP next; NOP; HLT.
+        let (mut engine, mut cpu, mut memory) =
+            fixture(&[0xf3, 0xaa, 0xeb, 0, 0x90, 0xeb, 0, 0x90, 0xf4]);
+        engine.set_block_linking(false);
+        memory
+            .map_region(SHARED_DATA, 32, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        cpu.set(Register::Rdi, SHARED_DATA);
+        cpu.set(Register::Rcx, 32);
+        let result = engine.run(&mut cpu, &mut memory, 36);
+        assert_eq!(result.exit_reason, ExitReason::StepLimitExceeded);
+        assert_eq!(result.instructions_executed, 36);
+        assert_eq!(engine.metrics.instructions_executed, 36);
+        assert_eq!(cpu.rip, ENTRY + 8);
+        assert_eq!(cpu.get(Register::Rdi), SHARED_DATA + 32);
+    }
+
+    #[test]
+    fn dispatch_context_clears_shared_retry_before_next_block() {
+        // Bulk REP STOSB; JMP next; INC eax; HLT.
+        let (mut engine, mut cpu, mut memory) = fixture(&[0xf3, 0xaa, 0xeb, 0, 0xff, 0xc0, 0xf4]);
+        engine.set_block_linking(false);
+        memory
+            .map_region(SHARED_DATA, 150, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        cpu.set(Register::Rdi, SHARED_DATA);
+        cpu.set(Register::Rcx, 150);
+        cpu.set(Register::Rax, 1);
+        let result = engine.run_slice(&mut cpu, GuestAccess::shared(&memory).unwrap(), 256);
+        assert_eq!(result.exit_reason, ExitReason::Halt);
+        assert_eq!(result.instructions_executed, 153);
+        assert_eq!(memory.read_u8(SHARED_DATA + 149).unwrap(), 1);
+        assert_eq!(cpu.get(Register::Rax), 2);
+    }
 
     #[test]
     fn shared_short_stos_counts_one_step_even_with_zero_count() {

@@ -1634,6 +1634,20 @@ impl GraphicsContext {
             .push(GraphicsCommand::PhoenixV368DepthTarget { depth });
         Ok(())
     }
+
+    // On rejection the diagnostic needs both backing flags, even for physical spans.
+    fn depth_backing_rejection(
+        descriptor_invalid: bool,
+        physical: bool,
+        sparse_lookup: impl FnOnce() -> bool,
+    ) -> Option<bool> {
+        if physical && !descriptor_invalid {
+            return None;
+        }
+        let sparse = sparse_lookup();
+        (descriptor_invalid || !sparse).then_some(sparse)
+    }
+
     fn phoenix_v368_depth_for_draw(
         &self,
         h: Option<GraphicsHandle>,
@@ -1656,9 +1670,6 @@ impl GraphicsContext {
             .get(&h)
             .ok_or(GraphicsError::InvalidResourceHandle)?;
         let physical = memory.cxxviii_is_physical_span(r.desc.base, r.desc.bytes);
-        let sparse = memory
-            .clxxvii_sparse_backing(r.desc.base, r.desc.bytes)
-            .is_some();
         // Creation state 0xc0 (shader-resource states assigned by
         // create_phoenix_v16_msaa) is also admitted: the token is a real
         // depth texture, and barrier146 texture transitions do not update
@@ -1677,16 +1688,19 @@ impl GraphicsContext {
                 );
             }
         }
-        if format != 20
+        let descriptor_invalid = format != 20
             || !r.desc.depth
             || r.desc.samples != 1
             || r.device != device
             || (r.desc.width, r.desc.height) != extent
             || !matches!(r.state.0, 0x10 | 0x20 | 0xc0)
             || (state[1] != 0 && r.state.0 != 0x10 && r.state.0 != 0xc0)
-            || (r.phoenix_v368_clear_mask & 3 != 3 && !uninitialized_depth_ok)
-            || (!physical && !sparse)
-        {
+            || (r.phoenix_v368_clear_mask & 3 != 3 && !uninitialized_depth_ok);
+        if let Some(sparse) = Self::depth_backing_rejection(descriptor_invalid, physical, || {
+            memory
+                .clxxvii_sparse_backing(r.desc.base, r.desc.bytes)
+                .is_some()
+        }) {
             eprintln!(
                 "[PHOENIX-V36.8-DSV-REJECT] h={h:?} fmt={format} depth={} samples={} device_ok={} dims={}x{} extent={extent:?} state={:#x} write={} clear_mask={:#x} physical={physical} sparse={sparse}",
                 r.desc.depth,
@@ -1796,6 +1810,23 @@ mod phoenix_v368_synth_depth_tests {
     use std::sync::Arc;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn depth_backing_skips_sparse_scan_only_for_valid_physical_spans() {
+        for invalid in [false, true] {
+            for physical in [false, true] {
+                for sparse in [false, true] {
+                    let mut scanned = false;
+                    let rejection = GraphicsContext::depth_backing_rejection(invalid, physical, || {
+                        scanned = true;
+                        sparse
+                    });
+                    assert_eq!(scanned, invalid || !physical);
+                    assert_eq!(rejection, (invalid || !(physical || sparse)).then_some(sparse));
+                }
+            }
+        }
+    }
 
     fn counting_factory(
         created: Arc<AtomicUsize>,

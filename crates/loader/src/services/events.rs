@@ -1235,16 +1235,17 @@ fn register_object_wake(object: &Arc<Mutex<Waitable>>, wake: &Arc<ObjectWake>) {
 /// Kept as a guard so an early return from the blocking loop leaves nothing
 /// behind: without it the registry would retain a dead weak entry for every
 /// object that is never signalled again.
-struct ObjectWakeRegistration {
-    objects: Vec<Arc<Mutex<Waitable>>>,
-    wake: Arc<ObjectWake>,
+struct ObjectWakeRegistration<'a> {
+    // The park caller already pins every object through deregistration.
+    objects: &'a [Arc<Mutex<Waitable>>],
+    wake: &'a Arc<ObjectWake>,
 }
 
-impl Drop for ObjectWakeRegistration {
+impl Drop for ObjectWakeRegistration<'_> {
     fn drop(&mut self) {
-        let wake = Arc::as_ptr(&self.wake);
+        let wake = Arc::as_ptr(self.wake);
         let mut map = object_wakes().lock().expect("object wake registry");
-        for object in &self.objects {
+        for object in self.objects {
             let key = Arc::as_ptr(object) as usize;
             let Some(entries) = map.get_mut(&key) else {
                 continue;
@@ -1348,8 +1349,8 @@ fn park_on_condition(
         register_object_wake(object, &wake);
     }
     let _registration = ObjectWakeRegistration {
-        objects: objects.to_vec(),
-        wake: Arc::clone(&wake),
+        objects,
+        wake: &wake,
     };
     let deadline = Instant::now() + backstop;
     let mut observed = wake.generation();
@@ -5969,6 +5970,46 @@ mod tests {
             "the APC must stay queued for a later alertable wait"
         );
         state.threads.lock().unwrap().waits.remove(&TEST_TEB);
+    }
+
+    #[test]
+    fn object_wait_borrows_snapshot_and_unregisters_only_its_own_wake() {
+        let objects = [1, 2].map(|id| {
+            Arc::new(Mutex::new(Waitable::Thread {
+                id,
+                exit_code: None,
+            }))
+        });
+        let shutdown = std::sync::atomic::AtomicBool::new(false);
+        let registered = |object: &Arc<Mutex<Waitable>>| {
+            object_wakes()
+                .lock()
+                .unwrap()
+                .get(&(Arc::as_ptr(object) as usize))
+                .map_or(0, Vec::len)
+        };
+        park_on_condition(
+            &objects[..1],
+            || {
+                park_on_condition(
+                    &objects,
+                    || {
+                        assert_eq!(registered(&objects[0]), 2);
+                        assert_eq!(registered(&objects[1]), 1);
+                        assert!(objects.iter().all(|object| Arc::strong_count(object) == 1));
+                        true
+                    },
+                    &shutdown,
+                    Duration::ZERO,
+                );
+                assert_eq!(registered(&objects[0]), 1);
+                assert_eq!(registered(&objects[1]), 0);
+                true
+            },
+            &shutdown,
+            Duration::ZERO,
+        );
+        assert_eq!(registered(&objects[0]), 0);
     }
 
     /// A blocked object wait sleeps on the object's own condition, not the

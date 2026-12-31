@@ -171,6 +171,10 @@ impl GateState {
     fn window_has_priority(&self) -> bool {
         !self.window_waiters.is_empty()
     }
+
+    fn writer_can_check_blocks(&self) -> bool {
+        !self.exclusive && self.window_has_priority() && self.all_permits_blocked()
+    }
 }
 
 impl ExecutorGate {
@@ -229,8 +233,12 @@ impl ExecutorGate {
     /// All queued writers already count as blocked, so they share the same
     /// admission predicate. Wake one only once every other slice has parked
     /// or exited. The winner still checks the block counters under the lock.
-    fn wake_ready_writer(&self, state: &GateState) {
-        if !state.exclusive && state.window_has_priority() && state.all_permits_blocked() {
+    fn unlock_and_wake_writer(&self, state: std::sync::MutexGuard<'_, GateState>) {
+        let ready = state.writer_can_check_blocks();
+        // The waiter releases this same mutex when it sleeps. A racing
+        // admission can make the wake redundant; every waiter rechecks.
+        drop(state);
+        if ready {
             self.quiesced.notify_one();
         }
     }
@@ -247,7 +255,7 @@ impl ExecutorGate {
     /// mutex closes the check-then-sleep window on the waiter side.
     fn notify_block_exit(&self) {
         let state = self.lock();
-        self.wake_ready_writer(&state);
+        self.unlock_and_wake_writer(state);
     }
 }
 
@@ -397,21 +405,18 @@ impl SharedPermit {
             && EXCLUSIVE_DEPTH.with(std::cell::Cell::get) == 0
         {
             let deadline = std::time::Instant::now() + GATE_WAIT_TIMEOUT;
+            // A spurious wake or another writer overtaking the broadcast
+            // doesn't end this park. Keep one credit until admission or retry.
+            state.update_owner(self.owner, |o| o.parked += 1);
+            if state.writer_can_check_blocks() {
+                // Stay locked until wait_timeout atomically releases the
+                // mutex so we cannot miss the writer's resume broadcast.
+                EXECUTOR_GATE.quiesced.notify_one();
+            }
             while state.exclusive || state.window_has_priority() {
-                // Publish that this slice has left translated code before
-                // sleeping, so a queued window re-evaluates at once instead
-                // of sleeping to its timeout. A body runs continuously now,
-                // so this parked slice is still a live permit; it counts as
-                // quiescent only because it cannot run translated code until
-                // the window is released. The parked count is per thread, so
-                // a body looping through blocks is credited only while it is
-                // actually parked here, never while it runs.
-                state.update_owner(self.owner, |o| o.parked += 1);
-                EXECUTOR_GATE.wake_ready_writer(&state);
                 let remaining = deadline.saturating_duration_since(std::time::Instant::now());
                 if remaining.is_zero() {
                     state.update_owner(self.owner, |o| o.parked -= 1);
-                    EXECUTOR_GATE.quiesced.notify_all();
                     return Err(GateWait::Retry);
                 }
                 state = EXECUTOR_GATE
@@ -419,8 +424,8 @@ impl SharedPermit {
                     .wait_timeout(state, remaining)
                     .unwrap_or_else(|e| e.into_inner())
                     .0;
-                state.update_owner(self.owner, |o| o.parked -= 1);
             }
+            state.update_owner(self.owner, |o| o.parked -= 1);
         }
         let stripe = self.stripe;
         // Increment while holding the mutex: a window waiter checking
@@ -446,7 +451,7 @@ impl Drop for SharedPermit {
     fn drop(&mut self) {
         let mut state = EXECUTOR_GATE.lock();
         state.update_owner(self.owner, |o| o.permits -= 1);
-        EXECUTOR_GATE.wake_ready_writer(&state);
+        EXECUTOR_GATE.unlock_and_wake_writer(state);
     }
 }
 
@@ -564,7 +569,7 @@ impl ExclusiveWindow {
                         .0;
                 }
                 if state.window_has_priority() {
-                    EXECUTOR_GATE.quiesced.notify_all();
+                    EXECUTOR_GATE.unlock_and_wake_writer(state);
                 } else {
                     drop(state);
                     EXECUTOR_GATE.resumed.notify_all();
@@ -622,14 +627,11 @@ impl Drop for ExclusiveWindow {
         state.exclusive = false;
         EXECUTOR_GATE.publish_closed(&state);
         let resume_readers = !state.window_has_priority();
-        if !resume_readers {
-            EXECUTOR_GATE.wake_ready_writer(&state);
-        }
         // Release the mutex before broadcasting so the first awakened
         // reader can enter while the remaining readers are being woken.
         // Both wait loops recheck their predicates under this mutex if
         // another window queues or acquires it before the broadcast.
-        drop(state);
+        EXECUTOR_GATE.unlock_and_wake_writer(state);
         EXECUTOR_GATE.holder_released.notify_all();
         if resume_readers {
             EXECUTOR_GATE.resumed.notify_all();
@@ -764,6 +766,47 @@ impl<'a> GuestAccess<'a> {
 
 #[cfg(test)]
 mod access_tests {
+    #[test]
+    fn writer_handoff_requires_a_queue_no_holder_and_full_parking() {
+        let mut state = GateState::default();
+        let owner = std::thread::current().id();
+        assert!(!state.writer_can_check_blocks());
+        state.window_waiters.push_back(owner);
+        state.exclusive = true;
+        assert!(!state.writer_can_check_blocks());
+        state.exclusive = false;
+        state.update_owner(owner, |o| o.permits = 2);
+        state.update_owner(owner, |o| o.parked = 1);
+        assert!(!state.writer_can_check_blocks());
+        state.update_owner(owner, |o| o.waiting = 1);
+        assert!(state.writer_can_check_blocks());
+        state.update_owner(owner, |o| o.waiting = 0);
+        assert!(!state.writer_can_check_blocks());
+    }
+
+    #[test]
+    fn last_permit_drop_wakes_sleeping_writer_after_unlock() {
+        let gate = ExecutorGate::new();
+        let mut state = gate.lock();
+        state.window_waiters.push_back(std::thread::current().id());
+        std::thread::scope(|scope| {
+            let reader = scope.spawn(|| {
+                let mut state = gate.lock();
+                state.update_owner(std::thread::current().id(), |o| o.permits -= 1);
+                gate.unlock_and_wake_writer(state);
+            });
+            // The reader cannot drop its permit until the wait releases the lock.
+            state.update_owner(reader.thread().id(), |o| o.permits = 1);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !state.owners.is_empty() {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let (next, timeout) = gate.quiesced.wait_timeout(state, remaining).unwrap();
+                assert!(!timeout.timed_out());
+                state = next;
+            }
+        });
+    }
+
     #[test]
     fn gate_tracks_partial_parking_writer_withdrawal_and_owner_removal() {
         let mut state = GateState::default();

@@ -63,24 +63,49 @@ fn saturate_unsigned(value: i64, bits: u32) -> i64 {
 
 /// Narrow the lanes of `a` then `b`, each `bits` wide, to half width.
 fn pack<const BITS: u32>(a: u128, b: u128, narrow: impl Fn(i64, u32) -> i64) -> u128 {
-    let bits = BITS;
-    let count = 128 / bits;
-    build(bits / 2, |index| {
-        let source = if index < count { a } else { b };
-        narrow(signed(lane(source, bits, index % count), bits), bits / 2) as u64
-    })
+    let width = BITS / 2;
+    let mask = lane_mask(width) as u64;
+    let half = |source| {
+        (0..128 / BITS).fold(0u64, |out, index| {
+            let value = signed(lane(source, BITS, index), BITS);
+            out | (narrow(value, width) as u64 & mask) << (width * index)
+        })
+    };
+    u128::from(half(a)) | u128::from(half(b)) << 64
+}
+
+#[test]
+fn packed_signed_dwords_preserve_adjacent_lanes_at_limits() {
+    let a = 0xffff_8001_ffff_8000_ffff_7fff_0000_0001;
+    let b = 0x0000_8000_0000_7fff_0000_7ffe_ffff_ffff;
+    assert_eq!(
+        packed(Op::Packssdw, a, b),
+        0x7fff7fff7ffeffff_8001800080000001
+    );
 }
 
 #[test]
 fn packed_narrowing_clamps_both_inputs_in_order() {
     let a = 0x0001_0000_ffff_ff80_ff7f_007f_0080_0100;
     let b = 0x7fff_8000_00ff_00fe_0004_0003_0002_0001;
-    assert_eq!(packed(Op::Packsswb, a, b), 0x7f807f7f04030201_0100ff80807f7f7f);
-    assert_eq!(packed(Op::Packuswb, a, b), 0xff00fffe04030201_01000000007f80ff);
+    assert_eq!(
+        packed(Op::Packsswb, a, b),
+        0x7f807f7f04030201_0100ff80807f7f7f
+    );
+    assert_eq!(
+        packed(Op::Packuswb, a, b),
+        0xff00fffe04030201_01000000007f80ff
+    );
     let a = 0x00010000_0000ffff_ffff8000_ffff7fff;
     let b = 0x7fffffff_80000000_00008000_00007fff;
-    assert_eq!(packed(Op::Packssdw, a, b), 0x7fff80007fff7fff_7fff7fff80008000);
-    assert_eq!(packed(Op::Packusdw, a, b), 0xffff000080007fff_ffffffff00000000);
+    assert_eq!(
+        packed(Op::Packssdw, a, b),
+        0x7fff80007fff7fff_7fff7fff80008000
+    );
+    assert_eq!(
+        packed(Op::Packusdw, a, b),
+        0xffff000080007fff_ffffffff00000000
+    );
 }
 
 /// Interleave the low or high halves of `a` and `b`.

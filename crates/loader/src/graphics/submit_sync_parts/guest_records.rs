@@ -266,7 +266,7 @@ impl GraphicsContext {
         branch: &str,
         trace_record: bool,
     ) {
-        if trace_record && std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
+        if trace_record {
             static RECORD_FAIL_TRACE: std::sync::atomic::AtomicUsize =
                 std::sync::atomic::AtomicUsize::new(0);
             if RECORD_FAIL_TRACE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 32 {

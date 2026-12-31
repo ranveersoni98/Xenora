@@ -6,8 +6,11 @@ impl PhoenixV36ExecState {
         let bytes = w * h * 4;
         let frame = if width == w && source.len() >= bytes {
             let mut frame = self.rendered_output.take().map(|(_, v)| v).unwrap_or_default();
-            frame.clear();
-            frame.extend_from_slice(&source[..bytes]);
+            let visible = &source[..bytes];
+            if frame.as_slice() != visible {
+                frame.clear();
+                frame.extend_from_slice(visible);
+            }
             frame
         } else {
             let mut frame = self.clear_color.repeat(w * h);
@@ -16,6 +19,20 @@ impl PhoenixV36ExecState {
         };
         self.rendered_output = Some((self.viewport, frame));
     }
+}
+
+#[test]
+fn capture_target_refreshes_extent_and_last_byte() {
+    let mut state = PhoenixV36ExecState::new();
+    state.viewport = (2, 1);
+    state.capture_target(&[1; 8], 2);
+    state.viewport = (1, 2);
+    state.capture_target(&[1; 12], 1);
+    assert_eq!(state.rendered_output.as_ref().unwrap().0, (1, 2));
+    let mut source = [1; 8];
+    source[7] = 2;
+    state.capture_target(&source, 1);
+    assert_eq!(state.rendered_output.unwrap().1, source);
 }
 
 #[test]
@@ -657,7 +674,9 @@ impl GraphicsContext {
                     st.pending_clear = false;
                     let width = dst_resource.desc.width as usize;
                     if width == st.viewport.0 && buf.len() == width * st.viewport.1 * 4 {
-                        buf.copy_from_slice(&dst_resource.data);
+                        if buf != dst_resource.data {
+                            buf.copy_from_slice(&dst_resource.data);
+                        }
                         st.rendered_output = Some((st.viewport, buf));
                     } else {
                         st.capture_target(&dst_resource.data, width);
@@ -1128,9 +1147,8 @@ impl GraphicsContext {
                     }
                     let triangle_count = *index_count_per_instance / 3;
                     let draw_vertices = triangle_count * 3;
-                    let mut gathered =
-                        Vec::with_capacity(draw_vertices as usize * st.vertex_stride);
-                    let mut one_vertex = vec![0u8; st.vertex_stride];
+                    let mut gathered = vec![0u8; draw_vertices as usize * st.vertex_stride];
+                    let mut remaining = gathered.as_mut_slice();
                     for triangle in 0..triangle_count {
                         let first = start_index_location
                             .checked_add(triangle * 3)
@@ -1145,8 +1163,9 @@ impl GraphicsContext {
                                 .checked_mul(st.vertex_stride)
                                 .and_then(|b| b.checked_add(st.vertex_offset))
                                 .ok_or(GraphicsError::IndexOutOfRange)?;
-                            Self::read_resource(vertex_res, memory, v_off, &mut one_vertex)?;
-                            gathered.extend_from_slice(&one_vertex);
+                            let (vertex, rest) = remaining.split_at_mut(st.vertex_stride);
+                            Self::read_resource(vertex_res, memory, v_off, vertex)?;
+                            remaining = rest;
                         }
                     }
                     let constant_buffers = if entry.phoenix_v27_roots.is_some() {

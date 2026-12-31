@@ -2552,9 +2552,9 @@ impl GraphicsContext {
         {
             return Err(GraphicsError::ResourceLifetimeViolation);
         }
-        // Gather into the exact-sized staging buffer. The non-indexed list
-        // path streams the id range directly instead of materialising an
-        // `ids` Vec (same reads, same order, same checked end); the indexed
+        // Gather into the exact-sized staging buffer. Packed non-indexed
+        // lists can copy a contiguous host shadow in one pass. Guest
+        // reads retain their original boundaries and order. The indexed
         // path still resolves every index before copying any vertex, so its
         // error order is unchanged. Strip draws (either path) resolve
         // every raw id, expand it with `expand_strip_vertex_ids`, then
@@ -2660,15 +2660,29 @@ impl GraphicsContext {
                 .checked_mul(stride)
                 .filter(|n| *n <= 64 * 1024 * 1024)
                 .ok_or(GraphicsError::InvalidDescriptor)?;
-            let mut vertices = vec![0; n];
-            for (i, dest) in (first..end).zip(vertices.chunks_exact_mut(stride)) {
-                let off = (i as usize)
-                    .checked_mul(st.vertex_stride)
+            if vr.guest_backing_addr.is_none() && st.vertex_stride == stride {
+                // Without backing, read_resource requires actual shadow
+                // bytes even when shadow_len advertises a larger capacity.
+                let start = (first as usize)
+                    .checked_mul(stride)
                     .and_then(|n| n.checked_add(st.vertex_offset))
                     .ok_or(GraphicsError::IndexOutOfRange)?;
-                Self::read_resource(vr, memory, off, dest)?;
+                vr.data
+                    .get(start..)
+                    .and_then(|bytes| bytes.get(..n))
+                    .ok_or(GraphicsError::IndexOutOfRange)?
+                    .to_vec()
+            } else {
+                let mut vertices = vec![0; n];
+                for (i, dest) in (first..end).zip(vertices.chunks_exact_mut(stride)) {
+                    let off = (i as usize)
+                        .checked_mul(st.vertex_stride)
+                        .and_then(|n| n.checked_add(st.vertex_offset))
+                        .ok_or(GraphicsError::IndexOutOfRange)?;
+                    Self::read_resource(vr, memory, off, dest)?;
+                }
+                vertices
             }
-            vertices
         };
         // Rectangle lists: complete each three-vertex rectangle to two
         // triangles in the staged (input-space) bytes. The hardware
@@ -3840,6 +3854,40 @@ mod color28_msaa_target_tests {
             written,
             seen_initial,
         }
+    }
+
+    #[test]
+    fn packed_list_shadow_stages_exact_offset_and_first_vertex() {
+        let mut h = harness(true);
+        let vb = h.st.vertex_resource.unwrap();
+        let r = h.g.resources.get_mut(&vb).unwrap();
+        r.desc.width = 68;
+        r.shadow_len = 68;
+        r.data = (0..68).collect();
+        h.st.vertex_offset = 4;
+        h.g.set_phoenix_v44_attachment_backend(
+            |_, _, _, _, _, _| Err(GraphicsError::Unsupported("unused in test")),
+            |draw| {
+                assert_eq!(draw.vertex_buffers[0].bytes, (20..68).collect::<Vec<u8>>());
+                Ok(vec![vec![3; 16]])
+            },
+        );
+        h.g.phoenix_v44_draw_explicit(&mut h.st, &h.entry, &mut h.memory, h.device, 3, 1, None)
+            .unwrap();
+    }
+
+    #[test]
+    fn packed_list_shadow_rejects_missing_last_byte_before_render() {
+        let mut h = harness(true);
+        let vb = h.st.vertex_resource.unwrap();
+        let r = h.g.resources.get_mut(&vb).unwrap();
+        r.shadow_len = 48;
+        r.data.truncate(47);
+        assert!(matches!(
+            h.g.phoenix_v44_draw_explicit(&mut h.st, &h.entry, &mut h.memory, h.device, 3, 0, None),
+            Err(GraphicsError::IndexOutOfRange)
+        ));
+        assert!(h.seen_initial.lock().unwrap().is_none());
     }
 
     #[test]

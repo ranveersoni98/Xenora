@@ -454,7 +454,7 @@ impl GraphicsContext {
                 };
                 if matches!(
                     descriptor,
-                    Descriptor::Rgba16Float33VolumeUav { .. }
+                    Descriptor::Rgba16FloatVolumeUav { .. }
                         | Descriptor::SparseTypedTextureSrv {
                             _dimension: 4,
                             _format: 10,
@@ -980,10 +980,11 @@ mod root_binding_tests {
         memory.wave48_configure_gpu_va(3).unwrap();
         let base = memory.wave48_reserve_gpu_va(0, 5 * 65536).unwrap();
         let dest = CpuDescriptorHandle(0x20_000);
-        g.record_lut_uav(device, &memory, base, 32, 1, dest).unwrap();
-        assert!(g.record_lut_uav(device, &memory, base + 65536, 0, 1, dest).is_err());
+        g.record_lut_uav(device, &memory, base, 33, 32, 1, dest).unwrap();
+        assert!(g.record_lut_uav(device, &memory, base + 65536, 33, 0, 1, dest).is_err());
+        assert!(g.record_lut_uav(device, &memory, base, 64, 0, 1, dest).is_err());
         assert!(matches!(g.descriptor_heaps[&heap.id].slots.get(0),
-            Some(Descriptor::Rgba16Float33VolumeUav { _first_w: 32, _w_size: 1, .. })));
+            Some(Descriptor::Rgba16FloatVolumeUav { _edge: 33, _first_w: 32, _w_size: 1, .. })));
         g.phoenix_v9_create_typed_texture_srv(
             device, &memory, base, 287496, 33, 33, 33, 10, 4, CpuDescriptorHandle(0x20_020),
         ).unwrap();

@@ -8,7 +8,7 @@ exact revision and known limitations.
 
 ### Changed
 
-- Experimental placement and volume views accept the observed 64³ RGBA16F unordered-access texture, checking the full 2 MiB placement. Shader writes remain unverified.
+- Experimental placement and unordered-access descriptors retain the observed 64³ RGBA16F texture size and validate slices against its full 2 MiB footprint. Guest shader writes remain unsupported.
 - Raw buffer views filter disjoint uploads before placement checks. Draw staging, descriptor refresh, translated block lookup, event waits and two-element guest sorts reduce repeated host work.
 
 - Direct workers avoid copying CPU state on permit retries. Translated execution reuses block context storage within a slice, resetting counters and image spans between calls.

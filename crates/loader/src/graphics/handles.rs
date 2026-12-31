@@ -3795,7 +3795,8 @@ enum Descriptor {
         _depth: u16,
     },
     // Metadata only. Never expose the volume address as a buffer UAV.
-    Rgba16Float33VolumeUav {
+    Rgba16FloatVolumeUav {
+        _edge: u16,
         _address: u64,
         _first_w: u16,
         _w_size: u16,

@@ -2837,6 +2837,13 @@ mod phoenix_iv_tests {
         assert_eq!(place(&mut m, base, 3), 0);
         let ptr = m.read_u64(0x8108).unwrap();
         assert_eq!(objects.lock().unwrap().0[&ptr].resource.as_ref().unwrap().bytes, 2_097_152);
+        let uav = Win64Args { rcx: device, rdx: ptr, r8: 0, r9: 0x8400, rsp: 0x8000 };
+        m.write_u64(0x8028, 0x20020).unwrap();
+        m.write_u32(0x8410, 64).unwrap();
+        assert_eq!(rtv_method("CreateUav", &state, &objects, &uav, &mut m), Ok(0));
+        m.write_u32(0x8410, 65).unwrap();
+        assert!(rtv_method("CreateUav", &state, &objects, &uav, &mut m).is_err());
+        m.write_u64(0x8028, 0).unwrap();
         assert_eq!(call(&r, PRIVATE, "Release", &mut m, [ptr, 0, 0, 0]), 0);
         for (offset, value) in [(16, 30u32), (24, 17), (28, 0x10020), (32, 34)] {
             raw[offset..offset + 4].copy_from_slice(&value.to_le_bytes());

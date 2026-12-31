@@ -3300,38 +3300,41 @@ impl GraphicsContext {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_lut_uav(
         &mut self,
         device: GraphicsHandle,
         memory: &GuestMemory,
         address: u64,
+        edge: u16,
         first: u16,
         count: u16,
         dest: CpuDescriptorHandle,
     ) -> Result<(), GraphicsError> {
-        const BYTES: u64 = 33 * 33 * 33 * 8;
+        let bytes = u64::from(edge).pow(3) * 8;
         if !self.devices.contains_key(&device) {
             return Err(GraphicsError::InvalidDeviceHandle);
         }
-        if address == 0 || address % 4096 != 0 || address.checked_add(BYTES).is_none()
-            || first >= 33 || count == 0 || count > 33 - first
+        if !matches!(edge, 33 | 64) || address == 0 || address % 4096 != 0 || address.checked_add(bytes).is_none()
+            || first >= edge || count == 0 || count > edge - first
         {
             return Err(GraphicsError::InvalidDescriptor);
         }
-        if !memory.uncommitted_gpu_span(address, BYTES) {
-            if !memory.cxxviii_is_physical_span(address, BYTES)
-                && memory.clxxvii_sparse_backing(address, BYTES).is_none()
-                && !memory.volume_allocation(address, BYTES as usize)
+        if !memory.uncommitted_gpu_span(address, bytes) {
+            if !memory.cxxviii_is_physical_span(address, bytes)
+                && memory.clxxvii_sparse_backing(address, bytes).is_none()
+                && !memory.volume_allocation(address, bytes as usize)
             {
                 return Err(GraphicsError::InvalidDescriptor);
             }
-            memory.validate_access(address, BYTES as usize, "read")?;
-            memory.validate_access(address, BYTES as usize, "write")?;
+            memory.validate_access(address, bytes as usize, "read")?;
+            memory.validate_access(address, bytes as usize, "write")?;
         }
         self.write_descriptor(
             dest,
             DescriptorHeapType::CbvSrvUav,
-            Descriptor::Rgba16Float33VolumeUav {
+            Descriptor::Rgba16FloatVolumeUav {
+                _edge: edge,
                 _address: address,
                 _first_w: first,
                 _w_size: count,

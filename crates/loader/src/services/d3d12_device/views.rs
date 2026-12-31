@@ -142,7 +142,7 @@ fn placed_volume_view(
         }
         view[40..].copy_from_slice(&base.to_le_bytes());
         let (first, count) = volume_uav_range(raw, &view).ok_or("invalid volume slice range")?;
-        g.record_lut_uav(device.handle, m, base, first, count, dest)
+        g.record_lut_uav(device.handle, m, base, read16(raw, 28), first, count, dest)
             .map_err(|_| "volume UAV rejected")
     } else {
         g.phoenix_v9_create_typed_texture_srv(
@@ -174,7 +174,7 @@ fn create_raw_volume_uav(
     let device = o.0.get(&a.rcx).filter(|x| x.kind == Kind::Device).ok_or(FAULT)?.handle;
     decode_uav_destination(&o, state, a.rcx, a.r9).map_err(|_| FAULT)?;
     state.graphics.lock().map_err(|_| FAULT)?.record_lut_uav(
-        device, m, read64(&view, 40), first, count, CpuDescriptorHandle(a.r9),
+        device, m, read64(&view, 40), read16(&raw, 28), first, count, CpuDescriptorHandle(a.r9),
     ).map_err(|error| {
         eprintln!("[placed-uav] rejected volume: {error:?}");
         FAULT

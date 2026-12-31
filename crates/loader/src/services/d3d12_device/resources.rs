@@ -844,13 +844,14 @@ fn cxxviii_create_placed_resource_x(
         Some("initial-layout")
     } else if a.rdx % 64 != 0
         && !(a.rdx % 16 == 0
-            && matches!((flags, width), (4, 4 | 8 | 12 | 16 | 48) | (0x20004, 20 | 32 | 80 | 128)))
+            && ((flags == 4 && matches!(width, 4 | 8 | 12 | 16 | 48))
+                || (flags == 0x20004 && (width == 20 || (width > 0 && width % 16 == 0)))))
         && !(a.rdx % 32 == 0
             && ((flags == 4 && width != 0 && width % 32 == 0)
                 || (flags == 0x20004 && width == 52)))
     {
-        // Plain UAV spans made of whole 32-byte units can start on a
-        // 32-byte boundary. Smaller alignment exceptions remain explicit.
+        // Whole units use 16-byte alignment for 0x20004 and 32 for plain
+        // UAVs. Partial-unit exceptions remain explicit.
         // All remaining buffer descriptor and backing checks still apply.
         Some("base-alignment")
     } else if read32(&raw, 0) != 1 {

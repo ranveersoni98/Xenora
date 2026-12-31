@@ -3049,6 +3049,8 @@ mod phoenix_iv_tests {
             (4, 3 * 65536 - 32, 32, -16i64),
             (4, 0xef60, 1024, 16),
             (0x20004, 0xfbf0, 128, 8),
+            (0x20004, 0xfbd0, 256, 8),
+            (0x20004, 0xfbd0, 1920, 8),
             (0x20004, 0x1c20, 80, 8),
             (0x20004, 0xffd0, 20, 8),
             (0x20004, 0xffe0, 32, 8),
@@ -3129,6 +3131,29 @@ mod phoenix_iv_tests {
         let mut got = [0u8; 56];
         m.read_bytes(0x10300, &mut got).unwrap();
         assert_eq!(&got[..], &raw[..56]);
+        m.map_region(0x20000, 4096, MemoryPermissions::READ_WRITE).unwrap();
+        m.write_u32(0x10404, 64).unwrap();
+        m.write_u32(0x10408, 1).unwrap();
+        m.write_u64(0x10410, 0x20000).unwrap();
+        m.write_u64(0x10418, 2048).unwrap();
+        m.write_bytes(0x10440, &RTV_HEAP).unwrap();
+        let heap = Win64Args { rcx: d, rdx: 0x10400, r8: 0x10440, r9: 0x10460, rsp: 0x8000 };
+        new_rtv_heap_inner(&state, &objects, &[0; 11], &heap, &mut m, HeapLayout::Extended32).unwrap();
+        let srv = Win64Args { rcx: d, rdx: res, r8: 0x10500, r9: 0x20000, rsp: 0x8000 };
+        for (first, count, flags, valid) in [
+            (0, 49152, 1, true), (4, 49148, 1, true), (4, 49149, 1, false),
+            (1, 1, 1, false), (u64::MAX, 1, 1, false), (0, 1, 0, false), (0, 1, 3, false),
+        ] {
+            m.write_u32(0x10500, 39).unwrap();
+            m.write_u32(0x10504, 1).unwrap();
+            m.write_u32(0x10508, 5768).unwrap();
+            m.write_u64(0x10510, first).unwrap();
+            m.write_u32(0x10518, count).unwrap();
+            m.write_u32(0x10520, flags).unwrap();
+            assert_eq!(rtv_method("CreateSrv", &state, &objects, &srv, &mut m).is_ok(), valid);
+        }
+        let heap_ptr = m.read_u64(0x10460).unwrap();
+        assert_eq!(call(&r, PRIVATE, "Release", &mut m, [heap_ptr, 0, 0, 0]), 0);
         assert_eq!(
             cxxviii_create_placed_resource_x(&state, &objects, &a, &mut m, true).unwrap(),
             INVALID

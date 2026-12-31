@@ -8,6 +8,10 @@ exact revision and known limitations.
 
 ### Changed
 
+- `CreateSrv` accepts resource-backed R32 typeless raw buffer views with the raw flag, checked four-byte element offsets and full range validation.
+
+- Placed buffers with flags `0x20004` and a whole number of 16-byte units accept 16-byte-aligned addresses, including 256-byte views.
+
 - Plain unordered-access buffers made of whole 32-byte units can start on 32-byte boundaries. One to four 32-bit words can use 16-byte alignment. Placement still validates the entire guest span.
 
 - Final placed-buffer release invalidates descriptor-only views and their reverse lookup records. Buffers referenced only by recorded commands retain storage until list reset or destruction. Release failures report reference counts, including structured buffer views.

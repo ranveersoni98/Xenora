@@ -302,6 +302,7 @@ fn rtv_method(
             let mut format = 0;
             let mut dimension = 0;
             let mut mapping = 0;
+            let mut buffer_flags = None;
             let mut fields = [0u32; 4];
             let slot = decode_view_heap_slot(&o, state, a.rcx, a.r9);
             let result = (|| -> Result<(), &'static str> {
@@ -346,6 +347,7 @@ fn rtv_method(
                         );
                     }
                     let parsed = read_srv_fields(m, a.r8, dimension, packed)?;
+                    buffer_flags = (dimension == 1).then_some(parsed[4]);
                     if dimension == 2 && a.rdx != 0 && !packed && format == 41 {
                         fields.copy_from_slice(&parsed[..4]);
                         if mapping != 5768 || fields[0] != 0 || !matches!(fields[1], 1 | u32::MAX)
@@ -596,14 +598,21 @@ fn rtv_method(
                         // buffer resource; range validated in graphics.
                         // fields[] follows the Xbox SRV layout (first u64,
                         // count, stride) as in the RawSrvX trace.
-                        if let Some(stride) = crate::graphics::typed_buffer_element_bytes(format) {
-                            if fields[3] != 0 || fields[2] == 0 || parsed[4] != 0 || mapping != 5768 {
-                                return Err("invalid typed buffer SRV fields or mapping");
+                        // R32_TYPELESS uses four-byte elements only with the RAW flag.
+                        let raw = format == 39;
+                        let element_bytes = if raw {
+                            Some(4)
+                        } else {
+                            crate::graphics::typed_buffer_element_bytes(format)
+                        };
+                        if let Some(stride) = element_bytes {
+                            if fields[3] != 0 || fields[2] == 0 || parsed[4] != u32::from(raw) || mapping != 5768 {
+                                return Err("invalid buffer SRV stride, count, flags or mapping");
                             }
                             let first_elem = u64::from(fields[0]) | (u64::from(fields[1]) << 32);
                             let offset = first_elem
                                 .checked_mul(stride)
-                                .ok_or("typed buffer SRV offset overflow")?;
+                                .ok_or("buffer SRV offset overflow")?;
                             let res = o.0.get(&a.rdx).ok_or("unknown SRV resource")?;
                             let info = res
                                 .resource
@@ -613,7 +622,14 @@ fn rtv_method(
                                 return Err("resource belongs to another device");
                             }
                             if info.dimension != ResourceDimension::Buffer {
-                                return Err("typed buffer SRV resource is not a buffer");
+                                return Err("buffer SRV resource is not a buffer");
+                            }
+                            if raw {
+                                return state.graphics.lock().map_err(|_| "graphics lock unavailable")?
+                                    .create_raw_buffer_shader_resource_view(
+                                        res.handle, offset, fields[2], CpuDescriptorHandle(a.r9),
+                                    )
+                                    .map_err(|_| "raw buffer SRV range or destination rejected");
                             }
                             state
                                 .graphics
@@ -790,7 +806,7 @@ fn rtv_method(
             })();
             if trace || result.is_err() {
                 eprintln!(
-                    "[CXXXII] CreateSrv resource={:#x} desc={:#x} format={} dimension={} mapping={:#x} fields={fields:?} dest={:#x} heap_slot={slot:?} result={:?}",
+                    "[CXXXII] CreateSrv resource={:#x} desc={:#x} format={} dimension={} mapping={:#x} fields={fields:?} buffer_flags={buffer_flags:#x?} dest={:#x} heap_slot={slot:?} result={:?}",
                     a.rdx,
                     a.r8,
                     format,

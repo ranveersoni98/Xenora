@@ -15,13 +15,15 @@ impl GraphicsContext {
             }
             None => None,
         };
-        self.execute_command_list_internal(
+        self.execute_command_list_internal_with_in_flight::<true>(
             queue,
             list,
             PhoenixV27Memory::ReadOnly(memory),
             renderer_ref,
             backend_id,
+            None,
         )
+        .map(|frame| frame.expect("single-list submission returns its frame"))
     }
 
     /// Execute command list strictly using native Metal. Fails with `GraphicsError::NativeMetalRequired`
@@ -33,13 +35,15 @@ impl GraphicsContext {
         memory: &GuestMemory,
         metal_renderer: &BackendRenderer<'_>,
     ) -> Result<ExecutionOutcome, GraphicsError> {
-        self.execute_command_list_internal(
+        self.execute_command_list_internal_with_in_flight::<true>(
             queue,
             list,
             PhoenixV27Memory::ReadOnly(memory),
             Some(metal_renderer),
             GraphicsBackendId::MetalNative,
+            None,
         )
+        .map(|frame| frame.expect("single-list submission returns its frame"))
     }
 
     // PHOENIX XII: batch submission preflight. No GPU or guest-memory mutation.
@@ -138,7 +142,7 @@ impl GraphicsContext {
 
     /// Synchronous bounded batch. Validate the whole list array before any work.
     /// Backend errors can occur after earlier lists have completed; do not roll
-    /// back or replay completed work. Duplicate lists are outside this subset.
+    /// back or replay completed work. Repeated lists run in order.
     pub fn execute_command_lists(
         &mut self,
         queue: GraphicsHandle,
@@ -182,7 +186,7 @@ impl GraphicsContext {
             None => None,
         };
         for &list in lists {
-            self.execute_command_list_internal_with_in_flight(
+            self.execute_command_list_internal_with_in_flight::<false>(
                 queue,
                 list,
                 PhoenixV27Memory::ReadOnly(memory),
@@ -194,7 +198,7 @@ impl GraphicsContext {
         Ok(())
     }
 
-    /// Internal execution state machine.
+    /// Guest batches consume effects and presentation only.
     ///
     /// PHOENIX_V36_MIXED_QUEUE: every command application moved into
     /// `phoenix_v36_apply_command` with its renderer-local state in a
@@ -210,8 +214,8 @@ impl GraphicsContext {
         memory_access: PhoenixV27Memory<'_>,
         backend_renderer: Option<&BackendRenderer<'_>>,
         backend_id: GraphicsBackendId,
-    ) -> Result<ExecutionOutcome, GraphicsError> {
-        self.execute_command_list_internal_with_in_flight(
+    ) -> Result<(), GraphicsError> {
+        self.execute_command_list_internal_with_in_flight::<false>(
             queue,
             list,
             memory_access,
@@ -219,6 +223,7 @@ impl GraphicsContext {
             backend_id,
             None,
         )
+        .map(|_| ())
     }
 
     /// Whether a synchronous submission on `queue` must be held for the
@@ -275,7 +280,7 @@ impl GraphicsContext {
     /// `preflight_command_submission_with_in_flight`); `None` keeps the
     /// original all-queues scan for single-list callers.
     #[allow(clippy::too_many_arguments)]
-    fn execute_command_list_internal_with_in_flight(
+    fn execute_command_list_internal_with_in_flight<const RETURN_FRAME: bool>(
         &mut self,
         queue: GraphicsHandle,
         list: GraphicsHandle,
@@ -283,7 +288,7 @@ impl GraphicsContext {
         backend_renderer: Option<&BackendRenderer<'_>>,
         backend_id: GraphicsBackendId,
         in_flight: Option<&std::collections::HashSet<GraphicsHandle>>,
-    ) -> Result<ExecutionOutcome, GraphicsError> {
+    ) -> Result<Option<ExecutionOutcome>, GraphicsError> {
         let submission_started_ns = monotonic_nanos();
         let textured_backend = self.textured_backend.clone();
         self.preflight_command_submission_with_in_flight(queue, list, in_flight)?;
@@ -308,12 +313,9 @@ impl GraphicsContext {
         // joins the cooperative tail (in order, nothing runs early)
         // instead of faulting the whole submission on an unmet wait.
         if self.queue_must_hold_for_cooperative(queue) {
-            return self.hold_submission_for_cooperative(
-                queue,
-                list,
-                &mut memory_access,
-                backend_id,
-            );
+            return self
+                .hold_submission_for_cooperative(queue, list, &mut memory_access, backend_id)
+                .map(|out| RETURN_FRAME.then_some(out));
         }
         match self.apply_queue_waits(queue, backend_id) {
             Ok(()) => {}
@@ -322,35 +324,26 @@ impl GraphicsContext {
             // timeout with the waits still recorded: hold the same way
             // instead of propagating `FenceTimeout` to the caller.
             Err(GraphicsError::FenceTimeout { .. }) => {
-                return self.hold_submission_for_cooperative(
-                    queue,
-                    list,
-                    &mut memory_access,
-                    backend_id,
-                );
+                return self
+                    .hold_submission_for_cooperative(queue, list, &mut memory_access, backend_id)
+                    .map(|out| RETURN_FRAME.then_some(out));
             }
             Err(e) => return Err(e),
         }
-        let (device, list_type, command_count) = {
-            let cmd_list = self.command_lists.get(&list).unwrap();
-            (cmd_list.device, cmd_list.list_type, cmd_list.commands.len())
-        };
-        self.queues
-            .get_mut(&queue)
-            .unwrap()
-            .submitted_lists
-            .push(list);
+        let cmd_list = self.command_lists.get(&list).unwrap();
+        let (device, list_type, command_count) =
+            (cmd_list.device, cmd_list.list_type, cmd_list.commands.len());
+        let q = self.queues.get_mut(&queue).unwrap();
+        q.submitted_lists.push(list);
         // One map lookup for the whole scan instead of one per command.
         // Borrowed in place: nothing here needs `&mut self`, so the
         // historical clone only copied each command to walk it.
         let mut in_flight_resources = Vec::with_capacity(command_count.min(32));
-        let cmd_list = self.command_lists.get(&list).unwrap();
         for cmd in &cmd_list.commands {
             Self::collect_command_resources(cmd, &mut in_flight_resources);
         }
         in_flight_resources.sort_by_key(|handle| handle.id);
         in_flight_resources.dedup();
-        let q = self.queues.get_mut(&queue).unwrap();
         q.in_flight.push(InFlightSubmission {
             list,
             resources: in_flight_resources,
@@ -375,12 +368,15 @@ impl GraphicsContext {
             rdna2_pipelines_snapshot: self.rdna2_pipelines_snapshot_arc(),
         };
         let mut st = PhoenixV36ExecState::new();
+        let mut validation = TableValidation::default();
         for command_index in 0..command_count {
             // An unmet wait in the synchronous executor has no producer to
             // pump, so it stays the historical hard error. The cooperative
             // V36 queue suspends instead.
             let failure =
-                match self.phoenix_v36_apply_command_at(&mut ctx, &mut st, list, command_index) {
+                match self.phoenix_v36_apply_command_at(
+                    &mut ctx, &mut st, list, command_index, &mut validation,
+                ) {
                     Ok(true) => None,
                     Ok(false) => Some((
                         GraphicsError::Unsupported(
@@ -411,7 +407,7 @@ impl GraphicsContext {
                 return Err(e);
             }
         }
-        self.phoenix_v36_finish_list::<true>(
+        self.phoenix_v36_finish_list::<RETURN_FRAME>(
             queue,
             list,
             &mut st,
@@ -419,6 +415,5 @@ impl GraphicsContext {
             live_memory,
             submission_started_ns,
         )
-        .map(|frame| frame.expect("synchronous list returns its frame"))
     }
 }

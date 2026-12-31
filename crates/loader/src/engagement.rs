@@ -94,12 +94,25 @@ impl EngagementLayout {
 
 /// The layouts Xenora knows. An unknown build has no entry and is never
 /// walked.
-pub const KNOWN_LAYOUTS: &[EngagementLayout] = &[EngagementLayout {
+pub const KNOWN_LAYOUTS: &[EngagementLayout] = &[
+    SERIES_LAYOUT,
+    // The alternate executable references the same hub and event at
+    // RVA 0x2355d72 and materializes the callback at RVA 0x2355fe3.
+    // Restrict the inferred listener layout to the exact observed file.
+    EngagementLayout {
+        build: BuildId {
+            prefix: "3b883e745b6af347fe61f164fab4c47022e450a647863838c27c68bde8d7864b",
+        },
+        ..SERIES_LAYOUT
+    },
+];
+
+const SERIES_LAYOUT: EngagementLayout = EngagementLayout {
     build: SERIES_X_1_0_2_1,
     hub_rva: 0x7f00518,
     callback_rva: 0x2355ef0,
     event: 0xe,
-}];
+};
 
 /// Absolute engagement addresses for one run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -312,6 +325,20 @@ mod tests {
         for (hash, expected) in cases {
             assert_eq!(SERIES_X_1_0_2_1.matches(hash), expected, "hash={hash:?}");
         }
+    }
+
+    #[test]
+    fn alternate_build_requires_full_hash_and_relocates() {
+        let hash = "3b883e745b6af347fe61f164fab4c47022e450a647863838c27c68bde8d7864b";
+        assert_eq!(target_for_build(0x150000000, &hash[..16]), None);
+        assert_eq!(
+            target_for_build(0x150000000, hash),
+            Some(EngagementTarget {
+                hub: 0x157f00518,
+                callback: 0x152355ef0,
+                event: 14,
+            })
+        );
     }
 
     #[test]

@@ -15,6 +15,7 @@ use objc2::runtime::ProtocolObject;
 use crate::frame_profile::MetalRenderProfile;
 
 use xenora_loader::graphics::{
+    zero_rgba_seed,
     AbiGeometryDraw, CompiledRdna2Pipeline, D3D12_TEXTURE_ADDRESS_MODE_BORDER,
     D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_MIRROR,
     D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE, D3D12_TEXTURE_ADDRESS_MODE_WRAP, FenceOperation,
@@ -4730,15 +4731,6 @@ fn phoenix_v39_explicit_abi_contract() {
     );
     assert!(phoenix_v39_exact_pixels(vec![0; 63], 64).is_err());
     assert!(phoenix_v39_exact_pixels(vec![0; 65], 64).is_err());
-}
-
-// A transparent clear initializes the same bytes as a full zero RGBA8 upload.
-// Leave malformed lengths to the backend's normal validation.
-fn zero_rgba_seed(bytes: &[u8], (width, height): (usize, usize)) -> bool {
-    const ZERO: [u8; 4096] = [0; 4096];
-    !bytes.is_empty()
-        && width.checked_mul(height).and_then(|n| n.checked_mul(4)) == Some(bytes.len())
-        && bytes.chunks(ZERO.len()).all(|chunk| chunk == &ZERO[..chunk.len()])
 }
 
 #[cfg(test)]

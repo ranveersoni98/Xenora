@@ -8,6 +8,124 @@ exact revision and known limitations.
 
 ### Changed
 
+- Consecutive translated blocks in one shared slice reuse checked page mappings. Exclusive windows invalidate the mappings before the next block can access them.
+
+- Interpreter fallback accesses reuse validated scalar and vector mappings within the same shared execution permit, including dense memory first reached by a load.
+
+- Masked draws check coverage in 64-pixel blocks and copy fully covered clipped rows in one operation. Mixed rows retain per-pixel coverage checks.
+
+- Guest `ReadFile` skips the write timestamp lookup and an extra object lock. Single-chunk streamed offset reads validate the destination once and skip the chunk loop.
+
+- Legacy and VEX vector arithmetic, shifts and shuffles skip extended register snapshots when all operand reads precede register updates. Gathers retain rollback protection.
+
+- Graphics pipeline preparation borrows admitted numeric shader bytes from cached extractions, avoiding a full code copy per stage while retaining per-attempt validation.
+
+- Full-plane draw commits avoid rewriting byte-identical RGBA shadows while preserving each draw output and presentation callback.
+
+- Hinted translation lookups skip the exclusive ownership attempt when sibling engines share the cache. Shared lookups still take the shard read lock.
+
+- Explicit linear color attachment placement accounts for 256-byte row padding before rounding to 64 KiB pages, including narrow textures whose padding crosses a page boundary.
+
+- The experimental texture computer accepts explicit linear single-layer, single-mip color attachments and unordered-access textures with 64 KiB allocation alignment. Copies preserve row padding.
+
+- Corrected two-channel 16-bit texture allocation to use four bytes per texel in the general and display-microtile sizing paths.
+
+- Experimental 2D texture addressing covers additional uncompressed float, integer and normalized formats. Display microtiles use public GFX10 address patterns; 32-bit texels are limited to the common 4×4 region where the published variants agree.
+
+- Experimental texture addressing supports single-texel RGBA32F sampled surfaces on selected 2D layouts. Rejected texture-computer requests now log their descriptor fields without full tracing.
+
+- Typed unordered-access buffer descriptors retain the DXGI format and checked first-element offset across the same format set as typed read views. This covers descriptor creation, not compute shader writes.
+
+- Resource-backed typed buffer views preserve float, integer, normalized and packed DXGI formats and element bounds through private descriptor copies. Shader execution remains unverified.
+
+- Experimental buffer placement accepts 32-byte alignment for 32- and 1,024-byte unordered-access buffers with flags `0x4`, retaining guest backing checks.
+
+- Enabled the read-only engagement listener check for an additional exact executable hash. Disassembly supports the hub, event and callback addresses; live registration and visible presentation remain unverified.
+
+- When one engine owns the translated-block cache, the CPU dispatcher can reuse a matching slot and update its access and verification stamps without acquiring a shard lock.
+
+- The experimental texture computer copies single-layer, single-mip RGBA32F display microtiles using the public GFX10 pixel order for layout `0x102` and flags `0x300004`. This is a host model without console hardware verification.
+
+- Shared guest stores within one private sparse page bypass the multi-page write planner. Interpreter fallback loads and stores of 16 or 32 bytes reuse checked mappings from the same native block.
+
+- The ARM64 translator lowers 128-bit VEX VMOVSS and VMOVSD directly, including register merges and checked scalar loads and stores.
+
+- Guest CRT sort and binary search callbacks skip a second task lock for stack arguments. Their comparators use registers for every call, including the secure variants’ context argument.
+
+- Experimental grouped storage reads can refill workers as soon as the next span fits, with the existing bulk refill at eight free slots.
+
+- Legacy and VEX scalar MOVSS, MOVSD, MOVD and MOVQ skip the extended CPU snapshot. Legacy forms also bypass floating-point dispatch.
+
+- `XENORA_DS_GROUP_READS=1` experimentally combines nearby, staged host-file reads within a queue segment into spans up to 256 KiB. Decompression and plain guest copies read directly from the shared span. A failed combined read retries each original range separately. This uses extra temporary host memory and requires at least 16 workers.
+
+- macOS storage workers can queue 4,096 read-ahead hints and combine overlapping or adjacent ranges on the same source up to 256 KiB. Guest reads and completion ordering are unchanged.
+- Experimental placement tracks the observed 4,096-texel linear R32F texture and its single-mip views using the allocation query’s 64 KiB footprint. Shader access remains unsupported.
+- `XENORA_DS_LOCALITY` reports adjacent and nearby file reads in storage batches of at least 256 commands.
+
+- Raw buffer views check for overlapping uploads during the placed-buffer search, avoiding a second pass over live objects for sparse addresses.
+- Texture views collect and sort nearby upload addresses only when reporting a missing backing resource.
+
+- Experimental allocation queries size single-mip RG16F volumes in 8×16×8 blocks for layout `0x105`. Placement tracks the observed 30×17×32 volume, its guest backing and resource-backed view metadata. Shader access remains unsupported.
+
+- Memory-only queues read command fields in place, avoiding command clones on repeated waits and a temporary vector when only one queue is active.
+
+- Mixed queue submission skips a redundant wait-command scan. Single active queues and immediate single-list submissions avoid temporary vectors, and queue diagnostics format list names only when tracing is enabled.
+
+- A checked scalar store can cache a readable dense mapping or resident sparse page lock for subsequent loads and stores in the same shared execution permit.
+
+- Full-block translation cache hits use a separate dispatcher path from compilation, publication retries and budget-limited lookups.
+
+- Descriptor writes to different slots in one view heap reuse the heap owner lookup. Each destination is still decoded and checked against the live heap and device.
+
+- Batch command submission reuses queue and list lookups and avoids copying frame pixels into an unused return value. Single-list callers still receive their pixels.
+
+- Console sampler descriptors preserve the observed secondary bias `0xbfcae00d` for copying. Executing a sampler with that bias remains unsupported.
+- Presentation avoids copying all-zero RGBA shadows and reuses frame statistics when overlays contribute nothing. Deferred pipelines can reuse a live shader digest after exact byte comparison.
+
+- The CPU dispatcher groups diagnostic checks per slice and keeps watch-hit reporting outside the common execution path.
+
+- `QueryApiImpl` stages the 16-byte object header on the stack, avoiding one temporary heap allocation per object.
+
+- Translation cache lookups still compare image bytes when a sibling has verified a newer epoch, but skip the redundant atomic update of that epoch.
+
+- Streamed file reads of up to 4 KiB that require staging now use a stack buffer instead of allocating on the heap.
+
+- The executor reuses permit counter assignments and defers deadline calculations on uncontended entry. Each translation engine caches validated slot hints for full blocks.
+- ARM64 emission avoids redundant 32-bit result copies. `XENORA_DBT_INTEGER_REGIONS=1` also groups eligible 32-bit accumulator operations in runs of up to 16 instructions.
+
+- `ReleaseMutex` uses the existing mutex ownership and wake checks without requiring exclusive access to guest memory.
+
+- Eligible zero- and one-element repeated string operations use shared memory access. Cross-page copies can also stay shared when their destination needs no page allocation or reclamation.
+
+- Block selection reuses the lookup hash, direct worker scans avoid temporary ID lists, and callback returns avoid a reference-count update and unnecessary depth scans.
+
+- Shared scalar accesses calculate the end address once when checking up to four cached mappings per execution permit. Each access still locks the backing.
+- Single-level placed DXGI 67 textures retain matching shader resource view metadata. Guest descriptor encoding and sampling remain unsupported.
+
+- Single-sample color placement maps DXGI format 67 to Metal `RGB9E5Float`, preserving the shared exponent. This covers texture allocation only.
+
+- Guest memory lookups now use a single fallback search and reserve the full precedence walk for mappings that share a base address.
+
+- Set `XENORA_SERVICE_WINDOWS=1` to report exclusive memory access counts, retries, wait time and hold time at direct scheduler shutdown. Reports distinguish guest services, instruction retries and faults.
+
+- Repeated native returns can link to a verified translated block after reading the guest stack and matching the destination. A changed return address goes back through dispatch.
+
+- The executor tracks how many workers still hold active permits, so exclusive access checks no longer scan every worker under the gate lock. Debug builds cross-check the count against the original scan.
+
+- Experimental placement accepts 16-byte alignment for 16- and 48-byte unordered access buffers with flags `0x4` and 20-, 32-, 80- and 128-byte buffers with flags `0x20004`. Other buffers retain the 64-byte alignment requirement.
+
+- The experimental placement service retains the descriptor and full backing range for single-mip 33³ RGBA16F volumes with initial layout 3. Object-backed shader resource and unordered access views validate that placement and record metadata. 3D shader execution remains unsupported.
+- Direct workers reuse the execution mode observed after parking. Translation cache hits avoid redundant access-stamp updates, and selected VEX integer operations bypass floating-point dispatch.
+- Lazy pipeline registration retains up to four weak shader references per hash bucket and checks the full bytecode before reuse. Full-frame draw commits can initialize a dropped shadow directly from the output.
+
+- Shared scalar loads and stores reuse one dense region and one resident private page lookup within a translated block chain. Stores require write permission and retain locking, snapshot isolation and notifications.
+
+- Atomic updates within one resident private sparse page use its write lock without pausing other workers. Missing pages and cross-page operands still require exclusive access.
+
+- Sparse guest writes, RGBA8 upload checks, overlay composition and frame hashing now check zero-filled spans in 128-byte groups, preserving every channel and trailing byte.
+
+- VEX floating-point arithmetic avoids copying the full extended register state before each interpreted operation. Memory faults still precede destination writes, and unmasked SIMD exceptions retain their status flags.
+
 - Concurrent guest timestamp reads use one atomic counter per address space, preserving the synthetic sequence without requiring an exclusive memory window.
 
 - Direct workers batch up to 64 forward repeated move or fill elements per exclusive retry on checked dense memory. Remaining slice budget limits each batch, and watched accesses retain individual steps.

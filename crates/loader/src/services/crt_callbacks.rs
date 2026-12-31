@@ -149,6 +149,10 @@ impl Sort {
 }
 
 impl CallbackTask for Sort {
+    fn register_only(&self) -> bool {
+        true
+    }
+
     fn resume(
         &mut self,
         result: u64,
@@ -233,6 +237,10 @@ impl Search {
 }
 
 impl CallbackTask for Search {
+    fn register_only(&self) -> bool {
+        true
+    }
+
     fn resume(
         &mut self,
         result: u64,
@@ -964,6 +972,30 @@ mod tests {
         context: None,
     };
     const RECORDS: [u8; 8] = [7, 0, 0x12, 0x34, 7, 0, 0x56, 0x78];
+
+    #[test]
+    fn secure_comparators_keep_context_in_registers_across_probes() {
+        let mut memory = GuestMemory::new();
+        memory.map_region_with_data(BASE, 8, MemoryPermissions::READ_WRITE, &RECORDS).unwrap();
+        let compare = Comparator { context: Some(99), ..COMPARE };
+        for (start, first, next) in [
+            (start_sort(&mut memory, BASE, 4, 2, compare), [BASE, BASE + 2], [BASE + 4, BASE + 6]),
+            (start_search(42, BASE, 4, 2, compare), [42, BASE + 4], [42, BASE + 2]),
+        ] {
+            let CallbackStart::Call { mut task, args, .. } = start.unwrap() else {
+                panic!("expected comparator");
+            };
+            assert!(task.register_only());
+            assert!(task.stack_arguments().is_empty());
+            assert_eq!(args, [99, first[0], first[1], 0]);
+            let CallbackStep::Call { entry, args } = task.resume(u64::MAX, 0, &mut memory).unwrap() else {
+                panic!("expected another comparison");
+            };
+            assert_eq!(entry, COMPARE.entry);
+            assert_eq!(args, [99, next[0], next[1], 0]);
+            assert!(task.stack_arguments().is_empty());
+        }
+    }
 
     #[test]
     fn qsort_wide_records_permute_after_guest_comparisons() {

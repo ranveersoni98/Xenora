@@ -619,6 +619,7 @@ struct BlockContext {
     fast_guest_end2: u64,
     fast_host_base2: u64,
     fast_epoch: u64,
+    shared_page: crate::memory::SharedPageHint,
     /// A translated PAUSE or MWAITX, or a taken polling-loop backedge,
     /// ended this chain.
     wait_hint: u64,
@@ -711,11 +712,10 @@ fn shared_access_needs_exclusive(error: &MemoryError) -> bool {
     )
 }
 
-/// Fallback forms the shared view cannot run in place: FXSAVE/FXRSTOR
-/// need the exclusive handle, and repeated string
-/// operations need the bulk path (one-element steps leaving RIP on the
-/// instruction cannot continue inside the current translated block).
-fn shared_execution_exclusive_only(insn: &Insn) -> bool {
+/// A zero- or one-element repeat always finishes in one scalar step on
+/// success. Keep resumed comparisons exclusive: a guard refusal would
+/// otherwise consume their saved flags before the dispatcher retries.
+fn shared_execution_exclusive_only(insn: &Insn, cpu: &CpuState) -> bool {
     // Any LOCK-prefixed form that reaches the shared semantics is one not
     // lowered natively; its read-modify-write pair must not run torn.
     insn.lock
@@ -724,7 +724,9 @@ fn shared_execution_exclusive_only(insn: &Insn) -> bool {
             && matches!(
                 insn.op,
                 Op::Movs | Op::Stos | Op::Lods | Op::Scas | Op::Cmps
-            ))
+            )
+            && (cpu.get(Register::Rcx) > 1
+                || (matches!(insn.op, Op::Scas | Op::Cmps) && cpu.repeat_flags.is_some())))
 }
 
 /// Report a failed helper write: a non-dense shared refusal stops the block
@@ -1544,14 +1546,19 @@ extern "C" fn execute_helper<const PRESERVE_EPOCH: bool>(
             // exclusive window. Only forms that need the exclusive handle or
             // the bulk repeat path stop the block with `pending_exclusive`,
             // and the dispatcher retries them under an exclusive window.
-            if shared_execution_exclusive_only(&*insn) {
+            if shared_execution_exclusive_only(&*insn, &*cpu) {
                 (*ctx).pending_exclusive = 1;
                 fault(ctx, ExitReason::GuestYield);
                 return;
             }
             let outcome = {
                 let _fallback = DbtFallbackScope::enter();
-                let mut memory = crate::memory::SharedExecMemory::new(&*(*ctx).memory_ptr);
+                // The native block's shared permit pins the cached mappings
+                // until this helper returns, including on an exclusive retry.
+                let mut memory = crate::memory::SharedExecMemory::new(
+                    &*(*ctx).memory_ptr,
+                    &mut (*ctx).shared_page,
+                );
                 x86_exec::execute(&mut *cpu, &mut memory, &*insn)
             };
             match outcome {
@@ -2180,7 +2187,16 @@ fn shared_probe_load(ctx: *mut BlockContext, address: u64, size: u64) -> u64 {
     let memory = unsafe { &*(*ctx).memory_ptr };
     let shared = SharedMemory::new(memory);
     let mut buf = [0u8; 8];
-    match shared.read_with_image_span::<true>(address, &mut buf[..size as usize]) {
+    // SAFETY: after entering the block the dispatcher invalidates mappings
+    // from earlier windows. Linked blocks keep this permit uninterrupted.
+    // An exclusive slice can also reach this probe when overlap is
+    // possible. Its helpers can change mappings, so never cache there.
+    let hint = unsafe { ((*ctx).shared != 0).then(|| &mut (*ctx).shared_page) };
+    let dst = &mut buf[..size as usize];
+    if hint.as_ref().is_some_and(|hint| unsafe { hint.read(address, dst) }) {
+        return watch_inline_load(ctx, address, u64::from_le_bytes(buf), size);
+    }
+    match shared.read_with_page_hint::<true>(address, dst, hint) {
         Ok(span) => {
             // The shared block permit covers this call and every linked
             // block using this context. Its mirrors start empty and expire
@@ -2209,7 +2225,16 @@ fn shared_probe_load(ctx: *mut BlockContext, address: u64, size: u64) -> u64 {
 fn shared_probe_store(ctx: *mut BlockContext, address: u64, value: u64, size: u64) {
     let memory = unsafe { &*(*ctx).memory_ptr };
     let shared = SharedMemory::new(memory);
-    match shared.write_bytes(address, &value.to_le_bytes()[..size as usize]) {
+    let data = value.to_le_bytes();
+    let src = &data[..size as usize];
+    // SAFETY: the dispatcher checks the mapping generation under the
+    // current permit. Exclusive slices cannot use the hint.
+    let result = if unsafe { (*ctx).shared != 0 } {
+        unsafe { shared.write_scalar_with_hint(&mut (*ctx).shared_page, address, src) }
+    } else {
+        shared.write_bytes(address, src)
+    };
+    match result {
         Ok(()) => {
             watch_inline_store(ctx, address, value, size);
             sample_guest_word_here(ctx);
@@ -2368,6 +2393,7 @@ mod fast_load_probe_tests {
             fast_guest_end2: 0,
             fast_host_base2: 0,
             fast_epoch: 0,
+            shared_page: Default::default(),
             wait_hint: 0,
             fallback_hist: None,
             rep_retired: 0,
@@ -2862,6 +2888,54 @@ mod fast_load_probe_tests {
     }
 
     #[test]
+    fn shared_short_repeats_finish_without_retry() {
+        for opcode in [0xa4, 0xaa, 0xac, 0xae, 0xa6] {
+            let insn = decode_one(&[0xf3, opcode]);
+            for count in 0..=2 {
+                let mut memory = GuestMemory::new();
+                memory
+                    .map_region_with_data(0x2000, 2, MemoryPermissions::READ_WRITE, &[7, 0])
+                    .unwrap();
+                let mut ctx = ctx_for(&mut memory);
+                ctx.shared = 1;
+                let mut cpu = cpu_with(Register::Rcx, count);
+                cpu.set(Register::Rax, 7);
+                if count != 0 {
+                    cpu.set(Register::Rsi, 0x2000);
+                    cpu.set(Register::Rdi, 0x2001);
+                }
+                execute_helper::<false>(&mut ctx, &mut cpu, &insn);
+                assert_eq!(ctx.rep_retired, 0);
+                assert_eq!(ctx.pending_exclusive, u64::from(count > 1));
+                assert_eq!(cpu.rip, if count > 1 { 0x1000 } else { 0x1002 });
+                assert_eq!(cpu.get(Register::Rcx), if count > 1 { count } else { 0 });
+                let stored = count == 1 && matches!(opcode, 0xa4 | 0xaa);
+                assert_eq!(memory.read_u8(0x2001).unwrap(), if stored { 7 } else { 0 });
+            }
+        }
+    }
+
+    #[test]
+    fn shared_last_movs_fault_does_not_retire_or_advance() {
+        let mut memory = GuestMemory::new();
+        let mut ctx = ctx_for(&mut memory);
+        ctx.shared = 1;
+        let mut cpu = cpu_with(Register::Rcx, 1);
+        cpu.set(Register::Rsi, 0x2000);
+        execute_helper::<false>(&mut ctx, &mut cpu, &decode_one(&[0xf3, 0xa4]));
+        assert!(matches!(
+            ctx.exit_reason,
+            Some(ExitReason::MemoryFault(MemoryError::UnmappedAddress(0x2000)))
+        ));
+        assert_eq!(ctx.pending_exclusive, 0);
+        assert_eq!(ctx.faulted, 1);
+        assert_eq!(ctx.rep_retired, 0);
+        assert_eq!(cpu.rip, 0x1000);
+        assert_eq!(cpu.get(Register::Rcx), 1);
+        assert_eq!(cpu.get(Register::Rsi), 0x2000);
+    }
+
+    #[test]
     fn shared_effect_preserves_register_and_read_only_forms() {
         let cpu = cpu_with(Register::Rax, 0x3000);
         let preserve: &[&[u8]] = &[
@@ -3209,6 +3283,28 @@ mod fast_load_probe_tests {
 
         let disabled = run(false);
         assert!(!disabled.contains("[guest-word]"), "{disabled}");
+    }
+
+    #[test]
+    fn shared_page_probe_sees_snapshot_detach_and_checks_edges() {
+        let mut memory = GuestMemory::new();
+        memory.wave48_configure_gpu_va(4).unwrap();
+        let base = memory.wave49_commit_gpu_va(2 * 1024 * 1024).unwrap();
+        memory.write_u64(base, 1).unwrap();
+        memory.write_u64(base + 4092, 0x1122_3344_5566_7788).unwrap();
+        let snapshot = memory.clone();
+        let mut ctx = ctx_for(&mut memory);
+        ctx.shared = 1;
+        assert_eq!(fast_load_probe(&mut ctx, base, 8), 1);
+        // SAFETY: no mapping mutations during this simulated native call.
+        let shared = SharedMemory::new(unsafe { &*ctx.memory_ptr });
+        shared.write_bytes(base, &9u64.to_le_bytes()).unwrap();
+        assert_eq!(fast_load_probe(&mut ctx, base, 8), 9);
+        assert_eq!(snapshot.read_u64(base), Ok(1));
+        assert_eq!(fast_load_probe(&mut ctx, base + 4092, 8), 0x1122_3344_5566_7788);
+        assert_eq!(fast_load_probe(&mut ctx, base + 4096, 4), 0x1122_3344);
+        assert_eq!(fast_load_probe(&mut ctx, base + 8192, 8), 0);
+        assert_eq!(ctx.faulted, 0);
     }
 
     #[test]

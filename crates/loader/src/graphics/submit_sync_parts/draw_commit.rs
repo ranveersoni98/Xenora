@@ -1,3 +1,10 @@
+// Compare full blocks without branching on every covered pixel. Keep the
+// scalar tail so no bytes beyond the scissor or the mask are examined.
+fn coverage_is_full(mask: &[bool]) -> bool {
+    let (blocks, tail) = mask.as_chunks::<64>();
+    blocks.iter().all(|block| *block == [true; 64]) && tail.iter().all(|&b| b)
+}
+
 impl GraphicsContext {
     /// Compose one completed backend draw into the executing list's frame and
     /// the bound render target. Extracted from the historical `commit_draw!`
@@ -92,6 +99,7 @@ impl GraphicsContext {
             COMMIT_SOURCE_TRACE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
         });
         let commit_trace = commit_trace_n.is_some_and(|n| n <= 8 || n % 120 == 0);
+        let traced_coverage = commit_trace.then(|| coverage.is_none_or(coverage_is_full));
         if commit_trace {
             let (hash, varied, nonblack) = present_plane_content_stats(&pixels[..total]);
             eprintln!(
@@ -101,7 +109,7 @@ impl GraphicsContext {
                 pixels.get(..4),
                 *pending_clear,
                 scissor,
-                coverage.is_none_or(|c| c.iter().all(|covered| *covered)),
+                traced_coverage.unwrap(),
             );
         }
         let mut target = target_handle.and_then(|handle| resources.get_mut(&handle));
@@ -134,7 +142,7 @@ impl GraphicsContext {
         };
         let all_covered = scissor_covers_viewport
             && (!*pending_clear || target.is_none() || target_extent == Some(viewport))
-            && coverage.is_none_or(|c| c.iter().all(|covered| *covered));
+            && traced_coverage.unwrap_or_else(|| coverage.is_none_or(coverage_is_full));
         if all_covered {
             // Native draws return an owned framebuffer. Move it into the
             // result instead of copying a full 4K frame before writeback.
@@ -156,21 +164,20 @@ impl GraphicsContext {
             *pending_clear = false;
             if let Some(resource) = target {
                 if let Some(width) = target_width {
-                    // A bind-dropped shadow (guest-backed plane whose
-                    // `data` was cleared at bind, `shadow_len` retained)
-                    // must re-materialize before the frame copy:
-                    // `copy_rgba_rows` into an empty dst is a no-op and
-                    // the drawn pixels would survive only in
-                    // `rendered_output`, lost to later shadow reads.
-                    if resource.data.len() as u64 != resource.shadow_len {
-                        resource.materialize_shadow();
-                    }
-                    // Equal widths make the row loop a row-per-memcpy of the
-                    // same bytes; one contiguous copy is the same pixels.
-                    if width == viewport.0 && resource.data.len() >= total {
-                        resource.data[..total].copy_from_slice(&frame[..total]);
+                    if width == viewport.0 && resource.shadow_len == total as u64 {
+                        // Repeated full-plane draws can leave the shadow
+                        // identical. Compare every byte, including alpha;
+                        // a dropped shadow also fails the length check.
+                        if resource.data != frame {
+                            resource.data.clone_from(&frame);
+                        }
                     } else {
-                        Self::copy_rgba_rows(&frame, viewport.0, &mut resource.data, width);
+                        resource.materialize_shadow();
+                        if width == viewport.0 && resource.data.len() >= total {
+                            resource.data[..total].copy_from_slice(&frame[..total]);
+                        } else {
+                            Self::copy_rgba_rows(&frame, viewport.0, &mut resource.data, width);
+                        }
                     }
                 } else if resource.data.len() >= total {
                     resource.data[..total].copy_from_slice(&frame);
@@ -254,6 +261,14 @@ impl GraphicsContext {
                     frame[start..end].copy_from_slice(&pixels[start..end]);
                 }
                 Some(covered) => {
+                    let row = y * viewport.0;
+                    let mask = &covered[row + x_start..row + x_end];
+                    if mask.len() >= 64 && coverage_is_full(mask) {
+                        let start = row_offset + x_start * 4;
+                        let end = row_offset + x_end * 4;
+                        frame[start..end].copy_from_slice(&pixels[start..end]);
+                        continue;
+                    }
                     let mut run_start: Option<usize> = None;
                     for x in x_start..=x_end {
                         let is_covered = x < x_end && covered[y * viewport.0 + x];
@@ -308,6 +323,31 @@ impl GraphicsContext {
 #[cfg(test)]
 mod draw_commit_dropped_shadow_tests {
     use super::*;
+
+    #[test]
+    fn commit_draw_mask_checks_each_lane_and_clipped_rows() {
+        for len in [0, 1, 63, 64, 65, 127, 128, 129, 257] {
+            let mut mask = vec![true; len];
+            assert!(coverage_is_full(&mask));
+            for i in 0..len {
+                mask[i] = false;
+                assert!(!coverage_is_full(&mask));
+                mask[i] = true;
+            }
+        }
+        let mut mask = vec![true; 260];
+        mask[130 + 64] = false;
+        mask[130 + 128] = false;
+        let mut output = Some(((130, 2), vec![3; 1040]));
+        GraphicsContext::phoenix_v36_commit_draw(
+            &mut HashMap::new(), (130, 2), Some((1, 0, 129, 2)), [0; 4], None,
+            &mut output, &mut false, &[7; 1040], &mask,
+        ).unwrap();
+        for (i, pixel) in output.unwrap().1.chunks_exact(4).enumerate() {
+            let painted = (1..129).contains(&(i % 130)) && mask[i];
+            assert_eq!(pixel, &[if painted { 7 } else { 3 }; 4]);
+        }
+    }
 
     #[test]
     fn commit_draw_full_moves_pixels_only_for_unclipped_output() {
@@ -424,21 +464,48 @@ mod draw_commit_dropped_shadow_tests {
                 .push((pixels.to_vec(), width, height, sequence));
             Ok(())
         });
-        g.present_display_planes(
-            queue,
-            &[PresentPlane {
-                guest_index: 0,
-                token: 2,
-                count: 1,
-                resources_null: false,
-                resource: handle,
-                colour_space: 0,
-            }],
-        )
-        .unwrap();
+        let planes = [PresentPlane {
+            guest_index: 0,
+            token: 2,
+            count: 1,
+            resources_null: false,
+            resource: handle,
+            colour_space: 0,
+        }];
+        g.present_display_planes(queue, &planes).unwrap();
         assert_eq!(*seen.lock().unwrap(), vec![(QUAD.to_vec(), 2, 2, 1)]);
         assert_eq!(g.resources[&handle].presented_epoch, 1);
         assert_eq!(g.resources[&handle].data.as_slice(), QUAD.as_slice());
+
+        // Repeated transparent frames still reach the observer. A change
+        // in only the last alpha byte must replace the previous shadow.
+        for epoch in 2..=4 {
+            let mut pixels = vec![0; 16];
+            if epoch == 4 {
+                pixels[15] = 255;
+            }
+            GraphicsContext::phoenix_v36_commit_draw_full(
+                &mut g.resources,
+                (2, 2),
+                None,
+                [0; 4],
+                Some(handle),
+                &mut rendered_output,
+                &mut pending_clear,
+                pixels.clone(),
+            )
+            .unwrap();
+            assert_eq!(rendered_output.as_ref().unwrap().1, pixels);
+            let r = g.resources.get_mut(&handle).unwrap();
+            assert_eq!(r.data, pixels);
+            r.rendered_epoch = epoch;
+            r.draw_count_since_present = 1;
+            g.present_display_planes(queue, &planes).unwrap();
+            assert_eq!(g.resources[&handle].presented_epoch, epoch);
+            let frames = seen.lock().unwrap();
+            assert_eq!(frames.len(), epoch as usize);
+            assert_eq!(frames.last(), Some(&(pixels, 2, 2, epoch)));
+        }
     }
 
     /// Slow path (scissor admits only the top-left texel): the seed

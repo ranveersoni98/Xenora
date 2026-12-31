@@ -346,6 +346,25 @@ fn rtv_method(
                         );
                     }
                     let parsed = read_srv_fields(m, a.r8, dimension, packed)?;
+                    if dimension == 2 && a.rdx != 0 && !packed && format == 41 {
+                        fields.copy_from_slice(&parsed[..4]);
+                        if mapping != 5768 || fields[0] != 0 || !matches!(fields[1], 1 | u32::MAX)
+                            || fields[2] != 0
+                        {
+                            return Err("unsupported R32F Texture1D SRV fields");
+                        }
+                        return placed_r32f_1d_view(&o, state, m, a, a.r9, false);
+                    }
+                    if dimension == 8 && a.rdx != 0 && !packed && matches!(format, 10 | 34) {
+                        fields.copy_from_slice(&parsed[..4]);
+                        let clamp = a.r8.checked_add(24).ok_or("volume SRV overflow")?;
+                        if mapping != 5768 || fields[0] != 0 || !matches!(fields[1], 1 | u32::MAX)
+                            || m.read_u32(clamp).map_err(|_| "unreadable volume LOD")? != 0
+                        {
+                            return Err("unsupported volume SRV fields");
+                        }
+                        return placed_volume_view(&o, state, m, a, a.r9, format, None);
+                    }
                     let view_dimension = if packed && dimension == 3 {
                         SrvDimension::Texture2D
                     } else {
@@ -577,13 +596,13 @@ fn rtv_method(
                         // buffer resource; range validated in graphics.
                         // fields[] follows the Xbox SRV layout (first u64,
                         // count, stride) as in the RawSrvX trace.
-                        // PHOENIX_V77_TYPED_BUFFER_SRV: R32_UINT typed view
-                        // (stride zero, element count nonzero) over a placed
-                        // buffer; run 59 witness over the 16-byte UAV buffer.
-                        if format == 42 && fields[3] == 0 && fields[2] != 0 {
+                        if let Some(stride) = crate::graphics::typed_buffer_element_bytes(format) {
+                            if fields[3] != 0 || fields[2] == 0 || parsed[4] != 0 || mapping != 5768 {
+                                return Err("invalid typed buffer SRV fields or mapping");
+                            }
                             let first_elem = u64::from(fields[0]) | (u64::from(fields[1]) << 32);
                             let offset = first_elem
-                                .checked_mul(4)
+                                .checked_mul(stride)
                                 .ok_or("typed buffer SRV offset overflow")?;
                             let res = o.0.get(&a.rdx).ok_or("unknown SRV resource")?;
                             let info = res
@@ -600,8 +619,9 @@ fn rtv_method(
                                 .graphics
                                 .lock()
                                 .unwrap()
-                                .create_r32_uint_buffer_shader_resource_view(
+                                .create_typed_buffer_shader_resource_view(
                                     res.handle,
+                                    format,
                                     offset,
                                     fields[2],
                                     CpuDescriptorHandle(a.r9),
@@ -717,6 +737,7 @@ fn rtv_method(
                                 | 63
                                 | 64
                                 | 65
+                                | 67
                                 | 71
                                 | 87
                                 | 91
@@ -767,7 +788,7 @@ fn rtv_method(
                         })
                 }
             })();
-            if trace {
+            if trace || result.is_err() {
                 eprintln!(
                     "[CXXXII] CreateSrv resource={:#x} desc={:#x} format={} dimension={} mapping={:#x} fields={fields:?} dest={:#x} heap_slot={slot:?} result={:?}",
                     a.rdx,
@@ -826,6 +847,12 @@ fn rtv_method(
                 }
                 fields = read_uav_fields(m, a.r9, dimension)
                     .map_err(|_| "unreadable UAV description union")?;
+                if dimension == 2 && a.rdx != 0 && !packed && format == 41 && fields[2] == 0 {
+                    return placed_r32f_1d_view(&o, state, m, a, dest, true);
+                }
+                if dimension == 8 && a.rdx != 0 && !packed && matches!(format, 0 | 10 | 34) {
+                    return placed_volume_view(&o, state, m, a, dest, format, Some(&fields));
+                }
                 if a.rdx == 0 {
                     // The zero-filled null policy mirrors the SRV experiment. A
                     // null resource never takes a resource-backed path, and the
@@ -971,17 +998,19 @@ fn rtv_method(
                         if fields[4] == 0 {
                             return Err("buffer UAV requires a nonzero element count");
                         }
-                        // PHOENIX_V77_TYPED_BUFFER_UAV: R32_UINT typed view
-                        // (zeroDxbc stride word, 4-byte elements; run 60
-                        // witness over the 16-byte placed buffer).
-                        if format == 42 && fields[5] == 0 {
-                            UnorderedAccessViewDesc {
-                                element_count: fields[4],
-                                stride_bytes: 4,
+                        if format != 0 {
+                            if fields[5] != 0 {
+                                return Err("typed buffer UAV requires zero structure stride");
                             }
-                        } else if format != 0 {
-                            return Err("typed buffer UAVs are unsupported");
-                        } else if fields[5] == 0 {
+                            let first = u64::from(fields[2]) | (u64::from(fields[3]) << 32);
+                            return state.graphics.lock()
+                                .map_err(|_| "graphics lock unavailable")?
+                                .create_typed_buffer_uav(
+                                    res.handle, format, first, fields[4], CpuDescriptorHandle(dest),
+                                )
+                                .map_err(|_| "typed buffer UAV format, range or destination rejected");
+                        }
+                        if fields[5] == 0 {
                             return Err("buffer UAV requires a nonzero structure stride");
                         } else {
                             UnorderedAccessViewDesc {
@@ -1016,7 +1045,7 @@ fn rtv_method(
                     .map_err(|_| "UAV range or destination rejected")?;
                 Ok(())
             })();
-            if trace {
+            if trace || result.is_err() {
                 eprintln!(
                     "[CXL] CreateUav resource={:#x} counter={:#x} desc={:#x} dest={:#x} format={} dimension={} words={:?} slot={slot:?} result={:?}",
                     a.rdx,

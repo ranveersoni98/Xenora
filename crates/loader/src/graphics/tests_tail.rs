@@ -1283,6 +1283,9 @@ fn clxxxiii_sampler_word_admitted(index: usize, word: u32) -> bool {
         // Words observed as one.
         6..=8 | 13 | 16 => word == 1,
         10 => word == 0x4140_0000,
+        // Secondary bias, retained verbatim for descriptor copies. The
+        // executable sampler translator still rejects nonzero secondary bias.
+        12 => matches!(word, 0 | 0xbfca_e00d),
         // Words 17..=20 are an LOD/border float group observed as 0.0 and
         // 1.0 (runs 56-57 witnesses).
         17..=20 => word == 0 || word == 0x3f80_0000,
@@ -1472,6 +1475,19 @@ fn clxxxiii_validate_console_sampler(
 #[cfg(test)]
 mod phoenix_clxxxiii_tests {
     use super::*;
+
+    #[test]
+    fn observed_secondary_bias_is_metadata_only() {
+        let mut words = [
+            0, 1, 1, 2, 2, 0, 1, 1, 1, 0, 0x4140_0000, 0, 0xbfca_e00d, 1, 0, 0, 1, 0, 0, 0, 0,
+        ];
+        clxxxiii_validate_console_sampler(&words, 1, 65, 104).unwrap();
+        assert!(phoenix_v368_sampler(&words).is_err());
+        for unknown in [0xbfca_e00e, f32::NAN.to_bits(), f32::INFINITY.to_bits()] {
+            words[12] = unknown;
+            assert!(clxxxiii_validate_console_sampler(&words, 1, 65, 104).is_err());
+        }
+    }
 
     #[test]
     fn observed_anisotropic_sampler_requires_matching_fields() {

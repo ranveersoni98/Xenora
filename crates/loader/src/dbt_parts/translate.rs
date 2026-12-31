@@ -146,6 +146,18 @@ fn emit_translation_words(
     block_limit: usize,
     links: Option<&mut BlockLinks>,
 ) -> EmittedWords {
+    emit_translation_with_regions(asm, fault_guards, insns, rip, block_limit, links, false)
+}
+
+fn emit_translation_with_regions(
+    asm: &mut Arm64Assembler,
+    fault_guards: &mut Vec<usize>,
+    insns: &[Insn],
+    rip: u64,
+    block_limit: usize,
+    links: Option<&mut BlockLinks>,
+    integer_regions: bool,
+) -> EmittedWords {
     // Function Prologue:
     // Inputs: X0 = &mut CpuState.gpr[0], X1 = &mut BlockContext
     // We preserve host callee-saved registers X19, X20, X21, X29 (FP), X30 (LR)
@@ -219,7 +231,20 @@ fn emit_translation_words(
     // emitted at the traced instructions themselves (see
     // `Emitter::wait_trace`), for every RIP in the configured ranges.
     let wait_trace = wait_trace_ranges();
+    let mut region_end = 0;
     for (index, insn) in insns.iter().enumerate() {
+        if index < region_end {
+            continue;
+        }
+        if integer_regions && wait_trace.is_empty() {
+            let count = emitter.integer_region(&insns[index..], &live[index..]);
+            if count != 0 {
+                // Persistent validation reproduces baseline words only.
+                emitter.portable = false;
+                region_end = index + count;
+                continue;
+            }
+        }
         if wait_trace.iter().any(|range| range.contains(&insn.rip)) {
             emitter.wait_trace(insn);
         }
@@ -277,7 +302,10 @@ fn emit_translation_words(
             rip,
             polling_head.map(|head| insns[head].rip),
         );
-        if count > 0 {
+        let native_return = insns
+            .last()
+            .is_some_and(|last| last.op == Op::Ret && is_native(last));
+        if count > 0 || native_return {
             portable = false;
             let block_start = insns.first().map_or(0, |insn| insn.rip);
             emit_link_exit(
@@ -558,8 +586,8 @@ fn static_successors_avoiding_polling(
         return ([next, 0], 1);
     }
     if !is_native(last) || last.encoding != Encoding::Rel {
-        // RET, indirect branches and terminators run by the shared
-        // semantics go through the dispatcher.
+        // Native returns get a separate dynamic exit; indirect branches
+        // and shared terminators go through the dispatcher.
         return ([0; 2], 0);
     }
     match last.op {
@@ -570,8 +598,9 @@ fn static_successors_avoiding_polling(
     }
 }
 
-/// Emit the exit stub of a full block with static successors. It follows the
-/// link of the successor that the guest RIP names when the conditions in the
+/// Emit the exit stub of a full block. Empty successors denote a native
+/// return, which can always be a backedge and never gets a patch site.
+/// It follows the link for the guest RIP when the conditions in the
 /// [`DbtEngine`] documentation hold. Otherwise it records that slot for the
 /// dispatcher and falls through to the block's ordinary return of `len`.
 ///
@@ -596,6 +625,10 @@ fn emit_link_exit(
     block_start: u64,
 ) {
     let slots = &mut links.slots;
+    let dynamic_return = successors.is_empty();
+    if dynamic_return {
+        asm.load_imm_64(X11, std::ptr::from_mut(&mut slots[0]) as u64);
+    }
     if successors.len() > 1 {
         asm.ldr_uoff_64(X9, X19, RIP_OFFSET);
     }
@@ -607,7 +640,7 @@ fn emit_link_exit(
     // is the stub's remaining identity guard.
     let mut to_check = None;
     for (index, (&rip, slot)) in successors.iter().zip(slots.iter_mut()).enumerate() {
-        slot.rip = rip;
+        slot.static_rip = Some(rip);
         let address = std::ptr::from_mut(slot) as u64;
         if index + 1 < successors.len() {
             asm.load_imm_64(X10, rip);
@@ -649,10 +682,20 @@ fn emit_link_exit(
     asm.cmp_reg_64(X13, X14);
     let unverified = asm.current_offset();
     asm.b_cond(Condition::Ne, 0);
+    // Compare the actual stack result with the same acquired target whose
+    // body we enter. A sibling can replace the slot at any time.
+    let wrong_return = dynamic_return.then(|| {
+        asm.ldr_uoff_64(X13, X12, TARGET_START_OFFSET);
+        asm.ldr_uoff_64(X14, X19, RIP_OFFSET);
+        asm.cmp_reg_64(X13, X14);
+        let mismatch = asm.current_offset();
+        asm.b_cond(Condition::Ne, 0);
+        mismatch
+    });
     // Backedge bound (see the fn doc): only blocks that can branch
     // backward pay for this check.
     let mut backedge_exit = None;
-    if successors.iter().any(|&rip| rip <= block_start) {
+    if dynamic_return || successors.iter().any(|&rip| rip <= block_start) {
         asm.ldr_uoff_64(X13, X20, BLOCK_CTX_LINKS_FOLLOWED_OFFSET);
         asm.load_imm_64(X14, MAX_CHAINED_BACKEDGES_PER_DISPATCH);
         asm.cmp_reg_64(X13, X14);
@@ -701,6 +744,9 @@ fn emit_link_exit(
     asm.br(X13);
     let exit = asm.current_offset();
     asm.patch_cbz_64(no_target, X12, exit as i32 - no_target as i32);
+    if let Some(site) = wrong_return {
+        asm.patch_b_cond(site, Condition::Ne, exit as i32 - site as i32);
+    }
     for (branch, condition) in [(unverified, Condition::Ne), (over_budget, Condition::Cc)] {
         asm.patch_b_cond(branch, condition, exit as i32 - branch as i32);
     }
@@ -757,19 +803,25 @@ fn reg_offset(index: u8) -> u32 {
     u32::from(index) * 8
 }
 
-/// Whether a VEX vector form is lowered to NEON: the full-width moves, and the
-/// lane-wise operations and register unpacks with exact legacy NEON rules.
+/// Whether a VEX vector form has a native ARM64 lowering.
 /// A 256-bit form is two independent 128-bit halves, low from XMM and high from
 /// the YMM upper half; a 128-bit form clears the destination's upper half
-/// (Intel SDM Vol. 1, 14.1.3). A memory operand must be the whole vector.
+/// (Intel SDM Vol. 1, 14.1.3).
 fn vex_vector_native(insn: &Insn) -> bool {
     let Some(vex) = insn.vex else {
         return false;
     };
-    // A broadcast reads one element and VMOVQ one quadword, so their memory
-    // operand is narrower than the vector length. Both broadcast lengths are
-    // lowered by `Emitter::vex_vector`; VMOVQ has only the 128-bit form.
+    // Scalar moves and broadcasts access less than a full vector in memory.
     match (insn.op, insn.encoding) {
+        (Op::Movss | Op::Movsd, Encoding::XmmRm | Encoding::RmXmm) => {
+            let width = if insn.op == Op::Movss { 4 } else { 8 };
+            return vex.length == 16
+                && match insn.rm {
+                    Some(RmOperand::Reg(_)) => vex.source.is_some(),
+                    Some(RmOperand::Mem(_)) => vex.source.is_none() && insn.rm_size == width,
+                    None => false,
+                };
+        }
         (Op::Shufps, Encoding::XmmRmImm) => {
             // All four selectors must agree, and both halves must read the same register.
             return vex.length == 16

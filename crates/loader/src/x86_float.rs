@@ -60,6 +60,13 @@ enum Kind {
     Round,
 }
 
+/// These VEX operations read the whole operand before `vector` commits
+/// MXCSR. Only a SIMD exception can interrupt that commit, and its sticky
+/// flags must survive. The destination write that follows cannot fault.
+pub(crate) fn vex_commits_after_read(op: Op) -> bool {
+    classify(op).is_some() || fused_shape(op).is_some()
+}
+
 /// Operation, format and whether only the low lane is involved.
 fn classify(op: Op) -> Option<(Kind, Format, bool)> {
     use Arithmetic::{Add, Div, Max, Min, Mul, Sub};

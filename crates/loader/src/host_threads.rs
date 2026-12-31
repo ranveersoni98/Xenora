@@ -1043,13 +1043,18 @@ impl WaitPark {
     /// elapses; returns the generation observed. A wake that happened before
     /// the call is observed at once (generation already differs).
     pub(crate) fn park(&self, expected: u64, timeout: Duration) -> u64 {
+        let started = std::time::Instant::now();
         let mut guard = self.changed.lock().expect("wait park");
         self.waiters.fetch_add(1, Ordering::Relaxed);
         let mut current = self.generation.load(Ordering::Acquire);
         while current == expected {
+            // A spurious wake must not restart a direct worker's deadline.
+            let Some(left) = timeout.checked_sub(started.elapsed()) else {
+                break;
+            };
             let (next, result) = self
                 .condvar
-                .wait_timeout(guard, timeout)
+                .wait_timeout(guard, left)
                 .expect("wait park");
             guard = next;
             if result.timed_out() {

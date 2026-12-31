@@ -286,6 +286,30 @@ pub(super) fn crt_memcpy_shared(
 }
 
 #[test]
+fn shared_memcpy_across_private_pages_preserves_overlap_and_refuses_allocation() {
+    use crate::memory::SharedMemory;
+    let mut memory = GuestMemory::new();
+    memory.wave48_configure_gpu_va(4).unwrap();
+    let base = memory.wave49_commit_gpu_va(2 * 1024 * 1024).unwrap();
+    let edge = base + 4096;
+    memory.write_bytes(edge - 3, &[1, 2, 3, 4, 5]).unwrap();
+    let snapshot = memory.clone();
+    let shared = SharedMemory::new(&memory);
+    assert_eq!(crt_memcpy_shared(&shared, edge - 2, edge - 3, 4).unwrap(), edge - 2);
+    assert_eq!(memory.read_u32(edge - 2), Ok(0x0403_0201));
+    assert_eq!(snapshot.read_u32(edge - 2), Ok(0x0504_0302));
+    let dest = edge + 4094;
+    assert!(matches!(
+        crt_memcpy_shared(&shared, dest, edge - 2, 4),
+        Err(ExitReason::MemoryFault(crate::memory::MemoryError::PermissionViolation {
+            required: "dense-shared",
+            ..
+        }))
+    ));
+    assert_eq!(memory.read_u32(dest), Ok(0));
+}
+
+#[test]
 fn large_crt_transfers_preserve_overlap_and_validate_before_mutation() {
     use crate::memory::{MemoryPermissions, SharedMemory};
     let count = SCAN_BUDGET + 17;

@@ -725,13 +725,13 @@ pub(crate) fn execute<M: ExecMemory>(
 /// These bit copies must complete all fault checks before changing registers:
 /// the execution transaction omits its extended snapshot for these forms.
 #[inline]
-pub(crate) fn is_packed_move(insn: &Insn) -> bool {
+pub(crate) fn move_commits_after_read(insn: &Insn) -> bool {
     matches!(
         (insn.op, insn.encoding),
         (
-            Op::Movaps | Op::Movups | Op::Movdqa | Op::Movdqu,
+            Op::Movaps | Op::Movups | Op::Movdqa | Op::Movdqu | Op::Movss | Op::Movsd | Op::Movq,
             Encoding::XmmRm | Encoding::RmXmm
-        )
+        ) | (Op::Movd, Encoding::XmmGpr | Encoding::GprXmm)
     )
 }
 
@@ -741,7 +741,7 @@ pub(crate) fn execute_legacy<M: ExecMemory>(
     memory: &mut M,
     insn: &Insn,
 ) -> Result<(), ExitReason> {
-    if !is_packed_move(insn) && x86_float::execute(cpu, memory, insn)? {
+    if !move_commits_after_read(insn) && x86_float::execute(cpu, memory, insn)? {
         return Ok(());
     }
     let reg = xmm(insn.reg);

@@ -45,7 +45,8 @@ fn current_stripe() -> usize {
     THREAD_STRIPE.with(|s| *s)
 }
 
-#[repr(align(64))]
+// Keep adjacent writers separate even on hosts with 128-byte cache lines.
+#[repr(align(128))]
 struct PaddedCounter(std::sync::atomic::AtomicUsize);
 
 impl PaddedCounter {
@@ -86,6 +87,9 @@ struct GateState {
     /// only another thread's permits matter, and permits on the window's own
     /// thread never do.
     owners: Vec<OwnerState>,
+    /// Owners with unparked permits who are not waiting for a window.
+    /// Maintained under the gate mutex by `update_owner`.
+    active_owners: usize,
     /// An exclusive window is held.
     exclusive: bool,
     /// Exclusive windows queued, oldest first. A non-empty queue is the
@@ -109,27 +113,29 @@ struct OwnerState {
 }
 
 impl GateState {
-    /// This thread's entry, created on first use.
-    fn owner_mut(&mut self, owner: std::thread::ThreadId) -> &mut OwnerState {
-        if let Some(index) = self.owners.iter().position(|o| o.thread == owner) {
-            return &mut self.owners[index];
-        }
-        self.owners.push(OwnerState {
-            thread: owner,
-            permits: 0,
-            parked: 0,
-            waiting: 0,
-        });
-        self.owners.last_mut().expect("just pushed")
-    }
-
-    /// Drop the entry once the thread has no presence left.
-    fn release_owner_if_idle(&mut self, owner: std::thread::ThreadId) {
-        if let Some(index) = self.owners.iter().position(|o| o.thread == owner) {
-            let entry = &self.owners[index];
-            if entry.permits == 0 && entry.parked == 0 && entry.waiting == 0 {
-                self.owners.swap_remove(index);
-            }
+    /// One lookup per transition, including removal. A writer blocks all
+    /// its permits at once, whereas parking blocks only one.
+    fn update_owner(&mut self, owner: std::thread::ThreadId, update: impl FnOnce(&mut OwnerState)) {
+        let index = self
+            .owners
+            .iter()
+            .position(|o| o.thread == owner)
+            .unwrap_or_else(|| {
+                self.owners.push(OwnerState {
+                    thread: owner,
+                    permits: 0,
+                    parked: 0,
+                    waiting: 0,
+                });
+                self.owners.len() - 1
+            });
+        let entry = &mut self.owners[index];
+        let active = |o: &OwnerState| usize::from(o.waiting == 0 && o.parked != o.permits);
+        let before = active(entry);
+        update(entry);
+        self.active_owners = self.active_owners - before + active(entry);
+        if entry.permits == 0 && entry.parked == 0 && entry.waiting == 0 {
+            self.owners.swap_remove(index);
         }
     }
 
@@ -145,9 +151,13 @@ impl GateState {
     /// and those of every other queued writer are blocked. Other owners
     /// must have parked every live permit, even between native blocks.
     fn all_permits_blocked(&self) -> bool {
-        self.owners
-            .iter()
-            .all(|owner| owner.waiting > 0 || owner.parked == owner.permits)
+        debug_assert_eq!(
+            self.active_owners == 0,
+            self.owners
+                .iter()
+                .all(|owner| owner.waiting > 0 || owner.parked == owner.permits)
+        );
+        self.active_owners == 0
     }
 
     /// Total live shared permits (the `in_block` invariant).
@@ -168,6 +178,7 @@ impl ExecutorGate {
         Self {
             state: std::sync::Mutex::new(GateState {
                 owners: Vec::new(),
+                active_owners: 0,
                 exclusive: false,
                 window_waiters: std::collections::VecDeque::new(),
             }),
@@ -304,6 +315,9 @@ pub(crate) struct SharedPermit {
     /// Thread that owns the slice, recorded so the gate can tell this
     /// thread's references from another thread's when a window is requested.
     owner: std::thread::ThreadId,
+    // Stripe collisions are supported. Keep the same counter for the whole
+    // slice, but always consult the executing thread for reentrancy.
+    stripe: usize,
 }
 
 impl SharedPermit {
@@ -320,8 +334,11 @@ impl SharedPermit {
     /// releases yields [`GateWait::Retry`] instead of hanging the body.
     fn enter() -> Result<Self, GateWait> {
         let owner = std::thread::current().id();
+        let stripe = current_stripe();
         let mut state = EXECUTOR_GATE.lock();
-        if EXCLUSIVE_DEPTH.with(std::cell::Cell::get) == 0 {
+        if (state.exclusive || state.window_has_priority())
+            && EXCLUSIVE_DEPTH.with(std::cell::Cell::get) == 0
+        {
             let deadline = std::time::Instant::now() + GATE_WAIT_TIMEOUT;
             while state.exclusive || state.window_has_priority() {
                 let remaining = deadline.saturating_duration_since(std::time::Instant::now());
@@ -335,8 +352,8 @@ impl SharedPermit {
                     .0;
             }
         }
-        state.owner_mut(owner).permits += 1;
-        Ok(Self { owner })
+        state.update_owner(owner, |o| o.permits += 1);
+        Ok(Self { owner, stripe })
     }
 
     /// Mark the start of one native block call. Waits while an exclusive
@@ -347,21 +364,20 @@ impl SharedPermit {
     /// when it expires, this returns [`GateWait::Retry`] with the parked
     /// credit withdrawn, and the caller must not run the block.
     pub(crate) fn enter_block(&self) -> Result<BlockPermit, GateWait> {
-        let stripe = current_stripe();
-        let reentrant = EXCLUSIVE_DEPTH.with(std::cell::Cell::get) > 0;
+        let stripe = self.stripe;
         // Fast path: no window held or queued. The increment-then-recheck
         // sequence is the Dekker pair with `ExclusiveWindow::enter`: a window
         // either sees this block in `in_block` or this block sees `closed`.
-        if !reentrant
-            && EXECUTOR_GATE.closed.load(AtomicOrdering::Acquire) != 0
+        if EXECUTOR_GATE.closed.load(AtomicOrdering::Acquire) != 0
+            && EXCLUSIVE_DEPTH.with(std::cell::Cell::get) == 0
         {
             return self.enter_block_slow();
         }
         EXECUTOR_GATE.in_block[stripe]
             .0
             .fetch_add(1, AtomicOrdering::SeqCst);
-        if !reentrant
-            && EXECUTOR_GATE.closed.load(AtomicOrdering::SeqCst) != 0
+        if EXECUTOR_GATE.closed.load(AtomicOrdering::SeqCst) != 0
+            && EXCLUSIVE_DEPTH.with(std::cell::Cell::get) == 0
         {
             EXECUTOR_GATE.leave_block(stripe);
             return self.enter_block_slow();
@@ -377,7 +393,9 @@ impl SharedPermit {
     /// gate wait.
     fn enter_block_slow(&self) -> Result<BlockPermit, GateWait> {
         let mut state = EXECUTOR_GATE.lock();
-        if EXCLUSIVE_DEPTH.with(std::cell::Cell::get) == 0 {
+        if (state.exclusive || state.window_has_priority())
+            && EXCLUSIVE_DEPTH.with(std::cell::Cell::get) == 0
+        {
             let deadline = std::time::Instant::now() + GATE_WAIT_TIMEOUT;
             while state.exclusive || state.window_has_priority() {
                 // Publish that this slice has left translated code before
@@ -388,11 +406,11 @@ impl SharedPermit {
                 // the window is released. The parked count is per thread, so
                 // a body looping through blocks is credited only while it is
                 // actually parked here, never while it runs.
-                state.owner_mut(self.owner).parked += 1;
+                state.update_owner(self.owner, |o| o.parked += 1);
                 EXECUTOR_GATE.wake_ready_writer(&state);
                 let remaining = deadline.saturating_duration_since(std::time::Instant::now());
                 if remaining.is_zero() {
-                    state.owner_mut(self.owner).parked -= 1;
+                    state.update_owner(self.owner, |o| o.parked -= 1);
                     EXECUTOR_GATE.quiesced.notify_all();
                     return Err(GateWait::Retry);
                 }
@@ -401,10 +419,10 @@ impl SharedPermit {
                     .wait_timeout(state, remaining)
                     .unwrap_or_else(|e| e.into_inner())
                     .0;
-                state.owner_mut(self.owner).parked -= 1;
+                state.update_owner(self.owner, |o| o.parked -= 1);
             }
         }
-        let stripe = current_stripe();
+        let stripe = self.stripe;
         // Increment while holding the mutex: a window waiter checking
         // `in_block_sum() == 0` under the same mutex cannot observe the parked
         // decrement above before this block is counted.
@@ -427,8 +445,7 @@ impl SharedPermit {
 impl Drop for SharedPermit {
     fn drop(&mut self) {
         let mut state = EXECUTOR_GATE.lock();
-        state.owner_mut(self.owner).permits -= 1;
-        state.release_owner_if_idle(self.owner);
+        state.update_owner(self.owner, |o| o.permits -= 1);
         EXECUTOR_GATE.wake_ready_writer(&state);
     }
 }
@@ -509,7 +526,7 @@ impl ExclusiveWindow {
         {
             return None;
         }
-        state.owner_mut(owner).waiting += 1;
+        state.update_owner(owner, |o| o.waiting += 1);
         state.window_waiters.push_back(owner);
         // Close the fast path before checking `in_block`, so a block that has
         // not yet started sees the window and parks.
@@ -523,9 +540,8 @@ impl ExclusiveWindow {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             if remaining.is_zero() || (pump && shared_service_active()) {
                 // Give up: withdraw this request from both accounts.
-                state.owner_mut(owner).waiting -= 1;
+                state.update_owner(owner, |o| o.waiting -= 1);
                 state.window_waiters.retain(|waiter| *waiter != owner);
-                state.release_owner_if_idle(owner);
                 EXECUTOR_GATE.publish_closed(&state);
                 // Another queued window may have been granted while this one
                 // waited. Its holder was allowed to proceed because this
@@ -569,9 +585,8 @@ impl ExclusiveWindow {
             0,
             "exclusive window granted while translated code ran"
         );
-        state.owner_mut(owner).waiting -= 1;
+        state.update_owner(owner, |o| o.waiting -= 1);
         state.window_waiters.retain(|waiter| *waiter != owner);
-        state.release_owner_if_idle(owner);
         state.exclusive = true;
         EXECUTOR_GATE.publish_closed(&state);
         drop(state);
@@ -580,8 +595,24 @@ impl ExclusiveWindow {
     }
 }
 
+// A completed window may have replaced a region, changed protection or
+// reclaimed sparse pages. Nested windows also invalidate the caller's hints.
+static MAPPING_GENERATION: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+fn refresh_block_mappings(generation: &mut u64, hint: &mut crate::memory::SharedPageHint) {
+    let current = MAPPING_GENERATION.load(AtomicOrdering::Acquire);
+    if current != *generation || current == u64::MAX {
+        *hint = Default::default();
+        *generation = current;
+    }
+}
+
 impl Drop for ExclusiveWindow {
     fn drop(&mut self) {
+        // Exclusive windows are serialized. Saturation disables reuse.
+        let old = MAPPING_GENERATION.load(AtomicOrdering::Relaxed);
+        MAPPING_GENERATION.store(old.saturating_add(1), AtomicOrdering::Release);
         let depth = EXCLUSIVE_DEPTH.with(std::cell::Cell::get);
         EXCLUSIVE_DEPTH.with(|d| d.set(depth.saturating_sub(1)));
         if self.reentrant {
@@ -734,17 +765,46 @@ impl<'a> GuestAccess<'a> {
 #[cfg(test)]
 mod access_tests {
     #[test]
+    fn gate_tracks_partial_parking_writer_withdrawal_and_owner_removal() {
+        let mut state = GateState::default();
+        let a = std::thread::current().id();
+        let b = std::thread::spawn(|| std::thread::current().id())
+            .join()
+            .unwrap();
+        state.update_owner(a, |o| o.permits += 2);
+        state.update_owner(b, |o| o.permits += 1);
+        state.update_owner(a, |o| o.parked += 1);
+        assert_eq!(state.active_owners, 2);
+        state.update_owner(a, |o| o.waiting += 1);
+        assert!(!state.all_permits_blocked());
+        state.update_owner(b, |o| o.parked += 1);
+        assert!(state.all_permits_blocked());
+        state.update_owner(a, |o| o.waiting -= 1);
+        assert!(!state.all_permits_blocked());
+        state.update_owner(a, |o| o.permits -= 1);
+        assert!(state.all_permits_blocked());
+        state.update_owner(a, |o| o.parked -= 1);
+        state.update_owner(a, |o| o.permits -= 1);
+        assert!(state.all_permits_blocked());
+        state.update_owner(b, |o| o.parked -= 1);
+        assert!(!state.all_permits_blocked());
+        state.update_owner(b, |o| o.permits -= 1);
+        assert!(state.owners.is_empty());
+        assert!(state.all_permits_blocked());
+    }
+
+    #[test]
     fn writer_arms_block_wakeup_only_after_permits_quiesce() {
         let gate = ExecutorGate::new();
         let owner = std::thread::current().id();
         let mut state = gate.lock();
-        state.owner_mut(owner).permits = 1;
+        state.update_owner(owner, |o| o.permits = 1);
         state.window_waiters.push_back(owner);
         gate.publish_closed(&state);
         gate.in_block[0].0.fetch_add(1, AtomicOrdering::SeqCst);
         assert!(gate.writer_must_wait(&state));
         assert_eq!(gate.closed.load(Ordering::SeqCst), 1);
-        state.owner_mut(owner).parked = 1;
+        state.update_owner(owner, |o| o.parked = 1);
         assert!(gate.writer_must_wait(&state));
         gate.publish_closed(&state);
         assert_eq!(gate.closed.load(Ordering::SeqCst), WAITING_FOR_BLOCKS);
@@ -771,7 +831,7 @@ mod access_tests {
         let owner = std::thread::current().id();
         {
             let mut state = gate.lock();
-            state.owner_mut(owner).permits = 1;
+            state.update_owner(owner, |o| o.permits = 1);
             state.window_waiters.push_back(owner);
             gate.publish_closed(&state);
         }
@@ -810,6 +870,52 @@ mod access_tests {
                 return window;
             }
         }
+    }
+
+    #[test]
+    fn shared_mappings_expire_on_nested_exclusive_window() {
+        let _serial = serial();
+        let _outer = exclusive_window();
+        let mut generation = MAPPING_GENERATION.load(Ordering::Acquire);
+        let mut memory = GuestMemory::new();
+        memory.map_region(0x1000, 64, crate::memory::MemoryPermissions::READ_WRITE).unwrap();
+        let mut hint = crate::memory::SharedPageHint::default();
+        // SAFETY: the test holds the outer window and uses one live mapping.
+        unsafe {
+            SharedMemory::new(&memory).write_scalar_with_hint(&mut hint, 0x1000, &[42]).unwrap();
+            refresh_block_mappings(&mut generation, &mut hint);
+            assert!(hint.read(0x1000, &mut [0]));
+        }
+        drop(exclusive_window());
+        refresh_block_mappings(&mut generation, &mut hint);
+        // SAFETY: memory is still alive; any stale hit is a test failure.
+        assert!(!unsafe { hint.read(0x1000, &mut [0]) });
+    }
+
+    #[test]
+    fn nested_blocks_share_a_stripe_but_leave_independently() {
+        let _serial = serial();
+        let _window = exclusive_window();
+        let outer = SharedPermit::enter().unwrap();
+        let inner = SharedPermit::enter().unwrap();
+        let stripe = current_stripe();
+        let count = || EXECUTOR_GATE.in_block[stripe].0.load(Ordering::SeqCst);
+        let first = outer.enter_block().unwrap();
+        let second = inner.enter_block().unwrap();
+        assert_eq!(count(), 2);
+        drop(first);
+        assert_eq!(count(), 1);
+        drop(second);
+        assert_eq!(count(), 0);
+    }
+
+    #[test]
+    fn existing_permit_can_reenter_under_a_new_window() {
+        let _serial = serial();
+        let permit = SharedPermit::enter().unwrap();
+        let _window = exclusive_window();
+        let block = permit.enter_block().unwrap();
+        assert_eq!(block.stripe, Some(current_stripe()));
     }
 
     /// A shared slice created while an exclusive window is held must wait.

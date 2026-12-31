@@ -395,9 +395,16 @@ impl GraphicsContext {
                 };
                 let mut cursor = next;
                 let mut applied_count = 0usize;
+                let mut validation = TableValidation::default();
                 loop {
                     debug_assert!(cursor < len);
-                    match self.phoenix_v36_apply_command_at(&mut ctx, &mut st, list, cursor) {
+                    match self.phoenix_v36_apply_command_at(
+                        &mut ctx,
+                        &mut st,
+                        list,
+                        cursor,
+                        &mut validation,
+                    ) {
                         Ok(true) => {
                             cursor += 1;
                             applied_count += 1;
@@ -600,19 +607,26 @@ impl GraphicsContext {
         // run here once every list of the batch has closed, before this
         // pump advances the queues.
         self.run_deferred_executes()?;
-        let mut queues: Vec<_> = self
+        let mut active = self
             .queues
             .iter()
             .filter(|(_, q)| !q.phoenix_v36_jobs.is_empty())
-            .map(|(&h, _)| h)
-            .collect();
-        queues.sort_by_key(|h| h.to_u64());
-        if queues.is_empty() {
+            .map(|(&h, _)| h);
+        let Some(first) = active.next() else {
             return self.phoenix_sync_fence_cells(memory, fence_cells);
-        }
+        };
+        let mut multiple;
+        let queues = if let Some(second) = active.next() {
+            multiple = vec![first, second];
+            multiple.extend(active);
+            multiple.sort_by_key(|h| h.to_u64());
+            multiple.as_slice()
+        } else {
+            std::slice::from_ref(&first)
+        };
         for _ in 0..4096 {
             let mut progress = false;
-            for &queue in &queues {
+            for &queue in queues {
                 match self.phoenix_v36_step(queue, memory, fence_cells) {
                     Ok(v) => progress |= v,
                     Err(e) => {

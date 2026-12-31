@@ -19,12 +19,28 @@ use crate::x86_simd::{
     aes, carryless_multiply_selected, controlled, execute_legacy, insert_general, lane,
     lane_immediate, packed, select, shift_by, widen_pair,
 };
-use crate::x86_table::{FORMS, Op};
+use crate::x86_table::{FORMS, Op, lane_binary_rule};
 
 /// The low and high halves of a 256-bit vector.
 type Vector = [u128; 2];
 
 const LOW: u128 = u64::MAX as u128;
+
+/// Gathers can update the destination and mask before a later lane faults.
+#[inline]
+pub(crate) fn is_gather(op: Op) -> bool {
+    matches!(
+        op,
+        Op::Gatherdd
+            | Op::Gatherdq
+            | Op::Gatherqd
+            | Op::Gatherqq
+            | Op::Gatherdps
+            | Op::Gatherqps
+            | Op::Gatherdpd
+            | Op::Gatherqpd
+    )
+}
 
 fn read_ymm(cpu: &CpuState, index: u8) -> Vector {
     let index = usize::from(index);
@@ -316,17 +332,7 @@ pub(crate) fn execute<M: ExecMemory>(
         // written and its mask lane cleared as it completes, so a fault in a
         // later lane leaves exactly the partial state the manuals specify for
         // a restart. Masked lanes are never accessed.
-        (
-            Op::Gatherdd
-            | Op::Gatherdq
-            | Op::Gatherqd
-            | Op::Gatherqq
-            | Op::Gatherdps
-            | Op::Gatherqps
-            | Op::Gatherdpd
-            | Op::Gatherqpd,
-            _,
-        ) => {
+        (op, _) if is_gather(op) => {
             let bits = if vex.wide { 64 } else { 32 };
             let ibits = if matches!(
                 insn.op,
@@ -506,6 +512,16 @@ pub(crate) fn execute<M: ExecMemory>(
                 (None, RmOperand::Reg(target)) => write_ymm(cpu, target.index, [value, 0], 16),
                 (None, RmOperand::Mem(_)) => return Err(ExitReason::IllegalInstruction(0)),
             }
+        }
+        // These integer rules operate independently on each active half.
+        // Read the entire operand before committing either half.
+        (op, Encoding::XmmRm) if lane_binary_rule(op).is_some() => {
+            let source = read_source(cpu, memory, insn)?;
+            let mut result = [0; 2];
+            for half in 0..halves {
+                result[half] = packed(op, first[half], source[half]);
+            }
+            write_ymm(cpu, reg, result, length);
         }
         (op, encoding) => {
             // F16C: VCVTPH2PS reads the ModRM operand; VCVTPS2PH writes it and
@@ -754,6 +770,52 @@ pub(crate) fn execute<M: ExecMemory>(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn vex_integer_subtract_alias_preserves_flags_and_clears_inactive_half() {
+        for (prefix, high) in [(0xe1, 0), (0xe5, 5)] {
+            // vpsubd xmm2, xmm3, xmm2 (and its YMM form)
+            let code = [0xc5, prefix, 0xfa, 0xd2];
+            let insn =
+                crate::x86_decode::decode(0, |addr| code.get(addr as usize).copied().ok_or(()))
+                    .unwrap();
+            let mut cpu = CpuState::new(0, 0);
+            cpu.flags.cf = true;
+            cpu.mxcsr.0 |= 0x21;
+            cpu.xmm[2] = 1;
+            cpu.xmm[3] = 2 << 32;
+            cpu.ymm_high[2] = 4;
+            cpu.ymm_high[3] = 9;
+            let old = cpu.clone();
+            execute(&mut cpu, &mut GuestMemory::new(), &insn).unwrap();
+            assert_eq!(cpu.xmm[2], 0x2_ffff_ffff);
+            assert_eq!(cpu.ymm_high[2], high);
+            assert_eq!(cpu.flags, old.flags);
+            assert_eq!(cpu.mxcsr.0, old.mxcsr.0);
+        }
+    }
+
+    #[test]
+    fn vex_integer_add_fault_in_upper_half_is_atomic() {
+        // vpaddd ymm2, ymm3, [rax]
+        let code = [0xc5, 0xe5, 0xfe, 0x10];
+        let insn = crate::x86_decode::decode(0, |addr| code.get(addr as usize).copied().ok_or(()))
+            .unwrap();
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x2000, 0x1000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let mut cpu = CpuState::new(0, 0);
+        cpu.set(Register::Rax, 0x2ff0);
+        cpu.xmm[2] = 11;
+        cpu.ymm_high[2] = 22;
+        let old = cpu.clone();
+        assert!(matches!(
+            execute(&mut cpu, &mut memory, &insn),
+            Err(ExitReason::MemoryFault(_))
+        ));
+        assert_eq!(cpu, old);
+    }
+
     const WAVE56_SHAPES: [(u8, u32, u32); 6] = [
         (0, 8, 16),
         (1, 8, 32),

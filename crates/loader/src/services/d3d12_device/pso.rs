@@ -105,9 +105,8 @@ fn allocate_deferred_pipeline(
 // -- so a SHA-256 content key is sound, following the V44 plan-cache
 // precedent in `phoenix_v44_parts/plan_cache.rs`. The cache holds
 // `Arc<[PhoenixV3Program]>`, so a hit is one refcount bump instead of a
-// deep clone of every program; a caller that must mutate (the V33B path
-// truncates `program.code`) clones exactly the one program it changes,
-// so a hit can never be poisoned by an earlier caller's mutation. Only
+// deep clone of every program. Admission borrows the selected prefix
+// without truncating the cached program. Only
 // the extraction result is cached:
 // container admission (V36/V33B acceptance), `phoenix_v70_capture_slot86`
 // and native compilation still run per attempt, and failures of native
@@ -1213,6 +1212,23 @@ fn slot86_code_digest(code: &[u8]) -> Vec<u8> {
     crate::graphics::graphics_cache_digest(code)
 }
 
+// Consecutive state variants can share either linked stage. A weak hint
+// keeps no shader bytes alive and requires no cross-thread cache lock.
+thread_local! {
+    static SLOT86_LAST_SNAPSHOT: std::cell::RefCell<std::sync::Weak<Slot86DeferredRetrySnapshot>> =
+        const { std::cell::RefCell::new(std::sync::Weak::new()) };
+}
+
+fn slot86_matching_digests(vertex: &[u8], pixel: &[u8]) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+    let Some(last) = SLOT86_LAST_SNAPSHOT.with_borrow(std::sync::Weak::upgrade) else {
+        return (None, None);
+    };
+    (
+        (last.vertex_code.as_slice() == vertex).then(|| last.vertex_code_digest.clone()),
+        (last.pixel_code.as_slice() == pixel).then(|| last.pixel_code_digest.clone()),
+    )
+}
+
 fn slot86_pso_cache_u32(key: &mut Vec<u8>, value: u32) {
     key.extend_from_slice(&value.to_le_bytes());
 }
@@ -1390,6 +1406,27 @@ fn slot86_pso_cache_records_bytes(numeric: &[crate::cci::PhoenixV3Program]) -> V
         slot86_pso_cache_record(&mut key, &program.record);
     }
     key
+}
+
+/// Keep the single-program extraction alive even if another creation evicts it.
+/// The admitted length is local to this attempt, just like Vec::truncate.
+struct Slot86AdmittedProgram {
+    programs: Arc<[crate::cci::PhoenixV3Program]>,
+    len: usize,
+}
+
+impl Slot86AdmittedProgram {
+    fn code(&self) -> &[u8] {
+        let code = &self.programs[0].code;
+        &code[..self.len.min(code.len())]
+    }
+}
+
+fn slot86_record_only(program: &crate::cci::PhoenixV3Program) -> crate::cci::PhoenixV3Program {
+    crate::cci::PhoenixV3Program {
+        record: program.record.clone(),
+        code: Vec::new(),
+    }
 }
 
 /// Exact content key for the native creation selected below, or `None`
@@ -2741,26 +2778,37 @@ struct Slot86SnapshotParts<'a> {
 // Distinct pipeline states often retain the same linked stage. Index live
 // copies by the already computed code digest. Weak<Vec<_>> lets the byte
 // buffer go with the last snapshot, even if its slot is never reused.
+// Keep a small set per bucket so alternating stages with the same index
+// can both stay shared. The most recently used entry is checked first.
+type Slot86CodeBucket = [std::sync::Weak<Vec<u8>>; 4];
+
 fn slot86_shared_code(code: &[u8], digest: &[u8]) -> Arc<Vec<u8>> {
     const SLOTS: usize = 4096;
-    static INDEX: [Mutex<std::sync::Weak<Vec<u8>>>; SLOTS] =
-        [const { Mutex::new(std::sync::Weak::new()) }; SLOTS];
+    static INDEX: [Mutex<Slot86CodeBucket>; SLOTS] =
+        [const { Mutex::new([const { std::sync::Weak::new() }; 4]) }; SLOTS];
     let [a, b, ..] = digest else {
         return Arc::new(code.to_vec());
     };
     let index = usize::from(u16::from_le_bytes([*a, *b])) % SLOTS;
     let mut slot = INDEX[index].lock().unwrap_or_else(|e| e.into_inner());
-    slot86_reuse_code(&mut slot, code)
+    slot86_reuse_bucket(&mut slot, code)
 }
 
-fn slot86_reuse_code(slot: &mut std::sync::Weak<Vec<u8>>, code: &[u8]) -> Arc<Vec<u8>> {
-    if let Some(existing) = slot.upgrade()
-        && existing.as_slice() == code
-    {
-        return existing;
+fn slot86_reuse_bucket(bucket: &mut Slot86CodeBucket, code: &[u8]) -> Arc<Vec<u8>> {
+    let mut replace = bucket.len() - 1;
+    for i in 0..bucket.len() {
+        match bucket[i].upgrade() {
+            Some(existing) if existing.as_slice() == code => {
+                bucket[..=i].rotate_right(1);
+                return existing;
+            }
+            None => replace = replace.min(i),
+            _ => {}
+        }
     }
     let owned = Arc::new(code.to_vec());
-    *slot = Arc::downgrade(&owned);
+    bucket[..=replace].rotate_right(1);
+    bucket[0] = Arc::downgrade(&owned);
     owned
 }
 
@@ -2795,14 +2843,7 @@ fn slot86_build_snapshot(
         // the sharing map. Build each retained program with an empty
         // code vec instead of cloning the code and dropping it, so
         // the build copies the census record only.
-        numeric: parts
-            .numeric
-            .iter()
-            .map(|program| crate::cci::PhoenixV3Program {
-                record: program.record.clone(),
-                code: Vec::new(),
-            })
-            .collect(),
+        numeric: parts.numeric.iter().map(slot86_record_only).collect(),
         v36_root: parts.v36_root,
         depth_stencil: parts.depth_stencil,
         cache_key: parts.cache_key.cloned(),
@@ -2814,6 +2855,7 @@ fn slot86_build_snapshot(
         lasting_key: parts.pixel_digest.map(|digest| digest.to_vec()),
         screen: parts.screen,
     });
+    SLOT86_LAST_SNAPSHOT.set(Arc::downgrade(&snapshot));
     (snapshot, used_digest, lasting)
 }
 
@@ -2882,15 +2924,13 @@ fn slot86_register_deferred_retry(
                     // retry entries and in-flight prewarm jobs keep
                     // their own clones and compile unaffected.
                     const SLOT86_SHARING_MAX: usize = 8192;
-                    if !sharing.contains_key(cache_key) {
-                        while sharing.len() >= SLOT86_SHARING_MAX {
-                            sharing.pop_lru();
-                        }
-                    }
                     if let Some(existing) = sharing.get_mut(cache_key) {
                         existing.deferred = Some(pipeline);
                         Arc::clone(&existing.snapshot)
                     } else {
+                        while sharing.len() >= SLOT86_SHARING_MAX {
+                            sharing.pop_lru();
+                        }
                         let snapshot = Arc::clone(&built);
                         sharing.insert(
                             cache_key.clone(),
@@ -5253,19 +5293,24 @@ fn slot86_create_pipeline_state(
 
     let mut console = Vec::new();
     let mut rejected = false;
-    let mut numeric = Vec::new();
+    let mut admitted = Vec::new();
     // One `(stage, blob)` SHA-256 per stage container, computed here
     // and shared by the authored-parse memo, the numeric cache, and
     // (for the pixel stage) the lasting memo key -- replacing the two
     // copy-then-hash passes both caches used to pay per stage.
-    let mut shader_digests: Vec<Vec<u8>> = Vec::with_capacity(shaders.len());
+    let mut pixel_container_digest = None;
     for (expected, blob) in &shaders {
         let digest = slot86_stage_blob_digest(*expected, blob);
-        shader_digests.push(digest.clone());
+        // Numeric admission can continue directly to the next stage.
+        let digest = if matches!(expected, crate::cci::ShaderStage::Pixel) {
+            pixel_container_digest.insert(digest).as_slice()
+        } else {
+            digest.as_slice()
+        };
         match slot86_console_shader_parse_memoized_with_key(
             blob,
             *expected,
-            &digest,
+            digest,
             crate::cci::ConsoleShader::parse,
         ) {
             Ok(parsed) => {
@@ -5284,7 +5329,7 @@ fn slot86_create_pipeline_state(
             Err(error) => {
                 // PHOENIX_V42_SLOT86_RESOURCE: failure of the authored parser
                 // is not a container rejection if numeric ingestion succeeds.
-                match slot86_extract_numeric_cached_with_key(blob, *expected, &digest) {
+                match slot86_extract_numeric_cached_with_key(blob, *expected, digest) {
                     Ok(programs) if programs.len() == 1 => {
                         let program = &programs[0];
                         // PHOENIX_V70_SLOT86_CAPTURE: record the numeric program
@@ -5312,10 +5357,8 @@ fn slot86_create_pipeline_state(
                                     program.record.resource_count
                                 );
                             }
-                            // `numeric` owns its programs, so this admission
-                            // copies the one program; the cached Arc is
-                            // untouched.
-                            numeric.push(program.clone());
+                            let len = program.code.len();
+                            admitted.push(Slot86AdmittedProgram { programs, len });
                             continue;
                         }
                         if program.record.roots.iter().all(|r| r.kind == 1)
@@ -5327,12 +5370,6 @@ fn slot86_create_pipeline_state(
                             ) {
                                 Ok(code) => {
                                     let len = code.len();
-                                    // Only this program is mutated (truncated),
-                                    // so clone exactly it: the cached entry
-                                    // keeps the full extraction for later
-                                    // attempts.
-                                    let mut program = program.clone();
-                                    program.code.truncate(len);
                                     if trace {
                                         eprintln!(
                                             "[PHOENIX-V33B-PSO] stage={} wave32={} admitted bounded graphics code bytes={len}; pipeline not yet compiled",
@@ -5340,7 +5377,7 @@ fn slot86_create_pipeline_state(
                                             program.record.wave32
                                         );
                                     }
-                                    numeric.push(program);
+                                    admitted.push(Slot86AdmittedProgram { programs, len });
                                     continue;
                                 }
                                 Err(reason) => {
@@ -5408,9 +5445,9 @@ fn slot86_create_pipeline_state(
         return slot86_early_memo_remember_deferred(&early_key, a.r9, m, result, None, None);
     }
     // Authored and numeric inputs must not silently mix different ABIs.
-    let (vertex_code, pixel_code) = if numeric.len() == 2 && console.is_empty() {
-        (numeric[0].code.as_slice(), numeric[1].code.as_slice())
-    } else if console.len() == 2 && numeric.is_empty() {
+    let (vertex_code, pixel_code) = if admitted.len() == 2 && console.is_empty() {
+        (admitted[0].code(), admitted[1].code())
+    } else if console.len() == 2 && admitted.is_empty() {
         let (Some(v), Some(p)) = (
             console[0].code(crate::cci::ShaderStage::Vertex),
             console[1].code(crate::cci::ShaderStage::Pixel),
@@ -5606,6 +5643,14 @@ fn slot86_create_pipeline_state(
                 .root_signature_has_srv_and_sampler(root_handle);
         }
     }
+    let records = match admitted.as_slice() {
+        [vertex, pixel] => Some([
+            slot86_record_only(&vertex.programs[0]),
+            slot86_record_only(&pixel.programs[0]),
+        ]),
+        _ => None,
+    };
+    let numeric: &[_] = records.as_ref().map_or(&[], |pair| pair.as_slice());
     let v36_pair = numeric.len() == 2 && numeric.iter().all(|p| !p.record.wave32);
     let texture_bindings = if !v36_pair && root_has_srv_sampler && user_sgprs.unwrap_or(0) == 0 {
         vec![xenora_shader::TextureBinding {
@@ -5812,28 +5857,25 @@ fn slot86_create_pipeline_state(
         (Some(depth), Some(stencil)) => Some((depth, stencil)),
         _ => None,
     };
-    // One SHA-256 pass per derived code, shared by both content keys
+    // At most one SHA-256 pass per derived code, shared by both content keys
     // and the used identity (key version 2; see
     // `SLOT86_PSO_KEY_VERSION`), plus the pixel container's
     // ingestion-loop stage digest as the lasting memo key.
-    let vertex_code_digest = slot86_code_digest(vertex_code);
-    let pixel_code_digest = slot86_code_digest(pixel_code);
-    let pixel_digest: Option<&[u8]> = shaders
-        .iter()
-        .position(|(stage, _)| matches!(stage, crate::cci::ShaderStage::Pixel))
-        .and_then(|index| shader_digests.get(index))
-        .map(|digest| digest.as_slice());
+    let (vertex_hint, pixel_hint) = slot86_matching_digests(vertex_code, pixel_code);
+    let vertex_code_digest = vertex_hint.unwrap_or_else(|| slot86_code_digest(vertex_code));
+    let pixel_code_digest = pixel_hint.unwrap_or_else(|| slot86_code_digest(pixel_code));
+    let pixel_digest = pixel_container_digest.as_deref();
     // Encode the spec and census records once: the pipeline cache key
     // and the used-pipelines identity below both consume these exact
     // bytes, and each used to re-encode them independently.
     let spec_bytes = slot86_pso_cache_spec_bytes(&spec);
-    let records_bytes = slot86_pso_cache_records_bytes(&numeric);
+    let records_bytes = slot86_pso_cache_records_bytes(numeric);
     let pipeline_cache_key = slot86_pipeline_cache_key(
         std::ptr::addr_of!(*state) as usize,
         dev_handle,
         &vertex_code_digest,
         &pixel_code_digest,
-        &numeric,
+        numeric,
         &spec_bytes,
         &records_bytes,
         v36_root_signature,
@@ -5962,7 +6004,7 @@ fn slot86_create_pipeline_state(
                 vertex_code,
                 pixel_code,
                 spec: &spec,
-                numeric: &numeric,
+                numeric,
                 v36_root: v36_root_signature,
                 depth_stencil: pipeline_depth_stencil,
                 spec_bytes: &spec_bytes,
@@ -6188,7 +6230,7 @@ fn slot86_create_pipeline_state(
                 vertex_code,
                 pixel_code,
                 spec: &spec,
-                numeric: &numeric,
+                numeric,
                 v36_root: v36_root_signature,
                 depth_stencil: pipeline_depth_stencil,
                 spec_bytes: &spec_bytes,
@@ -6352,16 +6394,49 @@ mod pso_tests {
 
     #[test]
     fn pso_shared_code_checks_collisions_and_releases_unused_bytes() {
-        let mut slot = std::sync::Weak::new();
-        let first = slot86_reuse_code(&mut slot, b"abc");
-        let same = slot86_reuse_code(&mut slot, b"abc");
+        let mut slot = Slot86CodeBucket::default();
+        let first = slot86_reuse_bucket(&mut slot, b"abc");
+        let same = slot86_reuse_bucket(&mut slot, b"abc");
         assert!(Arc::ptr_eq(&first, &same));
-        let different = slot86_reuse_code(&mut slot, b"abd");
+        let different = slot86_reuse_bucket(&mut slot, b"abd");
         assert_eq!(different.as_slice(), b"abd");
         assert_eq!(first.as_slice(), b"abc");
         drop(different);
-        assert!(slot.upgrade().is_none());
-        assert_eq!(slot86_reuse_code(&mut slot, b"abcd").as_slice(), b"abcd");
+        assert!(slot[0].upgrade().is_none());
+        assert_eq!(slot86_reuse_bucket(&mut slot, b"abcd").as_slice(), b"abcd");
+    }
+
+    #[test]
+    fn pso_shared_code_reuses_alternating_collisions_and_expired_slots() {
+        let mut bucket = Slot86CodeBucket::default();
+        let mut live = (0..4)
+            .map(|i| slot86_reuse_bucket(&mut bucket, &[i]))
+            .collect::<Vec<_>>();
+        for _ in 0..8 {
+            for code in &live {
+                assert!(Arc::ptr_eq(code, &slot86_reuse_bucket(&mut bucket, code)));
+            }
+        }
+        drop(live.remove(2));
+        live.push(slot86_reuse_bucket(&mut bucket, &[4]));
+        for code in &live {
+            assert!(Arc::ptr_eq(code, &slot86_reuse_bucket(&mut bucket, code)));
+        }
+    }
+
+    #[test]
+    fn pso_shared_code_eviction_preserves_live_owners() {
+        let mut bucket = Slot86CodeBucket::default();
+        let live = (0..4)
+            .map(|i| slot86_reuse_bucket(&mut bucket, &[i]))
+            .collect::<Vec<_>>();
+        let hot = slot86_reuse_bucket(&mut bucket, &[0]);
+        assert!(Arc::ptr_eq(&live[0], &hot));
+        let fifth = slot86_reuse_bucket(&mut bucket, &[4]);
+        assert_eq!(fifth.as_slice(), &[4]);
+        assert_eq!(live[1].as_slice(), &[1]);
+        assert_eq!(Arc::weak_count(&live[1]), 0);
+        assert!(Arc::ptr_eq(&hot, &slot86_reuse_bucket(&mut bucket, &[0])));
     }
 
     const VERTEX_CODE: &[u8] = include_bytes!("../../../../../fixtures/rdna2/x9-varying-vs.bin");
@@ -6484,9 +6559,26 @@ mod pso_tests {
             .expect("cache hit")
             .expect("cached Ok");
         assert!(Arc::ptr_eq(&first, &second), "hits must share the Arc");
-        // A caller that needs to mutate (the V33B admission path truncates
-        // the code) clones exactly the one program; the cached entry keeps
-        // the full extraction.
+        let bounded = Slot86AdmittedProgram {
+            programs: Arc::clone(&first),
+            len: 2,
+        };
+        let full = Slot86AdmittedProgram {
+            programs: Arc::clone(&second),
+            len: 4,
+        };
+        assert_eq!(bounded.code(), &[1, 2]);
+        assert_eq!(full.code(), &[1, 2, 3, 4]);
+        assert_eq!(bounded.code().as_ptr(), full.code().as_ptr());
+        assert_eq!(
+            slot86_code_digest(bounded.code()),
+            slot86_code_digest(&[1, 2])
+        );
+        assert_eq!(
+            slot86_pso_cache_records_bytes(&[slot86_record_only(&first[0])]),
+            slot86_pso_cache_records_bytes(&first)
+        );
+        // A caller mutating a private clone cannot affect the cache.
         let mut caller = first[0].clone();
         caller.code.truncate(2);
         let again = slot86_numeric_cache_get(&key)
@@ -6627,6 +6719,21 @@ mod pso_tests {
             "the snapshot must not re-encode the spec or the records"
         );
         assert_eq!(built.used_digest, used_digest);
+        let mut changed = built.vertex_code.as_ref().clone();
+        changed[0] ^= 1;
+        assert_eq!(
+            slot86_matching_digests(&changed, &built.pixel_code),
+            (None, Some(pdig))
+        );
+        assert_eq!(
+            slot86_matching_digests(&built.vertex_code, &built.pixel_code),
+            (Some(vdig), Some(built.pixel_code_digest.clone()))
+        );
+        drop(built);
+        assert_eq!(
+            slot86_matching_digests(&snapshot.vertex_code, &snapshot.pixel_code),
+            (None, None)
+        );
     }
 
     #[test]

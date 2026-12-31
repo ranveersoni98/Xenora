@@ -1013,6 +1013,7 @@ impl GraphicsContext {
             for heap in self.descriptor_heaps.values() {
                 heap.slots.visit(|descriptor| match descriptor {
                     Descriptor::Uav { resource, .. }
+                    | Descriptor::TypedBufferUav { resource, .. }
                     | Descriptor::RawBufferUav { resource, .. } => {
                         resources.push(resource.to_u64());
                     }

@@ -31,14 +31,35 @@ fn read_stream_chunks(
         if cxiii_read_into_guest(memory, dst, len, Some(file), None, offset)?
             == CxiiiGuestRead::NotDense
         {
-            scratch.resize(len, 0);
-            cxiii_read_exact_inner(Some(file), None, offset, &mut scratch)?;
-            memory.write_bytes(dst, &scratch).map_err(|_| {
-                std::io::Error::other("failed to write validated guest stream destination")
-            })?;
+            stage_stream_chunk(memory, file, dst, offset, len, &mut scratch)?;
         }
     }
     Ok(CxiiiGuestRead::Landed)
+}
+
+// Keep the common 4 KiB staging buffer off the dense read's stack frame.
+// Once a large chunk has allocated scratch, reuse it even for a small tail.
+#[inline(never)]
+fn stage_stream_chunk(
+    memory: &mut GuestMemory,
+    file: &std::fs::File,
+    dst: u64,
+    offset: u64,
+    len: usize,
+    scratch: &mut Vec<u8>,
+) -> std::io::Result<()> {
+    let mut page;
+    let output = if len <= 4096 && scratch.capacity() == 0 {
+        page = [0; 4096];
+        &mut page[..len]
+    } else {
+        scratch.resize(len, 0);
+        scratch.as_mut_slice()
+    };
+    cxiii_read_exact_inner(Some(file), None, offset, output)?;
+    memory
+        .write_bytes(dst, output)
+        .map_err(|_| std::io::Error::other("failed to write validated guest stream destination"))
 }
 
 #[cfg(all(test, target_os = "macos"))]
@@ -165,11 +186,8 @@ pub(super) fn read_write_file_typed(
             .map_err(ExitReason::MemoryFault)?;
         return Ok(1);
     }
-    let now = {
-        let objects = state.objects.lock().expect("guest object state");
-        objects.stamp_now()
-    };
     let mut objects = state.objects.lock().expect("guest object state");
+    let now = if writing { objects.stamp_now() } else { 0 };
     let super::ObjectState {
         handles,
         files,
@@ -281,18 +299,28 @@ pub(super) fn read_write_file_typed(
             return state.fail(teb, 38, 0); // ERROR_HANDLE_EOF
         }
         if transferred != 0 {
-            if buffer == 0 || memory.check_write(buffer, transferred).is_err() {
+            let landed = if let Some(file) = stream.filter(|_| transferred <= MAX_TRANSFER) {
+                let Some(result) =
+                    try_guest_read(memory, buffer, transferred, Some(file), None, position)
+                else {
+                    return state.fail(teb, ERROR_NOACCESS, 0);
+                };
+                result
+            } else if buffer == 0 || memory.check_write(buffer, transferred).is_err() {
                 return state.fail(teb, ERROR_NOACCESS, 0);
-            }
-            let landed = if let Some(file) = stream {
+            } else if let Some(file) = stream {
                 read_stream_chunks(memory, file, buffer, position, transferred)
             } else {
                 let data = data.lock().expect("synthetic file");
                 cxiii_read_into_guest(&memory, buffer, transferred, None, Some(&data), position)
             };
-            let read_error = match landed {
-                Ok(CxiiiGuestRead::Landed) => None,
-                Ok(CxiiiGuestRead::NotDense) => {
+            let read_error = match (landed, stream) {
+                (Ok(CxiiiGuestRead::Landed), _) => None,
+                (Ok(CxiiiGuestRead::NotDense), Some(file)) => {
+                    stage_stream_chunk(memory, file, buffer, position, transferred, &mut Vec::new())
+                        .err()
+                }
+                (Ok(CxiiiGuestRead::NotDense), None) => {
                     let mut output = vec![0; transferred];
                     let read = {
                         let data = data.lock().expect("synthetic file");
@@ -307,7 +335,7 @@ pub(super) fn read_write_file_typed(
                         None
                     }
                 }
-                Err(error) => Some(error),
+                (Err(error), _) => Some(error),
             };
             if let Some(error) = read_error {
                 eprintln!(

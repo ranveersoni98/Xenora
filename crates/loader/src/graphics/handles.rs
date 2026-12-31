@@ -1857,6 +1857,32 @@ fn srv_create_seeds_console_record_round_tripping_through_parser() {
 }
 
 #[test]
+fn shared_exponent_placed_srv_requires_matching_format_and_mip() {
+    let mut g = GraphicsContext::new();
+    let device = g.create_device().unwrap();
+    g.set_phoenix_v16_msaa_factory(|_, _| Ok(std::sync::Arc::new(1u32)));
+    let mut clear = [0; 20];
+    clear[..4].copy_from_slice(&67u32.to_le_bytes());
+    let placed = g.create_phoenix_v16_msaa(device, PhoenixV16MsaaDesc {
+        base: 0x185f4e0000, bytes: 0x7f0000, width: 1920, height: 1080,
+        samples: 1, mip_levels: 1, depth: false, clear,
+    }).unwrap();
+    let heap = g.create_descriptor_heap(device, 0, 4, true).unwrap();
+    let start = g.cpu_descriptor_handle_for_heap_start(heap).unwrap();
+    let mut view = ShaderResourceViewDesc {
+        format: 67, view_dimension: SrvDimension::Texture2D,
+        most_detailed_mip: 0, mip_levels: 1,
+    };
+    g.create_shader_resource_view(placed, &view, start).unwrap();
+    view.format = 26;
+    assert!(g.create_shader_resource_view(placed, &view, start).is_err());
+    view.format = 67;
+    view.mip_levels = 2;
+    assert!(g.create_shader_resource_view(placed, &view, start).is_err());
+}
+
+#[cfg(test)]
+#[test]
 fn placed_texture_srv_record_round_trips_and_literal_bytes_parse() {
     // wr114 slot100: placed (phoenix_v16_msaa, not `resources`) DXGI28
     // 3840x2160 at guest base 0x1c5d9a0000, single-sample, level 0.
@@ -3694,12 +3720,27 @@ enum Descriptor {
         _arg4: u64,
         _arg5: u64,
     },
+    /// Single-level DXGI 67 view. No guest encoding or shader sampling yet.
+    SharedExponentSrv { resource: GraphicsHandle },
+    R32Float1DView { resource: GraphicsHandle, _writable: bool },
+    Rg16FloatVolumeView {
+        resource: GraphicsHandle,
+        // None is a whole-volume SRV; UAVs select a range of W slices.
+        _uav_slices: Option<(u16, u16)>,
+    },
     /// Large texture descriptor; native sampling remains unsupported.
     LargeTextureSrv {
         resource: GraphicsHandle,
         _format: TextureFormat,
         _first_mip: u32,
         _mip_count: u32,
+    },
+    /// Typed buffer view with a byte offset and an element count.
+    TypedBufferUav {
+        resource: GraphicsHandle,
+        format: u32,
+        offset: u64,
+        count: u32,
     },
     /// Resource-backed raw unordered access view.
     RawBufferUav {
@@ -3774,6 +3815,12 @@ enum Descriptor {
     /// Creation does not imply shader execution support.
     R32UintBufferSrv {
         resource: GraphicsHandle,
+        _offset: u64,
+        _element_count: u32,
+    },
+    TypedBufferSrv {
+        resource: GraphicsHandle,
+        format: u32,
         _offset: u64,
         _element_count: u32,
     },
@@ -3929,6 +3976,42 @@ pub(crate) const BUFFER_SRV_FORMAT_RAW: u32 = 0;
 pub(crate) const BUFFER_SRV_FORMAT_R16_UINT: u32 = 1;
 pub(crate) const BUFFER_SRV_FORMAT_R32_UINT: u32 = 2;
 pub(crate) const BUFFER_SRV_FORMAT_R8_UINT: u32 = 3;
+pub(crate) const BUFFER_SRV_FORMAT_RGBA32_FLOAT: u32 = 5;
+
+/// DXGI element sizes for resource-backed typed buffer views. Excludes
+/// typeless, depth/stencil, compressed and sRGB texture formats.
+pub(crate) fn typed_buffer_element_bytes(format: u32) -> Option<u64> {
+    match format {
+        2..=4 => Some(16),                // RGBA32
+        6..=8 => Some(12),                // RGB32
+        10..=14 | 16..=18 => Some(8),     // RGBA16, RG32
+        24..=26 | 28 | 30..=32 | 34..=38 | 41..=43 => Some(4),
+        49..=52 | 54 | 56..=59 => Some(2), // RG8, R16
+        61..=64 => Some(1),               // R8
+        _ => None,
+    }
+}
+
+// Preserve existing record tags. Additional private tags start at 8 + DXGI.
+fn typed_buffer_code(format: u32) -> Option<u32> {
+    typed_buffer_element_bytes(format)?;
+    Some(match format {
+        2 => BUFFER_SRV_FORMAT_RGBA32_FLOAT,
+        42 => BUFFER_SRV_FORMAT_R32_UINT,
+        57 => BUFFER_SRV_FORMAT_R16_UINT,
+        62 => BUFFER_SRV_FORMAT_R8_UINT,
+        _ => 8 + format,
+    })
+}
+
+fn extended_buffer_format(code: u32) -> Option<u32> {
+    let format = if code == BUFFER_SRV_FORMAT_RGBA32_FLOAT {
+        2
+    } else {
+        code.checked_sub(8)?
+    };
+    (typed_buffer_code(format)? == code).then_some(format)
+}
 /// Base dword3 tag of the Xenora-private buffer-SRV record. The
 /// parser checks low 16 bits and top byte and recovers the format
 /// code by `((dword3 >> 16) & 0xFF).wrapping_sub(0x42)`; see
@@ -3954,7 +4037,7 @@ pub(crate) const PRIVATE_BUFFER_SRV_TAG: u32 = 0x5842_4531;
 ///   checks low 16 bits `0x4531` and top byte `0x58`, then
 ///   `format_code = ((dword3 >> 16) & 0xFF).wrapping_sub(0x42)`).
 /// - dword4: extent — byte count for raw (element count × 4),
-///   element count for R32/R16/R8_UINT. Matches the landed parser.
+///   element count for typed views.
 /// - dword5: flags; bit 0 set only for the raw format.
 /// - dwords 6–7: zero.
 ///
@@ -3981,7 +4064,9 @@ pub(crate) fn encode_xenora_buffer_srv_record(
         || offset_bytes > u64::from(u32::MAX)
         || stride_bytes > 0x3FFF
         || count_elements == 0
-        || format_code > BUFFER_SRV_FORMAT_R8_UINT
+        || (format_code > BUFFER_SRV_FORMAT_R8_UINT
+            && extended_buffer_format(format_code).and_then(typed_buffer_element_bytes)
+                != Some(u64::from(stride_bytes)))
         || raw != (format_code == BUFFER_SRV_FORMAT_RAW)
     {
         return None;
@@ -4516,6 +4601,13 @@ impl GraphicsContext {
                     2,
                     _element_count,
                     false,
+                )?
+            }
+            Descriptor::TypedBufferSrv { resource, format, _offset, _element_count } => {
+                let base = self.resources.get(&resource)?.guest_backing_addr?;
+                encode_xenora_buffer_srv_record(
+                    base, _offset, typed_buffer_code(format)?,
+                    typed_buffer_element_bytes(format)? as u32, _element_count, false,
                 )?
             }
             Descriptor::R32UintBufferSrv {

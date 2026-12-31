@@ -15,13 +15,17 @@ fn dxgi_bytes_per_texel(fmt: u32) -> u64 {
     }
 }
 
-// GFX10 thick standard 4 KiB blocks at 64 bits per texel span 8x8x8.
+// AMD AddrLib Gfx10Lib::Block4K_Log2_3d indices 2 and 3.
 // Allocation metadata only: this does not define intra-block addressing.
-fn rgba16f_volume_allocation(raw: &[u8; 56]) -> Option<(u64, u64)> {
+fn float16_volume_allocation(raw: &[u8; 56]) -> Option<(u64, u64)> {
+    let block_height = match read32(raw, 32) {
+        10 => 8,
+        34 => 16,
+        _ => return None,
+    };
     if read32(raw, 0) != 4
         || !matches!(read64(raw, 8), 0 | 4096)
         || read16(raw, 30) != 1
-        || read32(raw, 32) != 10
         || read64(raw, 36) != 1
         || read32(raw, 44) != 0x105
         || !matches!(read32(raw, 48), 0x300000 | 0x300004)
@@ -29,13 +33,34 @@ fn rgba16f_volume_allocation(raw: &[u8; 56]) -> Option<(u64, u64)> {
         return None;
     }
     let mut bytes = 4096u64;
-    for extent in [read64(raw, 16), u64::from(read32(raw, 24)), u64::from(read16(raw, 28))] {
+    for (extent, block) in [
+        (read64(raw, 16), 8),
+        (u64::from(read32(raw, 24)), block_height),
+        (u64::from(read16(raw, 28)), 8),
+    ] {
         if !(1..=2048).contains(&extent) {
             return None;
         }
-        bytes = bytes.checked_mul(extent.div_ceil(8))?;
+        bytes = bytes.checked_mul(extent.div_ceil(block))?;
     }
     Some((bytes, 4096))
+}
+
+#[test]
+fn rg16f_volume_allocation_rounds_height_to_sixteen() {
+    let mut raw = [0; 56];
+    for (offset, value) in [
+        (0, 4u32), (16, 30), (24, 17), (28, 0x10020), (32, 34),
+        (36, 1), (44, 0x105), (48, 0x300004),
+    ] {
+        raw[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    assert_eq!(phoenix_v11_shape(&raw), Some((131072, 4096)));
+    assert_eq!(resource_desc_size(&raw), 131072);
+    raw[24] = 16;
+    assert_eq!(phoenix_v11_shape(&raw), Some((65536, 4096)));
+    raw[36] = 2;
+    assert_eq!(phoenix_v11_shape(&raw), None);
 }
 
 #[test]
@@ -61,7 +86,7 @@ fn rgba16f_volume_rounds_each_axis_to_a_whole_block() {
 }
 
 fn resource_desc_size(raw: &[u8; 56]) -> u64 {
-    if let Some((bytes, _)) = rgba16f_volume_allocation(raw) {
+    if let Some((bytes, _)) = float16_volume_allocation(raw) {
         return bytes;
     }
     if super::xg_linear_computer::experimental_xg_enabled() {
@@ -349,7 +374,7 @@ fn phoenix_msaa_console_shape(raw: &[u8; 56]) -> Option<(u64, u64)> {
 // is allocation metadata, NOT an allocation, resource, GPU binding or PSO.
 // 72-byte DESC1 records, 24-byte {offset, alignment, size} records.
 fn phoenix_v11_shape(raw: &[u8; 56]) -> Option<(u64, u64)> {
-    if let Some(shape) = rgba16f_volume_allocation(raw) {
+    if let Some(shape) = float16_volume_allocation(raw) {
         return Some(shape);
     }
     let dim = read32(raw, 0);
@@ -392,6 +417,9 @@ fn phoenix_v11_shape(raw: &[u8; 56]) -> Option<(u64, u64)> {
         return Some(shape);
     }
     if samples == 1 && super::xg_linear_computer::experimental_xg_enabled() {
+        if let Some(shape) = super::xg_linear_computer::linear_attachment_allocation(raw) {
+            return Some(shape);
+        }
         if let Some((bytes, a)) = super::xg_linear_computer::phoenix_v4_surface_allocation(raw) {
             return Some((bytes, a));
         }
@@ -414,7 +442,7 @@ fn phoenix_v11_shape(raw: &[u8; 56]) -> Option<(u64, u64)> {
         5..=8 => (1, 1, 12),
         9..=22 => (1, 1, 8),
         23..=32 | 39..=47 | 67 | 87..=93 => (1, 1, 4),
-        33..=38 => (1, 1, 8),
+        33..=38 => (1, 1, 4), // R16G16: two 16-bit channels
         48..=59 | 85 | 86 | 115 => (1, 1, 2),
         60..=65 => (1, 1, 1),
         70..=72 | 79..=81 => (4, 4, 8),
@@ -493,7 +521,7 @@ fn phoenix_v70_sw256bd_shape(raw: &[u8; 56]) -> Option<(u64, u64)> {
         5..=8 => 12,
         9..=22 => 8,
         23..=32 | 39..=47 | 67 | 87..=93 => 4,
-        33..=38 => 8,
+        33..=38 => 4,
         48..=59 | 85 | 86 | 115 => 2,
         60..=65 => 1,
         _ => return None,
@@ -649,6 +677,11 @@ fn phoenix_v70_sw256bd_allocation_bounded() {
     // R32_UINT 1280x720: 8x8-element tiles, 160x90 tiles of 256 B, padded to 64 KiB.
     let expect = (160u64 * 90 * 256).div_ceil(65536) * 65536;
     assert_eq!(phoenix_v11_shape(&d), Some((expect, 65536)));
+    for format in 33u32..=38 {
+        let mut rg16 = d;
+        rg16[32..36].copy_from_slice(&format.to_le_bytes());
+        assert_eq!(phoenix_v11_shape(&rg16), Some((expect, 65536)));
+    }
     for (offset, value) in [(36, 2u32), (30, 99), (44, 0x103), (32, 73), (0, 2)] {
         let mut bad = d;
         if offset == 30 {

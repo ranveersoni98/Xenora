@@ -1049,8 +1049,7 @@ fn compose_present_planes_owned(
     for &(overlay_width, overlay_height, source) in overlays {
         // A cleared RGBA plane contributes nothing in either alpha mode.
         // Check all channels: premultiplied RGB can contribute at zero alpha.
-        let (blocks, tail) = source.as_chunks::<256>();
-        if blocks.iter().all(|block| *block == [0; 256]) && tail.iter().all(|&b| b == 0) {
+        if !crate::memory::page_has_data(source) {
             continue;
         }
         for dst_y in 0..base_height {
@@ -1138,14 +1137,23 @@ fn hash_zero_prefix(bytes: &[u8]) -> (u64, &[u8]) {
     if bytes.len() > u32::MAX as usize {
         return (OFFSET, bytes);
     }
-    let (chunks, tail) = bytes.as_chunks::<256>();
-    let len = match chunks.iter().position(|chunk| *chunk != [0; 256]) {
-        Some(index) => index * 256,
+    let (chunks, tail) = bytes.as_chunks::<128>();
+    let len = match chunks.iter().position(crate::memory::block_has_data) {
+        Some(index) => index * 128,
         None if tail.iter().any(|&b| b != 0) => bytes.len() - tail.len(),
         None => bytes.len(),
     };
     let hash = OFFSET.wrapping_mul(0x100000001b3u64.wrapping_pow(len as u32));
     (hash, &bytes[len..])
+}
+
+/// True when a transparent clear exactly reproduces a full RGBA8 upload.
+/// Leave malformed lengths to the backend's normal validation.
+#[must_use]
+pub fn zero_rgba_seed(bytes: &[u8], (width, height): (usize, usize)) -> bool {
+    !bytes.is_empty()
+        && width.checked_mul(height).and_then(|n| n.checked_mul(4)) == Some(bytes.len())
+        && !crate::memory::page_has_data(bytes)
 }
 
 pub(crate) fn zero_frame_hash(bytes: &[u8]) -> Option<u64> {
@@ -1342,6 +1350,11 @@ fn convert_present_plane_pixels(
         return None;
     }
     record_present_cpu_conversion(conversion);
+    // A zeroed allocation can stay demand-paged for a cleared shadow.
+    // Check every byte, including alpha and any trailing partial block.
+    if conversion == PresentPixelConversion::Rgba8 && !crate::memory::page_has_data(raw) {
+        return Some(vec![0; raw.len()]);
+    }
     let mut out = Vec::with_capacity(texels.checked_mul(4)?);
     match conversion {
         PresentPixelConversion::Rgba8 => out.extend_from_slice(raw),
@@ -3993,11 +4006,27 @@ impl GraphicsContext {
             // sampling above so the early splash frames are hashed at
             // every hop instead of only at the draw.
             if present_trace_sampled(seq) {
-                let (hash, varied, nonblack) = present_plane_content_stats(&pixels);
+                // With no effective overlays the output is the final base
+                // snapshot, including any resolve or late materialization.
+                let base = &snapshots[base_index];
+                let (hash, varied, nonblack, level) = if frame_content_sampled
+                    && effective_overlay_count == 0
+                    && let Some(level) = plane_levels[base_index].2
+                {
+                    (
+                        base.content_hash,
+                        base.content_varied,
+                        base.content_nonblack,
+                        level,
+                    )
+                } else {
+                    let (hash, varied, nonblack) = present_plane_content_stats(&pixels);
+                    (hash, varied, nonblack, present_plane_strided_level(&pixels))
+                };
                 eprintln!(
                     "[PHOENIX-V36.8-FRAME-CONTENT] hash={hash:016x} varied_pixels={varied} draws={total_draws} nonblack_texels={nonblack} first_texel={:?} strided_level={}",
                     pixels.get(..4),
-                    present_plane_strided_level(&pixels)
+                    level
                 );
                 // Per-plane identity for the sampled frame: which handle
                 // actually supplied each plane, the epoch it was bound at
@@ -4281,6 +4310,21 @@ impl GraphicsContext {
 #[cfg(test)]
 mod multiplane_present_tests {
     use super::*;
+
+    #[test]
+    fn rgba_shadow_preserves_clears_and_late_nonzero_channels() {
+        let convert = |bytes: &[u8]| {
+            convert_present_plane_pixels(PresentPixelConversion::Rgba8, bytes, 43, 1)
+        };
+        let mut shadow = [0u8; 172];
+        assert_eq!(convert(&shadow).unwrap(), shadow);
+        for index in [0, 31, 32, 159, 160, 168, 171] {
+            shadow[index] = 73;
+            assert_eq!(convert(&shadow).unwrap(), shadow);
+            shadow[index] = 0;
+        }
+        assert!(convert(&shadow[..168]).is_none());
+    }
 
     fn presentable_plane(
         g: &mut GraphicsContext,

@@ -517,6 +517,41 @@ mod tests {
     }
 
     #[test]
+    fn shared_sparse_atomic_updates_serialize_and_preserve_snapshots() {
+        let mut live = GuestMemory::new();
+        live.wave48_configure_gpu_va(4).unwrap();
+        let base = live.wave49_commit_gpu_va(W49_ALIGN).unwrap();
+        live.write_u64(base, 1).unwrap();
+        let snapshot = live.clone();
+        let before = live.wave50_xmem_usage();
+        let shared = crate::memory::SharedMemory::new(&live);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(move || {
+                    for _ in 0..1024 {
+                        shared.atomic_rmw(base, 8, |bytes| {
+                            let old = u64::from_le_bytes(bytes.try_into().unwrap());
+                            bytes.copy_from_slice(&(old + 1).to_le_bytes());
+                            ((), true)
+                        }).unwrap();
+                    }
+                });
+            }
+        });
+        assert_eq!(live.read_u64(base), Ok(4097));
+        assert_eq!(snapshot.read_u64(base), Ok(1));
+        for offset in [W49_PAGE - 1, W49_PAGE] {
+            assert!(shared.atomic_rmw::<()>(base + offset as u64, 8, |_| unreachable!()).is_err());
+        }
+        shared.atomic_rmw(base, 8, |bytes| {
+            bytes.fill(0);
+            ((), true)
+        }).unwrap();
+        assert_eq!(live.read_u64(base), Ok(0));
+        assert_eq!(live.wave50_xmem_usage(), before);
+    }
+
+    #[test]
     fn shared_sparse_writers_detach_from_snapshot_without_changing_residency() {
         let mut live = GuestMemory::new();
         live.wave48_configure_gpu_va(4).unwrap();
@@ -2151,6 +2186,55 @@ mod region_lookup_contract_tests {
         insert_direct(&mut memory, direct_region(overlay, &[2], P::READ_WRITE));
         assert_eq!(memory.refill_region_hit(overlay), Some(9));
         assert_eq!(memory.read_u8(overlay), Ok(2));
+    }
+
+    #[test]
+    fn shared_page_hit_rechecks_earlier_peers_across_an_empty_mapping() {
+        let mut memory = GuestMemory::new();
+        pad_front(&mut memory, 8);
+        insert_direct(&mut memory, direct_region(LOW, &[1; 4], P::READ_ONLY));
+        insert_direct(&mut memory, direct_region(LOW, &[], P::READ_WRITE));
+        insert_direct(&mut memory, direct_region(LOW, &[2; 16], P::READ_WRITE));
+        let shared = SharedMemory::new(&memory);
+        shared.write_bytes(LOW + 4, &[7]).unwrap();
+        assert_eq!(memory.checked_region_hit(LOW + 4, 10), Some(10));
+        assert_eq!(memory.checked_region_hit(LOW + 3, 10), None);
+        assert_eq!(
+            shared.write_bytes(LOW + 3, &[9]),
+            Err(MemoryError::PermissionViolation {
+                address: LOW + 3,
+                required: "write",
+            })
+        );
+        let mut byte = [0];
+        shared.read_bytes(LOW + 3, &mut byte).unwrap();
+        assert_eq!(byte, [1]);
+        shared.read_bytes(LOW + 4, &mut byte).unwrap();
+        assert_eq!(byte, [7]);
+    }
+
+    #[test]
+    fn shared_page_hit_checks_for_guards_beyond_equal_base_successors() {
+        let mut memory = GuestMemory::new();
+        pad_front(&mut memory, 8);
+        insert_direct(&mut memory, direct_region(LOW, &[1; 32], P::READ_WRITE));
+        insert_direct(&mut memory, direct_region(LOW, &[2; 16], P::READ_WRITE));
+        let mut guard = direct_region(LOW + 8, &[3; 4], P::READ_WRITE);
+        guard.guard = true;
+        insert_direct(&mut memory, guard);
+        let shared = SharedMemory::new(&memory);
+        shared.write_bytes(LOW + 7, &[5]).unwrap();
+        assert_eq!(memory.checked_region_hit(LOW + 7, 8), Some(8));
+        assert_eq!(memory.checked_region_hit(LOW + 8, 8), None);
+        assert_eq!(memory.checked_region_hit(LOW + 12, 8), None);
+        let fault = Err(MemoryError::PermissionViolation {
+            address: LOW + 8,
+            required: "guard",
+        });
+        let mut byte = [0xee];
+        assert_eq!(shared.read_bytes(LOW + 8, &mut byte), fault);
+        assert_eq!(byte, [0xee]);
+        assert_eq!(shared.write_bytes(LOW + 8, &[9]), fault);
     }
 
     #[test]

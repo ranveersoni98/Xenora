@@ -2762,6 +2762,7 @@ impl GraphicsContext {
                     | Descriptor::R16UintBufferSrv {
                         resource, _offset, ..
                     }
+                    | Descriptor::TypedBufferSrv { resource, _offset, .. }
                     | Descriptor::R32UintBufferSrv {
                         resource, _offset, ..
                     } => guest_base(resource, _offset)?,

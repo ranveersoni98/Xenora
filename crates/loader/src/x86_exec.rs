@@ -1590,10 +1590,15 @@ fn execute_inner<M: ExecMemory>(
             return Ok(Some(ExitReason::Syscall(cpu.gpr[RAX])));
         }
         _ => {
-            // Legacy and VEX packed moves finish alignment checks and the
-            // entire read before writing either register half. Memory stores
-            // never change extended state. Neither form updates MXCSR.
-            if !x86_simd::is_packed_move(insn) {
+            // Except for gathers, vector destinations consume the entire
+            // operand before updating MXCSR or either register half. Keep
+            // memory destinations such as VCVTPS2PH outside this shortcut.
+            let late_commit = match insn.encoding {
+                Encoding::XmmRm => !crate::x86_avx::is_gather(insn.op),
+                Encoding::XmmRmImm | Encoding::RmImmXmm => true,
+                _ => insn.vex.is_some() && crate::x86_float::vex_commits_after_read(insn.op),
+            };
+            if !late_commit && !x86_simd::move_commits_after_read(insn) {
                 cpu.widen();
             }
             x86_simd::execute(cpu, memory, insn)?;
@@ -2021,6 +2026,150 @@ mod fault_restart_tests {
             assert!(transaction.extended.is_none());
             assert_eq!(cpu, expected);
         }
+    }
+
+    #[test]
+    fn scalar_moves_merge_or_clear_without_an_extended_snapshot() {
+        let mut memory = memory();
+        for (code, low, upper) in [
+            (&[0xf3, 0x0f, 0x10, 0xc1][..], 3 << 64 | 7, 42), // movss
+            (&[0xc5, 0xeb, 0x10, 0xc1], 5 << 64 | 7, 0),      // vmovsd xmm0,xmm2,xmm1
+            (&[0x66, 0x0f, 0x6e, 0xc0], 9, 42),              // movd xmm0,eax
+            (&[0xc5, 0xfa, 0x7e, 0xc1], 7, 0),               // vmovq xmm0,xmm1
+        ] {
+            let mut cpu = CpuState::new(0x1000, 0x8000);
+            cpu.flags.cf = true;
+            cpu.gpr[RAX] = 1 << 32 | 9;
+            cpu.xmm[0] = 3 << 64 | 1;
+            cpu.xmm[1] = 4 << 64 | 7;
+            cpu.xmm[2] = 5 << 64 | 2;
+            cpu.ymm_high[0] = 42;
+            let mut expected = cpu.clone();
+            expected.xmm[0] = low;
+            expected.ymm_high[0] = upper;
+            expected.rip += code.len() as u64;
+            let mut tx = CpuTransaction::begin(&mut cpu);
+            let insn = decode_bytes(code);
+            assert_eq!(execute_inner(&mut tx, &mut memory, &insn), Ok(None));
+            assert!(tx.extended.is_none());
+            assert_eq!(cpu, expected);
+        }
+    }
+
+    #[test]
+    fn scalar_move_faults_leave_state_intact_before_rollback() {
+        let mut memory = memory();
+        let mut cpu = CpuState::new(0x1000, 0x8000);
+        cpu.gpr[RBX] = 0x1ffe;
+        cpu.xmm[0] = u128::MAX;
+        cpu.ymm_high[0] = 42;
+        cpu.flags.zf = true;
+        cpu.mxcsr = crate::cpu::Mxcsr(0x1fa1);
+        let before = cpu.clone();
+        // Load and store xmm0 at [rbx]; only two bytes are mapped.
+        for (legacy, vex, opcode) in [
+            (0xf3, 0xfa, 0x10), // MOVSS
+            (0xf3, 0xfa, 0x11),
+            (0xf2, 0xfb, 0x10), // MOVSD
+            (0xf2, 0xfb, 0x11),
+            (0x66, 0xf9, 0x6e), // MOVD
+            (0x66, 0xf9, 0x7e),
+            (0xf3, 0xfa, 0x7e), // MOVQ
+            (0x66, 0xf9, 0xd6),
+        ] {
+            for [a, b] in [[legacy, 0x0f], [0xc5, vex]] {
+                let insn = decode_bytes(&[a, b, opcode, 0x03]);
+                let mut tx = CpuTransaction::begin(&mut cpu);
+                assert!(matches!(
+                    execute_inner(&mut tx, &mut memory, &insn),
+                    Err(ExitReason::MemoryFault(_))
+                ));
+                assert!(tx.extended.is_none());
+                assert_eq!(cpu, before);
+            }
+        }
+    }
+
+    #[test]
+    fn gather_fault_rolls_back_completed_lanes() {
+        let mut memory = memory();
+        let mut cpu = CpuState::new(0x1000, 0x8000);
+        cpu.gpr[RBX] = 0x1ffc;
+        cpu.xmm[1] = 4 << 32;
+        cpu.xmm[2] = u128::MAX;
+        cpu.ymm_high[0] = 7;
+        cpu.ymm_high[2] = 9;
+        let before = cpu.clone();
+        // vpgatherdd xmm0, [rbx+xmm1], xmm2: only lane zero is mapped.
+        let gather = decode_bytes(&[0xc4, 0xe2, 0x69, 0x90, 0x04, 0x0b]);
+        assert!(matches!(
+            execute(&mut cpu, &mut memory, &gather),
+            Err(ExitReason::MemoryFault(_))
+        ));
+        assert_eq!(cpu, before);
+    }
+
+    #[test]
+    fn packed_integer_commits_after_the_full_read() {
+        let mut memory = memory();
+        for ([a, b], upper) in [
+            ([0x66, 0x0f], 7), // paddd xmm0, xmm1
+            ([0xc5, 0xf9], 0), // vpaddd xmm0, xmm0, xmm1
+            ([0xc5, 0xfd], 9), // vpaddd ymm0, ymm0, ymm1
+        ] {
+            let mut cpu = CpuState::new(0x1000, 0x8000);
+            cpu.xmm[0] = 3;
+            cpu.xmm[1] = 4;
+            cpu.ymm_high[0] = 7;
+            cpu.ymm_high[1] = 2;
+            cpu.gpr[RBX] = 0x2000;
+            let before = cpu.clone();
+            let load = decode_bytes(&[a, b, 0xfe, 0x03]);
+            let mut tx = CpuTransaction::begin(&mut cpu);
+            assert!(matches!(
+                execute_inner(&mut tx, &mut memory, &load),
+                Err(ExitReason::MemoryFault(_))
+            ));
+            assert!(tx.extended.is_none());
+            assert_eq!(cpu, before);
+
+            let add = decode_bytes(&[a, b, 0xfe, 0xc1]);
+            let mut tx = CpuTransaction::begin(&mut cpu);
+            assert_eq!(execute_inner(&mut tx, &mut memory, &add), Ok(None));
+            assert!(tx.extended.is_none());
+            let mut expected = before;
+            expected.xmm[0] = 7;
+            expected.ymm_high[0] = upper;
+            expected.rip += 4;
+            assert_eq!(cpu, expected);
+        }
+    }
+
+    #[test]
+    fn vex_arithmetic_commits_after_the_full_read() {
+        let mut memory = memory();
+        let mut cpu = CpuState::new(0x1000, 0x8000);
+        cpu.gpr[RBX] = 0x1ff0;
+        cpu.xmm[0] = 1;
+        cpu.ymm_high[0] = 2;
+        let before = cpu.clone();
+        let load = decode_bytes(&[0xc5, 0xf4, 0x58, 0x03]); // vaddps ymm0, ymm1, [rbx]
+        let mut tx = CpuTransaction::begin(&mut cpu);
+        assert!(matches!(
+            execute_inner(&mut tx, &mut memory, &load),
+            Err(ExitReason::MemoryFault(_))
+        ));
+        assert!(tx.extended.is_none());
+        assert_eq!(cpu, before);
+
+        cpu.xmm[1] = u128::from(1f32.to_bits());
+        cpu.ymm_high[1] = u128::from(2f32.to_bits());
+        let add = decode_bytes(&[0xc5, 0xf4, 0x58, 0xc1]); // vaddps ymm0, ymm1, ymm1
+        let mut tx = CpuTransaction::begin(&mut cpu);
+        assert_eq!(execute_inner(&mut tx, &mut memory, &add), Ok(None));
+        assert!(tx.extended.is_none());
+        assert_eq!(cpu.xmm[0], u128::from(2f32.to_bits()));
+        assert_eq!(cpu.ymm_high[0], u128::from(4f32.to_bits()));
     }
 
     #[test]

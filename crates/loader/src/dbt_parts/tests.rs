@@ -1,5 +1,83 @@
 const ENTRY: u64 = 0x1000;
 
+#[test]
+fn dword_regions_match_interpreter_at_wrap_alias_and_width_boundaries() {
+    for tail in [[0x01, 0xc0], [0x2b, 0xc0], [0x03, 0xc1], [0x29, 0xc8]] {
+        let mut code = vec![
+            0x83, 0xc0, 1, // add eax, 1
+            0x83, 0xe8, 2, // sub eax, 2
+        ];
+        code.extend(tail);
+        code.extend([0x48, 0x83, 0xc0, 1, 0x48, 0x8b, 0x1a]); // add rax,1; mov rbx,[rdx]
+        for budget in 1..=5 {
+            let run = |regions: Option<bool>| {
+                let (mut engine, mut cpu, mut memory) = fixture(&code);
+                cpu.set(Register::Rax, u64::MAX);
+                cpu.set(Register::Rcx, 0x8000_0001);
+                if let Some(enabled) = regions {
+                    engine.integer_regions = enabled;
+                    engine.run(&mut cpu, &mut memory, budget)
+                } else {
+                    crate::cpu::Interpreter::new(cpu, &mut memory, budget).run()
+                }
+            };
+            let expected = run(None);
+            for enabled in [false, true] {
+                let actual = run(Some(enabled));
+                assert_eq!(actual.instructions_executed, expected.instructions_executed);
+                assert_eq!(actual.exit_reason, expected.exit_reason);
+                assert_eq!(actual.final_state, expected.final_state);
+            }
+        }
+    }
+}
+
+#[test]
+fn integer_regions_preserve_budget_cuts_wrap_and_fault_state() {
+    let mut code = [0x48, 0x83, 0xc0, 1].repeat(17); // add rax, 1
+    code.extend_from_slice(&[0x48, 0x2d, 2, 0, 0, 0]); // sub rax, 2
+    code.extend_from_slice(&[0x48, 0x8b, 0x19]); // mov rbx, [rcx] (unmapped)
+    for budget in 1..=19 {
+        let run = |enabled| {
+            let (mut engine, mut cpu, mut memory) = fixture(&code);
+            engine.integer_regions = enabled;
+            cpu.set(Register::Rax, u64::MAX - 15);
+            let result = engine.run(&mut cpu, &mut memory, budget);
+            (result, engine.metrics.native_bytes_emitted)
+        };
+        let (baseline, original_bytes) = run(false);
+        let (actual, region_bytes) = run(true);
+        assert_eq!(actual.exit_reason, baseline.exit_reason, "budget {budget}");
+        assert_eq!(actual.final_state, baseline.final_state, "budget {budget}");
+        assert_eq!(actual.instructions_executed, budget.min(18));
+        if budget == 19 {
+            assert!(matches!(actual.exit_reason, ExitReason::MemoryFault(_)));
+            assert_eq!(actual.final_state.get(Register::Rax), u64::MAX);
+            assert_eq!(actual.final_state.rip, ENTRY + 74);
+            if wait_trace_ranges().is_empty() {
+                assert!(region_bytes < original_bytes);
+            }
+        }
+    }
+}
+
+#[test]
+fn integer_region_loop_preserves_branch_flags_and_linked_execution() {
+    let code = [
+        0x48, 0x83, 0xe8, 1, // sub rax, 1
+        0x48, 0x83, 0xe8, 1, // sub rax, 1
+        0x75, 0xf6, // jnz entry
+        0xf4,
+    ];
+    let (mut engine, mut cpu, mut memory) = fixture(&code);
+    engine.integer_regions = true;
+    cpu.set(Register::Rax, 200);
+    let result = engine.run(&mut cpu, &mut memory, 1024);
+    assert_eq!(result.exit_reason, ExitReason::Halt);
+    assert_eq!(result.instructions_executed, 301);
+    assert_eq!(cpu.get(Register::Rax), 0);
+}
+
 fn fixture(code: &[u8]) -> (DbtEngine, CpuState, GuestMemory) {
     let mut memory = GuestMemory::new();
     memory
@@ -4952,6 +5030,31 @@ fn static_successors_cover_quota_jumps_calls_and_both_branch_sides() {
 }
 
 #[test]
+fn repeated_native_returns_chain_with_exact_budget() {
+    // call F; jmp entry; F: ret. Only two of every three edges are static.
+    let code = [0xe8, 2, 0, 0, 0, 0xeb, 0xf9, 0xc3];
+    for budget in [63, 64, 65, 66, 67, 300, 301, 302] {
+        let engine = agree_three_ways(&code, MemoryPermissions::READ_EXECUTE, budget);
+        if budget >= 300 {
+            assert!(engine.link_metrics.links_followed > 202);
+        }
+    }
+}
+
+#[test]
+fn native_return_rechecks_destination_and_faults_before_linking() {
+    // Both calls reach the same RET. Its first continuation is still
+    // verified when the second call pushes a different return address.
+    // Finally jump to RET with an empty stack and a populated link.
+    let code = [0xe8, 7, 0, 0, 0, 0xe8, 2, 0, 0, 0, 0xeb, 0, 0xc3];
+    let permissions = MemoryPermissions::READ_EXECUTE;
+    let expected = interpreted(&code, permissions, 256);
+    assert!(matches!(expected.exit_reason, ExitReason::MemoryFault(_)));
+    assert_eq!(expected.instructions_executed, 5);
+    agree_three_ways(&code, permissions, 256);
+}
+
+#[test]
 fn quota_fallthrough_and_relative_calls_are_linked() {
     // mov ecx, 5
     // L: add rax, 1 (20 times; the loop body spans a block quota)
@@ -4975,9 +5078,7 @@ fn quota_fallthrough_and_relative_calls_are_linked() {
     let expected = interpreted(&code, MemoryPermissions::READ_EXECUTE, 10_000);
     assert_eq!(expected.final_state.get(Register::Rax), 100);
     assert_eq!(expected.final_state.get(Register::Rbx), 10);
-    // From the third iteration on, the quota fallthrough, the call and
-    // the taken branch each follow a link; RET returns through the
-    // dispatcher.
+    // The quota fallthrough, call, return and taken branch can all link.
     assert!(
         engine.link_metrics.links_followed >= 5,
         "{:?}",

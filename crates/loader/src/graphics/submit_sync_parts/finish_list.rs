@@ -104,6 +104,35 @@ impl GraphicsContext {
 mod fence_wait_tests {
     use super::*;
 
+    #[test]
+    fn batch_publishes_each_occurrence_and_single_list_still_returns_pixels() {
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        let queue = g
+            .create_command_queue(device, CommandListType::Direct)
+            .unwrap();
+        let allocator = g
+            .create_command_allocator(device, CommandListType::Direct)
+            .unwrap();
+        let list = g
+            .create_command_list(device, allocator, CommandListType::Direct)
+            .unwrap();
+        g.close_command_list(list).unwrap();
+        let memory = GuestMemory::new();
+        let before = g.last_presentation.lock().unwrap().frame_index;
+        g.execute_command_lists(queue, &[list, list], &memory)
+            .unwrap();
+        let batch_pixels = {
+            let presentation = g.last_presentation.lock().unwrap();
+            assert_eq!(presentation.frame_index, before + 2);
+            presentation.pixels.clone()
+        };
+        let single = g.execute_command_list(queue, list, &memory).unwrap();
+        assert_eq!(single.pixels, batch_pixels);
+        assert_eq!(g.last_presentation.lock().unwrap().frame_index, before + 3);
+        assert_eq!(g.queues[&queue].retired_submissions, 3);
+    }
+
     struct CrossQueueFenceFixture {
         g: GraphicsContext,
         m: GuestMemory,

@@ -226,11 +226,16 @@ impl GraphicsContext {
             | Descriptor::Uav { resource, .. }
             | Descriptor::RawBufferSrv { resource, .. }
             | Descriptor::RawBufferUav { resource, .. }
+            | Descriptor::TypedBufferUav { resource, .. }
             | Descriptor::R16UintBufferSrv { resource, .. }
             | Descriptor::R32UintBufferSrv { resource, .. }
+            | Descriptor::TypedBufferSrv { resource, .. }
             | Descriptor::R8UintBufferSrv { resource, .. }
             | Descriptor::StructuredBufferSrv { resource, .. }
             | Descriptor::LargeTextureSrv { resource, .. }
+            | Descriptor::SharedExponentSrv { resource }
+            | Descriptor::R32Float1DView { resource, .. }
+            | Descriptor::Rg16FloatVolumeView { resource, .. }
             | Descriptor::PhoenixV17MsaaSrv { resource, .. } => Some(resource),
             _ => None,
         }
@@ -254,6 +259,8 @@ impl GraphicsContext {
         }
         match descriptor {
             Descriptor::Cbv { offset, size, .. } => Some(end(offset, u64::from(size))),
+            Descriptor::TypedBufferUav { format, offset, count, .. } =>
+                Some(end(offset, scaled(count, typed_buffer_element_bytes(format)?))),
             Descriptor::RawBufferSrv {
                 _offset,
                 _element_count,
@@ -269,6 +276,8 @@ impl GraphicsContext {
                 _element_count,
                 ..
             } => Some(end(_offset, scaled(_element_count, 4))),
+            Descriptor::TypedBufferSrv { format, _offset, _element_count, .. } =>
+                Some(end(_offset, scaled(_element_count, typed_buffer_element_bytes(format)?))),
             Descriptor::R16UintBufferSrv {
                 _offset,
                 _element_count,
@@ -456,6 +465,12 @@ impl GraphicsContext {
                         }
                 ) {
                     return Err(GraphicsError::Unsupported("RGBA16F volume execution"));
+                }
+                if matches!(descriptor, Descriptor::R32Float1DView { .. }) {
+                    return Err(GraphicsError::Unsupported("R32F Texture1D execution"));
+                }
+                if matches!(descriptor, Descriptor::Rg16FloatVolumeView { .. }) {
+                    return Err(GraphicsError::Unsupported("RG16F volume execution"));
                 }
                 let Some(resource) = Self::descriptor_view_resource(descriptor) else {
                     continue;
@@ -1023,6 +1038,99 @@ mod root_binding_tests {
                     },
                 },
             ],
+        }
+    }
+
+    #[test]
+    fn repeated_table_validation_matches_fresh_scans_across_aliases_and_faults() {
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        let heap = g
+            .create_com_descriptor_heap_at(device, 0, 4, true, Some(0x20_000))
+            .unwrap();
+        let gpu = g.gpu_descriptor_handle_for_heap_start(heap).unwrap();
+        let root_signature = g
+            .create_com_root_signature_model(device, root_table_and_constants_model(4))
+            .unwrap();
+        let allocator = g
+            .create_command_allocator(device, CommandListType::Direct)
+            .unwrap();
+        let list = g
+            .create_command_list(device, allocator, CommandListType::Direct)
+            .unwrap();
+        let queue = g
+            .create_command_queue(device, CommandListType::Direct)
+            .unwrap();
+        let memory = GuestMemory::new();
+        let mut ctx = PhoenixV36ExecCtx {
+            queue,
+            list,
+            device,
+            list_type: CommandListType::Direct,
+            memory_access: PhoenixV27Memory::ReadOnly(&memory),
+            backend_renderer: None,
+            textured_renderer: None,
+            backend_id: GraphicsBackendId::SoftwareReference,
+            rdna2_backend: None,
+            rdna2_geometry_backend: None,
+            rdna2_pipelines_snapshot: g.rdna2_pipelines_snapshot_arc(),
+        };
+        let bind = |base| GraphicsCommand::SetGraphicsRootDescriptorTable {
+            root_parameter_index: 0,
+            base,
+        };
+        let commands = &mut g.command_lists.get_mut(&list).unwrap().commands;
+        commands.push(GraphicsCommand::SetDescriptorHeaps { heaps: vec![heap] });
+        commands.push(GraphicsCommand::SetGraphicsRootSignature { root_signature });
+        for _ in 0..16 {
+            commands.push(bind(GpuDescriptorHandle(0x20_000)));
+            commands.push(bind(gpu));
+        }
+        commands.push(GraphicsCommand::SetPrimitiveTopology { topology: 4 });
+        commands.push(bind(gpu));
+        commands.push(bind(GpuDescriptorHandle(0x20_001)));
+        let count = commands.len();
+        let mut cached = PhoenixV36ExecState::new();
+        let mut fresh = PhoenixV36ExecState::new();
+        let mut reuse = TableValidation::default();
+        let mut baseline = TableValidation::default();
+        for i in 0..count {
+            baseline.last = None;
+            let expected =
+                g.phoenix_v36_apply_command_at(&mut ctx, &mut fresh, list, i, &mut baseline);
+            let actual =
+                g.phoenix_v36_apply_command_at(&mut ctx, &mut cached, list, i, &mut reuse);
+            assert_eq!(actual, expected);
+            if i == count - 1 {
+                assert_eq!(actual, Err(GraphicsError::InvalidDescriptor));
+            } else {
+                assert_eq!(actual, Ok(true));
+            }
+            assert_eq!(cached.bindings.tables, fresh.bindings.tables);
+            assert_eq!(cached.bindings.table_revisions, fresh.bindings.table_revisions);
+        }
+        assert_eq!((baseline.scans, reuse.scans), (33, 2));
+
+        // A resumed step retains bindings but gets fresh validation scratch.
+        let slot = g.cpu_descriptor_handle_for_heap_start(heap).unwrap();
+        g.write_descriptor(
+            slot,
+            DescriptorHeapType::CbvSrvUav,
+            Descriptor::RawBufferSrv {
+                resource: heap,
+                _offset: 0,
+                _element_count: 1,
+            },
+            Some(device),
+        )
+        .unwrap();
+        for state in [&mut fresh, &mut cached] {
+            let mut resumed = TableValidation::default();
+            assert_eq!(
+                g.phoenix_v36_apply_command_at(&mut ctx, state, list, 2, &mut resumed),
+                Err(GraphicsError::ResourceLifetimeViolation)
+            );
+            assert!(resumed.last.is_none());
         }
     }
 
@@ -1847,6 +1955,73 @@ mod root_binding_tests {
         assert_eq!(g.descriptor_heap_revision(dst).unwrap(), 2);
     }
 
+    #[test]
+    fn typed_buffer_srv_formats_keep_identity_and_bounds() {
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        let buf = g.create_committed_resource(
+            device,
+            ResourceDesc {
+                dimension: ResourceDimension::Buffer,
+                width: 48,
+                height: 1,
+                depth_or_array_size: 1,
+                mip_levels: 1,
+                format_rgba8: false,
+            },
+            ResourceStates::COMMON,
+            Some(0x310000),
+        ).unwrap();
+        let heap = g.create_com_descriptor_heap_at(device, 0, 4, true, Some(0x20_000)).unwrap();
+        let dest = CpuDescriptorHandle(0x20_000);
+        for (bytes, formats) in [
+            (16u64, &[2u32, 3, 4][..]),
+            (12, &[6, 7, 8]),
+            (8, &[10, 11, 12, 13, 14, 16, 17, 18]),
+            (4, &[24, 25, 26, 28, 30, 31, 32, 34, 35, 36, 37, 38, 41, 42, 43]),
+            (2, &[49, 50, 51, 52, 54, 56, 57, 58, 59]),
+            (1, &[61, 62, 63, 64]),
+        ] {
+            for &format in formats {
+                let offset = 48 - bytes;
+                g.create_typed_buffer_shader_resource_view(buf, format, offset, 1, dest).unwrap();
+                let (_, record) = g.descriptor_guest_record(dest).unwrap();
+                assert_eq!(record[6], bytes as u8);
+                assert_eq!(&record[8..12], &(offset as u32).to_le_bytes());
+                let parsed = g.phoenix_guest_record_buffer_srv(&record, heap.id).unwrap();
+                let actual = match parsed {
+                    Descriptor::TypedBufferSrv { format, .. } => format,
+                    Descriptor::R32UintBufferSrv { .. } => 42,
+                    Descriptor::R16UintBufferSrv { .. } => 57,
+                    Descriptor::R8UintBufferSrv { .. } => 62,
+                    _ => panic!("unexpected descriptor {parsed:?}"),
+                };
+                assert_eq!(actual, format);
+                for (start, count) in [(offset, 2), (offset, 0), (u64::MAX, 1)] {
+                    assert!(g.create_typed_buffer_shader_resource_view(
+                        buf, format, start, count, dest,
+                    ).is_err());
+                }
+                assert_eq!(g.descriptor_guest_record(dest).unwrap().1, record);
+                let first = offset / bytes;
+                g.create_typed_buffer_uav(buf, format, first, 1, dest).unwrap();
+                for (start, count) in [(first, 2), (0, 0), (u64::MAX, 1), (1 << 32, 1)] {
+                    assert!(g.create_typed_buffer_uav(buf, format, start, count, dest).is_err());
+                }
+                assert!(matches!(
+                    g.descriptor_heaps.get(&heap.id).unwrap().slots.get(0),
+                    Some(Descriptor::TypedBufferUav {
+                        resource, format: f, offset: o, count: 1,
+                    }) if resource == buf && f == format && o == offset
+                ));
+            }
+        }
+        for format in [0, 1, 9, 27, 29, 39, 40, 55, 71, u32::MAX] {
+            assert!(g.create_typed_buffer_uav(buf, format, 0, 1, dest).is_err());
+            assert!(g.create_typed_buffer_shader_resource_view(buf, format, 0, 1, dest).is_err());
+        }
+    }
+
     /// Xenora-private buffer-SRV record parsing (wr107 shape): literal
     /// bytes packed by hand per the agreed encoder spec — deliberately
     /// NOT built by calling any encoder, so a packing change on either
@@ -1876,6 +2051,23 @@ mod root_binding_tests {
         let heap = g
             .create_com_descriptor_heap_at(device, 0, 4, true, Some(0x20_000))
             .unwrap();
+        let mut rgba = [0u8; 32];
+        rgba[..20].copy_from_slice(&[
+            0, 0, 0x31, 0x1d, 0x1d, 0, 16, 0, 0xf0, 0xff, 0x0f, 0,
+            0x31, 0x45, 0x47, 0x58, 1, 0, 0, 0,
+        ]);
+        assert!(matches!(
+            g.phoenix_guest_record_buffer_srv(&rgba, heap.id),
+            Some(Descriptor::TypedBufferSrv {
+                format: 2,
+                resource, _offset: 0xffff0, _element_count: 1,
+            }) if resource == buf
+        ));
+        rgba[16] = 2;
+        assert!(g.phoenix_guest_record_buffer_srv(&rgba, heap.id).is_none());
+        rgba[16] = 1;
+        rgba[6] = 4;
+        assert!(g.phoenix_guest_record_buffer_srv(&rgba, heap.id).is_none());
         // Raw: backing base 0x1d1d310000, stride 4, offset 0x5de20,
         // code 0, 32 elements, flags raw. Literal packing mirrors
         // `encode_xenora_buffer_srv_record` in handles.rs (tag added,

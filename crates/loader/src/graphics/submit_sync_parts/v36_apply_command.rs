@@ -74,6 +74,7 @@ impl GraphicsContext {
         ctx: &PhoenixV36ExecCtx<'_>,
         st: &mut PhoenixV36ExecState,
         cmd: &GraphicsCommand,
+        validation: &mut TableValidation,
     ) -> Result<(), GraphicsError> {
         match cmd {
             GraphicsCommand::SetDescriptorHeaps { heaps } => {
@@ -93,6 +94,7 @@ impl GraphicsContext {
                 st.bindings.sampler_heap = sampler_heap;
             }
             GraphicsCommand::SetGraphicsRootSignature { root_signature } => {
+                validation.last = None;
                 let layout = self
                     .root_signatures
                     .get(root_signature)
@@ -173,10 +175,16 @@ impl GraphicsContext {
                         "descriptor binding belongs to another device",
                     ));
                 }
-                Self::validate_table_capacity(ranges, index, heap.slots.len())?;
-                // Filled descriptors must still view a live resource at bind
-                // time; a stale slot faults here instead of at the GPU.
-                self.check_table_descriptors_live(heap, ranges, index)?;
+                let key = (*root_parameter_index, heap_id, index);
+                if validation.last != Some(key) {
+                    Self::validate_table_capacity(ranges, index, heap.slots.len())?;
+                    #[cfg(test)]
+                    {
+                        validation.scans += 1;
+                    }
+                    self.check_table_descriptors_live(heap, ranges, index)?;
+                    validation.last = Some(key);
+                }
                 if std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
                     // First 1024 binds log as before; past the cap, log only
                     // wrap transitions (index below the last traced/sampled
@@ -915,7 +923,7 @@ impl GraphicsContext {
             | GraphicsCommand::SetGraphicsRootSignature { .. }
             | GraphicsCommand::SetGraphicsRootDescriptorTable { .. }
             | GraphicsCommand::SetGraphicsRoot32BitConstants { .. } => {
-                self.apply_root_binding(ctx, st, cmd)?;
+                self.apply_root_binding(ctx, st, cmd, &mut TableValidation::default())?;
             }
             GraphicsCommand::DrawIndexedInstanced {
                 index_count_per_instance,

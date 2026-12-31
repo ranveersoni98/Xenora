@@ -109,6 +109,12 @@ fn phoenix_stream_parallel_file_and_zlib() {
 }
 
 #[cfg(unix)]
+#[test]
+fn phoenix_stream_group_size_pool_handles_truncated_file_and_zlib() {
+    check_file_batch(phoenix_storage_batch::FileWorkerConfig::Parallel(16));
+}
+
+#[cfg(unix)]
 fn check_file_batch(config: phoenix_storage_batch::FileWorkerConfig) {
     let state = Arc::new(super::super::ServicesState::new(Arc::new(
         super::super::MockClock::new(0),
@@ -342,6 +348,17 @@ fn check_file_batch(config: phoenix_storage_batch::FileWorkerConfig) {
 #[cfg(unix)]
 #[test]
 fn phoenix_stream_parallel_beyond_cohort_marker_publishes() {
+    check_stream_marker(2);
+}
+
+#[cfg(unix)]
+#[test]
+fn phoenix_stream_grouped_plain_marker_publishes() {
+    check_stream_marker(16);
+}
+
+#[cfg(unix)]
+fn check_stream_marker(workers: usize) {
     let state = Arc::new(super::super::ServicesState::new(Arc::new(
         super::super::MockClock::new(0),
     )));
@@ -350,7 +367,7 @@ fn phoenix_stream_parallel_beyond_cohort_marker_publishes() {
         &mut reg,
         true,
         Arc::clone(&state),
-        phoenix_storage_batch::FileWorkerConfig::Parallel(2),
+        phoenix_storage_batch::FileWorkerConfig::Parallel(workers),
     );
     let mut m = GuestMemory::new();
     let scratch = m.map_heap_allocation(PROCESS_HEAP, 4096).unwrap();
@@ -380,7 +397,7 @@ fn phoenix_stream_parallel_beyond_cohort_marker_publishes() {
     for chunk in &chunks {
         bytes.extend_from_slice(chunk);
     }
-    let name = format!("phoenix-stream-beyondcohort-{}.rpf", std::process::id());
+    let name = format!("phoenix-stream-beyondcohort-{}-{workers}.rpf", std::process::id());
     let path = std::env::temp_dir().join(name);
     let mut host = std::fs::OpenOptions::new()
         .write(true)

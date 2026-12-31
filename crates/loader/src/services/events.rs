@@ -3065,7 +3065,7 @@ pub(super) const FENCE_POLL_SITE_LEGACY: u8 = 5;
 /// Cached fence-poll-watchdog gate: `XENORA_FENCE_POLL_TRACE` set, or the
 /// existing `XENORA_EVENT_TRACE=1` gate for this module. Parsed once, so
 /// the hot poll path pays one OnceLock load when diagnostics are off.
-fn fence_poll_diag_enabled() -> bool {
+pub(super) fn fence_poll_diag_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
         std::env::var_os("XENORA_FENCE_POLL_TRACE").is_some() || event_trace_enabled()

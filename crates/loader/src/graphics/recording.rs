@@ -2100,6 +2100,7 @@ impl GraphicsContext {
                 | Descriptor::RawBufferSrv { .. }
                 | Descriptor::R16UintBufferSrv { .. }
                 | Descriptor::R32UintBufferSrv { .. }
+                | Descriptor::TypedBufferSrv { .. }
                 | Descriptor::R8UintBufferSrv { .. }
         ) {
             self.seed_descriptor_guest_record(dest);
@@ -2168,6 +2169,18 @@ impl GraphicsContext {
                 return Err(GraphicsError::Unsupported(
                     "SRV mip range outside the resource",
                 ));
+            }
+            let placed_format = u32::from_le_bytes(entry.desc.clear[..4].try_into().unwrap());
+            if placed_format == 67 || desc.format == 67 {
+                if placed_format != desc.format || entry.desc.depth || entry.desc.mip_levels != 1 {
+                    return Err(GraphicsError::InvalidDescriptor);
+                }
+                return self.write_descriptor(
+                    dest,
+                    DescriptorHeapType::CbvSrvUav,
+                    Descriptor::SharedExponentSrv { resource },
+                    Some(entry.device),
+                );
             }
             let format = TextureFormat::from_dxgi(desc.format)
                 .ok_or(GraphicsError::Unsupported("SRV format"))?;
@@ -3240,6 +3253,53 @@ impl GraphicsContext {
         )
     }
 
+    pub(crate) fn record_r32f_1d_view(
+        &mut self,
+        device: GraphicsHandle,
+        resource: GraphicsHandle,
+        writable: bool,
+        dest: CpuDescriptorHandle,
+    ) -> Result<(), GraphicsError> {
+        let r = self.resources.get(&resource).ok_or(GraphicsError::InvalidDescriptor)?;
+        if r.device != device || r.dxgi_format != 41 || r.desc.dimension != ResourceDimension::Texture1D
+            || r.desc.width != 4096 || r.desc.mip_levels != 1 || r.guest_backing_addr.is_none()
+            || r.shadow_len != 65536
+        {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        self.write_descriptor(
+            dest,
+            DescriptorHeapType::CbvSrvUav,
+            Descriptor::R32Float1DView { resource, _writable: writable },
+            Some(device),
+        )
+    }
+
+    pub(crate) fn record_rg16f_volume_view(
+        &mut self,
+        device: GraphicsHandle,
+        resource: GraphicsHandle,
+        slices: Option<(u16, u16)>,
+        dest: CpuDescriptorHandle,
+    ) -> Result<(), GraphicsError> {
+        let r = self.resources.get(&resource).ok_or(GraphicsError::InvalidDescriptor)?;
+        if r.device != device || r.dxgi_format != 34
+            || r.desc.dimension != ResourceDimension::Texture3D
+            || r.desc.mip_levels != 1 || r.guest_backing_addr.is_none()
+            || slices.is_some_and(|(first, count)| {
+                count == 0 || first.checked_add(count).is_none_or(|end| end > r.desc.depth_or_array_size)
+            })
+        {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        self.write_descriptor(
+            dest,
+            DescriptorHeapType::CbvSrvUav,
+            Descriptor::Rg16FloatVolumeView { resource, _uav_slices: slices },
+            Some(device),
+        )
+    }
+
     pub(crate) fn record_lut_uav(
         &mut self,
         device: GraphicsHandle,
@@ -3369,26 +3429,48 @@ impl GraphicsContext {
         )
     }
 
-    pub(crate) fn create_r32_uint_buffer_shader_resource_view(
+    pub(crate) fn create_typed_buffer_uav(
         &mut self,
         resource: GraphicsHandle,
+        format: u32,
+        first: u64,
+        count: u32,
+        dest: CpuDescriptorHandle,
+    ) -> Result<(), GraphicsError> {
+        let res = self.resources.get(&resource).ok_or(GraphicsError::InvalidResourceHandle)?;
+        let stride = typed_buffer_element_bytes(format).ok_or(GraphicsError::InvalidDescriptor)?;
+        if res.desc.dimension != ResourceDimension::Buffer || count == 0
+            || first.checked_add(u64::from(count)).is_none_or(|end| end > res.desc.width / stride)
+        {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        self.write_descriptor(
+            dest,
+            DescriptorHeapType::CbvSrvUav,
+            Descriptor::TypedBufferUav { resource, format, offset: first * stride, count },
+            Some(res.device),
+        )
+    }
+
+    pub(crate) fn create_typed_buffer_shader_resource_view(
+        &mut self,
+        resource: GraphicsHandle,
+        format: u32,
         offset: u64,
         element_count: u32,
         dest: CpuDescriptorHandle,
     ) -> Result<(), GraphicsError> {
-        // PHOENIX_V77_R32UINT_BUFFER_SRV: mirror of the R16_UINT typed
-        // buffer view at 4 bytes per element (run 59 witness: guest's
-        // 16-byte placed UAV buffer viewed as R32_UINT[4]).
+        let stride = typed_buffer_element_bytes(format).ok_or(GraphicsError::InvalidDescriptor)?;
         let res = self
             .resources
             .get(&resource)
             .ok_or(GraphicsError::InvalidResourceHandle)?;
-        if res.desc.dimension != ResourceDimension::Buffer || element_count == 0 || offset % 4 != 0
+        if res.desc.dimension != ResourceDimension::Buffer || element_count == 0 || offset % stride != 0
         {
             return Err(GraphicsError::InvalidDescriptor);
         }
         let bytes = u64::from(element_count)
-            .checked_mul(4)
+            .checked_mul(stride)
             .ok_or(GraphicsError::InvalidDescriptor)?;
         let end = offset
             .checked_add(bytes)
@@ -3400,10 +3482,19 @@ impl GraphicsContext {
         self.write_descriptor(
             dest,
             DescriptorHeapType::CbvSrvUav,
-            Descriptor::R32UintBufferSrv {
-                resource,
-                _offset: offset,
-                _element_count: element_count,
+            match format {
+                42 => Descriptor::R32UintBufferSrv {
+                    resource, _offset: offset, _element_count: element_count,
+                },
+                57 => Descriptor::R16UintBufferSrv {
+                    resource, _offset: offset, _element_count: element_count,
+                },
+                62 => Descriptor::R8UintBufferSrv {
+                    resource, _offset: offset, _element_count: element_count,
+                },
+                _ => Descriptor::TypedBufferSrv {
+                    resource, format, _offset: offset, _element_count: element_count,
+                },
             },
             Some(device),
         )

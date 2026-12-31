@@ -613,11 +613,14 @@ const _: () = assert!(CALLBACK_RETURN & !0xFFF == RETURN_SENTINEL_PAGE);
 /// Nested guest callbacks allowed in one guest thread.
 const MAX_CALLBACK_DEPTH: usize = 32;
 
-fn callback_depth(memory: &GuestMemory, teb: u64) -> usize {
-    memory
-        .callback_frames
-        .range((teb, 0)..=(teb, u64::MAX))
-        .count()
+fn callback_depth_limit_reached(memory: &GuestMemory, teb: u64) -> bool {
+    // The total bounds every thread's depth, even with nested callbacks.
+    let frames = &memory.callback_frames;
+    frames.len() >= MAX_CALLBACK_DEPTH
+        && frames
+            .range((teb, 0)..=(teb, u64::MAX))
+            .nth(MAX_CALLBACK_DEPTH - 1)
+            .is_some()
 }
 
 #[derive(Clone, Copy)]
@@ -637,6 +640,12 @@ pub(crate) enum CallbackStep {
 
 /// A service that calls guest code one or more times before it returns.
 pub(crate) trait CallbackTask: Send {
+    /// True only if every call for the task's lifetime uses registers alone.
+    /// The dispatcher caches this before sharing the task across frames.
+    fn register_only(&self) -> bool {
+        false
+    }
+
     /// Additional Win64 integer argument slots for the next guest call.
     /// Existing tasks use only the four register arguments; the fixed task
     /// frame reserves five stack-argument slots (bytes 40..80).
@@ -688,6 +697,7 @@ pub(crate) fn callback_first_stack_argument(scratch: u64) -> Result<u64, MemoryE
 
 #[derive(Clone)]
 pub(crate) struct CallbackFrame {
+    register_only: bool,
     resume: u64,
     preserved: Nonvolatile,
     task: Option<Arc<Mutex<Box<dyn CallbackTask>>>>,

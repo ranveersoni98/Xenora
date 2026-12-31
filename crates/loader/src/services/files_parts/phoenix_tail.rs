@@ -400,6 +400,28 @@ mod streamed_async_offset_tests {
             assert_eq!(actual, expected);
         }
 
+        // A page straddling the mapping end must fail before any prefix
+        // lands or the caller's completion fields change.
+        mem.write_u64(ov + 16, 16).unwrap();
+        mem.write_u64(ov, 99).unwrap();
+        mem.write_u32(0x4ffc, 42).unwrap();
+        assert_eq!(
+            read_write_file_typed(&state, 0, &mut mem, h, 0x4001, 4096, 0x1100, ov, false),
+            Ok(0)
+        );
+        assert_eq!(mem.read_u32(0x1100).unwrap(), 0);
+        assert_eq!(mem.read_u64(ov).unwrap(), 99);
+        assert_eq!(mem.read_u64(ov + 8).unwrap(), 4);
+        assert_eq!(mem.read_u32(0x4ffc).unwrap(), 42);
+        assert_eq!(
+            read_write_file_typed(&state, 0, &mut mem, h, 0x4000, 4096, 0x1100, ov, false),
+            Ok(1)
+        );
+        assert_eq!(mem.read_u32(0x4ffc).unwrap(), 0x5a5a5a5a);
+        assert_eq!(mem.read_u64(ov).unwrap(), 0);
+        assert_eq!(mem.read_u64(ov + 8).unwrap(), 4096);
+        assert_eq!(mem.read_u64(ov + 16).unwrap(), 16);
+
         let count = (MAX_TRANSFER + 4) as u32;
         mem.map_region(0x10000, 0x101000, MemoryPermissions::READ_WRITE).unwrap();
         mem.write_u64(ov + 16, 16).unwrap();

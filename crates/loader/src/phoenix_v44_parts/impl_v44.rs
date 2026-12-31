@@ -1465,6 +1465,12 @@ impl GraphicsContext {
                     *_offset,
                     u64::from(*_element_count).checked_mul(4)?,
                 ),
+                Descriptor::TypedBufferSrv { resource, format, _offset, _element_count } => (
+                    *resource,
+                    *_offset,
+                    u64::from(*_element_count)
+                        .checked_mul(crate::graphics::typed_buffer_element_bytes(*format)?)?,
+                ),
                 Descriptor::R16UintBufferSrv {
                     resource,
                     _offset,

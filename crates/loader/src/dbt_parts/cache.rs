@@ -22,12 +22,11 @@ struct LinkTarget {
     body_word: usize,
 }
 
-/// One static successor of a block: the guest address control reaches and the
-/// target installed for it, or 0.
+/// A static successor or the last observed destination of a native return.
 #[repr(C)]
 struct LinkSlot {
     target: u64,
-    rip: u64,
+    static_rip: Option<u64>,
     branch_site: Option<JitBranchSite>,
 }
 
@@ -57,7 +56,7 @@ impl BlockLinks {
             },
             slots: std::array::from_fn(|_| LinkSlot {
                 target: 0,
-                rip: 0,
+                static_rip: None,
                 branch_site: None,
             }),
             native_branch_publication: false,
@@ -372,7 +371,12 @@ impl<V: EntryStamps> Stamped<V> {
     /// must not make a hot block look cold, or a verified one look
     /// unverified, after a sibling already stamped it.
     fn restamp(&self, stamp: u64, epoch: Option<u64>) {
-        self.last_used.fetch_max(stamp, Ordering::Relaxed);
+        // Siblings have independent access counters. A slower counter can
+        // trail for many selections. Avoid taking write ownership of the
+        // cache line in that case; a racing increase still wins via fetch_max.
+        if stamp > self.last_used.load(Ordering::Relaxed) {
+            self.last_used.fetch_max(stamp, Ordering::Relaxed);
+        }
         if let Some(epoch) = epoch {
             // Release publishes the source comparison this stamp credits.
             self.verified_epoch.fetch_max(epoch, Ordering::Release);
@@ -438,9 +442,14 @@ impl<K: BlockCacheKey, V> SharedBlockCache<K, V> {
 
     #[inline]
     fn shard(&self, key: &K) -> &std::sync::RwLock<CacheTable<K, V>> {
+        self.shard_for_hash(key.fx_hash())
+    }
+
+    #[inline]
+    fn shard_for_hash(&self, hash: u64) -> &std::sync::RwLock<CacheTable<K, V>> {
         // Use the high bits before fx_index's second multiplication. Using
         // the table index itself would cluster every shard's linear probes.
-        let index = key.fx_hash() >> (64 - CACHE_SHARDS.ilog2());
+        let index = hash >> (64 - CACHE_SHARDS.ilog2());
         &self.inner[index as usize].0
     }
 
@@ -513,8 +522,12 @@ impl<K: BlockCacheKey, V: EntryStamps> SharedBlockCache<K, V> {
         hint: Option<usize>,
         f: impl FnOnce(usize, &Stamped<V>) -> R,
     ) -> Option<R> {
-        let table = self.shard(key).read().unwrap_or_else(|e| e.into_inner());
-        let (index, entry) = table.locate(key, hint)?;
+        let hash = key.fx_hash();
+        let table = self
+            .shard_for_hash(hash)
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let (index, entry) = table.locate_hashed(key, hash, hint)?;
         Some(f(index, entry))
     }
 
@@ -593,6 +606,11 @@ impl<K: BlockCacheKey, V> BlockCacheMap<K, V> {
 
     #[inline]
     fn locate(&self, key: &K, hint: Option<usize>) -> Option<(usize, &V)> {
+        self.locate_hashed(key, key.fx_hash(), hint)
+    }
+
+    #[inline]
+    fn locate_hashed(&self, key: &K, hash: u64, hint: Option<usize>) -> Option<(usize, &V)> {
         // A verifier releases the shard while reading guest memory. Reuse
         // its probe position only if the current table still agrees.
         if let Some(index) = hint
@@ -605,7 +623,7 @@ impl<K: BlockCacheKey, V> BlockCacheMap<K, V> {
             return None;
         }
         let mask = self.slots.len() - 1;
-        let mut index = fx_index(key.fx_hash(), self.shift);
+        let mut index = fx_index(hash, self.shift);
         loop {
             match &self.slots[index] {
                 BlockSlot::Empty => return None,
@@ -924,11 +942,98 @@ fn stamp_link_epoch(target: *mut LinkTarget, epoch: u64) {
     }
 }
 
-/// A fresh entry or short, hot read-only image can settle in one pass.
-/// Other comparisons must run with the shard lock released.
+/// Engine-local positions for recurring full blocks. Keep no references to
+/// movable entries or executable code. Even after a drain or rehash the
+/// position is only a suggestion to `locate_hashed` under the shard lock.
+const SELECTION_HINTS: usize = 256;
+struct SelectionHints(Box<[(u64, Option<usize>)]>);
+
+impl Default for SelectionHints {
+    fn default() -> Self {
+        Self(vec![(0, None); SELECTION_HINTS].into_boxed_slice())
+    }
+}
+
+impl SelectionHints {
+    #[inline]
+    fn slot(&mut self, rip: u64) -> &mut Option<usize> {
+        // Fold in the page number so equal offsets on different pages spread out.
+        let index = (rip ^ (rip >> CODE_PAGE_SHIFT)) as usize & (SELECTION_HINTS - 1);
+        let hint = &mut self.0[index];
+        if hint.0 != rip {
+            *hint = (rip, None);
+        }
+        &mut hint.1
+    }
+}
+
+#[inline]
+fn probe_block<K: BlockCacheKey>(
+    cache: &SharedBlockCache<K, CachedBlock>,
+    key: &K,
+    memory: &GuestMemory,
+    epoch: u64,
+    stamp: u64,
+) -> Option<BlockProbe> {
+    probe_with_hint(cache, key, memory, epoch, stamp, &mut None)
+}
+
 enum ProbeStep {
     Settled(BlockProbe),
     Check(usize, CachedBlock),
+}
+
+impl SharedBlockCache<u64, CachedBlock> {
+    /// A sole owner can update stamps in place. A sibling, stale position
+    /// or non-image comparison goes through the ordinary shared probe.
+    #[inline]
+    fn probe_selection(
+        &mut self,
+        rip: u64,
+        memory: &GuestMemory,
+        epoch: u64,
+        stamp: u64,
+        hint: &mut Option<usize>,
+    ) -> Option<BlockProbe> {
+        if let Some(index) = *hint
+            // Avoid get_mut's atomic weak-count lock on every shared hit.
+            // The count is only a hint; get_mut still proves uniqueness.
+            && std::sync::Arc::strong_count(&self.inner) == 1
+            && let Some(shards) = std::sync::Arc::get_mut(&mut self.inner)
+        {
+            let shard = rip.fx_hash() >> (64 - CACHE_SHARDS.ilog2());
+            let table = shards[shard as usize]
+                .0
+                .get_mut()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(BlockSlot::Full(key, entry)) = table.slots.get_mut(index)
+                && *key == rip
+            {
+                let block = &entry.value;
+                let verified = entry.verified_epoch.get_mut();
+                let fresh = epoch != RETIRED_EPOCH && *verified == epoch;
+                if fresh || memory.hot_image_code_matches(block.start, &block.source) == Some(true)
+                {
+                    let used = entry.last_used.get_mut();
+                    *used = (*used).max(stamp);
+                    *verified = (*verified).max(epoch);
+                    if !block.links.is_null() {
+                        // SAFETY: the matching entry remains published under exclusive access.
+                        let target = unsafe { std::ptr::addr_of_mut!((*block.links).target) };
+                        stamp_link_epoch(target, epoch);
+                    }
+                    return Some(BlockProbe::Hit {
+                        code: block.code,
+                        links: block.links,
+                        source_len: block.source.len(),
+                        native_bytes: block.native_bytes,
+                        compared: !fresh,
+                    });
+                }
+            }
+        }
+        probe_with_hint(self, &rip, memory, epoch, stamp, hint)
+    }
 }
 
 /// Probe `key` in `cache` for the dispatcher.
@@ -943,19 +1048,25 @@ enum ProbeStep {
 /// entry that was checked. A concurrent replacement in between makes the
 /// probe retry on the now-published entry, so a verification is never
 /// credited to a different translation. Returns `None` on a miss.
-fn probe_block<K: BlockCacheKey>(
+#[inline]
+fn probe_with_hint<K: BlockCacheKey>(
     cache: &SharedBlockCache<K, CachedBlock>,
     key: &K,
     memory: &GuestMemory,
     epoch: u64,
     stamp: u64,
+    hint: &mut Option<usize>,
 ) -> Option<BlockProbe> {
     loop {
-        let step = cache.with_entry(key, None, |index, entry| {
+        let step = cache.with_entry(key, *hint, |index, entry| {
+            if *hint != Some(index) {
+                *hint = Some(index);
+            }
             let block = &entry.value;
             // Epoch 0 is RETIRED_EPOCH, never a live epoch: a block stamped 0
             // must still pay the comparison.
-            let fresh = epoch != RETIRED_EPOCH && entry.verified_epoch.load(Ordering::Acquire) == epoch;
+            let verified = entry.verified_epoch.load(Ordering::Acquire);
+            let fresh = epoch != RETIRED_EPOCH && verified == epoch;
             if !fresh {
                 match memory.hot_image_code_matches(block.start, &block.source) {
                     None => return ProbeStep::Check(index, block.clone()),
@@ -966,7 +1077,9 @@ fn probe_block<K: BlockCacheKey>(
                     Some(true) => {}
                 }
             }
-            entry.restamp(stamp, (!fresh).then_some(epoch));
+            // A newer sibling stamp still requires our byte comparison, but
+            // fetch_max cannot advance it. Avoid taking write ownership.
+            entry.restamp(stamp, (verified < epoch).then_some(epoch));
             if !block.links.is_null() {
                 // SAFETY: the link record belongs to the shared arena and
                 // this entry is still published. The stamp is an atomic
@@ -987,42 +1100,46 @@ fn probe_block<K: BlockCacheKey>(
             ProbeStep::Settled(probe) => return Some(probe),
             ProbeStep::Check(index, cached) => (index, cached),
         };
-        let current = cached.is_current(memory);
-        let restamped = cache.with_entry(key, Some(index), |_, entry| {
-            let block = &entry.value;
-            // Only the entry that was just checked may inherit the result:
-            // a concurrent translation has its own source allocation.
-            if block.code != cached.code || !std::sync::Arc::ptr_eq(&block.source, &cached.source) {
-                return false;
-            }
-            // Never lower a stamp: a sibling may have verified in a newer
-            // epoch between the snapshot and this pass.
-            entry.restamp(stamp, current.then_some(epoch));
-            if current && !block.links.is_null() {
-                // SAFETY: as above.
-                let target = unsafe { std::ptr::addr_of_mut!((*block.links).target) };
-                stamp_link_epoch(target, epoch);
-            }
-            true
-        });
-        if restamped == Some(true) {
-            return Some(if current {
-                BlockProbe::Hit {
-                    code: cached.code,
-                    links: cached.links,
-                    source_len: cached.source.len(),
-                    native_bytes: cached.native_bytes,
-                    compared: true,
-                }
-            } else {
-                BlockProbe::Stale {
-                    links: cached.links,
-                }
-            });
+        if let Some(result) = verify_snapshot(cache, key, index, cached, memory, epoch, stamp) {
+            return Some(result);
         }
-        // The entry changed while it was being verified: probe the one
-        // published now instead.
     }
+}
+
+// None means publication changed during verification: retry the current entry.
+#[inline]
+fn verify_snapshot<K: BlockCacheKey>(
+    cache: &SharedBlockCache<K, CachedBlock>,
+    key: &K,
+    index: usize,
+    cached: CachedBlock,
+    memory: &GuestMemory,
+    epoch: u64,
+    stamp: u64,
+) -> Option<BlockProbe> {
+    let current = cached.is_current(memory);
+    cache.with_entry(key, Some(index), |_, entry| {
+        let block = &entry.value;
+        if block.code != cached.code || !std::sync::Arc::ptr_eq(&block.source, &cached.source) {
+            return None;
+        }
+        entry.restamp(stamp, current.then_some(epoch));
+        if !current {
+            return Some(BlockProbe::Stale { links: block.links });
+        }
+        if !block.links.is_null() {
+            // SAFETY: the matching entry is still published under the shard lock.
+            let target = unsafe { std::ptr::addr_of_mut!((*block.links).target) };
+            stamp_link_epoch(target, epoch);
+        }
+        Some(BlockProbe::Hit {
+            code: block.code,
+            links: block.links,
+            source_len: block.source.len(),
+            native_bytes: block.native_bytes,
+            compared: true,
+        })
+    })?
 }
 
 #[cfg(test)]
@@ -1040,6 +1157,101 @@ mod shared_block_cache_tests {
             verified_epoch: RETIRED_EPOCH,
             last_used: 0,
         }
+    }
+
+    #[test]
+    fn hinted_selection_tracks_sibling_publication_and_drop() {
+        let mut cache = SharedBlockCache::new();
+        let mut memory = GuestMemory::new();
+        let rip = 0x1000u64;
+        memory
+            .map_region_with_data(rip, 1, MemoryPermissions::READ_WRITE_EXECUTE, &[0x90])
+            .unwrap();
+        cache.insert(rip, cached_block(rip, &[0x90]));
+        let mut hint = None;
+        assert!(matches!(
+            cache.probe_selection(rip, &memory, 7, 1, &mut hint),
+            Some(BlockProbe::Hit { compared: true, .. })
+        ));
+        assert!(hint.is_some());
+        let sibling = cache.clone();
+        assert!(matches!(
+            cache.probe_selection(rip, &memory, 7, 2, &mut hint),
+            Some(BlockProbe::Hit {
+                compared: false,
+                ..
+            })
+        ));
+        assert_eq!(sibling.get(&rip).unwrap().stamps(), (2, 7));
+        sibling.insert(rip, cached_block(rip, &[0xcc]));
+        assert!(matches!(
+            cache.probe_selection(rip, &memory, 7, 3, &mut hint),
+            Some(BlockProbe::Stale { .. })
+        ));
+        sibling.insert(rip, cached_block(rip, &[0x90]));
+        drop(sibling);
+        assert!(matches!(
+            cache.probe_selection(rip, &memory, 8, 4, &mut hint),
+            Some(BlockProbe::Hit { compared: true, .. })
+        ));
+        assert_eq!(cache.get(&rip).unwrap().stamps(), (4, 8));
+    }
+
+    #[test]
+    fn recurring_selection_rechecks_replaced_and_drained_slots() {
+        let mut hints = SelectionHints::default();
+        let cache = SharedBlockCache::new();
+        let sibling = cache.clone();
+        let mut memory = GuestMemory::new();
+        let rip = 0x1000u64;
+        memory
+            .map_region_with_data(rip, 1, MemoryPermissions::READ_WRITE_EXECUTE, &[0x90])
+            .unwrap();
+        cache.insert(rip, cached_block(rip, &[0x90]));
+        let mut select = |stamp| probe_with_hint(&cache, &rip, &memory, 7, stamp, hints.slot(rip));
+        assert!(matches!(
+            select(1),
+            Some(BlockProbe::Hit { compared: true, .. })
+        ));
+        assert!(matches!(
+            select(2),
+            Some(BlockProbe::Hit {
+                compared: false,
+                ..
+            })
+        ));
+        assert_eq!(cache.get(&rip).unwrap().stamps(), (2, 7));
+        sibling.insert(rip, cached_block(rip, &[0xcc]));
+        assert!(matches!(select(3), Some(BlockProbe::Stale { .. })));
+        assert_eq!(sibling.drain_entries()[0].1.stamps(), (3, RETIRED_EPOCH));
+        assert!(select(4).is_none());
+        assert!(hints.slot(rip).is_some());
+        assert!(hints.slot(rip + SELECTION_HINTS as u64).is_none());
+    }
+
+    #[test]
+    fn selection_hashes_each_budget_key_once_even_with_a_stale_hint() {
+        #[derive(Clone, Copy, PartialEq)]
+        struct Key(u64, usize);
+        static HASHES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        impl BlockCacheKey for Key {
+            fn fx_hash(self) -> u64 {
+                HASHES.fetch_add(1, Ordering::Relaxed);
+                // Force both budgets into the same probe chain.
+                self.0.fx_hash()
+            }
+        }
+
+        let cache = SharedBlockCache::new();
+        cache.insert(Key(4096, 1), 11u64);
+        cache.insert(Key(4096, 2), 22u64);
+        HASHES.store(0, Ordering::Relaxed);
+        let slot = cache.with_entry(&Key(4096, 1), None, |slot, _| slot);
+        assert!(slot.is_some());
+        assert_eq!(HASHES.load(Ordering::Relaxed), 1);
+        let value = cache.with_entry(&Key(4096, 2), slot, |_, entry| entry.value);
+        assert_eq!(value, Some(22));
+        assert_eq!(HASHES.load(Ordering::Relaxed), 2);
     }
 
     #[test]
@@ -1113,6 +1325,101 @@ mod shared_block_cache_tests {
         for (key, value) in published {
             assert_eq!(cache.get(&key), Some(value));
         }
+    }
+
+    #[test]
+    fn stale_snapshot_cannot_stamp_a_replacement_at_the_same_code_address() {
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(0x1000, 1, MemoryPermissions::READ_EXECUTE, &[0x90])
+            .unwrap();
+        let cache = SharedBlockCache::<u64, CachedBlock>::new();
+        let old = cached_block(0x1000, &[0x90]);
+        cache.insert(0x1000, old.clone());
+        let index = cache.with_entry(&0x1000, None, |i, _| i).unwrap();
+        cache.insert(0x1000, cached_block(0x1000, &[0xcc]));
+        let before = cache.get(&0x1000).unwrap().stamps();
+        assert!(verify_snapshot(&cache, &0x1000, index, old, &memory, 9, 22).is_none());
+        assert_eq!(cache.get(&0x1000).unwrap().stamps(), before);
+    }
+
+    #[test]
+    fn hinted_image_hit_rechecks_replacement_in_a_new_epoch() {
+        let rip = 0x1000u64;
+        let image = |byte| {
+            let mut memory = GuestMemory::new();
+            memory
+                .map_region_with_data(rip, 1, MemoryPermissions::READ_EXECUTE, &[byte])
+                .unwrap();
+            memory
+        };
+        let mut cache = SharedBlockCache::new();
+        cache.insert(rip, cached_block(rip, &[0x90]));
+        let mut hints = SelectionHints::default();
+        let hint = hints.slot(rip);
+        assert!(matches!(
+            cache.probe_selection(rip, &image(0x90), 1, 1, hint),
+            Some(BlockProbe::Hit { compared: true, .. })
+        ));
+        assert!(matches!(
+            cache.probe_selection(rip, &image(0xcc), 2, 2, hint),
+            Some(BlockProbe::Stale { .. })
+        ));
+        assert_eq!(cache.get(&rip).unwrap().stamps(), (2, 1));
+    }
+
+    #[test]
+    fn older_epoch_rechecks_image_without_replacing_newer_stamp() {
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(0x1000, 1, MemoryPermissions::READ_EXECUTE, &[0x90])
+            .unwrap();
+        let cache = SharedBlockCache::<u64, CachedBlock>::new();
+        let mut block = cached_block(0x1000, &[0x90]);
+        block.verified_epoch = 12;
+        cache.insert(0x1000, block);
+        assert!(matches!(
+            probe_block(&cache, &0x1000, &memory, 8, 100),
+            Some(BlockProbe::Hit { compared: true, .. })
+        ));
+        assert_eq!(cache.get(&0x1000).unwrap().stamps(), (100, 12));
+    }
+
+    #[test]
+    fn trailing_sibling_stamp_still_verifies_new_epoch() {
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(0x1000, 1, MemoryPermissions::READ_WRITE_EXECUTE, &[0x90])
+            .unwrap();
+        let cache = SharedBlockCache::<u64, CachedBlock>::new();
+        let mut block = cached_block(0x1000, &[0x90]);
+        block.last_used = 100;
+        block.verified_epoch = 7;
+        cache.insert(0x1000, block);
+        let sibling = cache.clone();
+        drop(cache);
+
+        assert!(matches!(
+            probe_block(&sibling, &0x1000, &memory, 8, 1),
+            Some(BlockProbe::Hit { compared: true, .. })
+        ));
+        assert_eq!(sibling.get(&0x1000).unwrap().stamps(), (100, 8));
+        memory.write_bytes(0x1000, &[0xcc]).unwrap();
+        assert!(matches!(
+            probe_block(&sibling, &0x1000, &memory, 9, 2),
+            Some(BlockProbe::Stale { .. })
+        ));
+        assert_eq!(sibling.get(&0x1000).unwrap().stamps(), (100, 8));
+    }
+
+    #[test]
+    fn equal_access_stamp_does_not_suppress_epoch_publication() {
+        let entry = Stamped::new(cached_block(0x1000, &[0x90]));
+        entry.restamp(12, Some(7));
+        entry.restamp(12, Some(8));
+        assert_eq!(entry.merged().stamps(), (12, 8));
+        entry.restamp(13, Some(7));
+        assert_eq!(entry.into_value().stamps(), (13, 8));
     }
 
     #[test]

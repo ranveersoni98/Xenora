@@ -250,8 +250,15 @@ impl GraphicsContext {
                         Descriptor::Srv { resource: named, .. }
                             | Descriptor::RawBufferSrv { resource: named, .. }
                             | Descriptor::R16UintBufferSrv { resource: named, .. }
+                            | Descriptor::R32UintBufferSrv { resource: named, .. }
+                            | Descriptor::R8UintBufferSrv { resource: named, .. }
+                            | Descriptor::TypedBufferSrv { resource: named, .. }
+                            | Descriptor::TypedBufferUav { resource: named, .. }
                             | Descriptor::PhoenixV17MsaaSrv { resource: named, .. }
                             | Descriptor::LargeTextureSrv { resource: named, .. }
+                            | Descriptor::SharedExponentSrv { resource: named }
+                            | Descriptor::R32Float1DView { resource: named, .. }
+                            | Descriptor::Rg16FloatVolumeView { resource: named, .. }
                             | Descriptor::RawBufferUav { resource: named, .. }
                             | Descriptor::Cbv { resource: named, .. }
                             | Descriptor::Uav { resource: named, .. }

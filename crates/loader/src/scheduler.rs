@@ -3198,6 +3198,8 @@ impl Scheduler {
         }
         self.state.set_direct_bodies(true);
         let _direct_guard = DirectBodiesGuard(&self.state);
+        let windows = crate::dbt::windows::Report::from_env();
+        let _main_windows = windows.as_ref().map(|report| report.attach());
 
         let shutdown = Arc::new(AtomicBool::new(false));
         let total_instructions = Arc::new(AtomicUsize::new(0));
@@ -3237,30 +3239,8 @@ impl Scheduler {
                 if table.pending_direct.is_empty() {
                     return;
                 }
-                let ids: Vec<u32> = table
-                    .pending_direct
-                    .iter()
-                    .copied()
-                    .filter(|&id| id != main_id)
-                    .collect();
-                let mut ready = Vec::new();
-                for id in ids {
-                    let Some(thread) = table.threads.get_mut(&id) else {
-                        continue;
-                    };
-                    if thread.exit.is_some()
-                        || thread.suspend != 0
-                        || !matches!(thread.run, RunState::Ready)
-                    {
-                        continue;
-                    }
-                    let Some(cpu) = thread.cpu.take() else {
-                        continue;
-                    };
-                    *spawned += 1;
-                    ready.push((id, cpu, thread.attach_cutoff.take()));
-                    table.pending_direct.remove(&id);
-                }
+                let ready = take_direct_workers(&mut table, main_id);
+                *spawned += ready.len();
                 if !ready.is_empty() {
                     let active = table.threads.len();
                     peak_threads.fetch_max(active, Ordering::Relaxed);
@@ -3274,6 +3254,7 @@ impl Scheduler {
                     .expect("direct rip samples")
                     .insert(id, std::sync::Arc::clone(&rip_slot));
                 let child_engine = engine_src.sibling();
+                let worker_windows = windows.clone();
                 let state = Arc::clone(state);
                 let shutdown = Arc::clone(shutdown);
                 let total_instructions = Arc::clone(total_instructions);
@@ -3284,6 +3265,7 @@ impl Scheduler {
                     .stack_size(2 * 1024 * 1024);
                 let handle = builder
                     .spawn(move || {
+                        let _windows = worker_windows.as_ref().map(|report| report.attach());
                         let mut engine = child_engine;
                         let catalog = engine.import_registry.as_ref().map(|r| r.module_catalog.clone());
                         let modules = catalog.as_ref().and_then(|c| c.get());
@@ -3336,7 +3318,7 @@ impl Scheduler {
                                     std::thread::yield_now();
                                     continue;
                                 };
-                                let step = access.with_exclusive(|memory| {
+                                let step = access.measured_exclusive(crate::dbt::windows::Source::ThreadNotification, |memory| {
                                     if notification.is_none() {
                                         let calls = modules.begin_thread_notification_overlapping(cutoff.take())?;
                                         if !calls.is_empty() {
@@ -3397,7 +3379,7 @@ impl Scheduler {
                                 let Ok(mut access) = crate::dbt::GuestAccess::shared(mem_ref) else {
                                     continue;
                                 };
-                                if let Some(Err(reason)) = access.with_exclusive(|memory| {
+                                if let Some(Err(reason)) = access.measured_exclusive(crate::dbt::windows::Source::WorkerExit, |memory| {
                                     prepare_worker_exit(engine.import_registry.as_deref(), &mut cpu, memory, code)
                                 }) {
                                     worker_stop.lock().expect("direct worker stop").get_or_insert(
@@ -3737,6 +3719,10 @@ impl Scheduler {
         let handles = std::mem::take(&mut *spawned_handles.lock().expect("direct handles"));
         for handle in handles {
             let _ = handle.join();
+        }
+        drop(_main_windows);
+        if let Some(report) = windows {
+            report.print(main_engine.import_registry.as_deref());
         }
         let finished = std::mem::take(&mut *exited.lock().expect("direct exited"));
         // Workers have stopped, but their stacks still exist until end_direct_thread.
@@ -10263,6 +10249,30 @@ fn park_blocked_slice(
     park_blocked_slice_with_backstop(state, id, shutdown, held_lock, word, HOST_PARK_BACKSTOP);
 }
 
+// Walk in thread-id order without allocating an ID snapshot every turn
+// while a suspended worker waits for its first resume.
+fn take_direct_workers(
+    table: &mut crate::services::threads::ThreadTable,
+    main_id: u32,
+) -> Vec<(u32, CpuState, Option<u64>)> {
+    let mut ready = Vec::new();
+    let threads = &mut table.threads;
+    table.pending_direct.retain(|&id| {
+        if id != main_id
+            && let Some(thread) = threads.get_mut(&id)
+            && thread.exit.is_none()
+            && thread.suspend == 0
+            && matches!(thread.run, RunState::Ready)
+            && let Some(cpu) = thread.cpu.take()
+        {
+            ready.push((id, cpu, thread.attach_cutoff.take()));
+            return false;
+        }
+        true
+    });
+    ready
+}
+
 fn set_direct_blocked(table: &mut crate::services::threads::ThreadTable, id: u32, blocked: bool) {
     let ticket = blocked.then(|| table.ticket());
     if let Some(thread) = table.threads.get_mut(&id)
@@ -10283,6 +10293,19 @@ fn resume_direct_thread(state: &ServicesState, id: u32) {
 
 /// [`park_blocked_slice`] with an injectable backstop, so the rescue can be
 /// tested without waiting a real second.
+// Only these waits expose a non-consuming readiness check for the specific
+// resource behind a global wake. NotReady also covers opaque imports.
+fn direct_reprobe(probe: crate::services::threads::WaitProbe) -> bool {
+    use crate::services::threads::WaitProbe;
+    matches!(
+        probe,
+        WaitProbe::Section { .. }
+            | WaitProbe::Srw { .. }
+            | WaitProbe::InitOnce { .. }
+            | WaitProbe::Condition { .. }
+    )
+}
+
 pub(crate) fn park_blocked_slice_with_backstop(
     state: &ServicesState,
     id: u32,
@@ -10298,7 +10321,7 @@ pub(crate) fn park_blocked_slice_with_backstop(
             return;
         }
         let now = state.clock.performance_count();
-        let (probe, rescued, deadline, direct_sleep) = {
+        let (probe, rescued, deadline, direct, direct_sleep) = {
             let mut table = state.threads.lock().expect("guest thread table");
             let Some(thread) = table.threads.get(&id) else {
                 return;
@@ -10309,11 +10332,16 @@ pub(crate) fn park_blocked_slice_with_backstop(
             // A rescue requested by another parked slice's backstop: wake
             // this slice for its recheck instead of trusting a park that
             // was already sampled as tried at this wake generation.
+            let direct = table.direct_bodies();
+            if direct && (thread.exit.is_some() || thread.suspend != 0) {
+                return;
+            }
             (
                 table.wait_probe_snapshot(id, now),
                 table.take_park_rescue(id),
                 table.pending_deadline(id),
-                table.direct_bodies() && table.cix_defer_sleep(id, now),
+                direct,
+                direct && table.cix_defer_sleep(id, now),
             )
         };
         if rescued {
@@ -10383,6 +10411,22 @@ pub(crate) fn park_blocked_slice_with_backstop(
                 // the signal path notifies under the object lock, so a release
                 // reaches this worker without a scheduler turn. Other wait
                 // shapes keep the process-wide park.
+                if direct && direct_reprobe(probe) {
+                    // These probes exclude object sets. Keep the generation
+                    // sampled before the probe across enqueue, then recheck
+                    // ownership, ticket order or condition phase before
+                    // replaying the import. Noise cannot renew the pump bound.
+                    let left = timeout.min(backstop.saturating_sub(started.elapsed()));
+                    if left.is_zero() {
+                        return;
+                    }
+                    let observed = crate::host_threads::park_wait(generation, Some(left));
+                    if observed != generation && started.elapsed() < backstop {
+                        generation = observed;
+                        continue;
+                    }
+                    return;
+                }
                 if !crate::services::park_on_object_wait(state, id, shutdown, timeout) {
                     generation = crate::host_threads::park_wait(generation, Some(timeout));
                 }
@@ -10390,7 +10434,10 @@ pub(crate) fn park_blocked_slice_with_backstop(
         }
         // A direct body owns the retry itself. Return after one bounded park
         // so the main body can pump services even for an infinite wait.
-        if state.direct_bodies() {
+        // DirectBodiesGuard outlives all worker joins. Reuse the locked
+        // snapshot on direct wakes; resume_direct_thread locks again to
+        // check the current exit and run state. Keep the cooperative recheck.
+        if direct || state.direct_bodies() {
             return;
         }
         // Owner rescue, once per backstop: the slice itself parked owning a
@@ -11822,6 +11869,100 @@ mod park_rescue_tests {
             rescue_chain_head(0, endless),
             RescueChain::Head(PARK_RESCUE_CHAIN_MAX as u32)
         );
+    }
+
+    #[test]
+    fn direct_reprobe_requires_a_specific_resource() {
+        use crate::services::threads::WaitProbe;
+        assert!(super::direct_reprobe(WaitProbe::Section { lock: 1, teb: 2 }));
+        assert!(super::direct_reprobe(WaitProbe::InitOnce { once: 1 }));
+        assert!(super::direct_reprobe(WaitProbe::Condition {
+            variable: 1,
+            lock: 2,
+            teb: 3,
+            deadline: Some(4),
+        }));
+        // Includes pending wait-any and wait-all sets: keep registration
+        // on every member, even if none is currently signaled.
+        assert!(!super::direct_reprobe(WaitProbe::NotReady));
+        assert!(!super::direct_reprobe(WaitProbe::Ready));
+    }
+
+    #[test]
+    fn direct_park_returns_for_retry_before_resume() {
+        let (state, id) = parked_state();
+        state.set_direct_bodies(true);
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let worker_state = Arc::clone(&state);
+        let stop = Arc::clone(&shutdown);
+        let worker = std::thread::spawn(move || {
+            park_blocked_slice_with_backstop(
+                &worker_state,
+                id,
+                &stop,
+                None,
+                None,
+                Duration::from_millis(8),
+            );
+            sender.send(()).unwrap();
+        });
+        let returned = receiver.recv_timeout(Duration::from_secs(5));
+        shutdown.store(true, Ordering::Release);
+        crate::host_threads::notify_wait_park();
+        worker.join().unwrap();
+        returned.expect("direct park should return without an owner or shutdown");
+        assert_eq!(
+            state.threads.lock().unwrap().threads[&id].run,
+            crate::services::threads::RunState::Blocked(1)
+        );
+        super::resume_direct_thread(&state, id);
+        assert_eq!(
+            state.threads.lock().unwrap().threads[&id].run,
+            crate::services::threads::RunState::Ready
+        );
+    }
+
+    #[test]
+    fn direct_handoff_keeps_blocked_suspended_and_main_threads_pending() {
+        let (state, id) = parked_state();
+        let mut table = state.threads.lock().unwrap();
+        table.pending_direct.insert(id);
+        let worker_main = id.wrapping_add(1);
+        let thread = table.threads.get_mut(&id).unwrap();
+        thread.cpu = Some(CpuState::new(0x1000, 0x2000));
+        thread.attach_cutoff = Some(7);
+        assert!(super::take_direct_workers(&mut table, worker_main).is_empty());
+        let thread = table.threads.get_mut(&id).unwrap();
+        thread.run = crate::services::threads::RunState::Ready;
+        thread.suspend = 1;
+        assert!(super::take_direct_workers(&mut table, worker_main).is_empty());
+        table.threads.get_mut(&id).unwrap().suspend = 0;
+        assert!(super::take_direct_workers(&mut table, id).is_empty());
+        let ready = super::take_direct_workers(&mut table, worker_main);
+        assert_eq!(ready.len(), 1);
+        assert_eq!(
+            (ready[0].0, ready[0].1.rip, ready[0].2),
+            (id, 0x1000, Some(7))
+        );
+        assert!(!table.pending_direct.contains(&id));
+        assert!(table.threads[&id].cpu.is_none());
+        assert!(table.threads[&id].attach_cutoff.is_none());
+    }
+
+    #[test]
+    fn direct_resume_preserves_exit_during_park() {
+        let (state, id) = parked_state();
+        state.set_direct_bodies(true);
+        {
+            let mut table = state.threads.lock().unwrap();
+            table.threads.get_mut(&id).unwrap().exit = Some(42);
+        }
+        super::resume_direct_thread(&state, id);
+        let table = state.threads.lock().unwrap();
+        let thread = &table.threads[&id];
+        assert_eq!(thread.exit, Some(42));
+        assert_eq!(thread.run, crate::services::threads::RunState::Blocked(1));
     }
 
     #[test]

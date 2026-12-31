@@ -528,6 +528,12 @@ pub fn register_standard_services(registry: &mut ImportRegistry, state: Arc<Serv
     registry.set_shared_handler(KERNEL32, "ReleaseSemaphore", move |args, cpu, mem| {
         events::release_semaphore_shared(&s, mem, cpu.gs_base, args.rcx, args.rdx as i32, args.r8)
     });
+    // The handle is register-only. The typed release holds the object and
+    // waitable locks through the final wake and never accesses guest memory.
+    let s = state.clone();
+    registry.set_shared_handler(KERNEL32, "ReleaseMutex", move |args, cpu, _| {
+        events::release_mutex_typed(&s, cpu.gs_base, args.rcx)
+    });
     let s = state.clone();
     registry.set_shared_handler(KERNEL32, "WaitForSingleObject", move |args, cpu, mem| {
         events::trace_shared_wait(&s, cpu, mem, args.rcx, args.rdx as u32);

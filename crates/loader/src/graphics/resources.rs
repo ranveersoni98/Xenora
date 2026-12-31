@@ -697,6 +697,67 @@ impl GraphicsContext {
         }
     }
 
+    /// Retain placement and lifetime metadata for float textures. Keep the
+    /// software texture format absent: a 2D sampler cannot read these bytes.
+    pub(crate) fn place_float_texture_metadata(
+        &mut self,
+        device: GraphicsHandle,
+        desc: ResourceDesc,
+        base: u64,
+        bytes: u64,
+        dxgi_format: u32,
+    ) -> Result<GraphicsHandle, GraphicsError> {
+        if !self.devices.contains_key(&device) {
+            return Err(GraphicsError::InvalidDeviceHandle);
+        }
+        let end = base.checked_add(bytes).ok_or(GraphicsError::InvalidGpuAddress)?;
+        let supported = match (desc.dimension, dxgi_format) {
+            (ResourceDimension::Texture3D, 10 | 34) => true,
+            (ResourceDimension::Texture1D, 41) => desc.width == 4096 && desc.height == 1
+                && desc.depth_or_array_size == 1 && bytes == 65536 && base % 65536 == 0,
+            _ => false,
+        };
+        if !supported
+            || desc.mip_levels != 1
+            || base == 0
+            || base % 4096 != 0
+            || bytes == 0
+            || bytes > 128 * 1024 * 1024
+        {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        let overlaps = |start: u64, len: u64| start < end && base < start.saturating_add(len);
+        if self.resources.values().any(|r| {
+            r.device == device && r.guest_backing_addr.is_some_and(|p| overlaps(p, r.shadow_len))
+        }) || self.phoenix_v16_msaa.values().any(|r| {
+            r.device == device && overlaps(r.desc.base, r.desc.bytes)
+        }) {
+            return Err(GraphicsError::Unsupported("volume aliases an existing resource"));
+        }
+        let handle = self.allocate_handle();
+        self.resources.insert(handle, GraphicsResource {
+            handle, device, desc,
+            state: ResourceStates::UNORDERED_ACCESS,
+            guest_backing_addr: Some(base),
+            guest_borrowed: false,
+            data: Vec::new(),
+            shadow_len: bytes,
+            texture_format: None,
+            rendered_epoch: 0,
+            guest_write_epoch: 0,
+            phoenix_v36_4_clear_epoch: 0,
+            presented_epoch: 0,
+            presented_guest_epoch: 0,
+            draw_count_since_present: 0,
+            explicit_clear_since_present: false,
+            last_submitted_ns: 0,
+            last_gpu_completed_ns: 0,
+            dxgi_format,
+        });
+        self.bump_range_table_version();
+        Ok(handle)
+    }
+
     pub fn create_committed_resource(
         &mut self,
         device: GraphicsHandle,
@@ -756,6 +817,12 @@ impl GraphicsContext {
             let stop = base
                 .checked_add(size as u64)
                 .ok_or(GraphicsError::InvalidGpuAddress)?;
+            if self.resources.values().any(|r| {
+                r.device == device && r.desc.dimension == ResourceDimension::Texture3D
+                    && r.guest_backing_addr.is_some_and(|p| p < stop && base < p.saturating_add(r.shadow_len))
+            }) {
+                return Err(GraphicsError::Unsupported("resource overlaps placed volume"));
+            }
             if self.phoenix_v16_msaa.values().any(|r| {
                 r.device == device && base < r.desc.base + r.desc.bytes && r.desc.base < stop
             }) {

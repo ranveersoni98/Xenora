@@ -496,10 +496,22 @@ enum AllocationKind {
 // absent backing pages read as zero. Clone owns independent page copies.
 const W49_PAGE: usize = 4096;
 
+/// Reduce one block without a separate comparison call or zero buffer.
+/// Every byte contributes, including alpha and unaligned edge lanes.
+#[inline]
+pub(crate) fn block_has_data(block: &[u8; 128]) -> bool {
+    block
+        .as_chunks::<16>()
+        .0
+        .iter()
+        .fold(0u128, |bits, lane| bits | u128::from_ne_bytes(*lane))
+        != 0
+}
+
 /// Compare long zero runs in bulk, retaining early exit for short writes
 /// and pages that start with data. Both sparse stores split at page edges.
 #[inline]
-fn page_has_data(bytes: &[u8]) -> bool {
+pub(crate) fn page_has_data(bytes: &[u8]) -> bool {
     let Some((prefix, rest)) = bytes.split_first_chunk::<32>() else {
         return bytes.iter().any(|&b| b != 0);
     };
@@ -510,10 +522,25 @@ fn page_has_data(bytes: &[u8]) -> bool {
     // leaves data near the start of an otherwise large physical page.
     let (groups, tail) = rest.as_chunks::<128>();
     let (words, tail) = tail.as_chunks::<8>();
-    groups.iter().any(|group| *group != [0; 128])
+    groups.iter().any(block_has_data)
         || words.iter().any(|word| *word != [0; 8])
         || tail.iter().any(|&b| b != 0)
 }
+
+#[test]
+fn zero_scan_detects_every_byte_in_unaligned_blocks_and_tails() {
+    let mut bytes = [0u8; 4097];
+    for len in [0, 1, 31, 32, 33, 127, 128, 159, 160, 161, 295, 4096] {
+        let span = &mut bytes[1..1 + len];
+        assert!(!page_has_data(span));
+        for index in 0..len {
+            span[index] = 1 << (index % 8);
+            assert!(page_has_data(span), "len={len} index={index}");
+            span[index] = 0;
+        }
+    }
+}
+
 const W49_ALIGN: u64 = 2 * 1024 * 1024;
 const W49_MAX_COMMITTED: u64 = 16 * 1024 * 1024 * 1024;
 const W50_MIB: u64 = 1024 * 1024;

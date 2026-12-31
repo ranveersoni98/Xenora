@@ -2824,6 +2824,7 @@ impl NativeCompute {
                         | 63
                         | 64
                         | 65
+                        | 67
                         | 87
                 )
                 | (false, 2 | 4 | 8, 28)
@@ -2926,6 +2927,7 @@ impl NativeCompute {
                 59 => MTLPixelFormat::R16Sint,
                 63 => MTLPixelFormat::R8Snorm,
                 64 => MTLPixelFormat::R8Sint,
+                67 => MTLPixelFormat::RGB9E5Float,
                 _ => MTLPixelFormat::RGBA8Unorm,
             }
         });
@@ -5560,6 +5562,18 @@ mod staging_readback_tests {
         STAGING_POOL_TEST_LOCK
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    #[test]
+    fn placed_shared_exponent_preserves_native_format() {
+        let gpu = NativeCompute::new().expect("native Metal device");
+        let place = |samples, bytes| {
+            gpu.phoenix_v370_place_typed(1920, 1080, samples, false, bytes, None, 67, 1)
+        };
+        assert!(place(1, 1920 * 1080 * 4 - 1).is_err());
+        assert!(place(2, 0xfe0000).is_err());
+        let placed = place(1, 0x7f0000).expect("shared-exponent placement");
+        assert_eq!(placed._texture.0.pixelFormat(), MTLPixelFormat::RGB9E5Float);
     }
 
     #[test]

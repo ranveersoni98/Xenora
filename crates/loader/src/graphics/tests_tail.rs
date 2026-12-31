@@ -3590,6 +3590,58 @@ fn phoenix_v27_direct_extent_plan() {
 
 #[cfg(test)]
 #[test]
+fn placed_buffer_release_invalidates_only_its_views() {
+    let mut g = GraphicsContext::new();
+    let d = g.create_device().unwrap();
+    let desc = ResourceDesc {
+        dimension: ResourceDimension::Buffer,
+        width: 3072,
+        height: 1,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format_rgba8: false,
+    };
+    let h = g.create_committed_resource(d, desc, ResourceStates::COMMON, Some(0x10000)).unwrap();
+    let heap = g.create_com_descriptor_heap_at(d, 0, 3, true, Some(0x20_000)).unwrap();
+    for offset in [0, 64] {
+        g.create_raw_buffer_unordered_access_view(h, 0, 768, CpuDescriptorHandle(0x20_000 + offset)).unwrap();
+    }
+    g.create_null_constant_buffer_view(CpuDescriptorHandle(0x20_020)).unwrap();
+    assert_eq!(g.destroy_resource(h), Err(GraphicsError::ResourceLifetimeViolation));
+    g.release_placed_buffer(h).unwrap();
+    let slots = &g.descriptor_heaps[&heap.id].slots;
+    assert!(slots.get(0).is_none() && slots.get(2).is_none());
+    assert!(slots.get(1).is_some());
+    assert!(!g.resources.contains_key(&h));
+}
+
+#[cfg(test)]
+#[test]
+fn placed_buffer_release_keeps_recorded_storage_until_list_destruction() {
+    let mut g = GraphicsContext::new();
+    let d = g.create_device().unwrap();
+    let a = g.create_command_allocator(d, CommandListType::Direct).unwrap();
+    let l = g.create_command_list(d, a, CommandListType::Direct).unwrap();
+    let desc = ResourceDesc {
+        dimension: ResourceDimension::Buffer,
+        width: 3072,
+        height: 1,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format_rgba8: false,
+    };
+    let h = g.create_committed_resource(d, desc, ResourceStates::COMMON, Some(0x10000)).unwrap();
+    g.cmd_resource_barrier(l, h, ResourceStates::COMMON, ResourceStates::COPY_SOURCE).unwrap();
+    g.close_command_list(l).unwrap();
+    assert_eq!(g.destroy_resource(h), Err(GraphicsError::ResourceLifetimeViolation));
+    g.release_placed_buffer(h).unwrap();
+    assert!(g.resources.contains_key(&h));
+    g.destroy_command_list(l).unwrap();
+    assert!(!g.resources.contains_key(&h));
+}
+
+#[cfg(test)]
+#[test]
 fn phoenix_v28_live_copy_state_after_barrier() {
     let mut g = GraphicsContext::new();
     let d = g.create_device().unwrap();

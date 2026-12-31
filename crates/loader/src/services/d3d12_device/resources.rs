@@ -843,10 +843,14 @@ fn cxxviii_create_placed_resource_x(
     } else if a.r9 as u32 != u32::MAX {
         Some("initial-layout")
     } else if a.rdx % 64 != 0
-        && !(a.rdx % 16 == 0 && matches!((flags, width), (4, 16 | 48) | (0x20004, 20 | 32 | 80 | 128)))
-        && !(a.rdx % 32 == 0 && flags == 4 && matches!(width, 32 | 1024))
+        && !(a.rdx % 16 == 0
+            && matches!((flags, width), (4, 4 | 8 | 12 | 16 | 48) | (0x20004, 20 | 32 | 80 | 128)))
+        && !(a.rdx % 32 == 0
+            && ((flags == 4 && width != 0 && width % 32 == 0)
+                || (flags == 0x20004 && width == 52)))
     {
-        // Only observed UAV size/flag pairs use sub-64-byte alignment.
+        // Plain UAV spans made of whole 32-byte units can start on a
+        // 32-byte boundary. Smaller alignment exceptions remain explicit.
         // All remaining buffer descriptor and backing checks still apply.
         Some("base-alignment")
     } else if read32(&raw, 0) != 1 {

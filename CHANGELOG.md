@@ -8,6 +8,12 @@ exact revision and known limitations.
 
 ### Changed
 
+- Plain unordered-access buffers made of whole 32-byte units can start on 32-byte boundaries. One to four 32-bit words can use 16-byte alignment. Placement still validates the entire guest span.
+
+- Final placed-buffer release invalidates descriptor-only views and their reverse lookup records. Buffers referenced only by recorded commands retain storage until list reset or destruction. Release failures report reference counts, including structured buffer views.
+
+- Accept the observed 32-byte-aligned placement of 52-byte unordered-access buffers with flags `0x20004`, retaining backing and overlap checks.
+
 - Depth32Float/Stencil8 pipelines validate front and back stencil operations separately and pass both faces to Metal. Invalid comparison and operation codes still reject the pipeline.
 
 - Extended graphics pipelines preserve RG16 float, RG8 normalized and R16 float render targets through native format selection and byte sizing.

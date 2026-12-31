@@ -3040,6 +3040,11 @@ mod phoenix_iv_tests {
         assert_eq!(call(&r, PRIVATE, "ResourceGpuVa", &mut m, [triple, 0, 0, 0]), tail - 32);
         assert_eq!(call(&r, PRIVATE, "Release", &mut m, [triple, 0, 0, 0]), 0);
         for (flags, offset, width, skew) in [
+            (4, 0xa970, 4, 4),
+            (4, 0xa970, 8, 8),
+            (4, 0xa970, 12, 4),
+            (4, 0x8ae0, 3072, 16),
+            (4, 0x8ae0, 96, 16),
             (4, 0xfc60, 32, 16),
             (4, 3 * 65536 - 32, 32, -16i64),
             (4, 0xef60, 1024, 16),
@@ -3047,6 +3052,7 @@ mod phoenix_iv_tests {
             (0x20004, 0x1c20, 80, 8),
             (0x20004, 0xffd0, 20, 8),
             (0x20004, 0xffe0, 32, 8),
+            (0x20004, 0xfe60, 52, 16),
         ] {
             m.write_u32(0x10200 + 48, flags).unwrap();
             m.write_u64(0x10200 + 16, width).unwrap();
@@ -3066,6 +3072,12 @@ mod phoenix_iv_tests {
             assert_eq!(call(&r, PRIVATE, "ResourceGpuVa", &mut m, [ptr, 0, 0, 0]), a.rdx);
             assert_eq!(call(&r, PRIVATE, "Release", &mut m, [ptr, 0, 0, 0]), 0);
         }
+        a.rdx = base + 0x8ae0;
+        m.write_u32(0x10200 + 48, 4).unwrap();
+        m.write_u64(0x10200 + 16, 0x177000).unwrap();
+        // Alignment is accepted, but the full span exceeds this allocation.
+        assert_eq!(cxxviii_create_placed_resource_x(&state, &objects, &a, &mut m, true), Ok(INVALID));
+        assert_eq!(m.read_u64(0x10108), Ok(0));
         m.write_bytes(0x10200, &raw).unwrap();
         a.rdx = base;
         // CXXIX: verify a nonzero substantive field still rejects before

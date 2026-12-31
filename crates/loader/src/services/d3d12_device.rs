@@ -487,7 +487,12 @@ pub(super) fn release(
                     graphics.destroy_fence(object.handle)
                 }
                 Kind::Resource if released_buffers.contains(&cur) => {
-                    graphics.release_swapchain_buffer(object.handle)
+                    graphics.release_recorded_buffer(object.handle)
+                }
+                Kind::Resource if object.cxxviii_placed_desc.is_some()
+                        && object.resource.as_ref().is_some_and(|r|
+                            r.dimension == ResourceDimension::Buffer && r.maps == 0) => {
+                    graphics.release_placed_buffer(object.handle)
                 }
                 Kind::Resource => graphics.destroy_resource(object.handle),
                 Kind::ViewHeap => graphics.destroy_descriptor_heap(object.handle),
@@ -514,7 +519,12 @@ pub(super) fn release(
                 }
             }
             .map_err(|error| {
-                if std::env::var_os("XENORA_GRAPHICS_TRACE").is_some() {
+                if object.kind == Kind::Resource {
+                    eprintln!(
+                        "[graphics-release] object={cur:#x} handle={:?} refs={:?} error={error:?}",
+                        object.handle, graphics.resource_references(object.handle)
+                    );
+                } else if std::env::var_os("XENORA_GRAPHICS_TRACE").is_some() {
                     eprintln!(
                         "[graphics-release] handle={:?} error={error:?}",
                         object.handle

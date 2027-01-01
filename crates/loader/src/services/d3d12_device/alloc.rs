@@ -15,12 +15,14 @@ fn dxgi_bytes_per_texel(fmt: u32) -> u64 {
     }
 }
 
-// AMD AddrLib Gfx10Lib::Block4K_Log2_3d indices 2 and 3.
+// AMD AddrLib Gfx10Lib::Block4K_Log2_3d indexed by log2(bytes per texel).
 // Allocation metadata only: this does not define intra-block addressing.
-fn float16_volume_allocation(raw: &[u8; 56]) -> Option<(u64, u64)> {
-    let block_height = match read32(raw, 32) {
-        10 => 8,
-        34 => 16,
+fn tiled_volume_allocation(raw: &[u8; 56]) -> Option<(u64, u64)> {
+    let [bw, bh, bd] = match read32(raw, 32) {
+        62 => [16, 16, 16],
+        57 => [8, 16, 16],
+        34 | 42 => [8, 16, 8],
+        10 => [8, 8, 8],
         _ => return None,
     };
     if read32(raw, 0) != 4
@@ -34,9 +36,9 @@ fn float16_volume_allocation(raw: &[u8; 56]) -> Option<(u64, u64)> {
     }
     let mut bytes = 4096u64;
     for (extent, block) in [
-        (read64(raw, 16), 8),
-        (u64::from(read32(raw, 24)), block_height),
-        (u64::from(read16(raw, 28)), 8),
+        (read64(raw, 16), bw),
+        (u64::from(read32(raw, 24)), bh),
+        (u64::from(read16(raw, 28)), bd),
     ] {
         if !(1..=2048).contains(&extent) {
             return None;
@@ -44,6 +46,32 @@ fn float16_volume_allocation(raw: &[u8; 56]) -> Option<(u64, u64)> {
         bytes = bytes.checked_mul(extent.div_ceil(block))?;
     }
     Some((bytes, 4096))
+}
+
+#[test]
+fn r32_uint_volume_allocation_pads_five_depth_blocks() {
+    let mut raw = [0; 56];
+    for (offset, value) in [
+        (0, 4u32), (16, 8), (24, 8), (28, 0x10028), (32, 42),
+        (36, 1), (44, 0x105), (48, 0x300004),
+    ] {
+        raw[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    for alignment in [0u64, 4096] {
+        raw[8..16].copy_from_slice(&alignment.to_le_bytes());
+        assert_eq!(phoenix_v11_shape(&raw), Some((20480, 4096)));
+        assert_eq!(resource_desc_size(&raw), 20480);
+    }
+    for (format, bytes) in [(62, 12288), (57, 12288)] {
+        raw[32] = format;
+        assert_eq!(phoenix_v11_shape(&raw), Some((bytes, 4096)));
+        raw[16] = 9;
+        assert_eq!(resource_desc_size(&raw), if format == 62 { 12288 } else { 24576 });
+        raw[16] = 8;
+    }
+    raw[32] = 42;
+    raw[30] = 2;
+    assert_eq!(phoenix_v11_shape(&raw), None);
 }
 
 #[test]
@@ -86,7 +114,7 @@ fn rgba16f_volume_rounds_each_axis_to_a_whole_block() {
 }
 
 fn resource_desc_size(raw: &[u8; 56]) -> u64 {
-    if let Some((bytes, _)) = float16_volume_allocation(raw) {
+    if let Some((bytes, _)) = tiled_volume_allocation(raw) {
         return bytes;
     }
     if super::xg_linear_computer::experimental_xg_enabled() {
@@ -374,7 +402,7 @@ fn phoenix_msaa_console_shape(raw: &[u8; 56]) -> Option<(u64, u64)> {
 // is allocation metadata, NOT an allocation, resource, GPU binding or PSO.
 // 72-byte DESC1 records, 24-byte {offset, alignment, size} records.
 fn phoenix_v11_shape(raw: &[u8; 56]) -> Option<(u64, u64)> {
-    if let Some(shape) = float16_volume_allocation(raw) {
+    if let Some(shape) = tiled_volume_allocation(raw) {
         return Some(shape);
     }
     let dim = read32(raw, 0);

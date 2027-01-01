@@ -2829,6 +2829,30 @@ mod phoenix_iv_tests {
             assert_eq!(call(&r, PRIVATE, "Release", &mut m, [ptr, 0, 0, 0]), 0);
             assert_eq!(m.read_u64(base), Ok(123));
         }
+        let mut uint_volume = raw;
+        for (offset, value) in [(8, 4096u32), (16, 8), (24, 8), (28, 0x10028), (32, 42)] {
+            uint_volume[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        m.write_bytes(0x8200, &uint_volume).unwrap();
+        assert_eq!(place(&mut m, base, 3), 0);
+        let ptr = m.read_u64(0x8108).unwrap();
+        assert_eq!(objects.lock().unwrap().0[&ptr].resource.as_ref().unwrap().bytes, 20480);
+        m.write_u64(0x8310, 0x20800).unwrap();
+        let volume_heap = Win64Args { r9: 0x8370, ..heap };
+        new_rtv_heap_inner(&state, &objects, &[0; 11], &volume_heap, &mut m, HeapLayout::Extended32).unwrap();
+        m.write_u32(0x8400, 42).unwrap();
+        m.write_u32(0x8410, 40).unwrap();
+        m.write_u64(0x8028, 0x20800).unwrap();
+        let uav = Win64Args { rcx: device, rdx: ptr, r8: 0, r9: 0x8400, rsp: 0x8000 };
+        assert_eq!(rtv_method("CreateUav", &state, &objects, &uav, &mut m), Ok(0));
+        m.write_u32(0x8410, 41).unwrap();
+        assert!(rtv_method("CreateUav", &state, &objects, &uav, &mut m).is_err());
+        m.write_u64(0x8028, 0).unwrap();
+        let volume_heap_ptr = m.read_u64(0x8370).unwrap();
+        m.write_u64(0x8310, 0x20000).unwrap();
+        assert_eq!(call(&r, PRIVATE, "Release", &mut m, [volume_heap_ptr, 0, 0, 0]), 0);
+        assert_eq!(call(&r, PRIVATE, "Release", &mut m, [ptr, 0, 0, 0]), 0);
+        m.write_u32(0x8400, 10).unwrap();
         for (offset, value) in [(16, 64u32), (24, 64), (28, 0x10040)] {
             raw[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
         }

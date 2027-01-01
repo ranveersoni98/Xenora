@@ -103,7 +103,7 @@ fn placed_volume_view(
     let info = obj.resource.as_ref().ok_or("missing volume metadata")?;
     let placed = obj.cxxviii_placed_desc.as_ref().ok_or("missing volume placement")?;
     let raw: &[u8; 56] = placed[..56].try_into().unwrap();
-    let (size, _) = float16_volume_allocation(raw).ok_or("invalid volume allocation")?;
+    let (size, _) = tiled_volume_allocation(raw).ok_or("invalid volume allocation")?;
     if info.device_ptr != a.rcx || info.dimension != ResourceDimension::Texture3D
         || info.bytes as u64 != size || info.flags != 0x300004 || info.format != read32(raw, 32)
         || (format != info.format && !(uav.is_some() && format == 0))
@@ -116,11 +116,11 @@ fn placed_volume_view(
         return Err("volume no longer backed");
     }
     let dest = CpuDescriptorHandle(dest);
-    if info.format == 34 {
-        m.validate_access(base, size as usize, "read").map_err(|_| "unreadable RG16F volume")?;
+    if matches!(info.format, 34 | 42 | 57 | 62) {
+        m.validate_access(base, size as usize, "read").map_err(|_| "unreadable tiled volume")?;
         let slices = if let Some(words) = uav {
             if words[2] != 0 || !m.can_write(base, size as usize) {
-                return Err("invalid RG16F volume UAV");
+                return Err("invalid tiled volume UAV");
             }
             let first = u16::try_from(words[3]).map_err(|_| "invalid first slice")?;
             let remaining = read16(raw, 28).checked_sub(first).ok_or("invalid first slice")?;
@@ -131,8 +131,8 @@ fn placed_volume_view(
         } else {
             None
         };
-        return g.record_rg16f_volume_view(device.handle, obj.handle, slices, dest)
-            .map_err(|_| "RG16F volume view rejected");
+        return g.record_tiled_volume_view(device.handle, obj.handle, slices, dest)
+            .map_err(|_| "tiled volume view rejected");
     }
     let payload = volume_payload(raw).ok_or("invalid volume payload")?;
     if let Some(words) = uav {

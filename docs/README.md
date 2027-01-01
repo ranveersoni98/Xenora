@@ -116,6 +116,8 @@ retired prototype's fixture and coverage record is in
 
 ## Testing, validation, and benchmarks
 
+- [Present capture A/B comparisons](../benchmarks/frame_ab/README.md) — Compare recorded pixels and present intervals or run alternating paired trials.
+
 - [Testing and acceptance index](testing/README.md) — Entry point for test procedures, evidence and review records.
 - [Vertical acceptance](testing/acceptance.md) — Original guest workloads for milestones V1 to V8, their evidence records and blocked cases.
 - [AMD RDNA2 desktop GPU (gfx1030) form acceptance](testing/shader-form-acceptance.md) — Independence, command, log and promotion rules for fixture-verified instruction forms.

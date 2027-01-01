@@ -3753,7 +3753,7 @@ enum Descriptor {
     /// Single-level DXGI 67 view. No guest encoding or shader sampling yet.
     SharedExponentSrv { resource: GraphicsHandle },
     R32Float1DView { resource: GraphicsHandle, _writable: bool },
-    Rg16FloatVolumeView {
+    TiledVolumeView {
         resource: GraphicsHandle,
         // None is a whole-volume SRV; UAVs select a range of W slices.
         _uav_slices: Option<(u16, u16)>,

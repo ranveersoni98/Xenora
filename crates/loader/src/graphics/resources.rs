@@ -697,9 +697,9 @@ impl GraphicsContext {
         }
     }
 
-    /// Retain placement and lifetime metadata for float textures. Keep the
+    /// Retain placement and lifetime metadata for typed textures. Keep the
     /// software texture format absent: a 2D sampler cannot read these bytes.
-    pub(crate) fn place_float_texture_metadata(
+    pub(crate) fn place_typed_texture_metadata(
         &mut self,
         device: GraphicsHandle,
         desc: ResourceDesc,
@@ -712,7 +712,7 @@ impl GraphicsContext {
         }
         let end = base.checked_add(bytes).ok_or(GraphicsError::InvalidGpuAddress)?;
         let supported = match (desc.dimension, dxgi_format) {
-            (ResourceDimension::Texture3D, 10 | 34) => true,
+            (ResourceDimension::Texture3D, 10 | 34 | 42 | 57 | 62) => true,
             (ResourceDimension::Texture1D, 41) => desc.width == 4096 && desc.height == 1
                 && desc.depth_or_array_size == 1 && bytes == 65536 && base % 65536 == 0,
             _ => false,

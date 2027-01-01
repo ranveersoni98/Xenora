@@ -3287,7 +3287,7 @@ impl GraphicsContext {
         )
     }
 
-    pub(crate) fn record_rg16f_volume_view(
+    pub(crate) fn record_tiled_volume_view(
         &mut self,
         device: GraphicsHandle,
         resource: GraphicsHandle,
@@ -3295,7 +3295,7 @@ impl GraphicsContext {
         dest: CpuDescriptorHandle,
     ) -> Result<(), GraphicsError> {
         let r = self.resources.get(&resource).ok_or(GraphicsError::InvalidDescriptor)?;
-        if r.device != device || r.dxgi_format != 34
+        if r.device != device || !matches!(r.dxgi_format, 34 | 42 | 57 | 62)
             || r.desc.dimension != ResourceDimension::Texture3D
             || r.desc.mip_levels != 1 || r.guest_backing_addr.is_none()
             || slices.is_some_and(|(first, count)| {
@@ -3307,7 +3307,7 @@ impl GraphicsContext {
         self.write_descriptor(
             dest,
             DescriptorHeapType::CbvSrvUav,
-            Descriptor::Rg16FloatVolumeView { resource, _uav_slices: slices },
+            Descriptor::TiledVolumeView { resource, _uav_slices: slices },
             Some(device),
         )
     }

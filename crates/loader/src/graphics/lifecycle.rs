@@ -306,7 +306,7 @@ impl GraphicsContext {
                             | Descriptor::LargeTextureSrv { resource: named, .. }
                             | Descriptor::SharedExponentSrv { resource: named }
                             | Descriptor::R32Float1DView { resource: named, .. }
-                            | Descriptor::Rg16FloatVolumeView { resource: named, .. }
+                            | Descriptor::TiledVolumeView { resource: named, .. }
                             | Descriptor::RawBufferUav { resource: named, .. }
                             | Descriptor::Cbv { resource: named, .. }
                             | Descriptor::Uav { resource: named, .. }

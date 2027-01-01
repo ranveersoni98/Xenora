@@ -294,10 +294,11 @@ fn cxxviii_create_placed_resource_x(
     }
     let volume = if read32(&raw, 0) == 4 {
         let base: &[u8; 56] = raw[..56].try_into().unwrap();
-        float16_volume_allocation(base).filter(|_| {
+        tiled_volume_allocation(base).filter(|_| {
             clear == 0 && a.r9 == 3 && read32(&raw, 48) == 0x300004
                 && raw[56..] == [0; 8]
                 && (volume_payload(base).is_some()
+                    || matches!(read32(base, 32), 42 | 57 | 62)
                     || (read32(base, 32) == 34 && read64(base, 8) == 0
                         && width == 30 && read32(base, 24) == 17 && read16(base, 28) == 32))
         })
@@ -992,7 +993,7 @@ fn cxxviii_create_placed_resource_x(
     };
     let mut g = state.graphics.lock().unwrap();
     let h = if texture.is_some() {
-        match g.place_float_texture_metadata(dev, desc, a.rdx, span, read32(&raw, 32)) {
+        match g.place_typed_texture_metadata(dev, desc, a.rdx, span, read32(&raw, 32)) {
             Ok(handle) => handle,
             Err(error) => {
                 eprintln!("[placed-volume] rejected base={:#x} bytes={span} error={error:?}", a.rdx);

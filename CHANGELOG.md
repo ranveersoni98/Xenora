@@ -8,6 +8,9 @@ exact revision and known limitations.
 
 ### Added
 
+- Single-mip R8_UINT, R16_UINT and R32_UINT volumes now use 4 KiB block sizing and placed-view validation. Tiled volume shader execution remains unsupported.
+- Added an interleaved A/B capture benchmark with isolated caches, image and flicker comparisons, and frame-budget reporting. Five synthetic tests passed locally; real workload performance remains unverified.
+
 - Experimental direct AIR 2.7 compute emission packages supported kernels in MTLB 2.8 containers. The existing Metal Shading Language path remains available. Native execution and graphics shader support are outstanding.
 
 - `XENORA_EXPERIMENTAL_UAV_ALIGN16=1` also permits 52-byte placed buffers with flags `0x20004` at 16-byte boundaries. Default alignment and backing checks remain unchanged.

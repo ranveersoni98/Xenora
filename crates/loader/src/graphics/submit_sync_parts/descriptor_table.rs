@@ -235,7 +235,7 @@ impl GraphicsContext {
             | Descriptor::LargeTextureSrv { resource, .. }
             | Descriptor::SharedExponentSrv { resource }
             | Descriptor::R32Float1DView { resource, .. }
-            | Descriptor::Rg16FloatVolumeView { resource, .. }
+            | Descriptor::TiledVolumeView { resource, .. }
             | Descriptor::PhoenixV17MsaaSrv { resource, .. } => Some(resource),
             _ => None,
         }
@@ -469,8 +469,8 @@ impl GraphicsContext {
                 if matches!(descriptor, Descriptor::R32Float1DView { .. }) {
                     return Err(GraphicsError::Unsupported("R32F Texture1D execution"));
                 }
-                if matches!(descriptor, Descriptor::Rg16FloatVolumeView { .. }) {
-                    return Err(GraphicsError::Unsupported("RG16F volume execution"));
+                if matches!(descriptor, Descriptor::TiledVolumeView { .. }) {
+                    return Err(GraphicsError::Unsupported("tiled volume execution"));
                 }
                 let Some(resource) = Self::descriptor_view_resource(descriptor) else {
                     continue;

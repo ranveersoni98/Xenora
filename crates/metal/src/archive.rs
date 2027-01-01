@@ -2091,10 +2091,18 @@ fn library_manifest_matches(manifest_path: &Path, loaded_names: &[String]) -> bo
     let Ok(mut expected) = read_library_manifest(manifest_path) else {
         return false;
     };
-    let mut loaded = loaded_names.to_vec();
-    expected.sort();
-    loaded.sort();
-    expected == loaded
+    // The writer and Metal loader both supply sorted names. Compare that
+    // common case without cloning the loaded strings or sorting twice.
+    if expected == loaded_names {
+        return true;
+    }
+    if expected.len() != loaded_names.len() {
+        return false;
+    }
+    let mut loaded: Vec<_> = loaded_names.iter().collect();
+    expected.sort_unstable();
+    loaded.sort_unstable();
+    expected.iter().eq(loaded)
 }
 
 /// Persists every function of `library` as a loadable metallib at
@@ -4404,15 +4412,17 @@ impl PipelineBinaryArchive {
     pub fn archives_array(
         archives: &[Self],
     ) -> Retained<NSArray<ProtocolObject<dyn MTLBinaryArchive>>> {
+        // The selected-shard render probe needs no temporary vector.
+        if let [archive] = archives {
+            return archive.as_archives_array();
+        }
         // Deferred shards are skipped (search callers hold search guards,
         // which materialized their shards before calling this).
         let archive_objs: Vec<Retained<ProtocolObject<dyn MTLBinaryArchive>>> = archives
             .iter()
             .filter_map(|archive| clone_archive_object(&archive.inner))
             .collect();
-        let archive_refs: Vec<&ProtocolObject<dyn MTLBinaryArchive>> =
-            archive_objs.iter().map(|archive| &**archive).collect();
-        NSArray::from_slice(&archive_refs)
+        NSArray::from_retained_slice(&archive_objs)
     }
 
     /// Builds a compute pipeline state searching the archives in `archives`.
@@ -4454,9 +4464,7 @@ impl PipelineBinaryArchive {
                     .iter()
                     .filter_map(|(_, guard)| clone_archive_object(&guard.archive.inner))
                     .collect();
-                let searched: Vec<&ProtocolObject<dyn MTLBinaryArchive>> =
-                    searched_objs.iter().map(|archive| &**archive).collect();
-                let array = NSArray::from_slice(&searched);
+                let array = NSArray::from_retained_slice(&searched_objs);
                 descriptor.setBinaryArchives(Some(&array));
                 Some(array)
             };
@@ -6844,6 +6852,14 @@ mod tests {
             &["probe_k".to_string()]
         ));
         assert!(!library_manifest_matches(&dir.join("missing.funcs"), &[]));
+        assert!(library_manifest_matches(
+            &manifest,
+            &["probe_k".to_string(), "probe_v".to_string()]
+        ));
+        assert!(!library_manifest_matches(
+            &manifest,
+            &["probe_k".to_string(), "probe_k".to_string()]
+        ));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

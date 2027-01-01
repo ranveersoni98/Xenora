@@ -49,6 +49,10 @@ fn classification(category: FpCategory) -> u64 {
     u64::from(code as u16)
 }
 
+pub fn isnan(_: &mut ServiceContext<'_>, x: Float64) -> Outcome<u64> {
+    Ok(u64::from((x.0 & !SIGN64) > f64::INFINITY.to_bits()))
+}
+
 pub fn fdsign(_: &mut ServiceContext<'_>, x: Float32) -> Outcome<u64> {
     Ok(u64::from((x.0 >> 16) & 0x8000))
 }

@@ -3470,6 +3470,33 @@ impl Scheduler {
         let completed = std::cell::Cell::new(0usize);
         let build_hash = engagement_build_hash(&self.state, std::env::var("XENORA_BUILD_HASH").ok());
         self.state.set_engagement(false);
+        let mut watch = memory
+            .main_image
+            .zip(build_hash.as_deref())
+            .and_then(|(image, hash)| crate::engagement::RegistrationWatch::new(image.base, hash));
+        let mut pending = watch.is_some();
+        let started_watch = std::time::Instant::now();
+        let mut last_probe = started_watch;
+        let mut observe = |memory: &GuestMemory, source: &str| {
+            let Some(watch) = &mut watch else {
+                return false;
+            };
+            let (registered, first) = watch.sample(memory);
+            if first {
+                let elapsed_ms = started_watch.elapsed().as_millis();
+                let steps = total_instructions.load(Ordering::Relaxed);
+                eprintln!(
+                    "[phoenix-direct] engagement=true first_callback_registered=true visible_frame=unknown source={source} elapsed_ms={elapsed_ms} steps={steps}"
+                );
+            }
+            if source != "shutdown" && registered != self.state.engagement() {
+                self.state.set_engagement(registered);
+                if self.cix_trace && !first {
+                    eprintln!("[phoenix-direct] engagement={registered}");
+                }
+            }
+            first
+        };
         let mut pump = |memory: &mut GuestMemory, engine: &DbtEngine, teb: u64| {
             if last_direct_pump.get().elapsed() < PUMP_INTERVAL {
                 return Ok(());
@@ -3479,8 +3506,18 @@ impl Scheduler {
             // while a shared service dispatch holds a permit.
             last_direct_pump.set(std::time::Instant::now());
             let Some(_window) = crate::dbt::ExclusiveWindow::enter_pump() else {
+                // Busy shared dispatches can starve the optimistic pump. Retry
+                // only the listener read, at most four times per second.
+                if pending && last_probe.elapsed() >= std::time::Duration::from_millis(250) {
+                    last_probe = std::time::Instant::now();
+                    if let Some(_guard) = crate::dbt::ExclusiveWindow::enter_diagnostic() {
+                        pending = !observe(memory, "retry");
+                    }
+                }
                 return Ok(());
             };
+            last_probe = std::time::Instant::now();
+            pending &= !observe(memory, "pump");
             // Publish completed thread handles while their joiners can still run.
             let finished = std::mem::take(&mut *exited.lock().expect("direct exited"));
             completed.set(completed.get() + finished.len());
@@ -3506,20 +3543,6 @@ impl Scheduler {
                 self.state.schedule_audio_pump(memory, now)?;
             }
             self.pump_graphics(memory)?;
-            // The direct executor never enters the periodic scheduler snapshot.
-            // Keep the controller's menu gate current even with tracing disabled.
-            let engaged = engagement_engaged(
-                memory,
-                memory.main_image.map(|image| image.base),
-                build_hash.as_deref(),
-            )
-            .unwrap_or(false);
-            if engaged != self.state.engagement() {
-                self.state.set_engagement(engaged);
-                if self.cix_trace {
-                    eprintln!("[phoenix-direct] engagement={engaged}");
-                }
-            }
             Ok(())
         };
         loop {
@@ -3714,6 +3737,10 @@ impl Scheduler {
             let _ = handle.join();
         }
         drop(_main_windows);
+        // Catch short runs and registrations after the last successful pump.
+        if pending {
+            observe(memory, "shutdown");
+        }
         if let Some(report) = windows {
             report.print(main_engine.import_registry.as_deref());
         }
@@ -10324,7 +10351,7 @@ pub(crate) fn park_blocked_slice_with_backstop(
             return;
         }
         let now = state.clock.performance_count();
-        let (probe, rescued, deadline, direct, direct_sleep) = {
+        let (probe, deadline, direct, direct_sleep) = {
             let mut table = state.threads.lock().expect("guest thread table");
             let Some(thread) = table.threads.get(&id) else {
                 return;
@@ -10339,17 +10366,21 @@ pub(crate) fn park_blocked_slice_with_backstop(
             if direct && (thread.exit.is_some() || thread.suspend != 0) {
                 return;
             }
-            (
-                table.wait_probe_snapshot(id, now),
-                table.take_park_rescue(id),
-                table.pending_deadline(id),
-                direct,
-                direct && table.cix_defer_sleep(id, now),
-            )
+            let probe = table.wait_probe_snapshot(id, now);
+            // Consume a pending rescue even when the probe is already ready.
+            if table.take_park_rescue(id)
+                || (direct && matches!(probe, crate::services::threads::WaitProbe::Ready))
+            {
+                return;
+            }
+            let deadline = table.pending_deadline(id);
+            // Only an unexpired finite Sleep can bypass the wake queue.
+            let direct_sleep = direct
+                && deadline.is_some()
+                && matches!(probe, crate::services::threads::WaitProbe::NotReady)
+                && table.cix_defer_sleep(id, now);
+            (probe, deadline, direct, direct_sleep)
         };
-        if rescued {
-            return;
-        }
         // Same readiness resolution as `Scheduler::probe_wait_ready`: the
         // snapshot names the waitable, and the owner check decides whether
         // the retry could acquire it now.
@@ -11914,6 +11945,26 @@ mod park_rescue_tests {
         // on every member, even if none is currently signaled.
         assert!(!super::direct_reprobe(WaitProbe::NotReady));
         assert!(!super::direct_reprobe(WaitProbe::Ready));
+    }
+
+    #[test]
+    fn direct_ready_wait_consumes_pending_rescue() {
+        let (state, id) = parked_state();
+        state.set_direct_bodies(true);
+        {
+            let mut table = state.threads.lock().unwrap();
+            table.park_address_for_test(id, 0x1000, Some(0));
+            assert!(table.request_park_rescue(id));
+        }
+        park_blocked_slice_with_backstop(
+            &state,
+            id,
+            &AtomicBool::new(false),
+            None,
+            None,
+            Duration::ZERO,
+        );
+        assert!(!state.threads.lock().unwrap().take_park_rescue(id));
     }
 
     #[test]

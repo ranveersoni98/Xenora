@@ -239,6 +239,29 @@ fn hashed_library_in_flight(
     REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Share the disk probe and compile across frame and compute callers. A
+/// previous leader may have retired between the fast lookup and election.
+pub(crate) fn resolve_hashed_library(
+    key: (u64, crate::archive::LibraryCacheId),
+    resolve: impl FnOnce() -> Result<CachedLibrary, MetalError>,
+) -> Result<CachedLibrary, MetalError> {
+    if let Some(hit) = crate::archive::hashed_library_memory_hit(key.0, &key.1) {
+        return Ok(hit);
+    }
+    singleflight(
+        hashed_library_in_flight(),
+        key,
+        || {
+            if let Some(hit) = crate::archive::hashed_library_memory_hit(key.0, &key.1) {
+                return Ok(hit);
+            }
+            resolve()
+        },
+        SingleflightPoison::CompileUncached,
+    )
+    .map(|(library, _)| library)
+}
+
 /// Latched one-time log for persisted-library store failures (see the hashed
 /// leader in `compile_library`): the failure is counted in
 /// `LibraryCacheStats::disk_store_failures`, and this keeps a systematically
@@ -827,20 +850,6 @@ impl NativeCompute {
         // before; a poisoned registry likewise bypasses singleflight.
         let hashed_id = hashed_library_id(source, options, library_id);
         let device_registry_id = self.device.registryID();
-        if let Some(id) = &hashed_id {
-            if let Some(library) =
-                crate::archive::hashed_library_memory_hit(device_registry_id, id)
-            {
-                return Ok(library);
-            }
-            if let Some(cache_dir) = self.library_cache_dir()
-                && let crate::archive::CachedLibraryLoad::Hit(library) =
-                    crate::archive::load_cached_library(&self.device, &cache_dir, id)
-            {
-                crate::archive::store_hashed_library(device_registry_id, id, &library);
-                return Ok(library);
-            }
-        }
         let make_key = || LibraryCacheKey {
             source: source.into(),
             math_mode: options.mathMode(),
@@ -999,9 +1008,7 @@ impl NativeCompute {
             }
         }
         let library = if let Some(registry_key) = hashed_registry_key {
-            // Hashed-path cold miss. The leader re-checks disk first (another
-            // context or process may have persisted this content while the
-            // singleflight was being elected), then runs the one true cold
+            // Only the leader probes disk, then runs the cold
             // compile under the serial gate -- fail-closed, exactly as the
             // legacy leader below -- memoizes by content id, and persists a
             // metallib best-effort before publishing, so followers share the
@@ -1011,8 +1018,7 @@ impl NativeCompute {
             // as pipeline harvest; the gate covers the source compile whose
             // parallel form was measured to return damaged libraries.
             let id = registry_key.1;
-            let (library, _leader) = singleflight(
-                hashed_library_in_flight(),
+            resolve_hashed_library(
                 registry_key,
                 || {
                     if let Some(cache_dir) = self.library_cache_dir()
@@ -1049,9 +1055,7 @@ impl NativeCompute {
                     }
                     Ok(library)
                 },
-                SingleflightPoison::CompileUncached,
-            )?;
-            library
+            )?
         } else {
             let key = legacy_key.expect("legacy path always builds its key");
             let (library, _leader) = singleflight(
@@ -2095,6 +2099,18 @@ mod function_cache_tests {
 #[cfg(test)]
 mod library_id_tests {
     use super::*;
+
+    #[test]
+    fn hashed_library_failure_leaves_the_key_retryable() {
+        let options = compile_options().expect("compile options");
+        let id = crate::archive::library_cache_id("retryable library probe", &options);
+        for reason in ["first failure", "retry failure"] {
+            let result = resolve_hashed_library((u64::MAX, id), || {
+                Err(MetalError::new("library probe", reason))
+            });
+            assert!(matches!(result, Err(error) if error.detail == reason));
+        }
+    }
 
     fn derivations() -> usize {
         LIBRARY_ID_DERIVATIONS.load(Ordering::Relaxed)

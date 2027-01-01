@@ -343,6 +343,13 @@ pub(super) fn phoenix_v4_surface_mode(d: &[u8; 56]) -> Option<u32> {
     let w = |o: usize| u32::from_le_bytes(d[o..o + 4].try_into().unwrap());
     let q = |o: usize| u64::from_le_bytes(d[o..o + 8].try_into().unwrap());
     let h = |o: usize| u16::from_le_bytes(d[o..o + 2].try_into().unwrap());
+    if w(0) == 3 && matches!(w(32), 2 | 56) && w(48) == 0x300000
+        && (1..=16384).contains(&q(16)) && (1..=16384).contains(&w(24))
+        && h(28) == 1 && h(30) == 1 && w(36) == 1 && w(40) == 0
+        && matches!((w(44), q(8)), (0x105, 0 | 4096))
+    {
+        return Some(w(44));
+    }
     // PHOENIX_NATIVE_BATCH_V10: a singleton 3D texture has exactly one
     // texel and one subresource. Reuse the experimental standard tile model
     // only for this degenerate volume, not general 3D swizzling.
@@ -419,6 +426,19 @@ pub(super) fn linear_attachment_allocation(d: &[u8; 56]) -> Option<(u64, u64)> {
     }
     let (layout, _) = parse_with_policy(d, true).ok()?;
     Some((layout.total_bytes, layout.alignment))
+}
+
+/// Sparse typed descriptors carry no mip range or swizzle. Only record a
+/// whole, single-level surface; the byte span includes all row/tile padding.
+pub(super) fn typed_2d_metadata_allocation(d: &[u8; 56]) -> Option<(u64, u64)> {
+    if !matches!(u32::from_le_bytes(d[32..36].try_into().ok()?), 2 | 56)
+        || d[48..52] != 0x300000u32.to_le_bytes()
+    {
+        return None;
+    }
+    let (layout, _) = parse_with_policy(d, true).ok()?;
+    (layout.dim == 3 && layout.layers == 1 && layout.mips == 1)
+        .then_some((layout.total_bytes, layout.alignment))
 }
 
 pub(super) fn phoenix_v4_surface_allocation(d: &[u8; 56]) -> Option<(u64, u64)> {
@@ -1304,6 +1324,29 @@ mod tests {
                 d[16] = w + 1;
                 let (next, _) = parse_with_policy(&d, true).unwrap();
                 assert_eq!(next.texel(0, 0, u64::from(w), 0, 0, 0), Some(256));
+            }
+        }
+    }
+
+    #[test]
+    fn typed_metadata_bounds_include_padding_and_exclude_extra_levels() {
+        for (format, pitch) in [(56, 256), (2, 1280)] {
+            let mut d = desc();
+            d[0] = 3;
+            d[24] = 3;
+            d[32] = format;
+            d[48..52].copy_from_slice(&0x300000u32.to_le_bytes());
+            assert_eq!(typed_2d_metadata_allocation(&d), Some((pitch * 3, 256)));
+            d[44] = 5;
+            let tiles = if format == 2 { 5 } else { 2 };
+            assert_eq!(typed_2d_metadata_allocation(&d), Some((tiles * 4096, 4096)));
+            d[44] = 0xff;
+            assert_eq!(typed_2d_metadata_allocation(&d), None);
+            d[44] = 0;
+            for (layers, levels) in [(1, 0), (1, 2), (2, 1)] {
+                d[28] = layers;
+                d[30] = levels;
+                assert_eq!(typed_2d_metadata_allocation(&d), None);
             }
         }
     }

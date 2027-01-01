@@ -306,16 +306,10 @@ impl ImportRegistry {
             return (rip - crate::exceptions::VECTORED_RETURN)
                 .is_multiple_of(IMPORT_TRAMPOLINE_STRIDE);
         }
-        let offset = rip - IMPORT_TRAMPOLINE_BASE_VA;
-        if offset % IMPORT_TRAMPOLINE_STRIDE != 0 {
-            return false;
-        }
-        let Ok(index) = usize::try_from(offset / IMPORT_TRAMPOLINE_STRIDE) else {
-            return false;
-        };
-        if index >= self.handlers.len() {
-            return false;
-        }
+        self.trampoline_index(rip).is_some()
+    }
+
+    fn trampoline_exposed(&self, index: usize) -> bool {
         self.trampoline_to_service.contains(index) || self.dynamic_trampolines.contains_index(index)
     }
 
@@ -335,11 +329,15 @@ impl ImportRegistry {
         cpu: &mut CpuState,
         access: &mut crate::dbt::GuestAccess<'_>,
     ) -> Option<Result<(), ExitReason>> {
-        if let Some(index) = self.trampoline_index(rip)
-            && self.handlers[index].shared_handler.is_some()
+        // Check immutable eligibility first. Exclusive calls validate exposure
+        // inside the window, after any revocation while waiting for access.
+        if let Some(index) = trampoline_index(rip)
+            && let Some(handler) = self.handlers.get(index)
+            && handler.shared_handler.is_some()
             && self.callback_task(index).is_none()
             && self.method_entry(index).is_none()
             && !self.is_context_service(index)
+            && self.trampoline_exposed(index)
         {
             let memory = access.shared_memory();
             let _service = crate::dbt::SharedServiceGuard::enter();
@@ -367,9 +365,12 @@ impl ImportRegistry {
         })
     }
 
-    /// Human-readable `module!symbol` for a RIP on a service trampoline,
+    /// Human-readable service or callback-return label,
     /// for diagnostics that sample a parked or spinning thread's RIP.
     pub(crate) fn trampoline_label(&self, rip: u64) -> Option<String> {
+        if rip == CALLBACK_RETURN {
+            return Some("callback-return".into());
+        }
         let index = self.trampoline_index(rip)?;
         let descriptor = self.handlers.get(index)?;
         Some(format!("{}!{}", descriptor.module, descriptor.symbol))
@@ -378,12 +379,8 @@ impl ImportRegistry {
     /// Resolve a RIP in the trampoline range to its service index, without
     /// accepting return sentinels (those are below the base).
     fn trampoline_index(&self, rip: u64) -> Option<usize> {
-        if rip < IMPORT_TRAMPOLINE_BASE_VA {
-            return None;
-        }
-        self.trampoline_to_service
-            .get(rip)
-            .or_else(|| self.dynamic_trampolines.get(rip))
+        let index = trampoline_index(rip)?;
+        (index < self.handlers.len() && self.trampoline_exposed(index)).then_some(index)
     }
 
     /// Run one plain service over the region-locked memory view. Mirrors the
@@ -850,6 +847,35 @@ mod shared_dispatch_tests {
     use crate::dbt::GuestAccess;
     use crate::memory::MemoryPermissions;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn callback_return_label_does_not_resolve_as_a_service() {
+        let registry = ImportRegistry::new();
+        assert_eq!(
+            registry.trampoline_label(CALLBACK_RETURN).as_deref(),
+            Some("callback-return")
+        );
+        assert_eq!(registry.trampoline_index(CALLBACK_RETURN), None);
+        assert_eq!(registry.trampoline_label(CALLBACK_RETURN + 1), None);
+    }
+
+    #[test]
+    fn revoked_shared_handler_cannot_run_from_its_encoded_index() {
+        let mut registry = ImportRegistry::new();
+        registry.register("test.dll", "Revoked", |_, _, _| panic!("exclusive call"));
+        registry.set_shared_handler("test.dll", "Revoked", |_, _, _| panic!("shared call"));
+        let index = registry.service_index("test.dll", "Revoked").unwrap();
+        let table = registry.dynamic_trampolines();
+        let address = table.expose(index);
+        table.revoke(std::iter::once(index));
+        let memory = GuestMemory::new();
+        let mut access = GuestAccess::shared(&memory).unwrap();
+        let mut cpu = CpuState::new(address, 0x1000);
+        assert!(matches!(
+            registry.dispatch_with_access(address, &mut cpu, &mut access),
+            Some(Err(ExitReason::IllegalInstruction(0xff)))
+        ));
+    }
 
     #[test]
     fn callback_depth_limit_counts_only_the_current_thread() {

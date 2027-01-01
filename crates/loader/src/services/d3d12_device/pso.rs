@@ -2563,7 +2563,7 @@ fn slot86_register_deferred_refused(objects: &Mutex<Objects>, pipeline: u64, rea
             return;
         };
         let key = slot86_deferred_retry_key(objects, pipeline);
-        if retries.contains_key(&key) || retries.len() < SLOT86_DEFERRED_RETRY_MAX {
+        if retries.len() < SLOT86_DEFERRED_RETRY_MAX || retries.contains_key(&key) {
             retries
                 .insert(
                     key,
@@ -2970,7 +2970,7 @@ fn slot86_register_deferred_retry(
             return;
         };
         let key = slot86_deferred_retry_key(objects, pipeline);
-        if retries.contains_key(&key) || retries.len() < SLOT86_DEFERRED_RETRY_MAX {
+        if retries.len() < SLOT86_DEFERRED_RETRY_MAX || retries.contains_key(&key) {
             let value = shared.clone();
             let orphaned = retries
                 .insert(
@@ -2997,7 +2997,9 @@ fn slot86_register_deferred_retry(
     if let Some(handle) = recorded.1 {
         slot86_destroy_parked_handle(graphics, handle);
     }
-    if recorded.0 {
+    // Lazy and terminal registrations never enqueue here. Skip the
+    // used-pipeline list lock and first-use file load for those entries.
+    if recorded.0 && !terminal && !slot86_lazy_pso_compile() {
         // SLOT86_PREWARM_POOL: queue this snapshot for background
         // compilation now, at creation, instead of leaving the whole
         // compile to whichever bind first asks for the pipeline on the
@@ -3024,10 +3026,7 @@ fn slot86_register_deferred_retry(
         // its retry entry and is enqueued on the priority lane by its
         // first bind (`slot86_retry_deferred_on_bind`), exactly like a
         // shed enqueue.
-        if !terminal
-            && !slot86_lazy_pso_compile()
-            && (priority || !slot86_prewarm_used_only())
-        {
+        if priority || !slot86_prewarm_used_only() {
             slot86_prewarm_try_enqueue(objects, pipeline, shared, graphics, priority, false);
         }
     }
@@ -3614,8 +3613,8 @@ struct Slot86PrewarmJob {
     graphics: Arc<Mutex<crate::graphics::GraphicsContext>>,
     /// Index of the snapshot's used digest in the most-recent-first
     /// persisted used list at enqueue time (`None` when absent, which
-    /// includes a missing/unreadable list file). Only the priority lane
-    /// orders by it; other lanes leave it `None` or ignore it.
+    /// includes a missing/unreadable list file). Orders priority work
+    /// and the speculative tail of the screen lane.
     used_rank: Option<usize>,
 }
 
@@ -3663,7 +3662,7 @@ struct Slot86PrewarmInner {
     priority_queue: VecDeque<Slot86PrewarmJob>,
     /// Prefix of the screen queue promoted by live binds, in bind order.
     screen_requested: usize,
-    /// Screen-class jobs, FIFO within each priority class. Only the
+    /// Screen-class jobs, live binds first, then by used rank. Only the
     /// dedicated screen worker pops this lane (see
     /// `slot86_prewarm_pop_screen`); the UTILITY workers never do.
     screen_queue: VecDeque<Slot86PrewarmJob>,
@@ -3776,6 +3775,24 @@ fn slot86_prewarm_pop_front(inner: &mut Slot86PrewarmInner) -> Option<(Slot86Pre
     Some((job, prioritized))
 }
 
+fn slot86_push_screen(inner: &mut Slot86PrewarmInner, job: Slot86PrewarmJob, bind: bool) {
+    if bind {
+        inner.screen_queue.insert(inner.screen_requested, job);
+        inner.screen_requested += 1;
+    } else if job.used_rank.is_none() {
+        inner.screen_queue.push_back(job);
+    } else {
+        let at = inner
+            .screen_queue
+            .iter()
+            .enumerate()
+            .skip(inner.screen_requested)
+            .find(|(_, queued)| slot86_priority_yields(queued.used_rank, job.used_rank))
+            .map_or(inner.screen_queue.len(), |(at, _)| at);
+        inner.screen_queue.insert(at, job);
+    }
+}
+
 /// Pops the next screen-lane job (dedicated worker only).
 fn slot86_prewarm_pop_screen(inner: &mut Slot86PrewarmInner) -> Option<Slot86PrewarmJob> {
     let job = inner.screen_queue.pop_front()?;
@@ -3788,7 +3805,7 @@ fn slot86_promote_screen(inner: &mut Slot86PrewarmInner, key: &Slot86DeferredRet
         return false;
     };
     if at >= inner.screen_requested {
-        // Keep earlier binds ahead and preserve creation order in the remaining tail.
+        // Keep earlier binds ahead and preserve rank order in the remaining tail.
         if at != inner.screen_requested {
             let job = inner.screen_queue.remove(at).expect("position found above");
             inner.screen_queue.insert(inner.screen_requested, job);
@@ -3931,9 +3948,8 @@ fn slot86_prewarm_try_enqueue(
     let priority = priority || snapshot.screen;
     // Recency of this pipeline in the persisted used list, resolved
     // before the pool lock so the used-list lock is never nested inside
-    // it. Only the priority lane orders by it; a missing list yields
-    // `None` and the lane stays FIFO.
-    let priority_rank = if priority && !screen_lane && !bind_waited {
+    // it. A missing list keeps speculative work FIFO in either lane.
+    let priority_rank = if priority && !bind_waited {
         slot86_used_rank(&snapshot.used_digest)
     } else {
         None
@@ -4047,7 +4063,7 @@ fn slot86_prewarm_try_enqueue(
         used_rank: priority_rank,
     };
     if screen_lane {
-        inner.screen_queue.push_back(job);
+        slot86_push_screen(&mut inner, job, bind_waited);
     } else if bind_waited {
         inner.bind_queue.push_back(job);
     } else if priority {
@@ -8826,6 +8842,24 @@ mod pso_tests {
         assert!(slot86_promote_screen(&mut inner, &(0, 107)));
         assert!(!slot86_promote_screen(&mut inner, &(0, 999)));
         for ptr in [107, 106, 105] {
+            assert_eq!(slot86_prewarm_pop_screen(&mut inner).unwrap().key, (0, ptr));
+        }
+        assert_eq!(inner.screen_requested, 0);
+
+        for (ptr, rank, bind) in [
+            (108, None, false),
+            (109, Some(3), false),
+            (110, None, true),
+            (111, Some(0), false),
+            (112, Some(0), false),
+            (113, None, true),
+        ] {
+            let mut job = make_job(ptr);
+            job.used_rank = rank;
+            slot86_push_screen(&mut inner, job, bind);
+        }
+        assert!(slot86_promote_screen(&mut inner, &(0, 109)));
+        for ptr in [110, 113, 109, 111, 112, 108] {
             assert_eq!(slot86_prewarm_pop_screen(&mut inner).unwrap().key, (0, ptr));
         }
         assert_eq!(inner.screen_requested, 0);

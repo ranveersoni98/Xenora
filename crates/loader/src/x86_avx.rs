@@ -181,6 +181,16 @@ pub(crate) fn execute<M: ExecMemory>(
     // The first source: VEX.vvvv, or nothing for a form without one.
     let first = vex.source.map_or([0; 2], |index| read_ymm(cpu, index));
     let halves = usize::from(length / 16);
+    if let Some(kind) = vex.dot_product {
+        let source = read_source(cpu, memory, insn)?;
+        let mut result = read_ymm(cpu, reg);
+        for half in 0..halves {
+            result[half] =
+                crate::x86_simd::dot_product(kind, result[half], first[half], source[half]);
+        }
+        write_ymm(cpu, reg, result, length);
+        return Ok(());
+    }
     match (insn.op, insn.encoding) {
         (Op::Vzeroupper, _) => cpu.ymm_high = [0; 16],
         (Op::Vzeroall, _) => {

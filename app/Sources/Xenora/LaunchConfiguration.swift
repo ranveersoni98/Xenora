@@ -190,8 +190,8 @@ struct LaunchConfiguration: Codable, Equatable, Sendable {
         if (width != nil) != (height != nil) {
             return "--width and --height must be specified together."
         }
-        if let resolution, !["1080p", "1440p"].contains(resolution) {
-            return "--resolution needs 1080p or 1440p."
+        if let resolution, !["720p", "1080p", "1440p"].contains(resolution) {
+            return "--resolution needs 720p, 1080p or 1440p."
         }
         if let width, !(1...4096).contains(width) { return "--width needs an integer in 1...4096." }
         if let height, !(1...4096).contains(height) { return "--height needs an integer in 1...4096." }

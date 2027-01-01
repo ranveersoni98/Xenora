@@ -42,10 +42,10 @@ use crate::sampler::MetalSampler;
 
 /// Maximum width or height accepted by the bounded presentation contract.
 pub const MAX_PRESENT_DIMENSION: usize = 4096;
-/// Default native Metal presentation width (1080p Full HD, 16:9).
-pub const DEFAULT_PRESENT_WIDTH: usize = 1920;
-/// Default native Metal presentation height (1080p Full HD, 16:9).
-pub const DEFAULT_PRESENT_HEIGHT: usize = 1080;
+/// Default native Metal presentation width (720p, 16:9).
+pub const DEFAULT_PRESENT_WIDTH: usize = 1280;
+/// Default native Metal presentation height (720p, 16:9).
+pub const DEFAULT_PRESENT_HEIGHT: usize = 720;
 /// High-quality native Metal presentation width (1440p QHD, 16:9).
 pub const HIGH_QUALITY_PRESENT_WIDTH: usize = 2560;
 /// High-quality native Metal presentation height (1440p QHD, 16:9).
@@ -163,7 +163,9 @@ fragment float4 xenora_present_fragment(
 /// Standard 16:9 native Metal presentation presets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PresentationPreset {
-    /// 1920 x 1080 (16:9), default.
+    /// 1280 x 720 (16:9), default.
+    P720,
+    /// 1920 x 1080 (16:9).
     P1080,
     /// 2560 x 1440 (16:9), high-quality mode.
     P1440,
@@ -172,13 +174,15 @@ pub enum PresentationPreset {
 impl PresentationPreset {
     pub const fn extent(self) -> (usize, usize) {
         match self {
-            Self::P1080 => (DEFAULT_PRESENT_WIDTH, DEFAULT_PRESENT_HEIGHT),
+            Self::P720 => (DEFAULT_PRESENT_WIDTH, DEFAULT_PRESENT_HEIGHT),
+            Self::P1080 => (1920, 1080),
             Self::P1440 => (HIGH_QUALITY_PRESENT_WIDTH, HIGH_QUALITY_PRESENT_HEIGHT),
         }
     }
 
     pub fn parse(name: &str) -> Option<Self> {
         match name {
+            "720p" => Some(Self::P720),
             "1080p" => Some(Self::P1080),
             "1440p" => Some(Self::P1440),
             _ => None,
@@ -187,6 +191,7 @@ impl PresentationPreset {
 
     pub const fn name(self) -> &'static str {
         match self {
+            Self::P720 => "720p",
             Self::P1080 => "1080p",
             Self::P1440 => "1440p",
         }
@@ -202,7 +207,7 @@ pub enum PresentationResolution {
 
 impl Default for PresentationResolution {
     fn default() -> Self {
-        Self::Preset(PresentationPreset::P1080)
+        Self::Preset(PresentationPreset::P720)
     }
 }
 
@@ -1532,6 +1537,22 @@ pub struct TemporalFrameInputs {
     pub depth_reversed: bool,
 }
 
+/// One producer submission. All planes must share the color texture's
+/// queue ordering and reuse protection through presentation completion.
+pub struct TextureFrame {
+    pub color: TextureFrameSource,
+    pub temporal: Option<TemporalFrameInputs>,
+}
+
+impl From<TextureFrameSource> for TextureFrame {
+    fn from(color: TextureFrameSource) -> Self {
+        Self {
+            color,
+            temporal: None,
+        }
+    }
+}
+
 impl TemporalFrameInputs {
     /// The colour-only packet: no depth, no motion, zero jitter/scale.
     /// Identical to [`TemporalFrameInputs::default`]; named so call
@@ -1658,7 +1679,10 @@ pub fn temporal_route(
             .motion_vector_scale
             .iter()
             .all(|value| value.is_finite())
-        || facts.exposure.is_some_and(|value| !value.is_finite())
+        || facts.motion_vector_scale.contains(&0.0)
+        || facts
+            .exposure
+            .is_some_and(|value| !value.is_finite() || value <= 0.0)
     {
         return TemporalRoute::Conventional;
     }
@@ -3575,6 +3599,21 @@ impl PresentFrame<'_> {
         Ok(stage)
     }
 
+    /// Forward the producer's complete submission through the usual route gates.
+    pub fn encode_texture_frame(
+        &mut self,
+        frame: &TextureFrame,
+        filter: UpscaleFilter,
+        aspect_fit: Option<(usize, usize)>,
+    ) -> Result<PresentationStageDesc, MetalError> {
+        self.encode_present_texture_with_temporal(
+            &frame.color.0,
+            filter,
+            aspect_fit,
+            frame.temporal.as_ref(),
+        )
+    }
+
     /// Whether the intermediate frame just encoded is warm-up output that
     /// repeats the current frame instead of an in-between. It was still
     /// submitted to build MetalFX history; a caller may skip presenting it.
@@ -3715,6 +3754,11 @@ impl PresentFrame<'_> {
         {
             self.temporal_encoded = true;
             scaled_texture = Some(output_texture);
+        } else if self.temporal_requested {
+            log_temporal_fallback_once(
+                &mut self.presenter.temporal_fallback_logged,
+                "temporal stage unavailable, live resize or incompatible frame inputs",
+            );
         }
 
         let sampled_texture = scaled_texture.as_deref().unwrap_or(source);
@@ -4344,8 +4388,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn resolution_presets_maintain_16_by_9_and_default_to_1080p() {
-        assert_eq!(PresentationResolution::default().extent(), (1920, 1080));
+    fn resolution_presets_maintain_16_by_9_and_default_to_720p() {
+        assert_eq!(PresentationResolution::default().extent(), (1280, 720));
+        assert_eq!(
+            PresentationPreset::parse("720p"),
+            Some(PresentationPreset::P720)
+        );
+        assert_eq!(PresentationPreset::P720.name(), "720p");
+        assert!(is_16_by_9(1280, 720));
         assert_eq!(PresentationPreset::P1080.extent(), (1920, 1080));
         assert_eq!(PresentationPreset::P1440.extent(), (2560, 1440));
         assert!(is_16_by_9(1920, 1080));
@@ -4368,9 +4418,8 @@ mod tests {
         // computed in u128 so the oracle itself cannot overflow.
         for width in 0usize..=512 {
             for height in 0usize..=512 {
-                let expected = width > 0
-                    && height > 0
-                    && (width as u128) * 9 == (height as u128) * 16;
+                let expected =
+                    width > 0 && height > 0 && (width as u128) * 9 == (height as u128) * 16;
                 assert_eq!(
                     is_16_by_9(width, height),
                     expected,
@@ -6002,6 +6051,29 @@ mod tests {
             ),
             TemporalRoute::Conventional
         );
+        for (motion_vector_scale, exposure) in [
+            ([0.0, 1.0], None),
+            ([1.0, -0.0], None),
+            ([1.0, 1.0], Some(0.0)),
+            ([1.0, 1.0], Some(-1.0)),
+        ] {
+            let facts = TemporalInputFacts {
+                motion_vector_scale,
+                exposure,
+                ..complete_temporal_facts()
+            };
+            assert_eq!(
+                temporal_route(
+                    MetalFxMode::Temporal,
+                    input,
+                    output,
+                    Some(facts),
+                    true,
+                    false
+                ),
+                TemporalRoute::Conventional
+            );
+        }
         // Equal extents, downscales (either axis), zero extents and
         // over-contract extents all stay conventional even with a
         // complete packet.

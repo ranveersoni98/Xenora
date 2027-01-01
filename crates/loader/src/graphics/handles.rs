@@ -3801,7 +3801,9 @@ enum Descriptor {
         _first_w: u16,
         _w_size: u16,
     },
-    SparseR16UintSrv {
+    /// Non-owning typed buffer metadata; shader execution requires a live resource.
+    SparseTypedSrv {
+        _format: u32,
         _allocation_base: u64,
         _allocation_size: u64,
         _address: u64,
@@ -3830,13 +3832,6 @@ enum Descriptor {
     R8UintBufferSrv {
         resource: GraphicsHandle,
         _offset: u64,
-        _element_count: u32,
-    },
-    /// Non-owning sparse R8_UINT view; admission only.
-    SparseR8UintSrv {
-        _allocation_base: u64,
-        _allocation_size: u64,
-        _address: u64,
         _element_count: u32,
     },
     /// Non-owning sparse texture view over a live guest span whose owning
@@ -5088,6 +5083,7 @@ struct Rdna2PipelineEntry<C = Arc<CompiledRdna2Pipeline>> {
 /// Primitive Draw Command recorded in a Command List.
 #[derive(Clone, Debug)]
 pub enum GraphicsCommand {
+    BuildAccelerationStructures(Arc<ray_build::Batch>),
     // V30: console memory synchronization in the ordered guest executor.
     PhoenixV30WaitValue {
         address: u64,
@@ -5885,6 +5881,7 @@ pub type PhoenixV40FragmentBackend = Arc<
 >;
 
 pub struct GraphicsContext {
+    ray_structures: BTreeMap<u64, ray_build::Entry>,
     phoenix_v16_msaa: HashMap<GraphicsHandle, PhoenixV16MsaaEntry>,
     phoenix_v16_msaa_factory: Option<PhoenixV16MsaaFactory>,
     phoenix_v18_clear: Option<PhoenixV18ClearBackend>,

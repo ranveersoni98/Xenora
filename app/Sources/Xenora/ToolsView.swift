@@ -468,7 +468,8 @@ private struct PresentationProbeSection: View {
                 Text("Window").tag("window")
             }
             Picker("Resolution preset", selection: $resolution) {
-                Text("Not set").tag("")
+                Text("Default (720p) / Custom").tag("")
+                Text("720p").tag("720p")
                 Text("1080p").tag("1080p")
                 Text("1440p").tag("1440p")
             }

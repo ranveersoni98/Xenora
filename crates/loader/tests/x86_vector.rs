@@ -133,6 +133,122 @@ fn data(memory: &GuestMemory) -> Vec<u8> {
 }
 
 #[test]
+fn avx_vnni_accumulates_signed_products_in_both_engines() {
+    fn lanes(values: [i32; 4]) -> u128 {
+        u128::from_le_bytes(
+            values
+                .map(i32::to_le_bytes)
+                .as_flattened()
+                .try_into()
+                .unwrap(),
+        )
+    }
+    let machine = Random(0x950).machine();
+    let (min, max) = (i32::MIN, i32::MAX);
+    for (opcode, name, expected) in [
+        (0x50, "vpdpbusd", [min + 1019, min + 1020, 1020, 1019]),
+        (0x51, "vpdpbusds", [max, min + 1020, 1020, 1019]),
+        (0x52, "vpdpwssd", [max - 514, max - 513, -514, -515]),
+        (0x53, "vpdpwssds", [max - 514, min, -514, -515]),
+    ] {
+        for prefix in [0x71, 0x75] {
+            for rm in [0xc2, 0x06] {
+                let code = [0xc4, 0xe2, prefix, opcode, rm];
+                let insn =
+                    decode(ENTRY, |addr| Ok::<_, ()>(code[(addr - ENTRY) as usize])).unwrap();
+                assert_eq!(insn.name(), name);
+                for native in [false, true] {
+                    let (mut cpu, mut memory) =
+                        load(&machine, &code, MemoryPermissions::READ_WRITE);
+                    cpu.xmm[0] = lanes([max, min, 0, -1]);
+                    cpu.ymm_high[0] = 42;
+                    cpu.xmm[1] = u128::MAX;
+                    cpu.xmm[2] = u128::from_le_bytes([1; 16]);
+                    cpu.ymm_high[1] = 1;
+                    cpu.ymm_high[2] = cpu.xmm[2];
+                    memory.write_bytes(DATA, &[1; 32]).unwrap();
+                    let result = run(native, &cpu, &mut memory, 1);
+                    assert_eq!(result.exit_reason, ExitReason::StepLimitExceeded);
+                    cpu.rip += 5;
+                    cpu.xmm[0] = lanes(expected);
+                    cpu.ymm_high[0] = match (prefix, opcode) {
+                        (0x75, 0x50 | 0x51) => 43,
+                        (0x75, _) => 299,
+                        _ => 0,
+                    };
+                    assert_eq!(result.final_state, cpu);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn avx_vnni_rejects_reserved_w_and_faults_before_writeback() {
+    for opcode in 0x50..=0x53 {
+        let code = [0xc4, 0xe2, 0xf5, opcode, 0xc2];
+        assert!(matches!(
+            decode(0, |a| code.get(a as usize).copied().ok_or(())),
+            Err(DecodeError::Unsupported(_))
+        ));
+        for native in [false, true] {
+            let code = [0xc4, 0xe2, 0x75, opcode, 0x06];
+            let (mut cpu, mut memory) =
+                load(&Random(95).machine(), &code, MemoryPermissions::READ_ONLY);
+            cpu.gpr[6] = DATA + 0xf0;
+            let result = run(native, &cpu, &mut memory, 1);
+            assert!(matches!(result.exit_reason, ExitReason::MemoryFault(_)));
+            assert_eq!(result.final_state, cpu);
+        }
+    }
+}
+
+#[test]
+fn sse4a_scalar_stores_write_only_the_low_element_in_both_engines() {
+    let mut machine = Random(0x4192).machine();
+    for (prefix, width) in [(0xF3, 4usize), (0xF2, 8)] {
+        // MOVNTSS/MOVNTSD [rsi + 4*rdi + 16], xmm11
+        let code = [prefix, 0x44, 0x0F, 0x2B, 0x5C, 0xBE, 0x10];
+        for offset in [33, 0x100 - width] {
+            machine.gpr[6] = DATA + (offset - 32) as u64;
+            for native in [false, true] {
+                for permissions in [MemoryPermissions::READ_WRITE, MemoryPermissions::READ_ONLY] {
+                    let (mut cpu, mut memory) = load(&machine, &code, permissions);
+                    let mut expected = data(&memory);
+                    let result = run(native, &cpu, &mut memory, 1);
+                    if permissions == MemoryPermissions::READ_WRITE {
+                        assert_eq!(result.exit_reason, ExitReason::StepLimitExceeded);
+                        cpu.rip += code.len() as u64;
+                        expected[offset..offset + width].copy_from_slice(&machine.xmm[11][..width]);
+                    } else {
+                        assert!(matches!(result.exit_reason, ExitReason::MemoryFault(_)));
+                    }
+                    assert_eq!(result.final_state, cpu);
+                    assert_eq!(data(&memory), expected);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn sse4a_scalar_stores_reject_registers_and_invalid_prefixes() {
+    for prefix in [0xF3, 0xF2] {
+        for code in [
+            &[prefix, 0x0F, 0x2B, 0xC1][..],
+            &[0xF0, prefix, 0x0F, 0x2B, 0x01],
+            &[0x66, prefix, 0x0F, 0x2B, 0x01],
+            &[0xC5, if prefix == 0xF3 { 0xFA } else { 0xFB }, 0x2B, 0x01],
+        ] {
+            assert!(matches!(
+                decode(0, |address| code.get(address as usize).copied().ok_or(())),
+                Err(DecodeError::Unsupported(_))
+            ));
+        }
+    }
+}
+
+#[test]
 fn every_vector_fixture_matches_the_reference_in_both_engines() {
     let mut random = Random(0xA076_1D64_78BD_642F);
     let mut native_forms = 0;

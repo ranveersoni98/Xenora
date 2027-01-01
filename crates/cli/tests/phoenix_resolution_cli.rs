@@ -46,9 +46,9 @@ fn resolution_flags_reject_invalid_combinations_and_non_metal_backends() {
                 "--graphics-backend",
                 "metal",
                 "--resolution",
-                "720p",
+                "721p",
             ],
-            "--resolution needs 1080p or 1440p",
+            "--resolution needs 720p, 1080p or 1440p",
         ),
         (
             vec![
@@ -109,7 +109,11 @@ fn cli_headless_1080p_and_1440p_presets_present_120_guest_frames_with_resource_r
     let pe = first_light_pe();
     let pe = pe.to_str().unwrap();
 
-    for (preset, expected_output) in [("1080p", "1920x1080"), ("1440p", "2560x1440")] {
+    for (preset, expected_output) in [
+        ("720p", "1280x720"),
+        ("1080p", "1920x1080"),
+        ("1440p", "2560x1440"),
+    ] {
         let out = run_xenora(&[
             "run",
             "--pe",
@@ -146,14 +150,14 @@ fn cli_headless_1080p_and_1440p_presets_present_120_guest_frames_with_resource_r
 }
 
 #[test]
-fn cli_present_window_defaults_to_1080p_and_supports_1440p() {
+fn cli_present_window_defaults_to_720p_and_supports_1440p() {
     if !cfg!(all(target_arch = "aarch64", target_os = "macos")) {
         return;
     }
     let pe = first_light_pe();
     let pe = pe.to_str().unwrap();
 
-    // Default --present-window uses 1080p (1920x1080).
+    // Default --present-window uses 720p (1280x720).
     let out_default = run_xenora(&[
         "run",
         "--pe",
@@ -201,7 +205,7 @@ fn cli_present_window_defaults_to_1080p_and_supports_1440p() {
         "every guest frame must be presented or counted dropped:\n{stderr_default}"
     );
     assert!(
-        stderr_default.contains("output=1920x1080")
+        stderr_default.contains("output=1280x720")
             && stderr_default.contains(&format!(
                 "tex_reuses={}",
                 presented_default.unwrap_or(0).saturating_sub(3)

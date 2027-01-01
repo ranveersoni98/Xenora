@@ -348,6 +348,32 @@ mod tests {
         );
     }
     #[test]
+    #[ignore = "requires a Metal device"]
+    fn packet_with_depth_alone_never_encodes_temporal() {
+        let gpu = NativeCompute::new().unwrap();
+        let mut presenter = gpu.new_headless_presenter(640, 360).unwrap();
+        presenter.set_metalfx_mode(MetalFxMode::Temporal);
+        let packet = crate::presentation::TextureFrame {
+            color: TextureFrameSource(plane(&gpu, MTLPixelFormat::RGBA8Unorm, [10, 20, 30, 255])),
+            temporal: Some(TemporalFrameInputs {
+                depth: Some(TextureFrameSource(plane(
+                    &gpu,
+                    MTLPixelFormat::R32Float,
+                    0.5f32.to_le_bytes(),
+                ))),
+                motion_vector_scale: [1., 1.],
+                ..Default::default()
+            }),
+        };
+        let mut frame = presenter.acquire_frame().unwrap();
+        frame
+            .encode_texture_frame(&packet, UpscaleFilter::Bilinear, None)
+            .unwrap();
+        frame.finish_and_wait().unwrap();
+        assert_eq!(presenter.stats().temporal_encoded_frames, 0);
+    }
+
+    #[test]
     #[ignore = "requires a MetalFX temporal-capable device"]
     fn temporal_plane_readback() {
         let gpu = NativeCompute::new().unwrap();
@@ -373,13 +399,12 @@ mod tests {
             inputs.reset = frame == 3;
             inputs.jitter[0] *= -1.;
             let mut f = presenter.acquire_frame().unwrap();
-            f.encode_present_texture_with_temporal(
-                &color,
-                UpscaleFilter::Bilinear,
-                None,
-                Some(&inputs),
-            )
-            .unwrap();
+            let mut packet =
+                crate::presentation::TextureFrame::from(TextureFrameSource(color.clone()));
+            assert!(packet.temporal.is_none());
+            packet.temporal = Some(inputs.clone());
+            f.encode_texture_frame(&packet, UpscaleFilter::Bilinear, None)
+                .unwrap();
             let result = f.finish_and_wait().unwrap();
             assert_eq!(presenter.stats().temporal_encoded_frames, frame);
             let pixels =

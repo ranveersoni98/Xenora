@@ -1103,18 +1103,13 @@ fn capture_batch_snapshot(
         MetalResourceStage::Vertex => SnapshotStage::Vertex,
         MetalResourceStage::Fragment => SnapshotStage::Fragment,
     };
-    // Vertex list = vertex streams then constant streams (serial binds
-    // constants to both stages); fragment list = constant streams.
-    let mut vertex_streams: Vec<(u8, &[u8])> = draw
+    // Prepared batches bind every constant to both stages. Capture it
+    // once in the fragment list and replay it after vertex-only streams.
+    let vertex_streams: Vec<(u8, &[u8])> = draw
         .vertex_buffers
         .iter()
         .map(|stream| (stream.slot, stream.bytes))
         .collect();
-    vertex_streams.extend(
-        draw.constants
-            .iter()
-            .map(|stream| (stream.slot, stream.bytes)),
-    );
     let fragment_streams: Vec<(u8, &[u8])> = draw
         .constants
         .iter()
@@ -1477,7 +1472,17 @@ impl NativeCompute {
         // encode call (the parallel helper joins segment threads before
         // returning), and Metal copies inline bytes synchronously.
         unsafe {
-            for (binding, buffer) in snapshot.vertex_buffers.iter().zip(&resolved.vertex_buffers) {
+            for (binding, buffer) in snapshot
+                .vertex_buffers
+                .iter()
+                .zip(&resolved.vertex_buffers)
+                .chain(
+                    snapshot
+                        .fragment_buffers
+                        .iter()
+                        .zip(&resolved.fragment_buffers),
+                )
+            {
                 if (1..=4096).contains(&binding.bytes.len()) {
                     encoder.setVertexBytes_length_atIndex(
                         NonNull::from(&binding.bytes[..]).cast(),
@@ -1649,7 +1654,8 @@ impl NativeCompute {
                     }
                 },
             )?;
-            self.batch_groups.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.batch_groups
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             command.commit();
             self.batch_command_buffers
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1719,7 +1725,8 @@ impl NativeCompute {
                 );
             }
             encoder.endEncoding();
-            self.batch_groups.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.batch_groups
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             command.commit();
             self.batch_command_buffers
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1779,12 +1786,10 @@ impl NativeCompute {
     #[must_use]
     pub fn prepared_batch_encode_stats(&self) -> (usize, usize, usize) {
         (
-            self.batch_groups
-                .load(std::sync::atomic::Ordering::Relaxed),
+            self.batch_groups.load(std::sync::atomic::Ordering::Relaxed),
             self.batch_command_buffers
                 .load(std::sync::atomic::Ordering::Relaxed),
-            self.batch_waits
-                .load(std::sync::atomic::Ordering::Relaxed),
+            self.batch_waits.load(std::sync::atomic::Ordering::Relaxed),
         )
     }
 
@@ -1950,10 +1955,13 @@ mod parallel_readback {
 #include <metal_stdlib>
 using namespace metal;
 struct Out { float4 p [[position]]; float4 c; };
-vertex Out stripe(const device float4 *data [[buffer(0)]], uint i [[vertex_id]]) {
-    return Out{data[i], data[6]};
+vertex Out stripe(const device float4 *data [[buffer(0)]], uint i [[vertex_id]],
+                  constant float4 &mask [[buffer(1)]]) {
+    return Out{data[i], data[6] * mask.x};
 }
-fragment float4 paint(Out in [[stage_in]]) { return in.c; }
+fragment float4 paint(Out in [[stage_in]], constant float4 &mask [[buffer(1)]]) {
+    return in.c * mask.y;
+}
 "#;
         let desc = PreparedPipelineDesc::single_rgba8(source.to_owned(), "stripe", "paint");
         let prepared = gpu.prepare_render_pipeline(&desc).unwrap();
@@ -2000,6 +2008,14 @@ fragment float4 paint(Out in [[stage_in]]) { return in.c; }
             .iter()
             .map(|bytes| [MetalBufferStream { slot: 0, bytes }])
             .collect();
+        // Alternate inline and buffer-backed constants, consumed by both stages.
+        let mask = 1.0f32.to_le_bytes().repeat(1028);
+        let constants = [16, mask.len()].map(|len| {
+            [MetalBufferStream {
+                slot: 1,
+                bytes: &mask[..len],
+            }]
+        });
         let render = |parallel: bool| {
             // SAFETY: fixed nonzero dimensions and a four-byte renderable format.
             let td = unsafe {
@@ -2016,10 +2032,11 @@ fragment float4 paint(Out in [[stage_in]]) { return in.c; }
             }];
             let draws: Vec<_> = bindings
                 .iter()
-                .map(|buffers| PreparedBatchDraw {
+                .enumerate()
+                .map(|(index, buffers)| PreparedBatchDraw {
                     prepared: &prepared,
                     vertex_buffers: buffers,
-                    constants: &[],
+                    constants: &constants[index % 2],
                     indices: None,
                     vertex_count: 6,
                     instance_count: 1,

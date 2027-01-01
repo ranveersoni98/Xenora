@@ -132,7 +132,8 @@ struct LaunchAdvancedView: View {
             Toggle("Present window", isOn: $model.advanced.presentWindow)
                 .disabled(model.graphicsBackend != .metal)
             Picker("Resolution preset", selection: resolutionBinding) {
-                Text("Not set").tag("")
+                Text("Default (720p) / Custom").tag("")
+                Text("720p").tag("720p")
                 Text("1080p").tag("1080p")
                 Text("1440p").tag("1440p")
             }

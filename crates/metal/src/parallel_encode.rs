@@ -670,6 +670,7 @@ where
         )
     })?;
     if !parallel.respondsToSelector(sel!(renderCommandEncoder)) {
+        parallel.endEncoding();
         return Err(MetalError::new(
             "parallelEncode",
             "parallel encoder does not respond to renderCommandEncoder",
@@ -686,9 +687,17 @@ where
         // verified above. A nil result is refused, never encoded into.
         let child: Option<Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>> =
             unsafe { msg_send![&*parallel, renderCommandEncoder] };
-        children.push(child.ok_or_else(|| {
-            MetalError::new("parallelEncode", "renderCommandEncoder returned nil")
-        })?);
+        let Some(child) = child else {
+            for created in &children {
+                created.endEncoding();
+            }
+            parallel.endEncoding();
+            return Err(MetalError::new(
+                "parallelEncode",
+                "renderCommandEncoder returned nil",
+            ));
+        };
+        children.push(child);
     }
 
     if segments.len() == 1 {
@@ -704,8 +713,11 @@ where
         let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
         let workers = plan_segment_workers(segments.len(), cores);
         std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(workers.len());
-            for worker in &workers {
+            // The submitting thread owns the first range. Start the other
+            // ranges first so their work overlaps the inline encode.
+            let (caller, background) = workers.split_first().expect("nonempty segment plan");
+            let mut handles = Vec::with_capacity(background.len());
+            for worker in background {
                 let worker_segments = &segments[worker.clone()];
                 // Move the child encoders for this worker into the closure as
                 // Send wrappers; the slice itself is not Send because the
@@ -729,6 +741,12 @@ where
                         });
                     }
                 }));
+            }
+            for index in caller.clone() {
+                autoreleasepool(|_| {
+                    encode_segment(&segments[index], &children[index]);
+                    children[index].endEncoding();
+                });
             }
             for handle in handles {
                 // Propagate an encode-closure panic instead of ending the

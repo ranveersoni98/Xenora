@@ -376,10 +376,14 @@ pub(super) fn read_write_file_typed(
             file.position.store(next, Ordering::Relaxed);
         }
         if std::env::var_os("XENORA_CXI_IO_TRACE").is_some() {
-            eprintln!(
-                "[phoenix-cxi] ReadFile handle={handle:#x} path={:?} offset={position:#x} requested={count} transferred={transferred} next={next:#x} event={event:#x} overlapped={overlapped:#x} teb={teb:#x}",
+            // Thousands of small archive reads can run under the object lock.
+            // Give unbuffered stderr one complete line per read, including
+            // the newline, instead of writing each formatted field separately.
+            let line = format!(
+                "[phoenix-cxi] ReadFile handle={handle:#x} path={:?} offset={position:#x} requested={count} transferred={transferred} next={next:#x} event={event:#x} overlapped={overlapped:#x} teb={teb:#x}\n",
                 file.path
             );
+            eprint!("{line}");
         }
         trace_bink_file_io(
             &file.path,

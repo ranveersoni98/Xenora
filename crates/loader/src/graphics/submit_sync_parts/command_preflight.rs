@@ -112,6 +112,7 @@ impl GraphicsContext {
             GraphicsCommand::PhoenixV368Resolve { dst, src } => {
                 *dst == resource || *src == resource
             }
+            GraphicsCommand::BuildAccelerationStructures(batch) => batch.resources.contains(&resource),
             GraphicsCommand::SetProvisionedDxilTarget { target } => *target == resource,
             GraphicsCommand::ResourceBarrier {
                 resource: named, ..
@@ -161,6 +162,7 @@ impl GraphicsContext {
                 push(*dst);
                 push(*src);
             }
+            GraphicsCommand::BuildAccelerationStructures(batch) => out.extend_from_slice(&batch.resources),
             GraphicsCommand::SetProvisionedDxilTarget { target } => push(*target),
             GraphicsCommand::ResourceBarrier { resource, .. } => push(*resource),
             GraphicsCommand::UavBarrier {

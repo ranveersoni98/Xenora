@@ -580,11 +580,6 @@ impl TrampolineTable {
         self.word(index)
             .is_some_and(|word| word.load(Ordering::Acquire) & (1u64 << (index % 64)) != 0)
     }
-
-    fn get(&self, address: u64) -> Option<usize> {
-        let index = trampoline_index(address)?;
-        self.contains(index).then_some(index)
-    }
 }
 
 /// Service index encoded by `address`, when it is trampoline-shaped.

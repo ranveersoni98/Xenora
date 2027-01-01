@@ -654,6 +654,17 @@ mod tests {
         }
         assert_eq!(String::from_utf8(bytes).unwrap(), "tex.pso");
 
+        // A fresh search sees new direct children, excluding both a sibling
+        // with the same leading characters and a nested directory's files.
+        for key in ["shaders/v20/a.pso", "shaders/v2/sub/b.pso", "shaders/v2/c.pso"] {
+            state.provision_asset_stream(key, std::fs::File::open(&host_path).unwrap()).unwrap();
+        }
+        let next = find_first_file_typed(&state, 0, &mut memory, 0x1180, 0x1200, true)
+            .expect("repeat search");
+        assert_ne!(next, u64::MAX);
+        assert_eq!(memory.read_u8(0x1200 + 44).unwrap(), b'c');
+        assert_eq!(memory.read_u32(0x1200 + 32).unwrap(), payload.len() as u32);
+
         // Missing names fail as not-found, not invalid-name: the file
         // sentinel answers for a missing file, a missing directory and
         // an empty enumeration alike.

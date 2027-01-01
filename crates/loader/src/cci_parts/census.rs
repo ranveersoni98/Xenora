@@ -98,7 +98,7 @@ fn v2_unpack(blob:&[u8])->Result<Vec<u8>,&'static str> {
     let unpacked=v2_usize(v2_u64(blob,16)?)?;
     if packed==0 || unpacked==0 || packed>V2_NATIVE_MAX || unpacked>V2_NATIVE_MAX {return Err("XBCH size limit");}
     let input=v2_span(blob,24,packed)?;
-    crate::zlib::decompress_zlib_exact(input,unpacked,V2_NATIVE_MAX).map_err(|_|"XBCH inflate failed")
+    inflate_cache::unpack(input, unpacked)
 }
 fn v2_fssm(blob:&[u8])->Result<Vec<NativeRecordCensus>,&'static str> {
     if blob.get(..4)!=Some(&b"FSSM"[..]) || v2_u32(blob,4)?!=0x101 {return Err("unsupported FSSM version");}

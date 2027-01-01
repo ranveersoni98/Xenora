@@ -6,7 +6,87 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+### Added
+
+- Metal presentation defaults to 1280×720. The CLI and app accept `720p`, `1080p` and `1440p`. This controls presentation size; guest render targets can differ.
+
+- Added AVX-VNNI byte and word dot products with wrapping and saturating accumulation for 128- and 256-bit vectors.
+
+- `xenora run` supports an authenticated shader-container inflation cache with 256 slots and a 128 MiB payload limit. Set `XENORA_XBCH_CACHE_DIR` to a dedicated private directory and `XENORA_XBCH_KEY_FILE` to a private file containing 32 random bytes outside it. Use absolute paths. Cached shader data is stored in plaintext.
+
+- `XENORA_DBT_HOT_PROFILE=<file>` enables background ARM64 pretranslation for up to 64 frequently used immutable guest blocks. Profiles store addresses, lengths and digests. Xenora checks live executable bytes before publishing regenerated code.
+
+- The CPU decoder accepts SSE4a `MOVNTSS` and `MOVNTSD` memory stores through the scalar store paths in both engines. The non-temporal cache hint is ignored.
+
+- The Metal backend can query acceleration structure sizes for instances, triangles and bounding boxes, build triangle and instance structures, and run an opaque closest-hit diagnostic. Native GPU verification is pending.
+
+- Device-backed builders record a provisional 80-byte batch format for float3 triangles (including 16- and 32-bit indices) and simple instances in guest-backed buffers. Queue execution reads live geometry, waits for Metal completion and retains the native structures. CPU tests cover descriptor rejection, index bounds and transform packing. Guest shader traversal and independent acceptance remain pending.
+
 ### Changed
+
+- Prepared Metal batches share one constants upload across shader stages. Parallel encoding uses the submitting thread for one range and closes partial encoders on setup failure. Archive searches allocate fewer temporary vectors.
+
+- Borrowed linear and tiled textures initialize their shadow directly, avoiding a second full-size zero buffer and copy before guest backing validation.
+
+- Hot-block profiling skips a redundant background job for the current full block and reports queued, validated and stale lookups. `XENORA_ASSET_ORDER_TRACE=1` reports directory order reuse and sorting counts.
+
+- Address-based 2D views preserve single-level R16_UNORM and RGBA32_FLOAT metadata and validate allocation bounds. Sampling these views remains unsupported.
+
+- Presentation carries owned texture frames through the mailbox, including optional temporal inputs. Current guest producers supply color only; temporal scaling and interpolation remain disabled for guest runs.
+
+- Directory searches reuse session indexes and read sizes only for matching entries. Stream provisioning borrows parent path prefixes.
+
+- Texture reads borrow host-owned tiled bytes and reuse completed block-compressed detile buffers. Guest-backed reads still sample live memory.
+
+- Graphics pipeline preparation shares one cache-key constructor, with regression coverage for distinct state, concurrent failures and retry.
+
+- Indexed draws report their first recording, submission, suppression and pipeline-related drops, so missing menu draws can be traced across command processing.
+
+- Startup asset discovery caches validated directory ordering and rechecks file types, names, collisions and sizes on each launch. Asset contents remain uncached.
+
+- Concurrent Metal shader-library requests share compilation and disk lookups. Screen prewarming prioritizes live bindings, then recently used pipelines, while preserving lazy creation.
+
+- Metal device snapshots query GPU families through Apple11, sample counts, filtering, raster-order groups, barycentrics and ray tracing independently. Unqueried features remain distinguishable from unsupported ones.
+
+- Metal stencil uploads pack records directly into reusable, device-specific shared buffers. Only successful GPU completion returns a buffer to the pool.
+
+- Guest presentation rejects temporal MetalFX and frame interpolation selections when only color frames are available, including selections through the environment. Native temporal stages validate their inputs separately.
+
+- Address-based typed buffer views use the same element sizes as resource-backed views across scalar, vector and packed formats. Sparse descriptors retain the exact format as metadata. Placed views recheck physical or sparse backing before installation.
+
+- `XENORA_EXPERIMENTAL_UAV_ALIGN16=1` allows 16-byte placement alignment for buffers with flags `0x4` whose size is a positive multiple of 16. Default alignment checks remain unchanged.
+
+- Guest BVH batch counts use the low 32 bits of the argument. Fixture outputs reject partial overlaps with live device-backed builders.
+
+- Direct execution reports the first observed account-picker callback registration on recognized builds. Screen visibility is tracked separately.
+
+- Sampled draw diagnostics compare native output with the previous render target before writeback and report the target address and dimensions.
+
+- Root-signature serialization logs the first rejected descriptor header when the caller omits the error blob. Optional tracing includes bounded descriptor-range details.
+
+- Import dispatch skips a duplicate lookup for exclusive services and labels callback returns in service timing logs.
+
+- Cooperative queue submission looks up each command stream once during resource collection and avoids allocating resource storage for short marker-only lists.
+
+- Placed resources now share one object-table scan for budget and overlap checks, preserving rejection priority.
+
+- Texture and sparse buffer view creation reuse the validated device lookup. The local launcher accepts `RUN_DISPLAY_LINK=0` for presentation comparisons.
+
+- Placed buffers with zero resource flags accept whole 16-byte units at 16-byte alignment and whole four-byte units at 64-byte alignment. They cannot be used for unordered-access views.
+
+- `CreateRawSrvX` recognizes typed R32_UINT buffer views with extension 0 or 0x18, checks four-byte element ranges and preserves the format on placed and sparse backing. The first successful guest BVH sizing response is logged separately from builder creation.
+
+- Device-backed bounding volume hierarchy builders can query Metal for result, build scratch and update scratch sizes from guest instance or contiguous geometry descriptors. Unsupported streams and failed queries stop without writing fixture sizes.
+
+- Direct waits skip redundant thread lookups when ready and only check sleep eligibility for finite waits that are still pending.
+
+- `XENORA_CXI_IO_TRACE` formats each successful offset read as a complete line before writing it to standard error.
+
+- Local launch diagnostics now default to the built-in BVH service. `RUN_BVH_MODE=image` selects the guest library and enables root-signature tracing. The local progress monitor skips redundant searches; replay preserved milestone and fault reporting. These scripts live under ignored `artifacts/`.
+
+- Deferred graphics pipeline registration skips a redundant lookup below the retry limit. Lazy and terminal registrations also skip the creation-time prewarm priority lookup.
+
+- The C runtime and its math API set expose `_isnan` for double-precision arguments, including signaling and quiet NaNs.
 
 - `CreateSrv` accepts resource-backed R32 typeless raw buffer views with the raw flag, checked four-byte element offsets and full range validation.
 
@@ -267,6 +347,10 @@ exact revision and known limitations.
 - Vector instruction rollback reuses the saved scalar registers and captures extended registers once. Event tracing borrows its cached handle filter on each lookup.
 
 ### Fixed
+
+- Guest-drive persistence tests isolate temporary save roots per thread to prevent parallel file tests from recreating deleted settings.
+
+- Failed presentation workers can exit without waiting for another display tick. Shutdown reports queued frames as dropped and preserves the original worker error.
 
 - Allocation queries size single-mip RGBA16F volumes in standard 4 KiB blocks, including partial blocks on all three axes. This covers allocation metadata only.
 

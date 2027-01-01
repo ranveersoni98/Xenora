@@ -168,7 +168,26 @@ impl GraphicsContext {
                         // Repeated full-plane draws can leave the shadow
                         // identical. Compare every byte, including alpha;
                         // a dropped shadow also fails the length check.
-                        if resource.data != frame {
+                        let changed = resource.data != frame;
+                        if commit_trace {
+                            // Compare the CPU shadow before writeback. It may
+                            // differ from the attachment loaded by the backend.
+                            let prior = if resource.data.len() != total {
+                                "unavailable"
+                            } else if changed {
+                                "different"
+                            } else {
+                                "identical"
+                            };
+                            eprintln!(
+                                "[PHOENIX-COMMIT-PRIOR] seq={} target={target_handle:?} base={:x?} viewport={viewport:?} extent={target_extent:?} shadow_bytes={} source_vs_shadow={}",
+                                commit_trace_n.unwrap_or(0),
+                                resource.guest_backing_addr,
+                                resource.data.len(),
+                                prior,
+                            );
+                        }
+                        if changed {
                             resource.data.clone_from(&frame);
                         }
                     } else {

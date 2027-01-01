@@ -1110,6 +1110,8 @@ pub fn structure_lines(bytes: &[u8]) -> Vec<String> {
 
 include!("cci_parts/tests.rs");
 
+#[path = "cci_parts/inflate_cache.rs"]
+pub mod inflate_cache;
 include!("cci_parts/census.rs");
 
 include!("cci_parts/bindings.rs");

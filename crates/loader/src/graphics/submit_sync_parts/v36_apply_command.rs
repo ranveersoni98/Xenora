@@ -318,6 +318,9 @@ impl GraphicsContext {
             self.remirror_bound_descriptor_tables(&mut st.bindings, memory);
         }
         match cmd {
+            GraphicsCommand::BuildAccelerationStructures(batch) => {
+                self.execute_ray_builds(memory,batch)?;
+            }
             GraphicsCommand::PhoenixV30WaitValue {
                 address,
                 width,
@@ -951,6 +954,15 @@ impl GraphicsContext {
                 base_vertex_location,
                 start_instance_location,
             } => {
+                // Includes expanded indirect commands. Submission here means
+                // executor entry; validation and native execution still follow.
+                static FIRST_SUBMITTED: std::sync::Once = std::sync::Once::new();
+                FIRST_SUBMITTED.call_once(|| {
+                    eprintln!(
+                        "[PHOENIX-INDEXED] submitted list={list:?} command={command_index} indices={index_count_per_instance} instances={instance_count} first={start_index_location} base={base_vertex_location} first_instance={start_instance_location} pipeline={:?} topology={:?} target={:?}",
+                        st.active_rdna2_pipeline, st.primitive_topology, st.target_handle
+                    );
+                });
                 let pipeline_entry = resolve_active_pipeline_entry(
                     st.active_rdna2_pipeline,
                     &ctx.rdna2_pipelines_snapshot,
@@ -995,6 +1007,10 @@ impl GraphicsContext {
                 if st.additional[0].is_some()
                     && !pipeline_entry.is_some_and(|e| e.phoenix_v36_graphics.is_some())
                 {
+                    static FIRST_MRT_DROP: std::sync::Once = std::sync::Once::new();
+                    FIRST_MRT_DROP.call_once(|| {
+                        eprintln!("[PHOENIX-INDEXED] dropped list={list:?} command={command_index} reason=mrt-no-native-pipeline pipeline={:?}", st.active_rdna2_pipeline);
+                    });
                     if let Some(n) = submit_sync_log_sample(&MRT_DRAW_DROP_LOG_COUNT) {
                         eprintln!("[PHOENIX-MRT-DRAW-DROP] count={n} no matching native pipeline");
                     }
@@ -1010,6 +1026,10 @@ impl GraphicsContext {
                     // a native one (its bind is dropped at the service
                     // boundary). Drop the draw, as larp drops draws against
                     // uncompiled pipelines, instead of faulting the guest.
+                    static FIRST_UNTRANSLATED: std::sync::Once = std::sync::Once::new();
+                    FIRST_UNTRANSLATED.call_once(|| {
+                        eprintln!("[PHOENIX-INDEXED] dropped list={list:?} command={command_index} reason=depth-or-msaa-untranslated pipeline={:?}", st.active_rdna2_pipeline);
+                    });
                     if let Some(n) = submit_sync_log_sample(&DRAW_DROP_LOG_COUNT) {
                         eprintln!(
                             "[PHOENIX-V36.8-DRAW-DROP] count={n} depth={} pipeline={:?} reason=untranslated",

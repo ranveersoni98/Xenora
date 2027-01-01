@@ -126,14 +126,15 @@ impl GraphicsContext {
         }
         let q = self.queues.get_mut(&queue).unwrap();
         for &list in lists {
-            // Same capacity heuristic as the synchronous executor
-            // (submit_sync.rs): most lists name few resources, and the
-            // upfront bound avoids repeated growth reallocations while
-            // collecting. The Vec is still the in-flight attribution, so
-            // the collect/sort/dedup itself is unchanged.
-            let capacity = self.command_lists[&list].commands.len().min(32);
-            let mut resources = Vec::with_capacity(capacity);
-            for cmd in &self.command_lists[&list].commands {
+            let commands = &self.command_lists[&list].commands;
+            // As in synchronous submission, short marker lists can retire
+            // without allocating storage for resource handles.
+            let mut resources = if commands.len() <= 4 {
+                Vec::new()
+            } else {
+                Vec::with_capacity(commands.len().min(32))
+            };
+            for cmd in commands {
                 Self::collect_command_resources(cmd, &mut resources);
             }
             resources.sort_by_key(|h| h.id);
@@ -953,6 +954,7 @@ mod phoenix_v36_run_to_boundary_tests {
             lists.push(list);
         }
         g.phoenix_v36_enqueue(q, &lists).unwrap();
+        assert_eq!(g.queues[&q].in_flight[0].resources.capacity(), 0);
         g.phoenix_v36_pump(&mut m).unwrap();
         assert!(!g.phoenix_v36_pending(q));
         assert_eq!(g.queue_retired_submissions(q).unwrap(), 88);

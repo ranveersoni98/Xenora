@@ -576,6 +576,7 @@ enum TextureSrvRoute {
 
 fn texture_srv_route(format: u32, volume: bool) -> Option<TextureSrvRoute> {
     match format {
+        2 | 56 if !volume => TextureFormat::from_dxgi(format).map(TextureSrvRoute::TypedMetadata),
         28 if volume => Some(TextureSrvRoute::TypedMetadata(TextureFormat::Rgba8Unorm)),
         61 => Some(TextureSrvRoute::Executable(TextureFormat::R8Unorm)),
         65 => Some(TextureSrvRoute::Executable(TextureFormat::A8Unorm)),
@@ -675,6 +676,9 @@ fn clxxv_parse_r16_srv(raw: &[u8; 48]) -> Option<(u64, u64, u32)> {
 
 fn clxxv_parse_typed_srv(raw: &[u8; 48], expected_format: u32, element_bytes: u64) -> Option<(u64, u64, u32)> {
     let format = read32(raw, 0);
+    if crate::graphics::typed_buffer_element_bytes(format)? != element_bytes {
+        return None;
+    }
     let dimension = read32(raw, 4);
     let mapping = read32(raw, 8);
     let first = read64(raw, 16);
@@ -689,7 +693,8 @@ fn clxxv_parse_typed_srv(raw: &[u8; 48], expected_format: u32, element_bytes: u6
         || mapping != 5768
         || stride != 0
         || flags != 0
-        || extension != 0
+        // The observed R32_UINT view carries 0x18 in the opaque extension word.
+        || (extension != 0 && !(format == 42 && extension == 0x18))
         || count == 0
         || base == 0
         || base % 16 != 0
@@ -702,6 +707,47 @@ fn clxxv_parse_typed_srv(raw: &[u8; 48], expected_format: u32, element_bytes: u6
     base.checked_add(offset.checked_add(bytes)?)?;
 
     Some((base, offset, count))
+}
+
+#[test]
+fn address_typed_buffers_cover_component_families() {
+    let mut view = [0u8; 48];
+    view[4] = 1;
+    view[8..12].copy_from_slice(&5768u32.to_le_bytes());
+    view[16] = 2;
+    view[24] = 3;
+    view[40..48].copy_from_slice(&0x1000u64.to_le_bytes());
+    for (format, stride) in [
+        (2u32, 16u64), (6, 12), (10, 8), (16, 8), (24, 4), (28, 4),
+        (34, 4), (41, 4), (49, 2), (54, 2), (56, 2), (61, 1), (64, 1),
+    ] {
+        view[..4].copy_from_slice(&format.to_le_bytes());
+        assert_eq!(
+            clxxv_parse_typed_srv(&view, format, stride),
+            Some((0x1000, 2 * stride, 3))
+        );
+        assert!(clxxv_parse_typed_srv(&view, format, stride * 2).is_none());
+    }
+    for format in [0u32, 29, 39, 40, 65, 71, 91] {
+        view[..4].copy_from_slice(&format.to_le_bytes());
+        assert!(clxxv_parse_typed_srv(&view, format, 4).is_none());
+    }
+}
+
+#[test]
+fn typed_r32_srv_checks_extension_and_byte_range() {
+    let mut view = [0u8; 48];
+    for (offset, value) in [(0, 42u32), (4, 1), (8, 5768), (24, 1), (36, 0x18), (40, 4096)] {
+        view[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    assert_eq!(clxxv_parse_typed_srv(&view, 42, 4), Some((4096, 0, 1)));
+    view[16] = 3;
+    assert_eq!(clxxv_parse_typed_srv(&view, 42, 4), Some((4096, 12, 1)));
+    view[36] = 0x19;
+    assert!(clxxv_parse_typed_srv(&view, 42, 4).is_none());
+    view[36] = 0;
+    view[16..24].fill(0xff);
+    assert!(clxxv_parse_typed_srv(&view, 42, 4).is_none());
 }
 
 // Phoenix CLXXVI: resolve a described buffer subrange
@@ -1346,7 +1392,9 @@ fn cxliii_create_raw_srv_x(
                 return Ok(());
             }
 
+            let single_level_metadata = matches!(resource_format, 2 | 56) && read32(&raw, 0) == 3;
             let mode = super::xg_linear_computer::phoenix_v4_surface_mode(&raw)
+                .or_else(|| (single_level_metadata && read32(&raw, 44) == 0x102).then_some(0x102))
                 .ok_or("unsupported address texture resource")?;
 
             // PHOENIX_GRAPHICS_BATCH_V7: UINT view identity is not normalized sampling.
@@ -1374,7 +1422,8 @@ fn cxliii_create_raw_srv_x(
             // view carries MipLevels=7 at +20, not 1. Both are the measured
             // shape; the previous 0x105/MipLevels==1 gate rejected the only
             // placed texture this guest registers, faulting its worker.
-            if !matches!(mode, 0x100 | 0x105)
+            if (!single_level_metadata && !matches!(mode, 0x100 | 0x105))
+                || (single_level_metadata && read32(&view_desc, 20) != 1)
                 || read32(&view_desc, 0) != read32(&raw, 32)
                 || read32(&view_desc, 4) != if volume { 8 } else { 4 }
                 || read32(&view_desc, 8) != 5768
@@ -1390,8 +1439,11 @@ fn cxliii_create_raw_srv_x(
 
             let mut base = read64(&view_desc, 40);
 
-            let (bytes, alignment) = super::xg_linear_computer::phoenix_v4_surface_allocation(&raw)
-                .ok_or("invalid address texture allocation")?;
+            let (bytes, alignment) = if single_level_metadata {
+                super::xg_linear_computer::typed_2d_metadata_allocation(&raw)
+            } else {
+                super::xg_linear_computer::phoenix_v4_surface_allocation(&raw)
+            }.ok_or("invalid address texture allocation")?;
 
             // PHOENIX_V79_SLOT70_LINEAR0X100_SRVBASE: placed linear views
             // carry base=0; the guest VA is the placement registry entry
@@ -1596,12 +1648,13 @@ fn cxliii_create_raw_srv_x(
                 .checked_add(bytes)
                 .ok_or("texture raw SRV range overflow")?;
             let o = objects.lock().unwrap();
-            if !o.0.get(&a.rcx).is_some_and(|x| x.kind == Kind::Device) {
+            let device = o.0.get(&a.rcx).filter(|x| x.kind == Kind::Device);
+            if device.is_none() {
                 return Err("texture raw SRV invalid device");
             }
             let slot =
                 decode_view_heap_slot(&o, state, a.rcx, a.r9).ok_or("texture raw SRV destination")?;
-            let dev_graphics = o.0.get(&a.rcx).map(|x| x.handle);
+            let dev_graphics = device.map(|x| x.handle);
             let found = o.0.values().find_map(|obj| {
                 let info = obj.resource.as_ref()?;
                 let lo = info.upload?;
@@ -1797,13 +1850,13 @@ fn cxliii_create_raw_srv_x(
         }
 
         let view_format = read32(&view_desc, 0);
-        let typed = matches!(view_format, 57 | 62)
-            && std::env::var_os("XENORA_CLXXV_TYPED_SRV").is_some_and(|v| v == "1");
-        let is_r8 = typed && view_format == 62;
-
+        let typed_stride = crate::graphics::typed_buffer_element_bytes(view_format)
+            .filter(|_| std::env::var_os("XENORA_CLXXV_TYPED_SRV").is_some_and(|v| v == "1"));
+        let typed = typed_stride.is_some();
+        // The raw parser below accepts only R32_TYPELESS with the RAW flag.
+        let element_bytes = typed_stride.unwrap_or(4);
         let (base, offset, count) = if typed {
-            let elem = if is_r8 { 1 } else { 2 };
-            clxxv_parse_typed_srv(&view_desc, view_format, elem)
+            clxxv_parse_typed_srv(&view_desc, view_format, element_bytes)
                 .ok_or("unsupported typed SRV layout")?
         } else {
             match cxliii_parse_raw_srv(&view_desc) {
@@ -1827,8 +1880,6 @@ fn cxliii_create_raw_srv_x(
             }
         };
 
-        let element_bytes = if is_r8 { 1 } else if typed { 2 } else { 4 };
-
         let bytes = u64::from(count)
             .checked_mul(element_bytes)
             .ok_or("view size overflow")?;
@@ -1841,7 +1892,8 @@ fn cxliii_create_raw_srv_x(
 
         let o = objects.lock().unwrap();
 
-        if !o.0.get(&a.rcx).is_some_and(|x| x.kind == Kind::Device) {
+        let device = o.0.get(&a.rcx).filter(|x| x.kind == Kind::Device);
+        if device.is_none() {
             return Err("invalid device");
         }
 
@@ -1918,35 +1970,21 @@ fn cxliii_create_raw_srv_x(
                 .checked_add(offset)
                 .ok_or("typed view address overflow")?;
 
-            let device_handle =
-                o.0.get(&a.rcx)
-                    .filter(|obj| obj.kind == Kind::Device)
-                    .ok_or("invalid sparse view device")?
-                    .handle;
+            let device_handle = device.ok_or("invalid sparse view device")?.handle;
 
             let mut graphics = state.graphics.lock().unwrap();
-            if typed && !is_r8 {
+            if typed {
                 graphics
-                    .clxxvii_create_sparse_r16_srv(
+                    .create_sparse_typed_srv(
                         device_handle,
+                        view_format,
                         allocation_base,
                         allocation_size,
                         address,
                         count,
                         CpuDescriptorHandle(a.r9),
                     )
-                    .map_err(|_| "sparse R16_UINT descriptor rejected")?;
-            } else if is_r8 {
-                graphics
-                    .clxxvii_create_sparse_r8_srv(
-                        device_handle,
-                        allocation_base,
-                        allocation_size,
-                        address,
-                        count,
-                        CpuDescriptorHandle(a.r9),
-                    )
-                    .map_err(|_| "sparse R8_UINT descriptor rejected")?;
+                    .map_err(|_| "sparse typed buffer descriptor rejected")?;
             } else {
                 graphics
                     .phoenix_v3_create_sparse_raw_srv(
@@ -1967,7 +2005,7 @@ fn cxliii_create_raw_srv_x(
 
             if trace && typed {
                 eprintln!(
-                    "[CLXXVII] SparseR16UintSrv allocation={allocation_base:#x} allocation_size={allocation_size:#x} address={address:#x} count={count} bytes={bytes} slot={slot:?} execution=unsupported"
+                    "[CLXXVII] SparseTypedSrv format={view_format} allocation={allocation_base:#x} allocation_size={allocation_size:#x} address={address:#x} count={count} bytes={bytes} slot={slot:?} execution=unsupported"
                 );
             }
 
@@ -2030,31 +2068,25 @@ fn cxliii_create_raw_srv_x(
             );
         }
 
-        if !m.cxxviii_is_physical_span(base, width) {
+        if !m.cxxviii_is_physical_span(base, width)
+            && m.clxxvii_sparse_backing(base, width).is_none()
+        {
             return Err("placed buffer backing is no longer valid");
         }
 
         {
             let mut graphics = state.graphics.lock().unwrap();
 
-            if typed && !is_r8 {
+            if typed {
                 graphics
-                    .create_r16_uint_buffer_shader_resource_view(
+                    .create_typed_buffer_shader_resource_view(
                         handle,
+                        view_format,
                         resource_offset,
                         count,
                         CpuDescriptorHandle(a.r9),
                     )
                     .map_err(|_| "typed SRV installation rejected")?;
-            } else if is_r8 {
-                graphics
-                    .create_r8_uint_buffer_shader_resource_view(
-                        handle,
-                        resource_offset,
-                        count,
-                        CpuDescriptorHandle(a.r9),
-                    )
-                    .map_err(|_| "typed R8 SRV installation rejected")?;
             } else {
                 graphics
                     .create_raw_buffer_shader_resource_view(
@@ -2069,7 +2101,7 @@ fn cxliii_create_raw_srv_x(
 
         if trace && typed {
             eprintln!(
-                "[CLXXV] R16_UINT SRV installed base={base:#x} offset={offset} count={count} bytes={bytes} execution=unsupported"
+                "[CLXXV] typed SRV format={view_format} installed base={base:#x} offset={offset} count={count} bytes={bytes} execution=unsupported"
             );
         }
 
@@ -3103,6 +3135,18 @@ mod view_resolve_cache_tests {
 #[cfg(test)]
 mod typed_srv_format_tests {
     use super::*;
+
+    #[test]
+    fn address_2d_metadata_keeps_channel_identity() {
+        for (dxgi, typed, bytes) in [
+            (56, TextureFormat::R16Unorm, 30),
+            (2, TextureFormat::Rgba32Float, 240),
+        ] {
+            assert_eq!(texture_srv_route(dxgi, false), Some(TextureSrvRoute::TypedMetadata(typed)));
+            assert_eq!(texture_srv_route(dxgi, true), None);
+            assert_eq!(typed_mip_span(typed, 3, 5, 0, 1), Some((0, bytes)));
+        }
+    }
 
     /// Every format the sweep observed on the V9 branch: the five the
     /// TextureFormat table names keep typed metadata, and the two

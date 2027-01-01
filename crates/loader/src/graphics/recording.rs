@@ -1107,6 +1107,13 @@ impl GraphicsContext {
                 base_vertex_location,
                 start_instance_location,
             });
+        static FIRST_RECORDED: std::sync::Once = std::sync::Once::new();
+        FIRST_RECORDED.call_once(|| {
+            let command = cmd_list.commands.len() - 1;
+            eprintln!(
+                "[PHOENIX-INDEXED] recorded list={list:?} command={command} indices={index_count_per_instance} instances={instance_count} first={start_index_location} base={base_vertex_location} first_instance={start_instance_location}"
+            );
+        });
         Ok(())
     }
 
@@ -3211,8 +3218,13 @@ impl GraphicsContext {
             && (1..=2048).contains(&width) && (1..=2048).contains(&height)
             && (1..=2048).contains(&depth)
             && bytes == u64::from(width) * u64::from(height) * u64::from(depth) * 8;
+        let menu_surface = dimension == 3 && depth == 1 && matches!(format, 2 | 56)
+            && u64::from(width)
+                .checked_mul(u64::from(height))
+                .and_then(|pixels| pixels.checked_mul(if format == 2 { 16 } else { 2 }))
+                .is_some_and(|required| required <= bytes);
         if !matches!(dimension, 3 | 4)
-            || !(matches!(format, 29 | 30 | 41 | 42 | 43 | 87 | 91)
+            || !(menu_surface || matches!(format, 29 | 30 | 41 | 42 | 43 | 87 | 91)
                 || (dimension == 4 && format == 28) || volume)
             || address == 0
             || address % 0x100 != 0
@@ -3343,9 +3355,10 @@ impl GraphicsContext {
         )
     }
 
-    pub(crate) fn clxxvii_create_sparse_r16_srv(
+    pub(crate) fn create_sparse_typed_srv(
         &mut self,
         device: GraphicsHandle,
+        format: u32,
         allocation_base: u64,
         allocation_size: u64,
         address: u64,
@@ -3356,12 +3369,15 @@ impl GraphicsContext {
             return Err(GraphicsError::InvalidDeviceHandle);
         }
 
-        if element_count == 0 || allocation_size == 0 || address % 2 != 0 {
+        let stride = typed_buffer_element_bytes(format).ok_or(GraphicsError::InvalidDescriptor)?;
+        // RGB32 is three four-byte components. A 16-byte base need not be
+        // divisible by 12; the first-element offset must still be a full stride.
+        if element_count == 0 || allocation_size == 0 || address % stride.min(4) != 0 {
             return Err(GraphicsError::InvalidDescriptor);
         }
 
         let bytes = u64::from(element_count)
-            .checked_mul(2)
+            .checked_mul(stride)
             .ok_or(GraphicsError::InvalidDescriptor)?;
 
         let end = address
@@ -3379,53 +3395,11 @@ impl GraphicsContext {
         self.write_descriptor(
             dest,
             DescriptorHeapType::CbvSrvUav,
-            Descriptor::SparseR16UintSrv {
+            Descriptor::SparseTypedSrv {
+                _format: format,
                 _allocation_base: allocation_base,
                 _allocation_size: allocation_size,
                 _address: address,
-                _element_count: element_count,
-            },
-            Some(device),
-        )
-    }
-
-    pub(crate) fn create_r16_uint_buffer_shader_resource_view(
-        &mut self,
-        resource: GraphicsHandle,
-        offset: u64,
-        element_count: u32,
-        dest: CpuDescriptorHandle,
-    ) -> Result<(), GraphicsError> {
-        let res = self
-            .resources
-            .get(&resource)
-            .ok_or(GraphicsError::InvalidResourceHandle)?;
-
-        if res.desc.dimension != ResourceDimension::Buffer || element_count == 0 || offset % 2 != 0
-        {
-            return Err(GraphicsError::InvalidDescriptor);
-        }
-
-        let bytes = u64::from(element_count)
-            .checked_mul(2)
-            .ok_or(GraphicsError::InvalidDescriptor)?;
-
-        let end = offset
-            .checked_add(bytes)
-            .ok_or(GraphicsError::InvalidDescriptor)?;
-
-        if end > res.desc.width {
-            return Err(GraphicsError::InvalidDescriptor);
-        }
-
-        let device = res.device;
-
-        self.write_descriptor(
-            dest,
-            DescriptorHeapType::CbvSrvUav,
-            Descriptor::R16UintBufferSrv {
-                resource,
-                _offset: offset,
                 _element_count: element_count,
             },
             Some(device),
@@ -3498,78 +3472,6 @@ impl GraphicsContext {
                 _ => Descriptor::TypedBufferSrv {
                     resource, format, _offset: offset, _element_count: element_count,
                 },
-            },
-            Some(device),
-        )
-    }
-
-    pub(crate) fn create_r8_uint_buffer_shader_resource_view(
-        &mut self,
-        resource: GraphicsHandle,
-        offset: u64,
-        element_count: u32,
-        dest: CpuDescriptorHandle,
-    ) -> Result<(), GraphicsError> {
-        let res = self
-            .resources
-            .get(&resource)
-            .ok_or(GraphicsError::InvalidResourceHandle)?;
-        if res.desc.dimension != ResourceDimension::Buffer || element_count == 0 {
-            return Err(GraphicsError::InvalidDescriptor);
-        }
-        let bytes = u64::from(element_count);
-        let end = offset
-            .checked_add(bytes)
-            .ok_or(GraphicsError::InvalidDescriptor)?;
-        if end > res.desc.width {
-            return Err(GraphicsError::InvalidDescriptor);
-        }
-        let device = res.device;
-        self.write_descriptor(
-            dest,
-            DescriptorHeapType::CbvSrvUav,
-            Descriptor::R8UintBufferSrv {
-                resource,
-                _offset: offset,
-                _element_count: element_count,
-            },
-            Some(device),
-        )
-    }
-
-    pub(crate) fn clxxvii_create_sparse_r8_srv(
-        &mut self,
-        device: GraphicsHandle,
-        allocation_base: u64,
-        allocation_size: u64,
-        address: u64,
-        element_count: u32,
-        dest: CpuDescriptorHandle,
-    ) -> Result<(), GraphicsError> {
-        if !self.devices.contains_key(&device) {
-            return Err(GraphicsError::InvalidDeviceHandle);
-        }
-        if element_count == 0 || allocation_size == 0 {
-            return Err(GraphicsError::InvalidDescriptor);
-        }
-        let bytes = u64::from(element_count);
-        let end = address
-            .checked_add(bytes)
-            .ok_or(GraphicsError::InvalidDescriptor)?;
-        let allocation_end = allocation_base
-            .checked_add(allocation_size)
-            .ok_or(GraphicsError::InvalidDescriptor)?;
-        if address < allocation_base || end > allocation_end {
-            return Err(GraphicsError::InvalidDescriptor);
-        }
-        self.write_descriptor(
-            dest,
-            DescriptorHeapType::CbvSrvUav,
-            Descriptor::SparseR8UintSrv {
-                _allocation_base: allocation_base,
-                _allocation_size: allocation_size,
-                _address: address,
-                _element_count: element_count,
             },
             Some(device),
         )

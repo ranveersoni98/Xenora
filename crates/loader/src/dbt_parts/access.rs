@@ -513,6 +513,12 @@ impl ExclusiveWindow {
         Self::enter_bounded(PUMP_WINDOW_TIMEOUT, true)
     }
 
+    /// Allow a rare diagnostic read to queue behind shared dispatches.
+    /// Require normal quiescence, but spend only the short pump budget.
+    pub(crate) fn enter_diagnostic() -> Option<Self> {
+        Self::enter_bounded(PUMP_WINDOW_TIMEOUT, false)
+    }
+
     fn enter_bounded(
         timeout: std::time::Duration,
         pump: bool,

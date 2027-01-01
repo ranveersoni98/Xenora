@@ -437,8 +437,8 @@ fn clip_rect(draw: &Draw, desc: TextureDesc) -> Option<MTLScissorRect> {
 /// (`compute_parts/core_dispatch.rs`): the same content id
 /// ([`crate::archive::library_cache_id`]) over the source and scalar compile
 /// options, the same device-scoped in-memory LRU, and the same bounded serial
-/// compile gate around a cold miss (with a re-check under the gate so a
-/// waiter adopts the leader's result). The persisted-metallib half is not
+/// compile gate around a cold miss. Concurrent callers share the elected
+/// leader's result. The persisted-metallib half is not
 /// reachable here because its directory is derived from the attached
 /// binary-archive save paths, which are private to the compute context.
 pub(crate) fn compile_static_library(
@@ -449,31 +449,24 @@ pub(crate) fn compile_static_library(
     let id = crate::archive::library_options_cache_eligible(options)
         .then(|| crate::archive::library_cache_id(source, options));
     let device_registry_id = device.registryID();
-    if let Some(id) = &id
-        && let Some(library) = crate::archive::hashed_library_memory_hit(device_registry_id, id)
-    {
-        return Ok(library);
-    }
-    crate::archive::with_serial_library_compile(|| {
-        // Another thread may have compiled this content while this one
-        // waited for a compile permit; adopt its library instead of a
-        // duplicate compile.
-        if let Some(id) = &id
-            && let Some(library) = crate::archive::hashed_library_memory_hit(device_registry_id, id)
-        {
-            return Ok(library);
-        }
-        let library = device
-            .newLibraryWithSource_options_error(&NSString::from_str(source), Some(options))
-            .map_err(|error| {
-                MetalError::new(
-                    "newLibraryWithSource",
-                    error.localizedDescription().to_string(),
-                )
-            })?;
-        if let Some(id) = &id {
-            crate::archive::store_hashed_library(device_registry_id, id, &library);
-        }
+    let compile = || {
+        crate::archive::with_serial_library_compile(|| {
+            device
+                .newLibraryWithSource_options_error(&NSString::from_str(source), Some(options))
+                .map_err(|error| {
+                    MetalError::new(
+                        "newLibraryWithSource",
+                        error.localizedDescription().to_string(),
+                    )
+                })
+        })
+    };
+    let Some(id) = id else {
+        return compile();
+    };
+    crate::compute::resolve_hashed_library((device_registry_id, id), || {
+        let library = compile()?;
+        crate::archive::store_hashed_library(device_registry_id, &id, &library);
         Ok(library)
     })
 }

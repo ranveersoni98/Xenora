@@ -13,9 +13,34 @@
 
 use std::collections::BTreeMap;
 
+use objc2::{runtime::NSObjectProtocol, sel};
 use objc2_metal::{MTLArgumentBuffersTier, MTLDevice, MTLGPUFamily};
 
 use crate::NativeCompute;
+
+// Family identifiers describe API contracts. Future devices can advertise
+// any of these contracts without needing a new entry for their model.
+const APPLE_FAMILIES: [MTLGPUFamily; 11] = [
+    MTLGPUFamily::Apple1,
+    MTLGPUFamily::Apple2,
+    MTLGPUFamily::Apple3,
+    MTLGPUFamily::Apple4,
+    MTLGPUFamily::Apple5,
+    MTLGPUFamily::Apple6,
+    MTLGPUFamily::Apple7,
+    MTLGPUFamily::Apple8,
+    MTLGPUFamily::Apple9,
+    MTLGPUFamily::Apple10,
+    // macOS 27 SDK, MTLDevice.h: MTLGPUFamilyApple11. Missing in objc2-metal 0.3.2.
+    MTLGPUFamily(1011),
+];
+
+fn highest_known_family(supported: &[bool; APPLE_FAMILIES.len()]) -> Option<u16> {
+    supported
+        .iter()
+        .rposition(|&present| present)
+        .map(|index| (index + 1) as u16)
+}
 
 /// Least margin between the effective working-set budget and the target
 /// derived from it (see [`MetalDeviceMemory::target_bytes`]).
@@ -361,11 +386,23 @@ pub struct MetalDeviceMemory {
     pub recommended_working_set_bytes: u64,
     pub max_buffer_length_bytes: u64,
     pub unified_memory: bool,
-    /// Highest Apple family the current bindings can query on this device.
+    /// Highest queried Apple family supported by this device.
     pub highest_known_apple_family: Option<u16>,
+    /// Independent `supportsFamily:` answers, indexed by Apple family minus one.
+    pub apple_families: [bool; APPLE_FAMILIES.len()],
     pub metal4_family_supported: bool,
     pub argument_buffer_tier: Option<u8>,
     pub bc_texture_compression_supported: bool,
+    /// Device sample counts queried by this backend: 1, 2, 4 and 8.
+    pub texture_sample_counts: [bool; 4],
+    pub float32_filtering_supported: bool,
+    pub msaa_32bit_supported: bool,
+    pub raster_order_groups_supported: bool,
+    pub shader_barycentrics_supported: bool,
+    /// API availability alone does not establish hardware acceleration.
+    pub raytracing_supported: bool,
+    /// `None` when the runtime lacks the macOS 12 render-stage query.
+    pub raytracing_from_render_supported: Option<bool>,
     /// Maximum threads along the x, y and z axes, respectively.
     pub max_threads_per_threadgroup: [u64; 3],
     pub max_threadgroup_memory_bytes: u64,
@@ -390,6 +427,23 @@ pub enum ResidencyAdvice {
 }
 
 impl MetalDeviceMemory {
+    /// Unqueried families remain unknown, even on a newer device.
+    #[must_use]
+    pub fn supports_apple_family(&self, family: u16) -> Option<bool> {
+        self.apple_families
+            .get(usize::from(family.checked_sub(1)?))
+            .copied()
+    }
+
+    /// Returns `None` outside the set of sample counts queried by the backend.
+    #[must_use]
+    pub fn supports_texture_sample_count(&self, count: usize) -> Option<bool> {
+        TEXTURE_SAMPLE_COUNTS
+            .iter()
+            .position(|&n| n == count)
+            .map(|i| self.texture_sample_counts[i])
+    }
+
     /// Recommended working set minus allocated bytes, in bytes.
     ///
     /// Advisory only (see [`ResidencyAdvice`]). Returns `None` when the
@@ -500,32 +554,22 @@ impl MetalDeviceMemory {
     }
 }
 
+const TEXTURE_SAMPLE_COUNTS: [usize; 4] = [1, 2, 4, 8];
+
 impl NativeCompute {
     /// Read the actual device owned by this backend. The working set is an
     /// advisory recommendation. No resource allocations or waits occur here.
     pub fn device_memory_snapshot(&self) -> MetalDeviceMemory {
         let device = self.device();
-        let families = [
-            (10, MTLGPUFamily::Apple10),
-            (9, MTLGPUFamily::Apple9),
-            (8, MTLGPUFamily::Apple8),
-            (7, MTLGPUFamily::Apple7),
-            (6, MTLGPUFamily::Apple6),
-            (5, MTLGPUFamily::Apple5),
-            (4, MTLGPUFamily::Apple4),
-            (3, MTLGPUFamily::Apple3),
-            (2, MTLGPUFamily::Apple2),
-            (1, MTLGPUFamily::Apple1),
-        ];
+        let apple_families = APPLE_FAMILIES.map(|family| device.supportsFamily(family));
         let max_threads = device.maxThreadsPerThreadgroup();
         MetalDeviceMemory {
             allocated_bytes: device.currentAllocatedSize() as u64,
             recommended_working_set_bytes: device.recommendedMaxWorkingSetSize(),
             max_buffer_length_bytes: device.maxBufferLength() as u64,
             unified_memory: device.hasUnifiedMemory(),
-            highest_known_apple_family: families
-                .iter()
-                .find_map(|&(number, family)| device.supportsFamily(family).then_some(number)),
+            highest_known_apple_family: highest_known_family(&apple_families),
+            apple_families,
             metal4_family_supported: device.supportsFamily(MTLGPUFamily::Metal4),
             argument_buffer_tier: match device.argumentBuffersSupport() {
                 MTLArgumentBuffersTier::Tier1 => Some(1),
@@ -533,6 +577,16 @@ impl NativeCompute {
                 _ => None,
             },
             bc_texture_compression_supported: device.supportsBCTextureCompression(),
+            texture_sample_counts: TEXTURE_SAMPLE_COUNTS
+                .map(|n| device.supportsTextureSampleCount(n)),
+            float32_filtering_supported: device.supports32BitFloatFiltering(),
+            msaa_32bit_supported: device.supports32BitMSAA(),
+            raster_order_groups_supported: device.areRasterOrderGroupsSupported(),
+            shader_barycentrics_supported: device.supportsShaderBarycentricCoordinates(),
+            raytracing_supported: device.supportsRaytracing(),
+            raytracing_from_render_supported: device
+                .respondsToSelector(sel!(supportsRaytracingFromRender))
+                .then(|| device.supportsRaytracingFromRender()),
             max_threads_per_threadgroup: [
                 max_threads.width as u64,
                 max_threads.height as u64,
@@ -571,12 +625,48 @@ mod tests {
             max_buffer_length_bytes: 0,
             unified_memory: true,
             highest_known_apple_family: None,
+            apple_families: [false; super::APPLE_FAMILIES.len()],
             metal4_family_supported: false,
             argument_buffer_tier: None,
             bc_texture_compression_supported: false,
+            texture_sample_counts: [false; 4],
+            float32_filtering_supported: false,
+            msaa_32bit_supported: false,
+            raster_order_groups_supported: false,
+            shader_barycentrics_supported: false,
+            raytracing_supported: false,
+            raytracing_from_render_supported: None,
             max_threads_per_threadgroup: [0; 3],
             max_threadgroup_memory_bytes: 0,
         }
+    }
+
+    #[test]
+    fn family_queries_preserve_gaps_and_unknown_families() {
+        let mut reading = snapshot(0, 0);
+        assert_eq!(super::highest_known_family(&reading.apple_families), None);
+        for family in 7_u16..=11 {
+            reading.apple_families[usize::from(family - 1)] = true;
+            assert_eq!(
+                super::highest_known_family(&reading.apple_families),
+                Some(family)
+            );
+        }
+        reading.apple_families[8] = false;
+        assert_eq!(reading.supports_apple_family(9), Some(false));
+        assert_eq!(reading.supports_apple_family(10), Some(true));
+        assert_eq!(reading.supports_apple_family(0), None);
+        assert_eq!(reading.supports_apple_family(u16::MAX), None);
+    }
+
+    #[test]
+    fn sample_counts_distinguish_unsupported_from_unqueried() {
+        let mut reading = snapshot(0, 0);
+        reading.texture_sample_counts = [true, false, true, false];
+        for (count, expected) in [(1, true), (2, false), (4, true), (8, false)] {
+            assert_eq!(reading.supports_texture_sample_count(count), Some(expected));
+        }
+        assert_eq!(reading.supports_texture_sample_count(16), None);
     }
 
     #[test]

@@ -15,12 +15,11 @@ use objc2::runtime::ProtocolObject;
 use crate::frame_profile::MetalRenderProfile;
 
 use xenora_loader::graphics::{
-    zero_rgba_seed,
     AbiGeometryDraw, CompiledRdna2Pipeline, D3D12_TEXTURE_ADDRESS_MODE_BORDER,
     D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_MIRROR,
     D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE, D3D12_TEXTURE_ADDRESS_MODE_WRAP, FenceOperation,
     GraphicsBackendId, GraphicsError, GraphicsHandle, NativeFence, Rdna2Draw,
-    SamplerDesc as GuestSamplerDesc, TextureFormat, TextureView, TexturedDraw,
+    SamplerDesc as GuestSamplerDesc, TextureFormat, TextureView, TexturedDraw, zero_rgba_seed,
 };
 use xenora_loader::memory_ledger::{self, MetalMemoryReading};
 use xenora_loader::{ServicesState, log_phase_footprint};
@@ -113,13 +112,8 @@ pub type WindowFrameObserver = Arc<dyn Fn(&[u8], usize, usize, u64) + Send + Syn
 /// Only a single plane with the same resource ID, generation and extent
 /// as the completed draw may use the retained texture.
 pub type WindowTextureFrameObserver = Arc<
-    dyn Fn(
-            &xenora_metal::presentation::TextureFrameSource,
-            usize,
-            usize,
-            u64,
-            Option<PresentSlotGuard>,
-        ) + Send
+    dyn Fn(xenora_metal::presentation::TextureFrame, usize, usize, u64, Option<PresentSlotGuard>)
+        + Send
         + Sync,
 >;
 
@@ -134,7 +128,7 @@ pub type WindowTextureFrameObserver = Arc<
 /// completes, per `encode_present_texture`'s ordering contract.
 struct PendingTextureFrame {
     handle: GraphicsHandle,
-    source: xenora_metal::presentation::TextureFrameSource,
+    source: xenora_metal::presentation::TextureFrame,
     width: usize,
     height: usize,
     /// Ring slot this texture came from, when it was produced by the
@@ -2088,7 +2082,8 @@ fn install_metal_backend(
                             handle: dst_handle,
                             source: xenora_metal::presentation::TextureFrameSource(
                                 dst.texture().clone(),
-                            ),
+                            )
+                            .into(),
                             width,
                             height,
                             slot: Some(guard),
@@ -3018,7 +3013,7 @@ fn install_metal_backend(
                                             handle: draw.target_handle,
                                             source: xenora_metal::presentation::TextureFrameSource(
                                                 token.texture().clone(),
-                                            ),
+                                            ).into(),
                                             width: scaled_w,
                                             height: scaled_h,
                                             slot: None,
@@ -3107,7 +3102,7 @@ fn install_metal_backend(
                                 handle: draw.target_handle,
                                 source: xenora_metal::presentation::TextureFrameSource(
                                     native.texture().clone(),
-                                ),
+                                ).into(),
                                 width: draw.viewport.0,
                                 height: draw.viewport.1,
                                 slot: None,
@@ -3406,7 +3401,7 @@ fn install_metal_backend(
                         slot,
                         ..
                     } = pending;
-                    observer(&source, pending_width, pending_height, sequence, slot);
+                    observer(source, pending_width, pending_height, sequence, slot);
                 }
                 return Ok(());
             }

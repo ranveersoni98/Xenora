@@ -310,7 +310,13 @@ fn list_batch3_method(
                         a.rcx,
                     );
                 }
-                eprintln!("[PHOENIX-LIST-DRAW-DROP] indexed=true pipeline_suppressed={} target_suppressed={}", list.dxil_suppressed, list.multi_target);
+                static FIRST_DROP: std::sync::Once = std::sync::Once::new();
+                FIRST_DROP.call_once(|| {
+                    eprintln!(
+                        "[PHOENIX-LIST-DRAW-DROP] indexed=true stage=record list={list_handle:?} indices={} instances={} pipeline_suppressed={} target_suppressed={}",
+                        a.rdx as u32, a.r8 as u32, list.dxil_suppressed, list.multi_target
+                    );
+                });
                 return Ok(0);
             }
             if strip_topology {

@@ -843,6 +843,9 @@ fn cxxviii_create_placed_resource_x(
     } else if a.r9 as u32 != u32::MAX {
         Some("initial-layout")
     } else if a.rdx % 64 != 0
+        && !(flags == 4 && width > 0 && width % 16 == 0 && a.rdx % 16 == 0
+            && std::env::var_os("XENORA_EXPERIMENTAL_UAV_ALIGN16").is_some_and(|v| v == "1"))
+        && !(flags == 0 && a.rdx % 16 == 0 && width > 0 && width % 16 == 0)
         && !(a.rdx % 16 == 0
             && ((flags == 4 && matches!(width, 4 | 8 | 12 | 16 | 48))
                 || (flags == 0x20004 && (width == 20 || (width > 0 && width % 16 == 0)))))
@@ -875,7 +878,9 @@ fn cxxviii_create_placed_resource_x(
         Some("sample")
     } else if read32(&raw, 44) != 1 {
         Some("layout")
-    } else if flags & !0x20007 != 0 || flags & 4 == 0 {
+    } else if flags == 0 && width % 4 != 0 {
+        Some("plain-buffer-width")
+    } else if flags != 0 && (flags & !0x20007 != 0 || flags & 4 == 0) {
         // PHOENIX_V70_PLACED_BUFFER_FLAGS: plain UAV (0x4) observed beside
         // the previously admitted 0x20004 shape.
         Some("flags")
@@ -930,11 +935,25 @@ fn cxxviii_create_placed_resource_x(
         return Ok(OUT_OF_MEMORY);
     }
     let dev = device.handle;
-    let total: usize =
-        o.0.values()
-            .filter(|x| x.cxxviii_placed_desc.is_some())
-            .filter_map(|x| x.resource.as_ref().map(|r| r.bytes))
-            .sum();
+    // Count every placed resource, including metadata-only textures. Defer
+    // the first range failure until the budget check has taken precedence.
+    let mut total = 0usize;
+    let mut stop = a.rdx.checked_add(span);
+    let mut alias = None;
+    for r in o.0.values()
+        .filter(|x| x.cxxviii_placed_desc.is_some())
+        .filter_map(|x| x.resource.as_ref())
+    {
+        total = total.saturating_add(r.bytes);
+        let (Some(end), Some(p), None) = (stop, r.upload, alias) else {
+            continue;
+        };
+        match p.checked_add(r.bytes as u64) {
+            None => stop = None,
+            Some(existing_end) if a.rdx < existing_end && p < end => alias = Some((p, r.bytes)),
+            Some(_) => {}
+        }
+    }
     if total.saturating_add(bytes) > CXXVIII_MAX_PLACED_TOTAL {
         eprintln!(
             "[phoenix-cxxix] placed rejected reason=total-budget total={total} bytes={bytes} base={:#x}",
@@ -942,23 +961,13 @@ fn cxxviii_create_placed_resource_x(
         );
         return Ok(OUT_OF_MEMORY);
     }
-    // A distinct view overlapping an existing borrowed buffer would require
-    // stronger alias ordering; admit only non-overlapping placed objects.
-    let stop = a.rdx.checked_add(span).ok_or(FAULT)?;
-    for r in
-        o.0.values()
-            .filter(|x| x.cxxviii_placed_desc.is_some())
-            .filter_map(|x| x.resource.as_ref())
-    {
-        if let Some(p) = r.upload {
-            if a.rdx < p.checked_add(r.bytes as u64).ok_or(FAULT)? && p < stop {
-                eprintln!(
-                    "[sparse-contract] placed-buffer-alias-reject base={:#x} bytes={width:#x} existing_upload={p:#x} existing_bytes={:#x}",
-                    a.rdx, r.bytes
-                );
-                return Ok(INVALID);
-            }
-        }
+    stop.ok_or(FAULT)?;
+    if let Some((p, existing_bytes)) = alias {
+        eprintln!(
+            "[sparse-contract] placed-buffer-alias-reject base={:#x} bytes={width:#x} existing_upload={p:#x} existing_bytes={existing_bytes:#x}",
+            a.rdx
+        );
+        return Ok(INVALID);
     }
     let vt = o.2.clone();
     if vt.len() < 12 {

@@ -8,7 +8,7 @@ use crate::runtime::{Call, Parameter, Return, ServiceContext, ServiceMetadata};
 use crate::services::{ServicesState, handlers};
 use std::sync::Arc;
 
-pub static SERVICES: [ServiceMetadata; 1187] = [
+pub static SERVICES: [ServiceMetadata; 1188] = [
     ServiceMetadata {
         library: "kernel32.dll",
         symbol: "SetProcessPriorityBoost",
@@ -10126,6 +10126,17 @@ pub static SERVICES: [ServiceMetadata; 1187] = [
         failure: "never: the mask is state without effect today, which is what makes this partial",
         reference: "io.h _umask",
         tests: &["legacy_time_pid_mask_and_random_services_run"],
+    },
+    ServiceMetadata {
+        library: "ucrtbase.dll",
+        symbol: "_isnan",
+        parameters: &[Parameter { name: "x", kind: "f64" }],
+        result: "u64",
+        status: ServiceStatus::Implemented,
+        aliases: &["api-ms-win-crt-math-l1-1-0.dll"],
+        failure: "never: classifies the binary64 bit pattern",
+        reference: "Microsoft CRT math.h _isnan",
+        tests: &["guest_crt_float_classify::isnan_classifies_xmm_low_double"],
     },
     ServiceMetadata {
         library: "ucrtbase.dll",
@@ -21201,6 +21212,14 @@ pub fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>) {
         let a0 = call.u64(0)?;
         let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
         let result: u64 = handlers::umask(&mut context, a0)?;
+        Ok(result.place(cpu))
+    });
+    let s = state.clone();
+    registry.register_with_status("ucrtbase.dll", "_isnan", ServiceStatus::Implemented, move |args, cpu, memory| {
+        let call = Call::new(args, cpu, memory);
+        let a0 = call.f64(0)?;
+        let mut context = ServiceContext { state: &s, memory, teb: cpu.gs_base };
+        let result: u64 = handlers::isnan(&mut context, a0)?;
         Ok(result.place(cpu))
     });
     let s = state.clone();

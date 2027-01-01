@@ -602,6 +602,7 @@ impl GraphicsContext {
             deferred_executes: Vec::new(),
             recording_owner_teb: None,
             resources: HashMap::new(),
+            ray_structures: BTreeMap::new(),
             range_table_version: 0,
             range_table_cache: None,
             parallel_writes: None,

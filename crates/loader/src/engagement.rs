@@ -2,8 +2,8 @@
 
 //! Hash-gated engagement detection for the account-picker callback.
 //!
-//! The start screen is interactive once the account-picker callback is
-//! registered for the UI event in the event hub's listener list. Xenora's
+//! Registration in the event hub's listener list does not establish that
+//! a frame reached the window or the callback ran. Xenora's
 //! scheduler already walks that list for a diagnostic; this module is the
 //! reusable, testable form, with the part the diagnostic lacks: the walk is
 //! gated by the title build's hash, so per-build offsets are only used on
@@ -155,6 +155,29 @@ pub fn detect(words: &impl GuestWords, image_base: u64, build_hash_hex: &str) ->
         .unwrap_or(false)
 }
 
+/// Per-run observation history, independent of the live controller gate.
+pub(crate) struct RegistrationWatch {
+    target: EngagementTarget,
+    seen: bool,
+}
+
+impl RegistrationWatch {
+    pub(crate) fn new(base: u64, hash: &str) -> Option<Self> {
+        Some(Self {
+            target: target_for_build(base, hash)?,
+            seen: false,
+        })
+    }
+
+    /// Return current registration and whether this is its first observation.
+    pub(crate) fn sample(&mut self, words: &impl GuestWords) -> (bool, bool) {
+        let registered = walk(words, self.target) == Some(true);
+        let first = registered && !self.seen;
+        self.seen |= registered;
+        (registered, first)
+    }
+}
+
 /// The guest reads the walk needs, so it can be driven by synthetic memory
 /// in tests as well as by [`GuestMemory`].
 pub trait GuestWords {
@@ -293,6 +316,22 @@ mod tests {
             }
             previous = listener;
         }
+    }
+
+    #[test]
+    fn registration_reports_once_even_after_a_missing_sample() {
+        assert!(RegistrationWatch::new(DEFAULT_IMAGE_BASE, "unknown").is_none());
+        let mut watch =
+            RegistrationWatch::new(DEFAULT_IMAGE_BASE, SERIES_X_1_0_2_1.prefix).unwrap();
+        let missing = Fake::default();
+        let mut present = Fake::default();
+        let t = target();
+        build_hub(&mut present, t, t.event, &[t.callback]);
+        assert_eq!(watch.sample(&missing), (false, false));
+        assert_eq!(watch.sample(&present), (true, true));
+        assert_eq!(watch.sample(&present), (true, false));
+        assert_eq!(watch.sample(&missing), (false, false));
+        assert_eq!(watch.sample(&present), (true, false));
     }
 
     #[test]

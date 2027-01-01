@@ -62,7 +62,7 @@ const DEADLINE_GRACE: Duration = Duration::from_secs(2);
 /// the guest.
 const DEADLINE_CODE: u8 = 124;
 const FAILURE_CODE: u8 = 125;
-const USAGE: &str = "usage: xenora run --pe <executable> --experimental [--microsoft-game-config <path>] [--package <module>]... [--module <name>=<path>]... [--system-fixture <name>=<path>]... [--runtime-image <name>=<path>]... [--com-inproc <CLSID>=<module.dll>]... [--fixture-data <name>=<path>]... [--gdk-runtime <none|synthetic|image>] [--runtime-fixture <none|diagnostics>] [--private-runtime-exports] [--env <name>=<value>]... [--trace] [--startup-report] [--max-steps <n>] [--wall-seconds <1..=3600> | --no-wall-limit] [--sha256 <64 hex digits>] [--max-executable-bytes <n>] [--max-mapped-image-bytes <n>] [--graphics-backend <reference|metal>] [--present-window] [--pixels] [--resolution <1080p|1440p>] [--width <n>] [--height <n>] [--fullscreen] [--controller [auto|off|gamepad|keyboard]] [--metalfx [spatial|temporal|interpolation|off]] [--export-guest-file <guest-path> <host-path>] [-- <program argument>...]
+const USAGE: &str = "usage: xenora run --pe <executable> --experimental [--microsoft-game-config <path>] [--package <module>]... [--module <name>=<path>]... [--system-fixture <name>=<path>]... [--runtime-image <name>=<path>]... [--com-inproc <CLSID>=<module.dll>]... [--fixture-data <name>=<path>]... [--gdk-runtime <none|synthetic|image>] [--runtime-fixture <none|diagnostics>] [--private-runtime-exports] [--env <name>=<value>]... [--trace] [--startup-report] [--max-steps <n>] [--wall-seconds <1..=3600> | --no-wall-limit] [--sha256 <64 hex digits>] [--max-executable-bytes <n>] [--max-mapped-image-bytes <n>] [--graphics-backend <reference|metal>] [--present-window] [--pixels] [--resolution <720p|1080p|1440p>] [--width <n>] [--height <n>] [--fullscreen] [--controller [auto|off|gamepad|keyboard]] [--metalfx [spatial|temporal|interpolation|off]] [--export-guest-file <guest-path> <host-path>] [-- <program argument>...]
        --runtime-fixture diagnostics installs Xenora's own authored runtime interface provider for a validated fixture; it is not a Microsoft interface
        --refuse-private-runtime-exports exposes the seven observed DLL names and ordinals but returns unsupported for private calls
        --private-runtime-exports serves the six private names with the measured compatible ABI; it is not a Microsoft interface
@@ -75,7 +75,7 @@ const USAGE: &str = "usage: xenora run --pe <executable> --experimental [--micro
        --env supplies one variable to the isolated guest environment and may be repeated
        companion snapshots and provisioned module snapshots each have a 256 MiB aggregate limit, in addition to the per-image limit
        --graphics-backend selects hosted graphics; reference is the default, and metal enables flat draws and native fences
-       --metalfx selects MetalFX present-window scaling ([spatial|temporal|interpolation|off]; a bare --metalfx means spatial, temporal and interpolation are parsed but refused in this slice); --metalfx-temporal is shorthand for temporal; default is off or $XENORA_METALFX
+       --metalfx selects present-window scaling (bare means spatial; off disables it). Color-only guest frames cannot supply temporal or interpolation inputs; both modes and --metalfx-temporal are rejected. Default: $XENORA_METALFX or off; reduced render scale can enable spatial automatically.
        --controller maps a physical Mac game controller to the guest ([auto|off|gamepad|keyboard]; a bare --controller means auto, and gamepad is an alias of auto); auto feeds guest XInput/GameInput slots 0-3 from connected GameController pads, keyboard instead posts synthetic Mac key events to this window (no guest keyboard service exists, so XInput/GameInput games will not see them); default is off or $XENORA_CONTROLLER; requires --present-window
        a hosted export copies up to 16 MiB from the synthetic C: drive to a new UTF-8 filename in an existing directory
        an embedded fixture takes --metal-hud instead of --wall-seconds, and its --max-steps is in 1..=10000";
@@ -349,12 +349,26 @@ fn case_folded_duplicate<'a>(mut keys: impl Iterator<Item = &'a str>) -> Option<
     keys.find(|key| !seen.insert(key.to_lowercase()))
 }
 
+#[path = "asset_metadata.rs"]
+mod asset_metadata;
+
 fn collect_asset_streams(root: &Path) -> Result<Vec<(String, PathBuf)>, Box<dyn Error>> {
+    collect_asset_streams_with_cache(root, None)
+}
+
+fn collect_asset_streams_with_cache(
+    root: &Path,
+    mut cache: Option<&mut asset_metadata::DirectoryOrder>,
+) -> Result<Vec<(String, PathBuf)>, Box<dyn Error>> {
     let mut archives = Vec::new();
     let mut pending = vec![root.to_path_buf()];
     while let Some(dir) = pending.pop() {
         let mut entries = fs::read_dir(&dir)?.collect::<Result<Vec<_>, _>>()?;
-        entries.sort_by_key(|entry| entry.file_name());
+        if let Some(order) = cache.as_deref_mut() {
+            order.sort(&dir, &mut entries);
+        } else {
+            entries.sort_by_cached_key(|entry| entry.file_name());
+        }
         for entry in entries {
             let file_type = entry.file_type()?;
             if file_type.is_symlink() {
@@ -427,7 +441,11 @@ fn install_asset_streams(state: &ServicesState) -> Result<(), Box<dyn Error>> {
     if !root.is_dir() {
         return Err("asset stream root must be a directory".into());
     }
-    let archives = collect_asset_streams(&root)?;
+    let mut cache = asset_metadata::DirectoryOrder::open(&root);
+    let archives = match cache.as_mut() {
+        Some(order) => collect_asset_streams_with_cache(&root, Some(order))?,
+        None => collect_asset_streams(&root)?,
+    };
     if archives.is_empty() {
         return Err("no regular RPF/BIK/BK2 archives found at stream root".into());
     }
@@ -446,6 +464,9 @@ fn install_asset_streams(state: &ServicesState) -> Result<(), Box<dyn Error>> {
         state.provision_asset_stream(&name, file)?;
         total = total.checked_add(bytes).ok_or("archive total overflow")?;
         eprintln!("[phoenix-cxiii] admitted name={name:?} bytes={bytes} total={total} mode=stream");
+    }
+    if let Some(order) = cache {
+        order.publish();
     }
     Ok(())
 }
@@ -654,7 +675,7 @@ impl Options {
                     resolution = Some(
                         args.next()
                             .and_then(|arg| xenora_metal::PresentationPreset::parse(arg.to_str()?))
-                            .ok_or("--resolution needs 1080p or 1440p")?,
+                            .ok_or("--resolution needs 720p, 1080p or 1440p")?,
                     );
                 }
                 Some("--width") if width.is_none() => {
@@ -981,6 +1002,17 @@ impl Options {
         if self.metalfx.requested() && !self.present_window {
             return Err("--metalfx requires --present-window".into());
         }
+        // Both window observers transport color only. Reject before starting
+        // the worker, including when the mode came from XENORA_METALFX.
+        match self.metalfx {
+            MetalFxMode::Temporal => {
+                return Err("MetalFX temporal unavailable: guest presentation lacks depth, motion vectors and projection jitter".into());
+            }
+            MetalFxMode::Interpolation => {
+                return Err("MetalFX interpolation unavailable: guest presentation lacks depth, motion vectors, projection jitter, camera parameters and real-frame timing".into());
+            }
+            MetalFxMode::Off | MetalFxMode::Spatial => {}
+        }
         if self.pixels
             && (self.resolution.is_some() || self.width.is_some() || self.height.is_some())
         {
@@ -1048,6 +1080,25 @@ fn apply_userdata_configuration(args: &[OsString]) {
 }
 
 pub fn command(args: impl IntoIterator<Item = OsString>) -> ExitCode {
+    match (
+        std::env::var_os("XENORA_XBCH_CACHE_DIR"),
+        std::env::var_os("XENORA_XBCH_KEY_FILE"),
+    ) {
+        (None, None) => {}
+        (Some(directory), Some(key)) => {
+            if let Err(error) = xenora_loader::cci::inflate_cache::enable_from_key_file(
+                std::path::Path::new(&directory),
+                std::path::Path::new(&key),
+            ) {
+                eprintln!("shader cache configuration: {error}");
+                return ExitCode::from(2);
+            }
+        }
+        _ => {
+            eprintln!("set XENORA_XBCH_CACHE_DIR and XENORA_XBCH_KEY_FILE together");
+            return ExitCode::from(2);
+        }
+    }
     let args: Vec<OsString> = args.into_iter().collect();
     apply_userdata_configuration(&args);
     let options = match Options::parse(args) {
@@ -3162,6 +3213,35 @@ mod tests {
             .unwrap()
             .refuse_private_runtime_exports
         );
+    }
+
+    #[test]
+    fn metalfx_window_admission_requires_real_temporal_inputs() {
+        let limits = |extra: &[&str]| {
+            Options::parse(
+                [
+                    "--pe",
+                    "fixture.exe",
+                    "--experimental",
+                    "--graphics-backend",
+                    "metal",
+                    "--present-window",
+                ]
+                .into_iter()
+                .chain(extra.iter().copied())
+                .map(OsString::from),
+            )
+            .unwrap()
+            .limits(true)
+        };
+        for mode in ["off", "spatial"] {
+            assert!(limits(&["--metalfx", mode]).is_ok());
+        }
+        let temporal = limits(&["--metalfx", "temporal"]).unwrap_err();
+        assert!(temporal.contains("depth, motion vectors and projection jitter"));
+        assert_eq!(limits(&["--metalfx-temporal"]).unwrap_err(), temporal);
+        let interpolation = limits(&["--metalfx", "interpolation"]).unwrap_err();
+        assert!(interpolation.contains("camera parameters and real-frame timing"));
     }
 
     #[test]

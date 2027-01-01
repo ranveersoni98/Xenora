@@ -155,6 +155,24 @@ fn selected_attempt_needs_harvest(
     created_ok && !probe_hit && harvest_shard.is_some()
 }
 
+/// Both cache lookup and in-flight registration use the descriptor state
+/// Metal receives. Expected fragment slots are checked by the draw backend.
+fn prepared_pipeline_key(desc: &PreparedPipelineDesc, content: [u8; 32]) -> PreparedPipelineKey {
+    PreparedPipelineKey {
+        content,
+        msl: desc.msl.clone(),
+        entries: desc.entries.clone(),
+        color_formats: desc.color_formats.clone(),
+        depth_format: desc.depth_format,
+        sample_count: desc.sample_count,
+        attachments: if desc.attachments.is_empty() {
+            vec![PreparedBlendAttachment::default(); desc.color_formats.len()]
+        } else {
+            desc.attachments.clone()
+        },
+    }
+}
+
 /// Host-retained key text bytes of one prepared-pipeline entry.
 fn prepared_key_bytes(key: &PreparedPipelineKey) -> usize {
     key.msl.len() + key.entries[0].len() + key.entries[1].len()
@@ -522,19 +540,7 @@ impl NativeCompute {
         // `archive::msl_hasher_cached`); the full source is never hashed
         // again on this path.
         let content_hasher = crate::archive::msl_hasher_cached(&desc.msl);
-        let key = PreparedPipelineKey {
-            content: crate::archive::msl_content_id(&content_hasher),
-            msl: desc.msl.clone(),
-            entries: desc.entries.clone(),
-            color_formats: desc.color_formats.clone(),
-            depth_format: desc.depth_format,
-            sample_count: desc.sample_count,
-            attachments: if desc.attachments.is_empty() {
-                vec![PreparedBlendAttachment::default(); desc.color_formats.len()]
-            } else {
-                desc.attachments.clone()
-            },
-        };
+        let key = prepared_pipeline_key(desc, crate::archive::msl_content_id(&content_hasher));
 
         let shared = shared_pipeline_cache_enabled();
         if shared && let Some(hit) = shared_prepared_pipelines().get(&key) {
@@ -1406,14 +1412,61 @@ mod prepared_cache_lru_tests {
     use std::collections::HashMap;
 
     fn test_key(msl: &str) -> PreparedPipelineKey {
-        PreparedPipelineKey {
-            content: crate::archive::msl_content_id(&crate::archive::msl_content_hasher(msl)),
-            msl: msl.into(),
-            entries: ["vs".to_string(), "ps".to_string()],
-            color_formats: vec![PreparedRenderTargetFormat::Rgba8Unorm],
-            depth_format: PreparedDepthFormat::None,
-            sample_count: 1,
-            attachments: vec![PreparedBlendAttachment::default()],
+        prepared_pipeline_key(
+            &PreparedPipelineDesc::single_rgba8(msl, "vs", "ps"),
+            crate::archive::msl_content_id(&crate::archive::msl_content_hasher(msl)),
+        )
+    }
+
+    #[test]
+    fn equivalent_prepares_join_the_active_build_and_retry_after_error() {
+        use super::super::{SingleflightPoison, register_singleflight, singleflight};
+        let flights = std::sync::Mutex::new(HashMap::new());
+        let mut implicit = PreparedPipelineDesc::single_rgba8("source", "vs", "ps");
+        implicit.attachments.clear();
+        implicit.expected_fragment_slots = Some((vec![1], vec![2]));
+        let explicit = test_key("source");
+        let equivalent = prepared_pipeline_key(&implicit, explicit.content);
+        let error = singleflight(
+            &flights,
+            explicit,
+            || {
+                // Register during the leader's build without a scheduler race.
+                let mut map = flights.lock().unwrap();
+                let (_, leader) = register_singleflight(&mut map, equivalent.clone());
+                assert!(!leader);
+                Err(MetalError::new("compile", "failed"))
+            },
+            SingleflightPoison::Recover,
+        )
+        .unwrap_err();
+        assert_eq!(error.operation, "compile");
+        assert!(flights.lock().unwrap().is_empty());
+        let retry = singleflight(&flights, equivalent, || Ok(42), SingleflightPoison::Recover);
+        assert_eq!(retry.unwrap(), (42, true));
+    }
+
+    #[test]
+    fn prepared_builds_distinguish_source_and_fixed_function_state() {
+        let key = test_key("source");
+        let mut variants = vec![PreparedPipelineDesc::single_rgba8("source", "vs", "ps"); 8];
+        variants[0].msl = "different source with the same synthetic content id".into();
+        variants[1].entries[0] = "other_vs".into();
+        variants[2].entries[1] = "other_ps".into();
+        variants[3].color_formats[0] = PreparedRenderTargetFormat::Bgra8Unorm;
+        variants[4].depth_format = PreparedDepthFormat::Depth32Float;
+        variants[5].sample_count = 4;
+        variants[6].attachments[0].write_mask.alpha = false;
+        variants[7].attachments[0].blend = Some(BlendState {
+            source_rgb: BlendFactor::SourceAlpha,
+            destination_rgb: BlendFactor::OneMinusSourceAlpha,
+            rgb_operation: BlendOperation::Add,
+            source_alpha: BlendFactor::One,
+            destination_alpha: BlendFactor::Zero,
+            alpha_operation: BlendOperation::Add,
+        });
+        for variant in variants {
+            assert_ne!(prepared_pipeline_key(&variant, key.content), key);
         }
     }
 

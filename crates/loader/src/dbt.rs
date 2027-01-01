@@ -46,6 +46,8 @@ const WAIT_HINT_MIN_SLICE_INSTRUCTIONS: usize = 64;
 include!("dbt_parts/diagnostics.rs");
 include!("dbt_parts/profile.rs");
 include!("dbt_parts/cache.rs");
+#[path = "dbt_parts/hybrid.rs"]
+mod hybrid;
 include!("dbt_parts/access.rs");
 #[path = "dbt_parts/windows.rs"]
 pub(crate) mod windows;
@@ -1801,6 +1803,7 @@ pub struct DbtEngine {
     /// internally synchronized store for the whole process, and a per-engine
     /// copy meant only the main engine ever consulted it.
     persistent_cache: Option<Arc<PersistentTranslationCache>>,
+    hybrid: Option<Box<hybrid::Hybrid>>,
     cache_identity: Option<CacheIdentity>,
     last_persistent_cache_error: Option<String>,
 }
@@ -1951,6 +1954,7 @@ impl DbtEngine {
             profiling: false,
             exited: None,
             persistent_cache: None,
+            hybrid: None,
             cache_identity: None,
             last_persistent_cache_error: None,
         }
@@ -1985,6 +1989,13 @@ impl DbtEngine {
             capacity = capacity.max(family);
         }
         let mut engine = Self::new(capacity)?;
+        if let Some(path) = std::env::var_os("XENORA_DBT_HOT_PROFILE")
+            && !path.is_empty()
+        {
+            engine.hybrid = hybrid::Hybrid::start(path.into(), engine.integer_regions)
+                .map_err(|error| eprintln!("DBT hot profile unavailable: {error}"))
+                .ok();
+        }
         engine.set_jit_recycling(true);
         engine.report_memory = memory_ledger::is_active();
         if watch_host_pressure() {
@@ -2500,7 +2511,7 @@ impl DbtEngine {
         translation: &CachedTranslation,
         start_rip: u64,
         block_limit: usize,
-    ) -> Result<(), CacheError> {
+    ) -> Result<Arm64Assembler, CacheError> {
         let source = translation.source();
         let mut source_memory = GuestMemory::new();
         source_memory
@@ -2535,7 +2546,7 @@ impl DbtEngine {
         if !emitted.portable || asm.instructions() != translation.native() {
             return Err(CacheError::TranslationValidation);
         }
-        Ok(())
+        Ok(asm)
     }
 
     /// Enable or disable bounded hot-block execution profiling.
@@ -3476,12 +3487,16 @@ impl DbtEngine {
         memory: &GuestMemory,
         block_limit: usize,
     ) -> Result<SelectedBlock, ExitReason> {
-        if !self.profiling {
-            return self.select_block(rip, memory, block_limit);
-        }
-        let started = Instant::now();
+        let started = self.profiling.then(Instant::now);
         let result = self.select_block(rip, memory, block_limit);
-        self.profile.block_selection_ns += started.elapsed().as_nanos();
+        if let Some(started) = started {
+            self.profile.block_selection_ns += started.elapsed().as_nanos();
+        }
+        if let Some(hybrid) = &mut self.hybrid
+            && let Ok(selected) = &result
+        {
+            hybrid.observe(memory, selected);
+        }
         result
     }
 
@@ -3739,18 +3754,23 @@ impl DbtEngine {
                     // Digest checks alone are not authority to execute bytes.
                     // Re-derive the ARM64 words from the verified guest source
                     // before the code reaches the executable cache.
-                    if let Err(error) =
-                        self.validate_cached_translation(&translation, start_rip, block_limit)
-                    {
-                        if let Some(cache) = self.persistent_cache.as_ref() {
-                            cache.record_validation_rejection();
+                    let words = match self.validate_cached_translation(
+                        &translation,
+                        start_rip,
+                        block_limit,
+                    ) {
+                        Ok(words) => words,
+                        Err(error) => {
+                            if let Some(cache) = self.persistent_cache.as_ref() {
+                                cache.record_validation_rejection();
+                            }
+                            return Err(self.reject_persistent_cache(error));
                         }
-                        return Err(self.reject_persistent_cache(error));
-                    }
-                    let native_bytes = translation.native().len() * 4;
+                    };
+                    let native_bytes = words.instructions().len() * 4;
                     let emitted = self
                         .jit
-                        .emit_block(translation.native())
+                        .emit_block(words.instructions())
                         .map_err(|_| ExitReason::JitCacheExhausted)?;
                     self.metrics.native_bytes_emitted += native_bytes;
                     let source = translation.into_source();
@@ -3783,6 +3803,13 @@ impl DbtEngine {
                 Ok(None) => {}
                 Err(error) => return Err(self.reject_persistent_cache(error)),
             }
+        }
+
+        if block_limit == MAX_BLOCK_INSTRUCTIONS
+            && let Some(hybrid) = &mut self.hybrid
+            && let Some(prepared) = hybrid.take(start_rip, memory)
+        {
+            return self.publish_prepared(start_rip, prepared);
         }
 
         // Decode the whole block first: lowering needs to know whether a later

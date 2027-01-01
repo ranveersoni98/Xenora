@@ -3163,6 +3163,13 @@ fn phoenix_copy_dst_matches(
     dst_format == source_format && dst_extent == extent && dst_sample_count == 1
 }
 
+fn pack_stencil_upload(records: &mut [std::mem::MaybeUninit<[u32; 4]>], writes: &[(u32, u32, u8)]) {
+    assert!(records.len() >= writes.len());
+    for (record, &(x, y, stencil)) in records.iter_mut().zip(writes) {
+        record.write([x, y, u32::from(stencil), 0]);
+    }
+}
+
 impl NativeCompute {
     /// Write stencil bytes at explicit texel coordinates of a retained
     /// depth-stencil placement through its plain `X32_Stencil8` UAV
@@ -3240,28 +3247,31 @@ kernel void xenora_stencil_write(texture2d<uint, access::write> t [[texture(0)]]
                         format!("pipeline creation failed: {}", e.localizedDescription()),
                     )
                 })?;
-            let byte_len = writes.len() * 16;
-            let buffer = self
-                .device()
-                .newBufferWithLength_options(byte_len, MTLResourceOptions::StorageModeShared)
+            let byte_len = writes.len() * size_of::<[u32; 4]>();
+            let device_id = self.device().registryID();
+            let buffer = resource
+                .take_staging_buffer(device_id, byte_len)
+                .or_else(|| {
+                    self.device().newBufferWithLength_options(
+                        byte_len,
+                        MTLResourceOptions::StorageModeShared,
+                    )
+                })
                 .ok_or_else(|| {
                     MetalError::new("V36.8 stencil UAV write", "staging buffer allocation")
                 })?;
-            {
-                let words: Vec<u32> = writes
-                    .iter()
-                    .flat_map(|&(x, y, s)| [x, y, u32::from(s), 0])
-                    .collect();
-                // SAFETY: `buffer` is Shared with `byte_len` bytes and
-                // `words` holds exactly `writes.len() * 4` u32s.
-                unsafe {
-                    copy_nonoverlapping(
-                        NonNull::from(words.as_slice()).cast::<u8>().as_ptr(),
-                        buffer.contents().cast::<u8>().as_ptr(),
-                        byte_len,
-                    );
-                }
+            let base = buffer.contents().cast::<std::mem::MaybeUninit<[u32; 4]>>();
+            if !base.as_ptr().is_aligned() {
+                return Err(MetalError::new(
+                    "V36.8 stencil UAV write",
+                    "unaligned staging buffer",
+                ));
             }
+            // SAFETY: exclusive Shared checkout covers at least byte_len bytes.
+            // Discarded contents may be uninitialized. Fill every dispatched
+            // record before encoding and keep the buffer until completion.
+            let records = unsafe { std::slice::from_raw_parts_mut(base.as_ptr(), writes.len()) };
+            pack_stencil_upload(records, writes);
             let cmd = self
                 .queue()
                 .commandBuffer()
@@ -3287,7 +3297,9 @@ kernel void xenora_stencil_write(texture2d<uint, access::write> t [[texture(0)]]
                 },
             );
             enc.endEncoding();
-            crate::compute::complete_command(&cmd)
+            crate::compute::complete_command(&cmd)?;
+            resource.put_staging_buffer(device_id, buffer);
+            Ok(())
         })
     }
 
@@ -4731,6 +4743,15 @@ mod sampler_tests {
         );
         // Both pinned: nothing evictable, incoming return is dropped.
         assert!(staging_texture_eviction_indices(&[(256, 256), (128, 128)]).is_empty());
+    }
+
+    #[test]
+    fn stencil_upload_overwrites_padding_and_leaves_unused_capacity_alone() {
+        let mut records = [std::mem::MaybeUninit::new([u32::MAX; 4]); 3];
+        pack_stencil_upload(&mut records, &[(17, 42, 255), (9, 0, 0)]);
+        // SAFETY: all slots started initialized, including the unused tail.
+        let words = records.map(|record| unsafe { record.assume_init() });
+        assert_eq!(words, [[17, 42, 255, 0], [9, 0, 0, 0], [u32::MAX; 4]]);
     }
 
     #[test]

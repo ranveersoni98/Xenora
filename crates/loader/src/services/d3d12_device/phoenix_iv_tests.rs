@@ -3040,6 +3040,11 @@ mod phoenix_iv_tests {
         assert_eq!(call(&r, PRIVATE, "ResourceGpuVa", &mut m, [triple, 0, 0, 0]), tail - 32);
         assert_eq!(call(&r, PRIVATE, "Release", &mut m, [triple, 0, 0, 0]), 0);
         for (flags, offset, width, skew) in [
+            (0, 0xa970, 32, 8),
+            (0, 0x8ae0, 48, 8),
+            (0, 0x8ae0, 544, 8),
+            (0, 0x8000, 4100, 16),
+            (0, 0x8020, 24576, 8),
             (4, 0xa970, 4, 4),
             (4, 0xa970, 8, 8),
             (4, 0xa970, 12, 4),

@@ -36,6 +36,35 @@ fn build(bits: u32, f: impl Fn(u32) -> u64) -> u128 {
     })
 }
 
+pub(crate) fn dot_product(
+    kind: crate::x86_decode::DotProduct,
+    old: u128,
+    a: u128,
+    b: u128,
+) -> u128 {
+    use crate::x86_decode::DotProduct::*;
+    let bytes = matches!(kind, Vpdpbusd | Vpdpbusds);
+    let bits = if bytes { 8 } else { 16 };
+    let count = 32 / bits;
+    build(32, |i| {
+        // Saturate only after adding the accumulator and all products.
+        let mut sum = signed(lane(old, 32, i), 32);
+        for j in i * count..(i + 1) * count {
+            let left = lane(a, bits, j);
+            let left = if bytes {
+                left as i64
+            } else {
+                signed(left, bits)
+            };
+            sum += left * signed(lane(b, bits, j), bits);
+        }
+        if matches!(kind, Vpdpbusds | Vpdpwssds) {
+            sum = sum.clamp(i64::from(i32::MIN), i64::from(i32::MAX));
+        }
+        sum as u32 as u64
+    })
+}
+
 fn map(a: u128, b: u128, bits: u32, f: impl Fn(u64, u64) -> u64) -> u128 {
     build(bits, |index| f(lane(a, bits, index), lane(b, bits, index)))
 }

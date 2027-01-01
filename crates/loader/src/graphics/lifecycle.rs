@@ -267,6 +267,7 @@ impl GraphicsContext {
             return Err(GraphicsError::ResourceLifetimeViolation);
         }
         self.resources.remove(&resource);
+        self.ray_structures.retain(|_, entry| entry.owner != resource);
         self.bump_range_table_version();
         self.swizzle_modes.remove(&resource);
         self.address_r8_resources.retain(|&h| h != resource);

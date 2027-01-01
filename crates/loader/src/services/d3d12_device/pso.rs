@@ -3508,7 +3508,7 @@ fn slot86_note_used_digest(digest: [u8; 32]) {
 // bind-requested enqueues shed, so deferred binds drop loudly and
 // retry at later binds instead of ever compiling on the guest thread.
 //
-// Priority lanes: the queue is three FIFO lanes popped in order
+// Priority lanes: the queue is three lanes popped in order
 // bind-waited, priority (used-hint), creation-only. Jobs for pipelines
 // already requested at bind (the waiting loop in `dxil.rs` re-enters
 // `slot86_retry_deferred_on_bind`, which promotes its still-queued job to
@@ -3647,8 +3647,25 @@ impl Slot86PrewarmScratch {
     }
 }
 
+// Only speculative jobs use byte count as a compile-cost estimate. Keep
+// bind order and persisted use rank independent of shader size.
+fn slot86_push_largest_first<T>(queue: &mut VecDeque<T>, job: T, bytes: impl Fn(&T) -> usize) {
+    let size = bytes(&job);
+    let at = queue.partition_point(|queued| bytes(queued) >= size);
+    queue.insert(at, job);
+}
+
+#[test]
+fn speculative_prebuild_preserves_fifo_for_equal_sizes() {
+    let mut queue = VecDeque::new();
+    for job in [(3, 'a'), (1, 'b'), (3, 'c'), (5, 'd')] {
+        slot86_push_largest_first(&mut queue, job, |job| job.0);
+    }
+    assert_eq!(queue, [(5, 'd'), (3, 'a'), (3, 'c'), (1, 'b')]);
+}
+
 struct Slot86PrewarmInner {
-    /// Creation-only prewarm jobs, FIFO.
+    /// Creation-only prewarm jobs, largest combined shader size first.
     queue: VecDeque<Slot86PrewarmJob>,
     /// Bind-requested jobs: a bind is blocked on these right now (the
     /// waiting loop in `dxil.rs`), FIFO in bind order. Popped before
@@ -4069,7 +4086,9 @@ fn slot86_prewarm_try_enqueue(
     } else if priority {
         slot86_priority_push(&mut inner.priority_queue, job, priority_rank);
     } else {
-        inner.queue.push_back(job);
+        slot86_push_largest_first(&mut inner.queue, job, |job| {
+            job.snapshot.vertex_code.len().saturating_add(job.snapshot.pixel_code.len())
+        });
     }
     drop(inner);
     if screen_lane {

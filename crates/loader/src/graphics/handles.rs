@@ -983,6 +983,32 @@ struct CpuWriteScope {
     memory: usize,
     ranges: Arc<Vec<CpuWriteRange>>,
     dirty: bool,
+    touched: Vec<std::ops::Range<usize>>,
+}
+
+// Merge adjacent table indices so publication skips untouched resources.
+// Store counts remain per resource, including overlapping guest aliases.
+fn touch_write_range(touched: &mut Vec<std::ops::Range<usize>>, index: usize) {
+    let at = touched.partition_point(|r| r.end < index);
+    if at == touched.len() || touched[at].start > index + 1 {
+        touched.insert(at, index..index + 1);
+        return;
+    }
+    touched[at].start = touched[at].start.min(index);
+    touched[at].end = touched[at].end.max(index + 1);
+    if at + 1 < touched.len() && touched[at].end == touched[at + 1].start {
+        let next = touched.remove(at + 1);
+        touched[at].end = next.end;
+    }
+}
+
+#[test]
+fn dirty_runs_merge_in_both_directions() {
+    let mut runs = Vec::new();
+    for i in [6, 2, 4, 3, 3, 1, 9, 5] {
+        touch_write_range(&mut runs, i);
+    }
+    assert_eq!(runs, [1..7, 9..10]);
 }
 
 thread_local! {
@@ -1135,11 +1161,14 @@ pub(crate) fn note_cpu_store(memory: &GuestMemory, address: u64, len: usize) {
         if stop == 0 || ranges[stop - 1].prefix_end <= address {
             return;
         }
-        for r in Arc::make_mut(ranges)[..stop].iter_mut().rev() {
+        for (index, r) in Arc::make_mut(ranges)[..stop].iter_mut().enumerate().rev() {
             if r.prefix_end <= address {
                 break;
             }
             if address < r.end {
+                if r.stores == 0 {
+                    touch_write_range(&mut scope.touched, index);
+                }
                 r.stores = r.stores.saturating_add(1);
                 scope.dirty = true;
             }
@@ -1161,7 +1190,7 @@ impl Drop for PublishCpuWrites<'_> {
             return;
         }
         let mut graphics = self.graphics.lock().unwrap_or_else(|e| e.into_inner());
-        for range in scope.ranges.iter() {
+        for range in scope.touched.into_iter().flat_map(|run| &scope.ranges[run]) {
             if range.stores == 0 {
                 continue;
             }
@@ -1376,6 +1405,7 @@ impl GraphicsContext {
             memory: std::ptr::from_ref(memory) as usize,
             ranges,
             dirty: false,
+            touched: Vec::new(),
         };
         let _publish = PublishCpuWrites {
             graphics,
@@ -4085,12 +4115,54 @@ pub(crate) fn encode_xenora_buffer_srv_record(
     Some(record)
 }
 
+const DESCRIPTORS_PER_PAGE: usize = 4096;
+
+// One-based offsets let a zero-filled page represent vacant slots. Only
+// populated descriptors occupy space in the packed vector.
+#[derive(Default)]
+struct DescriptorPage {
+    offsets: Vec<u16>,
+    entries: Vec<(usize, Descriptor)>,
+}
+
+impl DescriptorPage {
+    fn set(&mut self, index: usize, value: Option<Descriptor>) -> Result<(), GraphicsError> {
+        let slot = index % DESCRIPTORS_PER_PAGE;
+        let old = self.offsets.get(slot).copied().unwrap_or(0);
+        let failed = |_| GraphicsError::Unsupported("descriptor heap allocation failed");
+        match (usize::from(old).checked_sub(1), value) {
+            (Some(at), Some(view)) => self.entries[at].1 = view,
+            (None, Some(view)) => {
+                if self.offsets.is_empty() {
+                    self.offsets.try_reserve_exact(DESCRIPTORS_PER_PAGE).map_err(failed)?;
+                    self.offsets.resize(DESCRIPTORS_PER_PAGE, 0);
+                }
+                self.entries.try_reserve(1).map_err(failed)?;
+                self.entries.push((index, view));
+                self.offsets[slot] = self.entries.len() as u16;
+            }
+            (Some(at), None) => {
+                self.entries.swap_remove(at);
+                self.offsets[slot] = 0;
+                if let Some(&(moved, _)) = self.entries.get(at) {
+                    self.offsets[moved % DESCRIPTORS_PER_PAGE] = old;
+                }
+                if self.entries.is_empty() {
+                    *self = Self::default();
+                }
+            }
+            (None, None) => {}
+        }
+        Ok(())
+    }
+}
+
 /// Large COM heaps reserve logical indices without materializing empty slots.
 enum DescriptorSlots {
     Dense(Vec<Option<Descriptor>>),
     Sparse {
         len: usize,
-        filled: HashMap<usize, Descriptor>,
+        pages: Vec<DescriptorPage>,
     },
 }
 
@@ -4108,10 +4180,12 @@ impl DescriptorSlots {
         }
         let len = count as usize;
         if count > DENSE_DESCRIPTOR_SLOT_LIMIT {
-            return Ok(Self::Sparse {
-                len,
-                filled: HashMap::new(),
-            });
+            let count = len.div_ceil(DESCRIPTORS_PER_PAGE);
+            let mut pages = Vec::new();
+            pages.try_reserve_exact(count)
+                .map_err(|_| GraphicsError::Unsupported("descriptor heap allocation failed"))?;
+            pages.resize_with(count, DescriptorPage::default);
+            return Ok(Self::Sparse { len, pages });
         }
         let mut slots = Vec::new();
         // Keep this exact message: the D3D12 heap service matches it to
@@ -4136,7 +4210,11 @@ impl DescriptorSlots {
         }
         match self {
             Self::Dense(slots) => slots[index],
-            Self::Sparse { filled, .. } => filled.get(&index).copied(),
+            Self::Sparse { pages, .. } => {
+                let page = &pages[index / DESCRIPTORS_PER_PAGE];
+                let offset = *page.offsets.get(index % DESCRIPTORS_PER_PAGE)?;
+                Some(page.entries[usize::from(offset).checked_sub(1)?].1)
+            }
         }
     }
 
@@ -4147,18 +4225,7 @@ impl DescriptorSlots {
         DESCRIPTOR_SLOT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         match self {
             Self::Dense(slots) => slots[index] = value,
-            Self::Sparse { filled, .. } => {
-                if let Some(value) = value {
-                    if !filled.contains_key(&index) {
-                        filled.try_reserve(1).map_err(|_| {
-                            GraphicsError::Unsupported("descriptor heap allocation failed")
-                        })?;
-                    }
-                    filled.insert(index, value);
-                } else {
-                    filled.remove(&index);
-                }
-            }
+            Self::Sparse { pages, .. } => pages[index / DESCRIPTORS_PER_PAGE].set(index, value)?,
         }
         Ok(())
     }
@@ -4166,16 +4233,16 @@ impl DescriptorSlots {
     fn any(&self, predicate: impl Fn(Descriptor) -> bool) -> bool {
         match self {
             Self::Dense(slots) => slots.iter().flatten().copied().any(predicate),
-            Self::Sparse { filled, .. } => filled.values().copied().any(predicate),
+            Self::Sparse { pages, .. } => pages.iter().flat_map(|p| &p.entries).any(|&(_, view)| predicate(view)),
         }
     }
 
     /// Call `visit` for every filled slot (dense: in index order; sparse:
-    /// in map order). Used by the UAV write watch.
+    /// in page order). Used by the UAV write watch.
     fn visit(&self, mut visit: impl FnMut(Descriptor)) {
         match self {
             Self::Dense(slots) => slots.iter().flatten().copied().for_each(&mut visit),
-            Self::Sparse { filled, .. } => filled.values().copied().for_each(&mut visit),
+            Self::Sparse { pages, .. } => pages.iter().flat_map(|p| &p.entries).for_each(|&(_, view)| visit(view)),
         }
     }
 }
@@ -4287,6 +4354,20 @@ fn handles_com_root_table_admits_title_scale_but_public_does_not() {
             capacity: MAX_COM_DESCRIPTORS_PER_HEAP,
         }) if count == MAX_COM_DESCRIPTORS_PER_HEAP + 1
     ));
+}
+
+#[test]
+fn descriptor_page_removal_repairs_moved_slot() {
+    let mut slots = DescriptorSlots::new(MAX_COM_DESCRIPTORS_PER_HEAP).unwrap();
+    for i in [0, 4095, 4096] {
+        slots.set(i, Some(Descriptor::NullCbv)).unwrap();
+    }
+    slots.set(0, None).unwrap();
+    assert!(slots.get(0).is_none());
+    assert!(matches!(slots.get(4095), Some(Descriptor::NullCbv)));
+    slots.set(4095, None).unwrap();
+    assert!(slots.get(4095).is_none());
+    assert!(matches!(slots.get(4096), Some(Descriptor::NullCbv)));
 }
 
 #[test]
@@ -5685,6 +5766,29 @@ struct GpuAddressSpace {
     ranges: BTreeMap<u64, GpuAddressRange>,
 }
 
+#[test]
+fn batch_unmap_validates_before_mutation() {
+    let mut g = GraphicsContext::new();
+    let device = g.create_device().unwrap();
+    let plane = g.create_committed_texture2d(device, 2, 2, 28, ResourceStates::COMMON, None).unwrap();
+    for base in [0x1000, 0x1010] {
+        g.reserve_gpu_address(device, base, 16).unwrap();
+        g.map_gpu_address(device, base, 16, plane, 0).unwrap();
+    }
+    assert_eq!(g.reserve_gpu_address(device, 0xffc, 8), Err(GraphicsError::GpuAddressConflict));
+    assert!(g.translate_gpu_address(device, 0x100c, 8).is_err());
+    let version = g.range_table_version();
+    for bases in [[0x1000, 0x1000], [0x1010, 0x1020]] {
+        assert!(g.unmap_gpu_addresses(device, &bases).is_err());
+        assert_eq!(g.range_table_version(), version);
+    }
+    g.unmap_gpu_addresses(device, &[0x1010, 0x1000]).unwrap();
+    assert_eq!(g.range_table_version(), version + 1);
+    for base in [0x1000, 0x1010] {
+        g.release_gpu_address(device, base).unwrap();
+    }
+}
+
 impl GpuAddressSpace {
     fn checked_range(base: u64, size: u64) -> Result<(u64, u64), GraphicsError> {
         if base == 0 || !base.is_multiple_of(GPU_ADDRESS_ALIGNMENT) || size == 0 {
@@ -5697,9 +5801,11 @@ impl GpuAddressSpace {
     }
 
     fn overlaps(&self, base: u64, end: u64) -> bool {
+        // Reservations are disjoint; only the last start below end can intersect.
         self.ranges
-            .values()
-            .any(|range| base < range.base + range.size && range.base < end)
+            .range(..end)
+            .next_back()
+            .is_some_and(|(_, range)| base < range.base + range.size)
     }
 
     fn reserve(
@@ -5792,10 +5898,10 @@ impl GpuAddressSpace {
             .ok_or(GraphicsError::InvalidGpuAddress)?;
         let range = self
             .ranges
-            .values()
-            .find(|range| {
-                range.device == device && range.base <= address && end <= range.base + range.size
-            })
+            .range(..=address)
+            .next_back()
+            .map(|(_, range)| range)
+            .filter(|range| range.device == device && end <= range.base + range.size)
             .ok_or(GraphicsError::GpuAddressNotMapped)?;
         let (resource, offset) = range.mapped.ok_or(GraphicsError::GpuAddressNotMapped)?;
         let relative =

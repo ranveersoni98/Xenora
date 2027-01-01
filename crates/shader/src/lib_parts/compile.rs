@@ -269,6 +269,15 @@ fn compile_with_uncached(
     options: CompileOptions,
 ) -> Result<CompiledShader, CompileError> {
     let decoded = decode_fixture(architecture, bytes)?;
+    let operations = verified_operations(&decoded, bytes.len(), options)?;
+    emit_compute(&decoded, &operations)
+}
+
+fn verified_operations(
+    decoded: &[DecodedInstruction],
+    code_len: usize,
+    options: CompileOptions,
+) -> Result<Vec<(usize, Op)>, CompileError> {
     // Cheap decode-level rejection before lifting: one texture object cannot
     // expose both Metal sample and typed-read access, so a program mixing the
     // two is refused as a whole. The post-lift check below is authoritative;
@@ -276,7 +285,7 @@ fn compile_with_uncached(
     // loop or the optional folding/CSE passes.
     let mut samples = false;
     let mut typed_images = false;
-    for instruction in &decoded {
+    for instruction in decoded {
         match instruction.instruction {
             Instruction::ImageSampleLz { .. }
             | Instruction::ImageSampleL { .. }
@@ -297,7 +306,7 @@ fn compile_with_uncached(
             });
         }
     }
-    let mut operations = lift(&decoded, bytes.len())?;
+    let mut operations = lift(decoded, code_len)?;
     validate_bounded_sample_operations(&operations)?;
     if options.fold_constants {
         fold_constant_ops(&mut operations);
@@ -307,7 +316,10 @@ fn compile_with_uncached(
     if options.eliminate_common_subexpressions {
         eliminate_common_subexpressions(&mut operations);
     }
+    Ok(operations)
+}
 
+fn emit_compute(decoded: &[DecodedInstruction], operations: &[(usize, Op)]) -> Result<CompiledShader, CompileError> {
     // Single pass over the operation stream computing every feature flag
     // the header and helper blocks below need; previously each flag was
     // its own `operations.iter().any(...)` scan over the whole stream.
@@ -563,7 +575,7 @@ fn compile_with_uncached(
         ComputeOutputMemory::LaneLocal
     };
     let mut disassembly = String::with_capacity(decoded.len() * 40);
-    for line in &decoded {
+    for line in decoded {
         let _ = writeln!(disassembly, "{line}");
     }
     let mut ir = String::with_capacity(operations.len() * 48);
@@ -725,7 +737,7 @@ fn compile_with_uncached(
     // Proven-finite binary32 operands let a legacy multiply drop its zero
     // test(s); see `finite_f32_values`. Unproven operands keep the dual
     // test byte for byte.
-    let finite_facts = finite_f32_values(&operations);
+    let finite_facts = finite_f32_values(operations);
     // Wave-uniform values: identical in every lane of an RDNA wave.
     let mut uniform = Vec::with_capacity(operations.len());
     let mut operand_scratch: Vec<Value> = Vec::with_capacity(4);
@@ -1119,7 +1131,7 @@ fn compile_with_uncached(
                 operand_scratch.push(flag);
                 emit_lane_mask(
                     &mut msl,
-                    &operations,
+                    operations,
                     &uniform,
                     &finite_facts,
                     index,
@@ -1166,7 +1178,7 @@ fn compile_with_uncached(
                 }
                 emit_lane_mask(
                     &mut msl,
-                    &operations,
+                    operations,
                     &uniform,
                     &finite_facts,
                     index,

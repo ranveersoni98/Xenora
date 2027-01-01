@@ -3010,9 +3010,21 @@ mod phoenix_iv_tests {
         );
         let tail = base + 3 * 65536 - 16;
         m.write_u32(0x10200 + 48, 4).unwrap();
+        let align16 = std::env::var_os("XENORA_EXPERIMENTAL_UAV_ALIGN16")
+            .is_some_and(|v| v == "1");
         for (address, width) in [(tail - 8, 16), (tail - 32, 32), (tail - 40, 48)] {
             a.rdx = address;
             m.write_u64(0x10200 + 16, width).unwrap();
+            if align16 && address == tail - 32 {
+                assert_eq!(
+                    cxxviii_create_placed_resource_x(&state, &objects, &a, &mut m, true),
+                    Ok(0)
+                );
+                let ptr = m.read_u64(0x10108).unwrap();
+                assert_ne!(ptr, 0);
+                assert_eq!(call(&r, PRIVATE, "Release", &mut m, [ptr, 0, 0, 0]), 0);
+                a.rdx += 8;
+            }
             assert_eq!(
                 cxxviii_create_placed_resource_x(&state, &objects, &a, &mut m, true),
                 Ok(UNSUPPORTED)
@@ -3064,6 +3076,17 @@ mod phoenix_iv_tests {
             m.write_u32(0x10200 + 48, flags).unwrap();
             m.write_u64(0x10200 + 16, width).unwrap();
             a.rdx = (base + offset).checked_add_signed(skew).unwrap();
+            if align16 && skew.abs() == 16 && matches!(flags, 4 | 0x20004) {
+                assert_eq!(
+                    cxxviii_create_placed_resource_x(&state, &objects, &a, &mut m, true),
+                    Ok(0)
+                );
+                let ptr = m.read_u64(0x10108).unwrap();
+                assert_ne!(ptr, 0);
+                assert_eq!(call(&r, PRIVATE, "ResourceGpuVa", &mut m, [ptr, 0, 0, 0]), a.rdx);
+                assert_eq!(call(&r, PRIVATE, "Release", &mut m, [ptr, 0, 0, 0]), 0);
+                a.rdx += 8;
+            }
             assert_eq!(
                 cxxviii_create_placed_resource_x(&state, &objects, &a, &mut m, true),
                 Ok(UNSUPPORTED)

@@ -656,7 +656,29 @@ impl Drop for ArenaState {
     }
 }
 
-static ARENAS: Mutex<Vec<std::sync::Weak<Mutex<ArenaState>>>> = Mutex::new(Vec::new());
+// Sweeps share an immutable list of weak handles. Registration copies the
+// list only when it races a sweep. A snapshot never pins an idle heap.
+struct ArenaRegistry<T>(Mutex<Arc<Vec<std::sync::Weak<T>>>>);
+
+impl<T> ArenaRegistry<T> {
+    fn new() -> Self {
+        Self(Mutex::new(Arc::new(Vec::new())))
+    }
+
+    fn register(&self, arena: &Arc<T>) {
+        let mut entries = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let entries = Arc::make_mut(&mut *entries);
+        entries.retain(|entry| entry.strong_count() != 0);
+        entries.push(Arc::downgrade(arena));
+    }
+
+    fn snapshot(&self) -> Arc<Vec<std::sync::Weak<T>>> {
+        Arc::clone(&self.0.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
+static ARENAS: std::sync::LazyLock<ArenaRegistry<Mutex<ArenaState>>> =
+    std::sync::LazyLock::new(ArenaRegistry::new);
 
 /// Whether an idle-arena sweep may end this arena's residency claim:
 /// resident with no GPU submission in flight. Cached live handles do not
@@ -678,13 +700,8 @@ fn residency_should_renew(resident: bool, in_flight: InFlight) -> bool {
 /// handles do not keep the claim. The next placement requests residency
 /// under the same lock.
 pub fn relieve_idle_heap_residency() {
-    let arenas: Vec<_> = ARENAS
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .iter()
-        .filter_map(std::sync::Weak::upgrade)
-        .collect();
-    for arena in arenas {
+    let arenas = ARENAS.snapshot();
+    for arena in arenas.iter().filter_map(std::sync::Weak::upgrade) {
         let mut state = arena.lock().unwrap_or_else(PoisonError::into_inner);
         if residency_may_end(state.resident, state.in_flight) {
             autoreleasepool(|_| {
@@ -776,13 +793,9 @@ fn keepalive_now_ms() -> u64 {
 /// `relieve_idle_heap_residency`'s policy of not pinning idle heaps;
 /// their next placement re-requests via `alloc_interval`.
 ///
-/// Locking: the `ARENAS` registry is held while each arena is locked
-/// and upgraded in place (no `Vec` snapshot, so the sweep allocates
-/// nothing). This order (`ARENAS` then arena) cannot deadlock: no
-/// path takes `ARENAS` while holding an arena lock — creation pushes
-/// the weak handle after building the state unlocked, and
-/// `relieve_idle_heap_residency` snapshots first, then locks arenas
-/// with `ARENAS` released.
+/// The registry lock is released before any arena lock or final arena
+/// drop (which can drain a command queue). Newly registered arenas have
+/// already requested residency and join the next sweep.
 pub(crate) fn refresh_detached_residency_keepalive() {
     // The first-ever call also initializes the epoch; sweep on it so
     // leases aged before the first present are renewed immediately
@@ -794,7 +807,7 @@ pub(crate) fn refresh_detached_residency_keepalive() {
         return;
     }
     let now = Instant::now();
-    let arenas = ARENAS.lock().unwrap_or_else(PoisonError::into_inner);
+    let arenas = ARENAS.snapshot();
     for weak in arenas.iter() {
         let Some(arena) = weak.upgrade() else {
             continue;
@@ -809,6 +822,23 @@ pub(crate) fn refresh_detached_residency_keepalive() {
 #[cfg(test)]
 mod residency_keepalive_tests {
     use super::*;
+
+    #[test]
+    fn registry_snapshots_share_storage_without_pinning_arenas() {
+        let registry = ArenaRegistry::new();
+        let first = Arc::new(1);
+        registry.register(&first);
+        let sweep = registry.snapshot();
+        assert!(Arc::ptr_eq(&sweep, &registry.snapshot()));
+        drop(first);
+        let second = Arc::new(2);
+        registry.register(&second);
+        assert_eq!(sweep.len(), 1);
+        assert!(sweep[0].upgrade().is_none());
+        let next = registry.snapshot();
+        assert_eq!(next.len(), 1);
+        assert!(Arc::ptr_eq(&next[0].upgrade().unwrap(), &second));
+    }
 
     #[test]
     fn refresh_is_due_exactly_at_cadence_and_not_before() {
@@ -1073,9 +1103,7 @@ impl HeapArena {
                 live: BTreeMap::new(),
             };
             let state = Arc::new(Mutex::new(state));
-            let mut arenas = ARENAS.lock().unwrap_or_else(PoisonError::into_inner);
-            arenas.retain(|arena| arena.strong_count() != 0);
-            arenas.push(Arc::downgrade(&state));
+            ARENAS.register(&state);
             Ok(Self { state })
         })
     }

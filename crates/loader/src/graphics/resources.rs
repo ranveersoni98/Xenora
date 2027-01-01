@@ -979,14 +979,39 @@ impl GraphicsContext {
         device: GraphicsHandle,
         base: u64,
     ) -> Result<(), GraphicsError> {
+        self.unmap_gpu_addresses(device, &[base])
+    }
+
+    /// Unmap whole reservations atomically. Duplicate bases are conflicts.
+    pub fn unmap_gpu_addresses(
+        &mut self,
+        device: GraphicsHandle,
+        bases: &[u64],
+    ) -> Result<(), GraphicsError> {
         if !self.devices.contains_key(&device) {
             return Err(GraphicsError::InvalidDeviceHandle);
         }
-        let unmapped = self.gpu_addresses.unmap(device, base);
-        if unmapped.is_ok() {
-            self.bump_range_table_version();
+        if bases.is_empty() {
+            return Ok(());
         }
-        unmapped
+        if bases.len() > 1 {
+            let mut seen = std::collections::HashSet::new();
+            for &base in bases {
+                if !seen.insert(base) {
+                    return Err(GraphicsError::GpuAddressConflict);
+                }
+                if !self.gpu_addresses.ranges.get(&base).is_some_and(|r| {
+                    r.device == device && r.mapped.is_some()
+                }) {
+                    return Err(GraphicsError::GpuAddressNotMapped);
+                }
+            }
+        }
+        for &base in bases {
+            self.gpu_addresses.unmap(device, base)?;
+        }
+        self.bump_range_table_version();
+        Ok(())
     }
 
     /// Release an unmapped reservation.

@@ -446,15 +446,6 @@ impl<T> ContentIdLru<T> {
     }
 }
 
-/// Content id of a compute-pipeline identity: a fast non-cryptographic hash
-/// of the source, entry and validation flag, stored beside each cached
-/// pipeline so lookups can reject mismatches before comparing MSL text (see
-/// [`ContentIdLru`]).
-fn compute_pipeline_content_id(source: &str, entry: &str, shader_validation: bool) -> u64 {
-    let validation = [u8::from(shader_validation)];
-    crate::archive::fnv1a_64(&[source.as_bytes(), entry.as_bytes(), &validation])
-}
-
 /// Library content id for `source` under `options`: `precomputed` when the
 /// caller already derived it from the same source and options, otherwise one
 /// pass over the source. `None` when `options` carries state the digest does
@@ -1188,7 +1179,8 @@ impl NativeCompute {
         entry: &str,
     ) -> Result<(ComputePipeline, usize, f64, f64), MetalError> {
         let shader_validation = crate::archive::current_shader_validation();
-        let content_id = compute_pipeline_content_id(source, entry, shader_validation);
+        let (shard_hash, content_id) =
+            crate::archive::compute_pipeline_keys(source, entry, shader_validation);
         // Device identity is fixed by this context. All misses use the same
         // compile options (safe math, precise functions, default language,
         // no macros) and unspecialized functions. Any configurable options
@@ -1250,7 +1242,7 @@ impl NativeCompute {
                 };
                 let pipeline_start = Instant::now();
                 let pipeline = {
-                    let mut archive_guard = self
+                    let archive_guard = self
                         .binary_archives
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner);
@@ -1295,36 +1287,30 @@ impl NativeCompute {
                         }
                         // Search the same shard we harvest into. A cache
                         // miss must not materialize unrelated archives.
-                        let shard = crate::archive::shard_index(
-                            crate::archive::fnv1a_64(&[source.as_bytes(), entry.as_bytes()]),
-                            archive_guard.len(),
-                        );
-                        // Binary-archive trace (XENORA_BINARY_ARCHIVE_TRACE=1):
-                        // starts just before the archive-searching creation
-                        // and is dropped after harvest/autosave, spanning
-                        // exactly the archive-guard-held section. Nested
-                        // add_compute/serialize_to_url intervals on this
-                        // thread are expected; any such interval from
-                        // another thread overlapping this one (for the same
-                        // archive pointer) would mean the guard was not held.
-                        let mut archive_trace = crate::archive::BinaryArchiveTraceGuard::begin(
-                            "compute_create",
-                            crate::archive::archive_trace_identities(&archive_guard[..]),
-                            format!("attached={} harvest_shard={shard}", archive_guard.len()),
-                        );
+                        let shard = crate::archive::shard_index(shard_hash, archive_guard.len());
+                        // Search owns its shard lock. Release the attachment
+                        // list before a probe, permit wait or cold build.
+                        let mut selected = archive_guard[shard].clone();
+                        drop(archive_guard);
                         let built = crate::archive::PipelineBinaryArchive::compile_compute_pipeline_with_archives(
                             &self.device,
                             &function,
-                            &mut archive_guard[shard..=shard],
-                        );
-                        if built.is_err() {
-                            archive_trace.set_outcome("err");
+                            std::slice::from_mut(&mut selected),
+                        )?;
+                        // Search guards are gone before reacquiring the list.
+                        // A detach or autosave replacement can reuse this
+                        // index; never harvest into a different attachment.
+                        let mut attached = self
+                            .binary_archives
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
+                        if attached
+                            .get(shard)
+                            .is_some_and(|current| current.same_shard(&selected))
+                        {
+                            attached[shard].add_compute_function(&function)?;
+                            self.maybe_autosave_shard(&mut attached, shard);
                         }
-                        let built = built?;
-                        archive_guard[shard].add_compute_function(&function)?;
-                        self.maybe_autosave_shard(&mut archive_guard[..], shard);
-                        archive_trace.set_outcome("ok");
-                        drop(archive_trace);
                         built
                     }
                 };

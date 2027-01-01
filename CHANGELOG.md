@@ -8,6 +8,13 @@ exact revision and known limitations.
 
 ### Added
 
+- Experimental direct AIR 2.7 compute emission packages supported kernels in MTLB 2.8 containers. The existing Metal Shading Language path remains available. Native execution and graphics shader support are outstanding.
+
+- `XENORA_EXPERIMENTAL_UAV_ALIGN16=1` also permits 52-byte placed buffers with flags `0x20004` at 16-byte boundaries. Default alignment and backing checks remain unchanged.
+
+- `cargo build -p xenora --profile diag --features diagnostics` logs drawable size changes alongside the startup resolution and display scale. Release builds retain line tables, and development builds optimize external dependencies.
+- Workspace lints deny unused must-use results and warn about undocumented unsafe blocks in Clippy.
+
 - Metal presentation defaults to 1280×720. The CLI and app accept `720p`, `1080p` and `1440p`. This controls presentation size; guest render targets can differ.
 
 - Added AVX-VNNI byte and word dot products with wrapping and saturating accumulation for 128- and 256-bit vectors.
@@ -23,6 +30,10 @@ exact revision and known limitations.
 - Device-backed builders record a provisional 80-byte batch format for float3 triangles (including 16- and 32-bit indices) and simple instances in guest-backed buffers. Queue execution reads live geometry, waits for Metal completion and retains the native structures. CPU tests cover descriptor rejection, index bounds and transform packing. Guest shader traversal and independent acceptance remain pending.
 
 ### Changed
+
+- The loader allocates descriptor storage in pages, coalesces dirty-resource publication and uses ordered GPU address lookups. Speculative pipeline builds prioritize larger inputs behind live bind requests.
+
+- Compute pipeline creation releases the archive-list lock during compilation and checks attachment identity before harvesting. Archive searches reuse singleton arrays, and residency sweeps release the registry lock before visiting arenas. Render-target reuse now responds to memory pressure.
 
 - Prepared Metal batches share one constants upload across shader stages. Parallel encoding uses the submitting thread for one range and closes partial encoders on setup failure. Archive searches allocate fewer temporary vectors.
 

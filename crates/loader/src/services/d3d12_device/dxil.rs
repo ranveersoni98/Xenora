@@ -3040,3 +3040,33 @@ mod bind_wait_budget_tests {
         assert_eq!(dxil_pending_screen(LIST), None);
     }
 }
+/// Locate diagnostic shader markers in one traversal. A window owns
+/// marker starts and borrows three trailing bytes from the next window.
+fn shader_marker_offsets(bytes: &[u8]) -> [Vec<usize>; 3] {
+    const WINDOW: usize = 1 << 20;
+    let mut offsets = [Vec::new(), Vec::new(), Vec::new()];
+    for start in (0..bytes.len()).step_by(WINDOW) {
+        let tail = &bytes[start..];
+        for (i, word) in tail[..tail.len().min(WINDOW + 3)].windows(4).enumerate() {
+            let bucket = match word {
+                b"BC\xc0\xde" => 0,
+                b"DXIL" => 1,
+                b"DXBC" => 2,
+                _ => continue,
+            };
+            offsets[bucket].push(start + i);
+        }
+    }
+    offsets
+}
+
+#[test]
+fn shader_markers_cross_windows_once() {
+    let mut bytes = vec![0; (1 << 20) - 2];
+    let start = bytes.len();
+    bytes.extend_from_slice(b"DXBC\xc0\xdeDXILDXB");
+    assert_eq!(
+        shader_marker_offsets(&bytes),
+        [vec![start + 2], vec![start + 6], vec![start]]
+    );
+}

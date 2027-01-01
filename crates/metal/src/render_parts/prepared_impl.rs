@@ -53,6 +53,27 @@ struct PooledRenderTarget {
 const MAX_POOLED_RENDER_TARGETS: usize = 8;
 const MAX_POOLED_RENDER_TARGET_BYTES: usize = 128 * 1024 * 1024;
 
+// Keep the newest suffix that fits alongside the returning target. Refuse
+// oversized returns without displacing anything already cached.
+fn target_pool_keep_count(
+    newest_first: impl Iterator<Item = usize>,
+    incoming: usize,
+) -> Option<usize> {
+    let mut remaining = MAX_POOLED_RENDER_TARGET_BYTES.checked_sub(incoming)?;
+    Some(
+        newest_first
+            .take(MAX_POOLED_RENDER_TARGETS - 1)
+            .take_while(|&bytes| {
+                if bytes > remaining {
+                    return false;
+                }
+                remaining -= bytes;
+                true
+            })
+            .count(),
+    )
+}
+
 thread_local! {
     static PREPARED_TARGET_POOL: std::cell::RefCell<Vec<PooledRenderTarget>> =
         const { std::cell::RefCell::new(Vec::new()) };
@@ -120,7 +141,7 @@ impl NativeCompute {
             let index = pool.iter().position(|entry| {
                 entry.format == format && entry.width == width && entry.height == height
             })?;
-            Some(pool.swap_remove(index).texture)
+            Some(pool.remove(index).texture)
         })
     }
 
@@ -134,10 +155,11 @@ impl NativeCompute {
     ) {
         PREPARED_TARGET_POOL.with(|pool| {
             let mut pool = pool.borrow_mut();
-            let pooled_bytes = pool.iter().map(|entry| entry.bytes).sum::<usize>();
-            if pool.len() < MAX_POOLED_RENDER_TARGETS
-                && bytes <= MAX_POOLED_RENDER_TARGET_BYTES.saturating_sub(pooled_bytes)
+            if let Some(keep) =
+                target_pool_keep_count(pool.iter().rev().map(|entry| entry.bytes), bytes)
             {
+                let evict = pool.len() - keep;
+                pool.drain(..evict);
                 pool.push(PooledRenderTarget {
                     format,
                     width,
@@ -723,7 +745,13 @@ impl NativeCompute {
             // The draw has completed and readback is done, so fresh
             // textures are idle and may be recycled by the next
             // synchronous draw instead of being freed and reallocated.
-            if synchronous {
+            if synchronous && colors.iter().any(|slot| !slot.retained) {
+                // The reading already includes the returning textures.
+                // Under pressure release idle entries and skip this return.
+                if self.allocated_reading().bytes_over_target(0, 0) != 0 {
+                    PREPARED_TARGET_POOL.with(|pool| pool.borrow_mut().clear());
+                    return Ok(out);
+                }
                 for slot in colors {
                     if !slot.retained {
                         self.release_pooled_render_target(
@@ -794,6 +822,25 @@ impl NativeCompute {
 #[cfg(test)]
 mod retained_target_tests {
     use super::*;
+
+    #[test]
+    fn target_pool_keeps_recent_entries_within_both_limits() {
+        let cap = MAX_POOLED_RENDER_TARGET_BYTES;
+        assert_eq!(
+            target_pool_keep_count([2, 3, 1].into_iter(), cap - 4),
+            Some(1)
+        );
+        assert_eq!(
+            target_pool_keep_count([2, 3, 1].into_iter(), cap - 5),
+            Some(2)
+        );
+        assert_eq!(target_pool_keep_count([1].into_iter(), cap), Some(0));
+        assert_eq!(target_pool_keep_count([1].into_iter(), cap + 1), None);
+        assert_eq!(
+            target_pool_keep_count(std::iter::repeat(1), 1),
+            Some(MAX_POOLED_RENDER_TARGETS - 1)
+        );
+    }
 
     #[test]
     fn retained_target_admits_non_rgba_but_absent_target_keeps_existing_gates() {

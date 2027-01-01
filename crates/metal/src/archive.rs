@@ -2680,7 +2680,7 @@ impl BinaryArchiveTraceGuard {
                 thread,
                 archive: String::new(),
                 detail: String::new(),
-                outcome: String::from("incomplete"),
+                outcome: String::new(),
             };
         }
         let seq = ARCHIVE_TRACE_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
@@ -2701,7 +2701,9 @@ impl BinaryArchiveTraceGuard {
     }
 
     pub(crate) fn set_outcome(&mut self, outcome: &str) {
-        self.outcome = outcome.to_string();
+        if self.seq != 0 {
+            outcome.clone_into(&mut self.outcome);
+        }
     }
 }
 
@@ -2721,6 +2723,9 @@ impl Drop for BinaryArchiveTraceGuard {
 /// Comma-separated underlying-object identities for `archives`, or `-`
 /// for an empty slice. For trace details only.
 pub(crate) fn archive_trace_identities(archives: &[PipelineBinaryArchive]) -> String {
+    if !binary_archive_trace_enabled() {
+        return String::new();
+    }
     if archives.is_empty() {
         return String::from("-");
     }
@@ -2881,7 +2886,37 @@ fn clone_archive_object(
         .archive
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone()
+        .as_ref()
+        .map(|live| Retained::clone(&live.object))
+}
+
+type ArchiveArray = Retained<NSArray<ProtocolObject<dyn MTLBinaryArchive>>>;
+
+/// A singleton search array belongs to exactly one live object. Swapping
+/// the slot on detach or writer completion invalidates both together.
+struct LiveArchive {
+    object: Retained<ProtocolObject<dyn MTLBinaryArchive>>,
+    search: Option<ArchiveArray>,
+}
+
+impl LiveArchive {
+    fn new(object: Retained<ProtocolObject<dyn MTLBinaryArchive>>) -> Self {
+        Self {
+            object,
+            search: None,
+        }
+    }
+}
+
+fn singleton_search_array(inner: &ArchiveInner) -> Option<ArchiveArray> {
+    let mut slot = inner
+        .archive
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let live = slot.as_mut()?;
+    Some(Retained::clone(live.search.get_or_insert_with(|| {
+        NSArray::from_retained_slice(std::slice::from_ref(&live.object))
+    })))
 }
 
 /// Installs (`Some`) or drops (`None`) the shard's live archive object,
@@ -2899,8 +2934,9 @@ fn install_archive_object(
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let was = slot.is_some();
     let is = value.is_some();
-    *slot = value;
+    let retired = std::mem::replace(&mut *slot, value.map(LiveArchive::new));
     drop(slot);
+    drop(retired);
     if was != is {
         note_archive_residency(is);
     }
@@ -3392,7 +3428,7 @@ struct ArchiveInner {
     /// acquisition materializes it from `source_path`. This is the
     /// retention cut: attaching 16 shards no longer makes 16 archives
     /// resident when each render build searches only its FNV-selected one.
-    archive: std::sync::Mutex<Option<Retained<ProtocolObject<dyn MTLBinaryArchive>>>>,
+    archive: std::sync::Mutex<Option<LiveArchive>>,
     /// File this shard was opened from / last saved to, remembered so a
     /// deferred/detached shard can materialize lazily. `None` for a purely
     /// in-memory archive. Written at construction and by the
@@ -3439,6 +3475,8 @@ struct ArchiveInner {
 // touched under its lock. `MTLBinaryArchive.h` documents no thread-safety
 // of its own, so this interior lock is the serialization contract -- per
 // shard, instead of one global mutex held across lookup+create+harvest.
+// The cached NSArray is immutable, published under the same slot mutex
+// and used with the same shard search lock as its sole archive object.
 unsafe impl Send for ArchiveInner {}
 unsafe impl Sync for ArchiveInner {}
 
@@ -3934,7 +3972,7 @@ impl PipelineBinaryArchive {
         };
         let load_nanos = elapsed_nanos(started.elapsed());
         let inner = ArchiveInner {
-            archive: std::sync::Mutex::new(Some(archive)),
+            archive: std::sync::Mutex::new(Some(LiveArchive::new(archive))),
             source_path: std::sync::Mutex::new(path.map(|p| p.to_path_buf())),
             device: device.retain(),
             periodic_save_path: std::sync::Mutex::new(None),
@@ -4392,15 +4430,8 @@ impl PipelineBinaryArchive {
     /// for a creation-time search must hold this shard's search lock
     /// ([`Self::lock_for_search`]) across that search.
     pub fn as_archives_array(&self) -> Retained<NSArray<ProtocolObject<dyn MTLBinaryArchive>>> {
-        // Lock-free by design (callers may hold the search guard, which
-        // materialized the shard): a deferred shard yields an empty array.
-        match clone_archive_object(&self.inner) {
-            Some(archive) => {
-                let archive_ref: &ProtocolObject<dyn MTLBinaryArchive> = &archive;
-                NSArray::from_slice(&[archive_ref])
-            }
-            None => NSArray::from_slice(&[] as &[&ProtocolObject<dyn MTLBinaryArchive>]),
-        }
+        // Only the object slot is locked; callers may hold the state guard.
+        singleton_search_array(&self.inner).unwrap_or_else(|| NSArray::from_slice(&[]))
     }
 
     /// Returns an `NSArray` containing every archive in `archives`, in order,
@@ -4455,10 +4486,29 @@ impl PipelineBinaryArchive {
             // shards' locks across the search as before.
             let mut guards: Vec<(usize, PipelineArchiveSearchGuard<'_>)> =
                 Self::try_lock_all_for_search(archives);
+            let trace = binary_archive_trace_enabled().then(|| {
+                BinaryArchiveTraceGuard::begin(
+                    "compute_create",
+                    if guards.is_empty() {
+                        "-".to_owned()
+                    } else {
+                        guards
+                            .iter()
+                            .map(|(_, guard)| guard.archive.trace_identity())
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    },
+                    format!("attached={}", guards.len()),
+                )
+            });
             let descriptor = MTLComputePipelineDescriptor::new();
             descriptor.setComputeFunction(Some(function));
             let ns_archives = if guards.is_empty() {
                 None
+            } else if let [(_, guard)] = guards.as_slice() {
+                let array = guard.archive.as_archives_array();
+                descriptor.setBinaryArchives(Some(&array));
+                Some(array)
             } else {
                 let searched_objs: Vec<Retained<ProtocolObject<dyn MTLBinaryArchive>>> = guards
                     .iter()
@@ -4522,6 +4572,9 @@ impl PipelineBinaryArchive {
                     }
                 }
             };
+            if let Some(mut trace) = trace {
+                trace.set_outcome(if created.is_ok() { "ok" } else { "err" });
+            }
             drop(ns_archives);
             drop(guards);
             created
@@ -4540,11 +4593,7 @@ impl PipelineBinaryArchive {
             ensure_archive_object(&self.inner, &mut state);
             let descriptor = MTLComputePipelineDescriptor::new();
             descriptor.setComputeFunction(Some(function));
-            let archive_obj = clone_archive_object(&self.inner);
-            let archives = archive_obj.as_ref().map(|archive_obj| {
-                let archive_ref: &ProtocolObject<dyn MTLBinaryArchive> = archive_obj;
-                NSArray::from_slice(&[archive_ref])
-            });
+            let archives = singleton_search_array(&self.inner);
             if let Some(archives) = &archives {
                 descriptor.setBinaryArchives(Some(archives));
             }
@@ -4599,6 +4648,10 @@ impl PipelineBinaryArchive {
             drop(state);
             created
         })
+    }
+
+    pub(crate) fn same_shard(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.inner, &other.inner)
     }
 
     /// Queue key identifying this shard object in the writer queue: the
@@ -5151,19 +5204,29 @@ fn sync_parent_dir_best_effort(parent: &Path) {
 /// runs shard selector; it is not a cryptographic hash.
 pub(crate) fn fnv1a_64(parts: &[&[u8]]) -> u64 {
     const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
-    const PRIME: u64 = 0x0000_0100_0000_01b3;
     let mut hash = OFFSET_BASIS;
     for (index, part) in parts.iter().enumerate() {
         if index > 0 {
-            hash ^= 0xff;
-            hash = hash.wrapping_mul(PRIME);
+            hash = fnv1a_byte(hash, 0xff);
         }
         for byte in *part {
-            hash ^= u64::from(*byte);
-            hash = hash.wrapping_mul(PRIME);
+            hash = fnv1a_byte(hash, *byte);
         }
     }
     hash
+}
+
+#[inline]
+fn fnv1a_byte(hash: u64, byte: u8) -> u64 {
+    (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+}
+
+/// The persisted shard key stops at the entry name. The in-memory cache
+/// additionally keys on validation mode; extend the same hash state.
+pub(crate) fn compute_pipeline_keys(source: &str, entry: &str, validation: bool) -> (u64, u64) {
+    let shard = fnv1a_64(&[source.as_bytes(), entry.as_bytes()]);
+    let content = fnv1a_byte(fnv1a_byte(shard, 0xff), u8::from(validation));
+    (shard, content)
 }
 
 /// Maps `hash` to a shard index in `0..shard_count`. A count of zero (no
@@ -5823,6 +5886,19 @@ mod tests {
         // 64-bit test vector.
         assert_eq!(fnv1a_64(&[]), 0xcbf2_9ce4_8422_2325);
         assert_eq!(fnv1a_64(&[b"a"]), 0xaf63_dc4c_8601_ec8c);
+    }
+
+    #[test]
+    fn compute_keys_preserve_shard_and_validation_boundaries() {
+        // Independent FNV-1a vectors for kernel FF entry [FF 00/01].
+        assert_eq!(
+            super::compute_pipeline_keys("kernel", "entry", false),
+            (0xa1df_80ca_01d2_1ef3, 0x2faf_8b9b_d763_73ec)
+        );
+        assert_eq!(
+            super::compute_pipeline_keys("kernel", "entry", true),
+            (0xa1df_80ca_01d2_1ef3, 0x2faf_8c9b_d763_759f)
+        );
     }
 
     #[test]
@@ -7349,6 +7425,13 @@ mod tests {
             super::PipelineBinaryArchive::deferred(&device, &path).expect("deferred shard");
         // Materialize it from the remembered source path under the shard lock.
         drop(archive.lock_for_search());
+        let first = archive.as_archives_array();
+        let alias = archive.clone();
+        assert!(archive.same_shard(&alias));
+        assert_eq!(first.len(), 1);
+        assert!(std::ptr::eq(&*first, &*alias.as_archives_array()));
+        let replacement = super::PipelineBinaryArchive::deferred(&device, &path).unwrap();
+        assert!(!archive.same_shard(&replacement));
         assert!(
             archive
                 .inner
@@ -7365,6 +7448,7 @@ mod tests {
             state.last_search = Instant::now() - Duration::from_secs(60);
         }
         archive.trim_if_idle(true);
+        assert!(alias.as_archives_array().is_empty());
         assert!(
             archive
                 .inner
@@ -7378,6 +7462,10 @@ mod tests {
             !path.exists(),
             "the trim detaches without writing the non-periodic source path"
         );
+        drop(alias.lock_for_search());
+        let reopened = archive.as_archives_array();
+        assert_eq!(reopened.len(), 1);
+        assert!(!std::ptr::eq(&*first, &*reopened));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

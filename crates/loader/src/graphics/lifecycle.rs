@@ -202,8 +202,8 @@ impl GraphicsContext {
                         }
                     }
                 }
-                DescriptorSlots::Sparse { filled, .. } => {
-                    for (&i, &view) in filled {
+                DescriptorSlots::Sparse { pages, .. } => {
+                    for &(i, view) in pages.iter().flat_map(|p| &p.entries) {
                         collect(i, view);
                     }
                 }

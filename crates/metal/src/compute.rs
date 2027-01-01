@@ -495,9 +495,8 @@ pub struct NativeCompute {
     render_pipeline_in_flight: Mutex<
         HashMap<render::PreparedPipelineKey, Arc<SingleflightSlot<Arc<PreparedRenderPipeline>>>>,
     >,
-    // Optional persistent MTLBinaryArchive caches (shards) synchronized after
-    // compute_pipelines. Pipeline builds search every attached archive and
-    // harvest into one FNV-selected shard; see `archive` module.
+    // Compute builds snapshot one selected shard, search outside the list
+    // lock and recheck its identity before harvest and autosave.
     binary_archives: Mutex<Vec<crate::archive::PipelineBinaryArchive>>,
     // Save path per attached shard (attach order), set only by
     // `attach_binary_archives_from_paths` and empty otherwise. Parallel to

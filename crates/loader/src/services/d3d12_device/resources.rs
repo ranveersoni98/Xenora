@@ -843,7 +843,9 @@ fn cxxviii_create_placed_resource_x(
     } else if a.r9 as u32 != u32::MAX {
         Some("initial-layout")
     } else if a.rdx % 64 != 0
-        && !(flags == 4 && width > 0 && width % 16 == 0 && a.rdx % 16 == 0
+        && !(a.rdx % 16 == 0
+            && ((flags == 4 && width > 0 && width % 16 == 0)
+                || (flags == 0x20004 && width == 52))
             && std::env::var_os("XENORA_EXPERIMENTAL_UAV_ALIGN16").is_some_and(|v| v == "1"))
         && !(flags == 0 && a.rdx % 16 == 0 && width > 0 && width % 16 == 0)
         && !(a.rdx % 16 == 0

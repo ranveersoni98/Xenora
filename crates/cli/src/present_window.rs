@@ -3534,6 +3534,11 @@ where
                         .borrow_mut()
                         .resize(observed_backing.0, observed_backing.1)
                         .map_err(|e| e.to_string())?;
+                    #[cfg(feature = "diagnostics")]
+                    eprintln!(
+                        "[window] startup={target_w}x{target_h} drawable={}x{} scale={scale}",
+                        observed_backing.0, observed_backing.1
+                    );
                 }
                 last_observed_backing = observed_backing;
             }

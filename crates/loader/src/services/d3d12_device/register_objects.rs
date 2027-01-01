@@ -2526,17 +2526,10 @@ pub(super) fn register_objects(
         "[CC-header] stage={stage} size={size} words={words:08x?}"
     );
 
-    for (name, magic) in [
-        ("LLVM-bitcode", b"BC\xc0\xde"),
-        ("DXIL", b"DXIL"),
-        ("DXBC", b"DXBC"),
-    ] {
-        let offsets: Vec<usize> = payload
-            .windows(4)
-            .enumerate()
-            .filter_map(|(i, w)| (w == magic).then_some(i))
-            .collect();
-
+    for (name, offsets) in ["LLVM-bitcode", "DXIL", "DXBC"]
+        .into_iter()
+        .zip(shader_marker_offsets(payload))
+    {
         eprintln!(
             "[CC-magic] stage={stage} type={name} offsets={offsets:x?}"
         );

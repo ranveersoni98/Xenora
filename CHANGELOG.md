@@ -8,6 +8,11 @@ exact revision and known limitations.
 
 ### Added
 
+- Extended integer volume tests through placement, read and write views, out-of-range slice rejection and release.
+
+- The launcher estimates memory for three window drawables and explains fullscreen sizing. The estimate excludes guest resources.
+- Added a standalone ARM64 allocator and decompression benchmark. Local synthetic results retain the system allocator and zlib defaults.
+
 - Single-mip R8_UINT, R16_UINT and R32_UINT volumes now use 4 KiB block sizing and placed-view validation. Tiled volume shader execution remains unsupported.
 - Added an interleaved A/B capture benchmark with isolated caches, image and flicker comparisons, and frame-budget reporting. Five synthetic tests passed locally; real workload performance remains unverified.
 
@@ -33,6 +38,8 @@ exact revision and known limitations.
 - Device-backed builders record a provisional 80-byte batch format for float3 triangles (including 16- and 32-bit indices) and simple instances in guest-backed buffers. Queue execution reads live geometry, waits for Metal completion and retains the native structures. CPU tests cover descriptor rejection, index bounds and transform packing. Guest shader traversal and independent acceptance remain pending.
 
 ### Changed
+
+- Guest breakpoint diagnostics omit the pool-exhaustion hint when the apparent request size duplicates the pool end address. Breakpoint handling is unchanged.
 
 - The loader allocates descriptor storage in pages, coalesces dirty-resource publication and uses ordered GPU address lookups. Speculative pipeline builds prioritize larger inputs behind live bind requests.
 

@@ -143,6 +143,20 @@ struct LaunchConfiguration: Codable, Equatable, Sendable {
     var width: Int? = nil
     var height: Int? = nil
     var fullscreen = false
+
+    /// Nominal storage for three 32-bit drawables at the requested window size.
+    /// Fullscreen follows the display backing size, which is unknown at launch.
+    var windowPoolBytes: Int? {
+        guard presentWindow, !fullscreen else { return nil }
+        switch (resolution, width, height) {
+        case (nil, nil, nil), ("720p", nil, nil): return 1280 * 720 * 12
+        case ("1080p", nil, nil): return 1920 * 1080 * 12
+        case ("1440p", nil, nil): return 2560 * 1440 * 12
+        case let (nil, w?, h?) where (1...4096).contains(w) && (1...4096).contains(h):
+            return w * h * 12
+        default: return nil
+        }
+    }
     /// Generic options from the CLI flag manifest, keyed by manifest id. A
     /// flag added to the CLI and the manifest appears here without a new
     /// stored property; unknown ids are ignored by the argument builder.

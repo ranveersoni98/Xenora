@@ -145,6 +145,15 @@ struct LaunchAdvancedView: View {
             .disabled(model.graphicsBackend != .metal || model.advanced.resolution != nil)
             Toggle("Fullscreen", isOn: $model.advanced.fullscreen)
                 .disabled(model.graphicsBackend != .metal || !model.advanced.presentWindow)
+            if model.graphicsBackend == .metal && model.advanced.presentWindow {
+                if model.advanced.fullscreen {
+                    Text("Fullscreen follows the display’s pixel dimensions. The preset controls the initial window size.")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else if let bytes = model.advanced.windowPoolBytes {
+                    Text("Estimated window memory: \(Double(bytes) / 1_048_576, specifier: "%.1f") MiB for three 32-bit frames. Guest textures and other allocations are separate.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
             Text("Presentation options need the Metal graphics backend (CLI rule).")
                 .font(.caption).foregroundStyle(.secondary)
         }

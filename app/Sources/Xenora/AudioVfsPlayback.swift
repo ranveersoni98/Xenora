@@ -84,9 +84,9 @@ struct AudioVfsFixtureView: View {
     let model: AudioVfsPlaybackModel
     let connected: Bool
     let hud: HudSettings
-    @State private var exportingAudio = false
-    @State private var exportDocument: AudioVfsCaptureDocument?
-    @State private var exportError: String?
+    @ViewState private var exportingAudio = false
+    @ViewState private var exportDocument: AudioVfsCaptureDocument?
+    @ViewState private var exportError: String?
 
     var body: some View {
         Section("Audio/VFS fixture") {

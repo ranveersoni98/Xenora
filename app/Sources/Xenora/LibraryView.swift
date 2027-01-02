@@ -161,7 +161,7 @@ private struct LibraryGridCard: View {
 private struct LibraryArtworkView: View {
     let model: LibraryModel
     let item: LibraryItem
-    @State private var data: Data?
+    @ViewState private var data: Data?
 
     var body: some View {
         Group {

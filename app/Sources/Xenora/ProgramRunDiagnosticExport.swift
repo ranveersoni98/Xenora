@@ -84,11 +84,11 @@ struct ProgramRunDiagnosticExport: FileDocument {
 
 @MainActor
 struct ProgramRunDiagnosticExportView: View {
-    @State private var doctor = BundledToolModel()
+    @ViewState private var doctor = BundledToolModel()
     let result: ProgramRunResult?
-    @State private var exporting = false
-    @State private var document: ProgramRunDiagnosticExport?
-    @State private var exportError: String?
+    @ViewState private var exporting = false
+    @ViewState private var document: ProgramRunDiagnosticExport?
+    @ViewState private var exportError: String?
 
     var body: some View {
         VStack(alignment: .leading) {

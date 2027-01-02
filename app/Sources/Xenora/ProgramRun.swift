@@ -954,7 +954,7 @@ struct ProgramRunView: View {
     let hud: HudSettings
     var profileStore: LaunchProfileStore?
     @FocusState private var argumentFocus: ArgumentFocus?
-    @State private var standardInputImportError: String?
+    @ViewState private var standardInputImportError: String?
 
     private var runButtonTitle: String {
         guard model.running else { return "Run" }

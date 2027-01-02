@@ -260,7 +260,7 @@ struct ManifestSettingsSections: View {
 /// hand-written editor elsewhere.
 struct CLIFlagReferenceView: View {
     var catalog: CLIFlagCatalog = .shared
-    @State private var query = ""
+    @ViewState private var query = ""
 
     private var matches: [CLIFlagOption] {
         let needle = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()

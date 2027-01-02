@@ -7,6 +7,10 @@
 
 import SwiftUI
 
+// Select the SwiftUI property wrapper explicitly. The macOS 27.3 Command
+// Line Tools SDK also declares a State macro but omits its compiler plugin.
+typealias ViewState<Value> = SwiftUI.State<Value>
+
 extension View {
     /// Liquid Glass on macOS 26 and later, a material fallback before it.
     /// Only navigation and controls should use this, never content itself.

@@ -756,7 +756,7 @@ struct InspectorView: View {
 struct ContentView: View {
     let app: AppModel
     /// Each main window has its own authored PE session panel.
-    @State private var authoredSession = AuthoredPESessionModel()
+    @ViewState private var authoredSession = AuthoredPESessionModel()
 
     var body: some View {
         let inspection = app.inspection
@@ -982,7 +982,7 @@ struct XenoraApp: App {
     /// Owns the `AppModel`; see AppModel.swift.
     @NSApplicationDelegateAdaptor(AppDelegate.self) var delegate
     @Environment(\.openWindow) private var openWindow
-    @State private var phoenixFirstFrameWindowOpened = false
+    @ViewState private var phoenixFirstFrameWindowOpened = false
 
     var body: some Scene {
         let app = delegate.app

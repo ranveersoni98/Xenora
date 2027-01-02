@@ -3777,13 +3777,7 @@ fn slot86_prewarm_next_lane(
     }
 }
 
-/// Whether an already-queued priority job should be served after a newly
-/// enqueued job of `rank`. Lower rank is more recently used, so a ranked
-/// newcomer passes every queued job with a worse rank; an unranked queued
-/// job (no persisted hint) yields to any ranked job; equal ranks keep FIFO
-/// (the queued job stays ahead), and an unranked newcomer goes last. With
-/// no used list every rank is `None`, so nothing ever yields and the lane
-/// is exactly the previous FIFO.
+/// Lower startup/recency rank wins. Equal ranks defer to the size estimate.
 fn slot86_priority_yields(queued_rank: Option<usize>, rank: Option<usize>) -> bool {
     match (queued_rank, rank) {
         (Some(queued_rank), Some(rank)) => queued_rank > rank,
@@ -3931,6 +3925,64 @@ static SLOT86_PREWARM_STARTED: std::sync::OnceLock<()> = std::sync::OnceLock::ne
 fn slot86_prewarm_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| !std::env::var_os("XENORA_PSO_PREWARM").is_some_and(|v| v == "0"))
+}
+
+// Prime only the existing exact-content parser memos. Guest registration
+// still supplies both stages, state, and all pair-wise admission checks.
+fn slot86_prime_shader(blob: &[u8]) -> bool {
+    use crate::cci::ShaderStage::{Pixel, Vertex};
+    for stage in [Vertex, Pixel] {
+        if let Ok(shader) = crate::cci::ConsoleShader::parse(blob, stage) {
+            slot86_authored_parse_remember_success(
+                slot86_stage_blob_digest(stage, blob),
+                slot86_console_shader_into_owned(shader),
+            );
+            return true;
+        }
+        if let Ok(programs) = crate::cci::phoenix_v3_extract_numeric_programs(blob, stage)
+            && programs.len() == 1
+        {
+            let key = slot86_stage_blob_digest(stage, blob);
+            slot86_authored_parse_remember_failure(key.clone());
+            slot86_numeric_cache_put(key, Ok(Arc::from(programs)));
+            return true;
+        }
+    }
+    false
+}
+
+fn slot86_start_discovery() {
+    static STARTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    STARTED.get_or_init(|| {
+        if cfg!(test) || !slot86_prewarm_enabled() {
+            return;
+        }
+        let Some(path) = std::env::var_os("XENORA_SHADER_ARCHIVE").map(std::path::PathBuf::from) else {
+            return;
+        };
+        if !path.is_absolute() {
+            eprintln!("[SLOT86] XENORA_SHADER_ARCHIVE requires an absolute path");
+            return;
+        }
+        let spawned = std::thread::Builder::new().name("xenora-shader-discovery".into()).spawn(move || {
+            crate::tasks::apply_host_qos(crate::tasks::QOS_CLASS_UTILITY);
+            if !path.is_file() {
+                eprintln!("[SLOT86] shader archive must be a regular file");
+                return;
+            }
+            let result = std::fs::File::open(path).and_then(|file| {
+                let size = file.metadata()?.len();
+                discover_shader_containers(std::io::Read::take(file, size), slot86_prime_shader)
+            });
+            match result {
+                Ok(index) => eprintln!("[SLOT86] archive unique shader hints={}", index.len()),
+                Err(error) => eprintln!("[SLOT86] shader archive scan failed: {error}"),
+            }
+        });
+        if let Err(error) = spawned {
+            eprintln!("[SLOT86] shader discovery worker failed: {error}");
+        }
+    });
 }
 
 fn slot86_prewarm_ensure_pool() {
@@ -5309,6 +5361,7 @@ fn slot86_create_pipeline_state(
         return slot86_early_memo_remember_deferred(&early_key, a.r9, m, result, None, None);
     }
 
+    slot86_start_discovery();
     let mut shaders = Vec::new();
     for (slot, expected) in [
         (

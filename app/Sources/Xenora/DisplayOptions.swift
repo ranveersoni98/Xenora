@@ -48,8 +48,8 @@ enum DrawableMemory {
 
 struct DisplayMemoryView: View {
     let configuration: LaunchConfiguration
-    @State private var screens = NSScreen.screens
-    @State private var free = DrawableMemory.freeBytes()
+    @ViewState private var screens = NSScreen.screens
+    @ViewState private var free = DrawableMemory.freeBytes()
 
     var body: some View {
         VStack(alignment: .leading) {
@@ -128,10 +128,10 @@ private struct BorderlessSession {
 }
 
 struct GuestDisplayMenu: View {
-    @State private var screens = NSScreen.screens
-    @State private var anchor = NSView()
-    @State private var fullscreen = false
-    @State private var borderless: BorderlessSession?
+    @ViewState private var screens = NSScreen.screens
+    @ViewState private var anchor = NSView()
+    @ViewState private var fullscreen = false
+    @ViewState private var borderless: BorderlessSession?
 
     private func restore() {
         borderless?.restore()

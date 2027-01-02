@@ -265,6 +265,46 @@ fn coalesce_loads(
     result
 }
 
+#[test]
+fn vector_reads_stop_at_gaps_and_buffer_boundaries() {
+    let words = (0..=12).map(|n| (n, u64::from(n) + 1)).collect();
+    let mut body = Body::new(16, &words);
+    let address = |slot, word| Address {
+        slot,
+        stride: None,
+        instance: false,
+        word,
+    };
+    let reads = [0, 1, 3, 4, 5, 7, 8, 9, 10]
+        .map(|word| address(0, word))
+        .into_iter()
+        .chain([address(1, 11)])
+        .collect();
+    let values = coalesce_loads(
+        &mut body,
+        &words,
+        |input| match input {
+            Input::Buffer(slot, true) => 14 + u64::from(slot),
+            _ => panic!("unexpected argument"),
+        },
+        reads,
+    );
+    assert_eq!(values.len(), 10);
+    let sum = values
+        .into_values()
+        .reduce(|a, b| body.emit(2, vec![a, b, 0], &[0, 1]))
+        .unwrap();
+    body.emit(10, vec![sum], &[0]);
+    let mut types: Vec<_> = body
+        .schedule()
+        .into_iter()
+        .filter(|(code, _)| *code == 20)
+        .map(|(_, args)| args[1])
+        .collect();
+    types.sort_unstable();
+    assert_eq!(types, [WORD, 14, 17, 20]);
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Input {
     Vertex,

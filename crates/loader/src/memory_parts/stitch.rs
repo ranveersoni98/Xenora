@@ -74,6 +74,42 @@ mod tests {
     use crate::memory::MemoryPermissions;
 
     #[test]
+    fn separate_dense_pools_stay_pinned_after_guest_drop() {
+        let mut memory = GuestMemory::new();
+        let pages = [4 * PAGE as u64, 8 * PAGE as u64];
+        for (index, address) in pages.into_iter().enumerate() {
+            memory
+                .map_region(
+                    address,
+                    PAGE + APPLE_VM_PAGE_SIZE,
+                    MemoryPermissions::READ_WRITE,
+                )
+                .unwrap();
+            // Place the synthetic guest page at the first aligned host byte
+            // regardless of the allocator's alignment.
+            let region = &mut memory.regions[index];
+            let RegionData::Dense(dense) = &region.data else {
+                panic!()
+            };
+            let padding = dense.as_ptr().align_offset(APPLE_VM_PAGE_SIZE);
+            region.base -= padding as u64;
+            dense.fill(padding..padding + PAGE, 10 + index as u8);
+        }
+        assert!(memory.pin_dense_pages(&[pages[0]; 2]).is_none());
+        memory.regions[1].guard = true;
+        assert!(memory.pin_dense_pages(&pages).is_none());
+        memory.regions[1].guard = false;
+        let pinned = memory.pin_dense_pages(&pages).unwrap();
+        drop(memory);
+        let ptr = pinned.window.base() as *const u8;
+        // SAFETY: pinned owns both initialized pages, with no other accesses.
+        unsafe {
+            assert_eq!(ptr.add(PAGE - 1).read_volatile(), 10);
+            assert_eq!(ptr.add(PAGE).read_volatile(), 11);
+        }
+    }
+
+    #[test]
     fn refuses_invalid_page_lists_and_permissions() {
         let mut memory = GuestMemory::new();
         let a = PAGE as u64;

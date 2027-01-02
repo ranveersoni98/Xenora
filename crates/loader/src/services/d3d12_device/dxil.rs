@@ -72,6 +72,45 @@ mod phoenix_cxcviii_tests {
     }
 
     #[test]
+    fn shader_archive_handles_short_reads_boundaries_and_duplicates() {
+        let mut bytes = vec![0; SHADER_WINDOW - 2];
+        bytes.extend(fixture());
+        bytes.resize(SHADER_WINDOW * 2, 0);
+        bytes.extend(fixture());
+        let mut invalid = fixture();
+        invalid[32..36].fill(0);
+        bytes.extend(invalid);
+        bytes.extend(&fixture()[..40]);
+        let mut calls = 0;
+        struct ShortReads<'a>(&'a [u8]);
+        impl std::io::Read for ShortReads<'_> {
+            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                assert!(out.len() <= SHADER_WINDOW);
+                let n = out.len().min(117);
+                std::io::Read::read(&mut self.0, &mut out[..n])
+            }
+        }
+        let reader = ShortReads(&bytes);
+        let found = discover_shader_containers(reader, |blob| {
+            assert_eq!(blob, fixture());
+            calls += 1;
+            true
+        }).unwrap();
+        assert_eq!(calls, 1);
+        assert_eq!(found.values().copied().collect::<Vec<_>>(), [(SHADER_WINDOW - 2) as u64]);
+    }
+
+    #[test]
+    fn shader_archive_merge_keeps_minimum_in_either_order() {
+        let mut a = ShaderLocations::from([([1;32], 90)]);
+        let mut b = ShaderLocations::from([([1;32], 12), ([2;32], 11)]);
+        merge_shader_locations(&mut a, b.clone());
+        merge_shader_locations(&mut b, ShaderLocations::from([([1;32], 90)]));
+        assert_eq!(a, b);
+        assert_eq!(a[&[1;32]], 12);
+    }
+
+    #[test]
     fn phoenix_cxcviii_valid_directory() {
         assert_eq!(
             cxcviii_dxcontainer_parts(&fixture()),
@@ -3040,6 +3079,79 @@ mod bind_wait_budget_tests {
         assert_eq!(dxil_pending_screen(LIST), None);
     }
 }
+// An archive is a source of parser hints only. Never construct a PSO
+// from proximity in a file, or substitute archive bytes for guest bytes.
+const SHADER_WINDOW: usize = 1 << 20;
+const SHADER_INDEX_LIMIT: usize = 8192;
+type ShaderLocations = BTreeMap<[u8; 32], u64>;
+
+fn merge_shader_locations(index: &mut ShaderLocations, local: ShaderLocations) {
+    for (digest, offset) in local {
+        index.entry(digest).and_modify(|at| *at = (*at).min(offset)).or_insert(offset);
+    }
+}
+
+/// Retain one block of lookahead: even a maximum-size container starting
+/// at the last byte fits. Each start belongs to exactly one block.
+fn discover_shader_containers(
+    mut input: impl std::io::Read,
+    mut visit: impl FnMut(&[u8]) -> bool,
+) -> std::io::Result<ShaderLocations> {
+    let mut data = vec![0; SHADER_WINDOW * 2];
+    let mut filled = 0;
+    let mut base = 0u64;
+    let mut index = ShaderLocations::new();
+    loop {
+        while filled < data.len() {
+            let end = (filled + SHADER_WINDOW).min(data.len());
+            match input.read(&mut data[filled..end]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        let mut local = ShaderLocations::new();
+        let bytes = &data[..filled];
+        // Bound repeated validation/hashing of adversarial overlapping spans.
+        let mut budget = SHADER_WINDOW * 4;
+        for (start, header) in bytes.windows(32).take(SHADER_WINDOW).enumerate() {
+            if !header.starts_with(b"DXBC") {
+                continue;
+            }
+            let size = read32(header, 24) as usize;
+            if !(44..=SHADER_WINDOW).contains(&size) || size > filled - start {
+                continue;
+            }
+            budget = budget.checked_sub(size).ok_or_else(|| std::io::Error::new(
+                std::io::ErrorKind::InvalidData, "excess overlapping shader candidates"
+            ))?;
+            let blob = &bytes[start..start + size];
+            if crate::cci::DxbcContainer::parse(blob).is_err() {
+                continue;
+            }
+            let digest = slot86_blake3(blob);
+            if !local.contains_key(&digest) && (index.contains_key(&digest) || visit(blob)) {
+                local.insert(digest, base + start as u64);
+                if index.len() + local.len() >= SHADER_INDEX_LIMIT {
+                    merge_shader_locations(&mut index, local);
+                    if index.len() >= SHADER_INDEX_LIMIT {
+                        return Ok(index);
+                    }
+                    local = ShaderLocations::new();
+                }
+            }
+        }
+        merge_shader_locations(&mut index, local);
+        if filled <= SHADER_WINDOW {
+            return Ok(index);
+        }
+        data.copy_within(SHADER_WINDOW..filled, 0);
+        filled -= SHADER_WINDOW;
+        base += SHADER_WINDOW as u64;
+    }
+}
+
 /// Locate diagnostic shader markers in one traversal. A window owns
 /// marker starts and borrows three trailing bytes from the next window.
 fn shader_marker_offsets(bytes: &[u8]) -> [Vec<usize>; 3] {

@@ -146,7 +146,10 @@ fn narrow_half(ops: &[(usize, Op)]) -> Vec<Option<usize>> {
     let mut source = vec![None; ops.len()];
     for (i, &(_, op)) in ops.iter().enumerate() {
         match op {
-            Op::Unary(U::ConvertF16ToF32, v) => widened[i] = Some(v.0),
+            // Repeated round trips canonicalize the same low half. Forward
+            // the earliest source so even long unrolled chains need only
+            // one canonicalization at their last live narrowing.
+            Op::Unary(U::ConvertF16ToF32, v) => widened[i] = source[v.0].or(Some(v.0)),
             Op::Unary(U::ConvertF32ToF16, v) => source[i] = widened[v.0],
             Op::Reuse(v) => widened[i] = widened[v.0],
             Op::MergeLanes {
@@ -179,6 +182,22 @@ fn narrowing_bypasses_only_exact_widenings_and_keeps_shared_uses() {
     ];
     assert_eq!(narrow_half(&ops)[3], Some(0));
     let direct = write(&ops).unwrap();
+    let mut chain = ops[..4].to_vec();
+    for _ in 0..4 {
+        let n = chain.len();
+        chain.push((4 * n, Op::Unary(U::ConvertF16ToF32, Value(n - 1))));
+        chain.push((4 * n + 4, Op::Unary(U::ConvertF32ToF16, Value(n))));
+    }
+    let last = chain.len() - 1;
+    assert_eq!(narrow_half(&chain)[last], Some(0));
+    chain.push((
+        4 * (last + 1),
+        Op::Store {
+            value: Value(last),
+            width: Store::Dword,
+        },
+    ));
+    assert_eq!(write(&chain).unwrap(), direct);
     ops[2].1 = Op::Reuse(Value(0));
     assert_eq!(narrow_half(&ops)[3], None);
     assert_ne!(write(&ops).unwrap(), direct);

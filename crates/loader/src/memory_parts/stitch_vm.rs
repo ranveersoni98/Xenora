@@ -1,3 +1,8 @@
+#![expect(
+    deprecated,
+    reason = "Use the existing libc Mach bindings for task and VM flags; Darwin still exports these interfaces"
+)]
+
 // Darwin mach/mach_vm.h. The _new variant accepts requested current and
 // maximum protections, avoiding inheritance of a possibly executable maximum.
 unsafe extern "C" {

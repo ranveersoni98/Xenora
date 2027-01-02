@@ -626,8 +626,8 @@ struct TemporalFixtureView: View {
     static let windowID = TemporalFixtureModel.windowID
 
     let capabilities: GraphicsCapabilities?
-    @State private var model = TemporalFixtureModel()
-    @State private var surfaceError: String?
+    @ViewState private var model = TemporalFixtureModel()
+    @ViewState private var surfaceError: String?
 
     var body: some View {
         VStack(spacing: 0) {

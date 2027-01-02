@@ -8,6 +8,8 @@ exact revision and known limitations.
 
 ### Added
 
+- Added bounded shader archive discovery, native AIR compute probes and additional graphics AIR lowering. The exhaustive half-conversion probe is opt-in.
+
 - Added an experimental guest memory alias path and an opt-in motion reprojection pass for two intermediate frames. Native validation and guest integration remain outstanding.
 - The launcher reports refresh ranges and memory estimates. A CPU benchmark comparison tool checks paired measurements.
 

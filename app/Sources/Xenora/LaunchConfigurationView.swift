@@ -11,7 +11,7 @@ import UniformTypeIdentifiers
 struct LaunchAdvancedView: View {
     @Bindable var model: ProgramRunModel
     let executableURL: URL?
-    @State private var shaComputeError: String?
+    @ViewState private var shaComputeError: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -290,9 +290,9 @@ struct LaunchProfilesRow: View {
     @Bindable var model: ProgramRunModel
     let store: LaunchProfileStore
     let executableURL: URL?
-    @State private var newName = ""
-    @State private var includeEnvValues = false
-    @State private var message: String?
+    @ViewState private var newName = ""
+    @ViewState private var includeEnvValues = false
+    @ViewState private var message: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {

@@ -323,13 +323,13 @@ final class VideoMediaPlaybackModel {
 struct VideoMediaWindow: View {
     static let windowID = "native-media"
 
-    @State private var model = VideoMediaPlaybackModel()
-    @State private var importing = false
-    @State private var format = VideoPixelFormat.bgra
-    @State private var matrix: VideoColorMatrix?
-    @State private var seekDraft = 0.0
-    @State private var seeking = false
-    @State private var importError: String?
+    @ViewState private var model = VideoMediaPlaybackModel()
+    @ViewState private var importing = false
+    @ViewState private var format = VideoPixelFormat.bgra
+    @ViewState private var matrix: VideoColorMatrix?
+    @ViewState private var seekDraft = 0.0
+    @ViewState private var seeking = false
+    @ViewState private var importError: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {

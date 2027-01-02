@@ -1870,6 +1870,28 @@ where
 /// hasher state (chaining words and one block buffer, never the source); the
 /// cap matches the hashed-library cache bound.
 const MAX_MSL_CONTENT_IDS: usize = 256;
+// Bound the source allocations pinned solely for pointer identity. This is
+// independent of the lifetime of prepared pipelines holding their own Arc.
+const MAX_MSL_CONTENT_BYTES: usize = 16 * 1024 * 1024;
+type SourceIds = LruCache<(usize, usize), (std::sync::Arc<str>, Sha256)>;
+
+fn remember_source(ids: &mut SourceIds, msl: &std::sync::Arc<str>, hasher: Sha256, budget: usize) {
+    if msl.len() > budget {
+        return;
+    }
+    let key = (msl.as_ptr() as usize, msl.len());
+    // Another miss may have finished hashing while we were outside the lock.
+    if ids.get(&key).is_some() {
+        return;
+    }
+    let mut held: usize = ids.recency.iter().map(|(_, len)| *len).sum();
+    while held > budget - msl.len() {
+        let oldest = ids.recency.pop_front().expect("nonempty source cache");
+        held -= oldest.1;
+        ids.entries.remove(&oldest);
+    }
+    ids.insert(key, (std::sync::Arc::clone(msl), hasher));
+}
 
 /// SHA-256 state for one MSL allocation, memoized by allocation identity.
 ///
@@ -1880,19 +1902,22 @@ const MAX_MSL_CONTENT_IDS: usize = 256;
 /// selection, library cache id and pipeline-registry intern share one pass
 /// over the source instead of each hashing the whole text again.
 pub(crate) fn msl_hasher_cached(msl: &std::sync::Arc<str>) -> Sha256 {
-    static IDS: std::sync::OnceLock<
-        std::sync::Mutex<LruCache<(usize, usize), (std::sync::Arc<str>, Sha256)>>,
-    > = std::sync::OnceLock::new();
+    static IDS: std::sync::OnceLock<std::sync::Mutex<SourceIds>> = std::sync::OnceLock::new();
     let ids = IDS.get_or_init(|| std::sync::Mutex::new(LruCache::new(MAX_MSL_CONTENT_IDS)));
     let key = (msl.as_ptr() as usize, msl.len());
-    let mut ids = ids
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some((_, hasher)) = ids.get(&key) {
-        return hasher.clone();
+    {
+        let mut cache = ids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((_, hasher)) = cache.get(&key) {
+            return hasher.clone();
+        }
     }
     let hasher = msl_content_hasher(msl);
-    ids.insert(key, (std::sync::Arc::clone(msl), hasher.clone()));
+    let mut cache = ids
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    remember_source(&mut cache, msl, hasher.clone(), MAX_MSL_CONTENT_BYTES);
     hasher
 }
 
@@ -5473,6 +5498,24 @@ fn path_to_file_url(path: &Path, op: &'static str) -> Result<Retained<NSURL>, Me
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn source_budget_evicts_cold_allocations_and_bypasses_oversized_sources() {
+        use std::sync::Arc;
+        let mut cache = super::SourceIds::new(4);
+        let hot: Arc<str> = "hot".into();
+        let cold: Arc<str> = "cold".into();
+        let new: Arc<str> = "next".into();
+        let large: Arc<str> = "oversize".into();
+        for source in [&hot, &cold, &hot, &new, &large] {
+            super::remember_source(&mut cache, source, super::msl_content_hasher(source), 7);
+        }
+        assert_eq!(cache.len(), 2);
+        assert_eq!(Arc::strong_count(&hot), 2);
+        assert_eq!(Arc::strong_count(&cold), 1);
+        assert_eq!(Arc::strong_count(&new), 2);
+        assert_eq!(Arc::strong_count(&large), 1);
+    }
+
     use std::path::PathBuf;
     use std::sync::{Arc, atomic::AtomicU64, mpsc};
     use std::time::{Duration, Instant};

@@ -239,9 +239,11 @@ fn failed(operation: &'static str) -> FrameError {
 trait StagingBuffer {
     /// Allocated length in bytes.
     fn length(&self) -> usize;
-    /// Overwrite the first `bytes.len()` bytes; the caller only passes a
-    /// slice that fits.
-    fn write_upload(&mut self, bytes: &[u8]);
+    fn write_at(&mut self, offset: usize, bytes: &[u8]);
+
+    fn write_upload(&mut self, bytes: &[u8]) {
+        self.write_at(0, bytes);
+    }
 }
 
 impl StagingBuffer for Buffer {
@@ -249,18 +251,87 @@ impl StagingBuffer for Buffer {
         MTLBuffer::length(&**self)
     }
 
-    fn write_upload(&mut self, bytes: &[u8]) {
-        debug_assert!(self.length() >= bytes.len());
-        // SAFETY: the buffer is exclusively checked out and spans at least
-        // `bytes.len()` bytes of shared storage; the source and destination
-        // do not overlap.
+    fn write_at(&mut self, offset: usize, bytes: &[u8]) {
+        assert!(offset <= self.length() && bytes.len() <= self.length() - offset);
+        // SAFETY: the checked range lies in exclusively checked out shared
+        // storage and the source is a separate CPU allocation.
         unsafe {
             std::ptr::copy_nonoverlapping(
                 bytes.as_ptr(),
-                self.contents().cast::<u8>().as_ptr(),
+                self.contents().cast::<u8>().as_ptr().add(offset),
                 bytes.len(),
             );
         }
+    }
+}
+
+/// Validated, packed strips with the same horizontal extent. Track byte
+/// intervals relative to the top of that strip. Only emit a prefix whose
+/// union has no holes: untouched rows may contain GPU-written data.
+fn upload_run(ops: &[Op], id: u64, mut region: Region, row: usize) -> (Region, usize) {
+    if !matches!(ops.get(1), Some(Op::UploadTexture { id: next, region: r, .. })
+        if *next == id && (r.level, r.x, r.width) == (region.level, region.x, region.width))
+    {
+        return (region, 1);
+    }
+    let mut ranges = Vec::<std::ops::Range<usize>>::new();
+    let mut count = 1;
+    for (i, op) in ops.iter().take(64).enumerate() {
+        let Op::UploadTexture {
+            id: next,
+            region: r,
+            bytes,
+        } = op
+        else {
+            break;
+        };
+        if *next != id || (r.level, r.x, r.width) != (region.level, region.x, region.width) {
+            break;
+        }
+        let start = r.y as usize * row;
+        let mut span = start..start + bytes.len();
+        let first = ranges.partition_point(|old| old.end < span.start);
+        while first < ranges.len() && ranges[first].start <= span.end {
+            let old = ranges.remove(first);
+            span.start = span.start.min(old.start);
+            span.end = span.end.max(old.end);
+        }
+        ranges.insert(first, span);
+        if let [whole] = ranges.as_slice() {
+            // Never turn several small allocations into one oversized blit.
+            if whole.len() > MAX_POOLED_UPLOAD_BYTES {
+                break;
+            }
+            region.y = (whole.start / row) as u32;
+            region.height = (whole.len() / row) as u32;
+            count = i + 1;
+        }
+    }
+    (region, count)
+}
+
+/// The final strip remains valid across reads within
+/// this command buffer. Borrowing the packet keeps its immutable bytes live.
+fn resting_upload(previous: &Op, next: &Op) -> bool {
+    matches!((previous, next),
+        (Op::UploadTexture { id, region, bytes },
+         Op::UploadTexture { id: other, region: r, bytes: b })
+        if id == other && region == r && Arc::ptr_eq(bytes, b))
+}
+
+fn stage_strips(buffer: &mut impl StagingBuffer, region: Region, row: usize, run: &[Op]) {
+    // Preserve last-writer order even when later strips bridge earlier gaps.
+    for (i, op) in run.iter().enumerate() {
+        if i > 0 && resting_upload(&run[i - 1], op) {
+            continue;
+        }
+        let Op::UploadTexture {
+            region: r, bytes, ..
+        } = op
+        else {
+            unreachable!()
+        };
+        buffer.write_at((r.y - region.y) as usize * row, bytes);
     }
 }
 
@@ -558,7 +629,15 @@ impl MetalFrameBackend {
         let mut readbacks = Vec::new();
         let mut encoders = 0;
         let mut staging = StagingRetirement::new(Arc::clone(&self.upload_staging));
+        let mut last_upload: Option<&Op> = None;
         while let Some((op, tail)) = ops.split_first() {
+            if last_upload.is_some_and(|previous| resting_upload(previous, op)) {
+                ops = tail;
+                continue;
+            }
+            if !matches!(op, Op::ReadTexture { .. }) {
+                last_upload = None;
+            }
             // Validation forbids sampling a bound attachment. There are no
             // guest fences inside a submission, and an upload, clear, readback
             // or attachment change always ends a run. Never clone draw packets.
@@ -628,7 +707,20 @@ impl MetalFrameBackend {
             }
             match op {
                 Op::UploadTexture { id, region, bytes } => {
-                    self.encode_upload(command, *id, *region, bytes, &mut staging)?;
+                    let row = bytes.len() / region.height as usize;
+                    let (area, count) = upload_run(ops, *id, *region, row);
+                    last_upload = Some(&ops[count - 1]);
+                    self.encode_upload(
+                        command,
+                        *id,
+                        area,
+                        |buffer| {
+                            stage_strips(buffer, area, row, &ops[..count]);
+                        },
+                        &mut staging,
+                    )?;
+                    ops = &ops[count..];
+                    continue;
                 }
                 Op::ClearColor { id, color } => {
                     Self::encode_clear(command, &self.texture(*id)?.texture, *color)?;
@@ -950,29 +1042,26 @@ impl MetalFrameBackend {
         command: &ProtocolObject<dyn MTLCommandBuffer>,
         id: u64,
         region: Region,
-        bytes: &[u8],
+        fill: impl FnOnce(&mut Buffer),
         staging: &mut StagingRetirement<Buffer>,
     ) -> Result<(), FrameError> {
-        if bytes.is_empty() {
-            return Err(failed("empty buffer"));
-        }
         let target = self.texture(id)?;
+        let row = region.width as usize * target.desc.format.bytes_per_texel();
         // Check out from the pool and rewrite every byte the blit reads. The
         // buffer is not returned until this command buffer completes.
         let mut buffer = self
             .upload_staging
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .checkout(bytes.len(), |length| {
+            .checkout(row * region.height as usize, |length| {
                 self.device
                     .newBufferWithLength_options(length, MTLResourceOptions::StorageModeShared)
                     .ok_or_else(|| failed("newBufferWithLength"))
             })?;
-        buffer.write_upload(bytes);
+        fill(&mut buffer);
         let blit = command
             .blitCommandEncoder()
             .ok_or_else(|| failed("blitCommandEncoder"))?;
-        let row = region.width as usize * target.desc.format.bytes_per_texel();
         // SAFETY: Validation placed the rectangle inside its level and sized
         // the staging bytes to its tightly packed rows.
         unsafe {
@@ -1532,7 +1621,7 @@ impl FrameBackend for MetalFrameBackend {
                         command,
                         id,
                         Region::whole(&desc, level),
-                        &zeros,
+                        |buffer| buffer.write_upload(&zeros),
                         &mut staging,
                     )
                 }),
@@ -1893,6 +1982,89 @@ mod readback_allocation_tests {
 mod upload_staging_tests {
     use super::*;
 
+    fn strip(y: u32, rows: &[u8]) -> Op {
+        Op::UploadTexture {
+            id: 7,
+            region: Region {
+                x: 1,
+                y,
+                width: 1,
+                height: rows.len() as u32,
+                level: 0,
+            },
+            bytes: Arc::new(rows.iter().flat_map(|&v| [v; 4]).collect()),
+        }
+    }
+
+    #[test]
+    fn merged_strips_bridge_gaps_and_overwrite_in_order() {
+        let ops = [
+            strip(4, &[4, 5]),
+            strip(2, &[2]),
+            strip(3, &[3, 9]),
+            strip(7, &[7]),
+        ];
+        let Op::UploadTexture { region, .. } = &ops[0] else {
+            unreachable!()
+        };
+        let (area, count) = upload_run(&ops, 7, *region, 4);
+        assert_eq!((area.y, area.height, count), (2, 4, 3));
+        let mut buffer = FakeBuffer {
+            bytes: vec![0xff; 20],
+        };
+        stage_strips(&mut buffer, area, 4, &ops[..count]);
+        assert_eq!(
+            buffer.bytes,
+            [[2; 4], [3; 4], [9; 4], [5; 4], [255; 4]].concat()
+        );
+        assert_eq!(upload_run(&ops[..2], 7, *region, 4), (*region, 1));
+        let split = [
+            ops[0].clone(),
+            Op::ReadTexture { id: 7, level: 0 },
+            strip(6, &[6]),
+        ];
+        assert_eq!(upload_run(&split, 7, *region, 4), (*region, 1));
+    }
+
+    #[test]
+    fn strip_plans_match_sequential_writes_for_every_four_row_order() {
+        for order in 0..256usize {
+            let mut expected = [0xff; 16];
+            let ops: Vec<_> = (0..4)
+                .map(|i| {
+                    let y = (order >> (2 * i)) & 3;
+                    expected[y * 4..y * 4 + 4].fill(i as u8);
+                    strip(y as u32, &[i as u8])
+                })
+                .collect();
+            let mut pending = ops.as_slice();
+            let mut actual = [0xff; 16];
+            while let Some(Op::UploadTexture { region, .. }) = pending.first() {
+                let (area, count) = upload_run(pending, 7, *region, 4);
+                let mut buffer = FakeBuffer {
+                    bytes: vec![0xaa; area.height as usize * 4],
+                };
+                stage_strips(&mut buffer, area, 4, &pending[..count]);
+                let start = area.y as usize * 4;
+                actual[start..start + buffer.bytes.len()].copy_from_slice(&buffer.bytes);
+                pending = &pending[count..];
+            }
+            assert_eq!(actual, expected, "order {order}");
+        }
+    }
+
+    #[test]
+    fn resting_upload_requires_same_storage_and_destination() {
+        let first = strip(1, &[1]);
+        assert!(resting_upload(&first, &first.clone()));
+        assert!(!resting_upload(&first, &strip(1, &[2])));
+        let mut moved = first.clone();
+        if let Op::UploadTexture { region, .. } = &mut moved {
+            region.y += 1;
+        }
+        assert!(!resting_upload(&first, &moved));
+    }
+
     /// A CPU stand-in for a staging buffer. The pool bookkeeping and upload
     /// copy are the same code the Metal path runs; only the buffer object
     /// differs, so this proves reuse accounting and byte preservation
@@ -1906,9 +2078,8 @@ mod upload_staging_tests {
             self.bytes.len()
         }
 
-        fn write_upload(&mut self, bytes: &[u8]) {
-            assert!(self.bytes.len() >= bytes.len());
-            self.bytes[..bytes.len()].copy_from_slice(bytes);
+        fn write_at(&mut self, offset: usize, bytes: &[u8]) {
+            self.bytes[offset..offset + bytes.len()].copy_from_slice(bytes);
         }
     }
 

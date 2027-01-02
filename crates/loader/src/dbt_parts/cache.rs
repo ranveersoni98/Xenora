@@ -231,9 +231,10 @@ struct CodePages {
 impl CodePages {
     /// Record the pages of `len` translated bytes from `start`. A range that
     /// would pass the end of the address space is clamped to its last page.
-    fn insert(&mut self, start: u64, len: u64) {
+    /// Returns whether the covered page set changed.
+    fn insert(&mut self, start: u64, len: u64) -> bool {
         let Some(last_byte) = len.checked_sub(1) else {
-            return;
+            return false;
         };
         let first = start >> CODE_PAGE_SHIFT;
         let end = (start.saturating_add(last_byte) >> CODE_PAGE_SHIFT) + 1;
@@ -244,7 +245,7 @@ impl CodePages {
             .get(from)
             .is_some_and(|&(lo, hi)| lo <= first && end <= hi)
         {
-            return;
+            return false;
         }
         let to = from + self.runs[from..].partition_point(|&(run_start, _)| run_start <= end);
         let merged = self.runs[from..to]
@@ -253,12 +254,16 @@ impl CodePages {
                 (low.min(run_start), high.max(run_end))
             });
         self.runs.splice(from..to, [merged]);
+        true
     }
 
     /// Whether a store of `size` bytes at `address` touches any of `runs`.
     fn touches(runs: &[(u64, u64)], address: u64, size: u64) -> bool {
+        if size == 0 {
+            return false;
+        }
         let first = address >> CODE_PAGE_SHIFT;
-        let last = address.saturating_add(size.saturating_sub(1)) >> CODE_PAGE_SHIFT;
+        let last = address.saturating_add(size - 1) >> CODE_PAGE_SHIFT;
         let index = runs.partition_point(|&(_, run_end)| run_end <= first);
         runs.get(index)
             .is_some_and(|&(run_start, _)| run_start <= last)

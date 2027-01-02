@@ -3608,7 +3608,7 @@ fn placed_buffer_release_invalidates_only_its_views() {
     }
     g.create_null_constant_buffer_view(CpuDescriptorHandle(0x20_020)).unwrap();
     assert_eq!(g.destroy_resource(h), Err(GraphicsError::ResourceLifetimeViolation));
-    g.release_placed_buffer(h).unwrap();
+    g.release_placed_resource(h).unwrap();
     let slots = &g.descriptor_heaps[&heap.id].slots;
     assert!(slots.get(0).is_none() && slots.get(2).is_none());
     assert!(slots.get(1).is_some());
@@ -3634,7 +3634,7 @@ fn placed_buffer_release_keeps_recorded_storage_until_list_destruction() {
     g.cmd_resource_barrier(l, h, ResourceStates::COMMON, ResourceStates::COPY_SOURCE).unwrap();
     g.close_command_list(l).unwrap();
     assert_eq!(g.destroy_resource(h), Err(GraphicsError::ResourceLifetimeViolation));
-    g.release_placed_buffer(h).unwrap();
+    g.release_placed_resource(h).unwrap();
     assert!(g.resources.contains_key(&h));
     g.destroy_command_list(l).unwrap();
     assert!(!g.resources.contains_key(&h));

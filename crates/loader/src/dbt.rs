@@ -1656,12 +1656,17 @@ struct FamilyCodePages {
 
 impl FamilyCodePages {
     fn record(&self, start: u64, len: u64) {
-        self.pages
+        if len == 0 {
+            return;
+        }
+        let mut pages = self
+            .pages
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(start, len);
-        self.version
-            .fetch_add(1, std::sync::atomic::Ordering::Release);
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if pages.insert(start, len) {
+            self.version
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
     }
 }
 
@@ -1966,7 +1971,7 @@ impl DbtEngine {
         let profile = std::env::var_os("XENORA_MEMORY_PROFILE");
         let profile = MemoryProfile::parse(profile.as_deref())?;
         let override_mib = std::env::var_os("XENORA_JIT_CACHE_MIB");
-        let mut capacity = profiled_jit_capacity(
+        let capacity = profiled_jit_capacity(
             profile,
             host_ram,
             override_mib.as_deref().and_then(std::ffi::OsStr::to_str),
@@ -1974,21 +1979,21 @@ impl DbtEngine {
         // The concurrent executor runs one DBT engine per guest thread over
         // one shared code arena and never reclaims it (see
         // `disable_shared_jit_reclamation`), so the family needs the
-        // arena's full size, not the single-engine default. Size it to the
-        // documented maximum unless the operator chose a size; the
-        // publication limit starts at capacity and stays family-wide
-        // because every sibling clones this same arena.
+        // full mapping from the start. Stage publication under the arena
+        // mutex so siblings can grow into the second half without remapping.
         //
         // The 1 GiB family floor replaced a 256 MiB one after a long title
         // run exhausted it (`JitCacheExhausted`) at ~5.1B steps. For scale,
         // the reference native runtime ahead-of-time lifts the same title
         // into about 3 GiB of translated code, so even 1 GiB is a small
         // fraction of what the guest's code actually needs.
-        if crate::scheduler::concurrent_execution() {
-            let family = hosted_jit_capacity(host_ram, Some("1024"));
-            capacity = capacity.max(family);
-        }
-        let mut engine = Self::new(capacity)?;
+        let mut engine = if crate::scheduler::concurrent_execution() {
+            let mut engine = Self::new(1024 * JIT_MIB)?;
+            engine.jit.stage_publication(512 * JIT_MIB);
+            engine
+        } else {
+            Self::new(capacity)?
+        };
         if let Some(path) = std::env::var_os("XENORA_DBT_HOT_PROFILE")
             && !path.is_empty()
         {
@@ -2731,7 +2736,7 @@ impl DbtEngine {
             .code_pages
             .runs
             .last()
-            .map_or(0, |&(_, end)| end << CODE_PAGE_SHIFT);
+            .map_or(0, |&(_, end)| end.saturating_mul(1 << CODE_PAGE_SHIFT));
         self.code_pages_version = version;
     }
 

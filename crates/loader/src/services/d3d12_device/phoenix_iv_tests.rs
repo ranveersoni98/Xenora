@@ -2857,8 +2857,15 @@ mod phoenix_iv_tests {
             assert!(rtv_method("CreateUav", &state, &objects, &uav, &mut m).is_err());
             m.write_u64(0x8028, 0).unwrap();
             let volume_heap_ptr = m.read_u64(0x8370).unwrap();
-            assert_eq!(call(&r, PRIVATE, "Release", &mut m, [volume_heap_ptr, 0, 0, 0]), 0);
-            assert_eq!(call(&r, PRIVATE, "Release", &mut m, [ptr, 0, 0, 0]), 0);
+            let order = if format == 57 {
+                [volume_heap_ptr, ptr]
+            } else {
+                [ptr, volume_heap_ptr]
+            };
+            for object in order {
+                assert_eq!(call(&r, PRIVATE, "Release", &mut m, [object, 0, 0, 0]), 0);
+            }
+            assert_eq!(m.read_u64(base), Ok(123));
         }
         m.write_u64(0x8310, 0x20000).unwrap();
         m.write_u32(0x8400, 10).unwrap();

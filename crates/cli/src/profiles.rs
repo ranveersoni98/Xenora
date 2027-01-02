@@ -4,13 +4,131 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use xenora_profile::config::{Hardware, Layers, SWITCHES, fingerprint};
 use xenora_profile::{GuestProfileStore, ProfileError};
 
 const USAGE: &str = "\
 usage: xenora profiles list [--root PATH]
        xenora profiles inspect KEY [--root PATH]
        xenora profiles create KEY [--root PATH] --display-name NAME [--locale TAG] [--region CODE]
-       Supply --root PATH or set XENORA_PROFILE_ROOT to an absolute path.";
+       Supply --root PATH or set XENORA_PROFILE_ROOT to an absolute path.
+       xenora profiles resolve [--chip m1..m5] [--ram-gib N] [--cooling active|fanless]
+          [--profile FILE] [--settings FILE] [--workarounds FILE] [--set KEY=0|1]...
+          [--strict] [--safe]
+       xenora profiles launch [resolve options] -- [xenora run options]
+       resolve previews settings; launch applies them to a fresh run process.
+       Supply hardware facts explicitly. Files use TOML booleans.
+       --set overrides registered environment switches; --safe forces all off.";
+
+fn resolve(mut args: impl Iterator<Item = OsString>, launch: bool) -> Result<(), String> {
+    let mut hardware = Hardware::default();
+    let mut layers = Layers::default();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut overrides = Vec::new();
+    let mut run_args = Vec::new();
+    let (mut profile, mut settings, mut workarounds) =
+        (String::new(), String::new(), String::new());
+    while let Some(flag) = args.next() {
+        if launch && flag == "--" {
+            run_args.extend(args.by_ref());
+            break;
+        }
+        let flag = profile_text(flag)?;
+        if flag != "--set" && !seen.insert(flag.clone()) {
+            return Err(format!("duplicate option {flag}"));
+        }
+        let mut next = || {
+            args.next()
+                .ok_or_else(|| format!("missing value for {flag}"))
+        };
+        match flag.as_str() {
+            "--strict" => layers.strict = true,
+            "--safe" => layers.safe = true,
+            "--chip" => {
+                hardware.generation = Some(
+                    profile_text(next()?)?
+                        .strip_prefix('m')
+                        .and_then(|n| n.parse().ok())
+                        .ok_or("expected m followed by generation")?,
+                )
+            }
+            "--ram-gib" => {
+                hardware.ram_gib = Some(
+                    profile_text(next()?)?
+                        .parse()
+                        .map_err(|_| "invalid GiB count")?,
+                )
+            }
+            "--cooling" => {
+                hardware.fanless = Some(match profile_text(next()?)?.as_str() {
+                    "fanless" => true,
+                    "active" => false,
+                    _ => return Err("expected fanless or active".into()),
+                })
+            }
+            "--set" => overrides.push(profile_text(next()?)?),
+            "--profile" | "--settings" | "--workarounds" => {
+                let path = PathBuf::from(next()?);
+                let text = std::fs::read_to_string(&path)
+                    .map_err(|e| format!("{}: {e}", path.display()))?;
+                match flag.as_str() {
+                    "--profile" => profile = text,
+                    "--settings" => settings = text,
+                    _ => workarounds = text,
+                }
+            }
+            _ => return Err(format!("unknown option {flag}")),
+        }
+    }
+    for &key in SWITCHES {
+        if !overrides
+            .iter()
+            .any(|item| item.split_once('=').is_some_and(|(name, _)| name == key))
+            && let Some(value) = std::env::var_os(key)
+        {
+            overrides.push(format!("{key}={}", profile_text(value)?));
+        }
+    }
+    layers.hardware = hardware;
+    layers.profile = &profile;
+    layers.settings = &settings;
+    layers.workarounds = &workarounds;
+    layers.explicit = &overrides;
+    let plan = layers.resolve()?;
+    for message in plan.diagnostics {
+        eprintln!("xenora profiles: {message}");
+    }
+    let summary = format!(
+        "hardware={:?} intent={} effective={}",
+        plan.matched,
+        fingerprint(&plan.intent),
+        fingerprint(&plan.effective)
+    );
+    if launch {
+        if run_args.is_empty() {
+            return Err("launch requires -- followed by xenora run options".into());
+        }
+        let binary = std::env::current_exe().map_err(|error| error.to_string())?;
+        let mut child = std::process::Command::new(binary);
+        child.arg("run").args(run_args);
+        for (key, enabled) in plan.effective {
+            child.env(key, if enabled { "1" } else { "0" });
+        }
+        eprintln!("xenora profiles: launching {summary}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            return Err(child.exec().to_string());
+        }
+        #[cfg(not(unix))]
+        return Err("profile launch requires Unix process replacement".into());
+    }
+    println!("preview {summary}");
+    for (key, enabled) in plan.effective {
+        println!("{key}={}", u8::from(enabled));
+    }
+    Ok(())
+}
 
 enum Action {
     List,
@@ -127,6 +245,16 @@ impl Options {
 
 pub(super) fn command(mut args: impl Iterator<Item = OsString>) -> ExitCode {
     let subcommand = args.next();
+    let action = subcommand.as_deref().and_then(|value| value.to_str());
+    if matches!(action, Some("resolve" | "launch")) {
+        return match resolve(args, action == Some("launch")) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("xenora profiles: {error}\n{USAGE}");
+                ExitCode::from(2)
+            }
+        };
+    }
     if subcommand.as_deref().and_then(|value| value.to_str()) == Some("--help") {
         println!("{USAGE}");
         return ExitCode::SUCCESS;

@@ -629,6 +629,15 @@ impl GuestMemory {
 
     /// Write raw bytes into guest memory at the specified address, checking permissions.
     pub fn write_bytes(&mut self, address: u64, src: &[u8]) -> Result<(), MemoryError> {
+        // Preserve the resolver's inclusive end and unmapped fault rules.
+        // An empty write has no backing to mutate or observers to wake.
+        if src.is_empty() {
+            let result = self.resolve_validated(address, 0, Some("write"));
+            if let Err(MemoryError::UnmappedAddress(at)) = result {
+                self.write_fault = Some(at);
+            }
+            return result;
+        }
         if let Some((index, range)) = self.contiguous_region(address, src.len())
             && self.regions[index].permissions.write
             && !self.regions[index].guard

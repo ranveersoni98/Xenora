@@ -8,6 +8,13 @@ exact revision and known limitations.
 
 ### Added
 
+- The app estimates fullscreen drawable memory by display, reports refresh ranges, maps DualSense touchpad clicks to Back, and exposes a local Doctor report. Active variable refresh and physical controller behavior remain unverified.
+- Added an ordered encoding coordinator and indirect argument validation, compaction and ring allocation components. Prepared submission and indirect replay integration remain incomplete.
+
+- The media crate decodes bounded mono and stereo Opus packets to signed 16-bit samples. Guest audio queue integration remains outstanding.
+- `xenora profiles resolve` previews layered settings with deterministic hashes and optional strict key validation. `xenora profiles launch [options] -- [run options]` applies them before runtime initialization.
+- Experimental AIR compute lowering adds saturating conversions, half packing, half min/max and grid-index rematerialization. Graphics AIR and native device validation remain outstanding.
+
 - Extended integer volume tests through placement, read and write views, out-of-range slice rejection and release.
 
 - The launcher estimates memory for three window drawables and explains fullscreen sizing. The estimate excludes guest resources.
@@ -38,6 +45,15 @@ exact revision and known limitations.
 - Device-backed builders record a provisional 80-byte batch format for float3 triangles (including 16- and 32-bit indices) and simple instances in guest-backed buffers. Queue execution reads live geometry, waits for Metal completion and retains the native structures. CPU tests cover descriptor rejection, index bounds and transform packing. Guest shader traversal and independent acceptance remain pending.
 
 ### Changed
+
+- Texture first-write probe budgets now belong to individual graphics contexts. Interleaving contexts no longer restarts a frame's probe rotation.
+
+- Final release of a placed typed texture clears its remaining descriptor copies and reverse lookups when no other references are live. Guest backing remains owned by the caller.
+
+- Concurrent translated code publication grows from a 512 MiB initial limit within a 1 GiB reservation. Empty writes avoid store notifications, and duplicate translated pages avoid refreshing sibling snapshots.
+- Temporal scaling checks device-specific limits and input dimensions. Added pacing and depth eligibility checks; guest frame generation still requires suitable inputs and presenter integration.
+
+- Metal staging combines compatible texture uploads within a submission. The shader source identity cache now limits retained source data to 16 MiB and hashes outside the lock.
 
 - Guest breakpoint diagnostics omit the pool-exhaustion hint when the apparent request size duplicates the pool end address. Breakpoint handling is unchanged.
 

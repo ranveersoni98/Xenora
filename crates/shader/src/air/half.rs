@@ -124,7 +124,7 @@ fn narrow(bits: u32) -> u32 {
     sign | (retained + u32::from(remainder > half || (remainder == half && retained & 1 == 1)))
 }
 
-fn widen(bits: u32) -> u32 {
+pub(super) fn widen(bits: u32) -> u32 {
     let sign = (bits & 0x8000) << 16;
     let fraction = bits & 1023;
     sign | match (bits >> 10) & 31 {

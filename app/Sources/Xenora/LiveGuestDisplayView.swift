@@ -131,8 +131,7 @@ struct LiveGuestDisplayView: View {
                     .disabled(telemetry.samples.isEmpty)
                 Toggle("Performance", isOn: $showPerformanceOverlay)
                     .toggleStyle(.checkbox)
-                Button("Full Screen") { NSApp.keyWindow?.toggleFullScreen(nil) }
-                    .keyboardShortcut("f", modifiers: [.command, .shift])
+                GuestDisplayMenu()
             }
             Text(statusLine)
                 .font(.callout)

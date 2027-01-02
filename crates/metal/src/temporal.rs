@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Native MetalFX stages for explicitly supplied motion and depth.
+use crate::metalfx::pacing::{compatible_planes, supported_scale, valid_motion};
 use crate::presentation::{
     TemporalFrameInputs, TemporalScalerConfig, TemporalScalerPrepared, TemporalScalerStage,
 };
@@ -34,7 +35,7 @@ fn output(
         )
     };
     desc.setStorageMode(MTLStorageMode::Private);
-    desc.setUsage(usage | MTLTextureUsage::ShaderRead);
+    desc.setUsage(usage | MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite);
     device.newTextureWithDescriptor(&desc)
 }
 
@@ -100,9 +101,28 @@ impl TemporalScalerStage for Temporal {
         // SAFETY: OS availability checked above, texture formats constrained,
         // and the presenter validates geometry before requesting a stage.
         unsafe {
-            if self.0.as_ref().is_none_or(|h| h.config != config) {
+            if self
+                .0
+                .as_ref()
+                .is_none_or(|h| h.config != config || !std::ptr::eq(&*h.texture.device(), device))
+            {
                 self.0 = None;
                 if !MTLFXTemporalScalerDescriptor::supportsDevice(device) {
+                    return None;
+                }
+                // macOS 13 exposes creation but lacks the scale range queries.
+                if objc2::available!(macos = 14.0)
+                    && !supported_scale(
+                        config.input,
+                        config.output,
+                        MTLFXTemporalScalerDescriptor::supportedInputContentMinScaleForDevice(
+                            device,
+                        ),
+                        MTLFXTemporalScalerDescriptor::supportedInputContentMaxScaleForDevice(
+                            device,
+                        ),
+                    )
+                {
                     return None;
                 }
                 let d = MTLFXTemporalScalerDescriptor::new();
@@ -140,7 +160,9 @@ impl TemporalScalerStage for Temporal {
             return false;
         };
         let scale = inputs.motion_vector_scale;
-        if scale.contains(&0.0) || inputs.exposure.is_some_and(|v| v <= 0.0) {
+        if !valid_motion(inputs.jitter, scale)
+            || inputs.exposure.is_some_and(|v| !v.is_finite() || v <= 0.0)
+        {
             return false;
         }
         // Apple requires the content region every pass; the whole color
@@ -462,6 +484,9 @@ impl Interpolator {
         inputs: &TemporalFrameInputs,
         camera: Camera,
     ) -> Result<Retained<Texture>, &'static str> {
+        // A rejected pair breaks continuity even if the next pair reuses
+        // the same configuration. Only restore the slot on successful encode.
+        let mut cached = slot.take();
         if !objc2::available!(macos = 26.0) {
             return Err("frame interpolation requires macOS 26");
         }
@@ -469,7 +494,11 @@ impl Interpolator {
         let depth = &*inputs.depth.as_ref().ok_or("missing depth")?.0;
         let motion = &*inputs.motion.as_ref().ok_or("missing motion")?.0;
         let extent = (current.width(), current.height());
-        if std::ptr::eq(previous, current)
+        let render = (depth.width(), depth.height());
+        if !compatible_planes(render, extent)
+            || (motion.width(), motion.height()) != render
+            || (previous.width(), previous.height()) != extent
+            || std::ptr::eq(previous, current)
             || previous.pixelFormat() != current.pixelFormat()
             || !matches!(
                 current.pixelFormat(),
@@ -481,8 +510,7 @@ impl Interpolator {
             )
             || motion.pixelFormat() != MTLPixelFormat::RG16Float
             || [current, previous, depth, motion].iter().any(|t| {
-                (t.width(), t.height()) != extent
-                    || !std::ptr::eq(&*t.device(), &*device)
+                !std::ptr::eq(&*t.device(), &*device)
                     || t.textureType() != MTLTextureType::Type2D
                     || t.sampleCount() != 1
                     || t.storageMode() == MTLStorageMode::Memoryless
@@ -501,16 +529,12 @@ impl Interpolator {
         .all(|x| x.is_finite() && *x > 0.)
             || camera.near >= camera.far
             || camera.vertical_fov >= 180.
-            || !inputs
-                .motion_vector_scale
-                .iter()
-                .all(|v| v.is_finite() && *v != 0.)
-            || !inputs.jitter.iter().all(|v| v.is_finite())
+            || !valid_motion(inputs.jitter, inputs.motion_vector_scale)
         {
             return Err("invalid camera or motion inputs");
         }
         let config = TemporalScalerConfig::new(
-            extent,
+            render,
             extent,
             current.pixelFormat(),
             depth.pixelFormat(),
@@ -519,13 +543,16 @@ impl Interpolator {
         // SAFETY: availability, same-device geometry and finite camera values
         // were checked above. This method runs before opening the quad encoder.
         unsafe {
-            if slot.as_ref().is_none_or(|s| s.config != config) {
+            if cached
+                .as_ref()
+                .is_none_or(|s| s.config != config || !std::ptr::eq(&*s.texture.device(), &*device))
+            {
                 if !MTLFXFrameInterpolatorDescriptor::supportsDevice(&device) {
                     return Err("device does not support interpolation");
                 }
                 let d = MTLFXFrameInterpolatorDescriptor::new();
-                d.setInputWidth(extent.0);
-                d.setInputHeight(extent.1);
+                d.setInputWidth(render.0);
+                d.setInputHeight(render.1);
                 d.setOutputWidth(extent.0);
                 d.setOutputHeight(extent.1);
                 d.setColorTextureFormat(config.color_format);
@@ -537,7 +564,7 @@ impl Interpolator {
                     .ok_or("interpolator creation failed")?;
                 let texture = output(&device, extent, effect.outputTextureUsage())
                     .ok_or("intermediate allocation failed")?;
-                *slot = Some(Self {
+                cached = Some(Self {
                     config,
                     effect,
                     texture,
@@ -545,7 +572,7 @@ impl Interpolator {
                     warmup: 0,
                 });
             }
-            let state = slot.as_mut().unwrap();
+            let state = cached.as_mut().unwrap();
             let fx = &state.effect;
             if !current.usage().contains(fx.colorTextureUsage())
                 || !previous.usage().contains(fx.colorTextureUsage())
@@ -580,7 +607,9 @@ impl Interpolator {
             // A dropped command buffer must not become the next frame's
             // history; `submitted` clears this after a real commit.
             state.first = true;
-            Ok(state.texture.clone())
+            let result = state.texture.clone();
+            *slot = cached;
+            Ok(result)
         }
     }
 }

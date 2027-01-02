@@ -85,6 +85,7 @@ pub struct JitMemory {
     capacity: usize,
     page_size: usize,
     publication_limit: usize,
+    grow_on_demand: bool,
     used: usize,
     written_since_discard: usize,
     epoch: u64,
@@ -126,6 +127,7 @@ impl JitMemory {
             capacity: aligned_capacity,
             page_size: page_size as usize,
             publication_limit: aligned_capacity,
+            grow_on_demand: false,
             used: 0,
             written_since_discard: 0,
             epoch: next_epoch(),
@@ -149,6 +151,26 @@ impl JitMemory {
     pub(crate) fn set_publication_limit(&mut self, limit: usize) {
         assert!(limit <= self.capacity && self.used <= limit);
         self.publication_limit = limit;
+        // Pressure limits are hard ceilings, even on a staged arena.
+        self.grow_on_demand = false;
+    }
+
+    fn reserve_emission(&mut self, count: usize) -> Result<usize, JitError> {
+        if count == 0 {
+            return Err(JitError::InvalidCodeHandle);
+        }
+        let ceiling = if self.grow_on_demand {
+            self.capacity
+        } else {
+            self.publication_limit
+        };
+        let len = emit_len(self.used, count, ceiling)?;
+        if self.used + len > self.publication_limit {
+            // The full mapping already exists. Expanding publication in place
+            // preserves every outstanding entry pointer and branch handle.
+            self.set_publication_limit(self.capacity);
+        }
+        Ok(len)
     }
 
     /// Bytes emitted in the current epoch.
@@ -156,12 +178,12 @@ impl JitMemory {
         self.used
     }
 
-    /// Emit an ARM64 machine code block into the JIT memory.
+    /// Emit a nonempty ARM64 machine code block into the JIT memory.
     ///
     /// Automatically manages `pthread_jit_write_protect_np`, copies bytes
     /// and invalidates the instruction cache.
     pub fn emit_block(&mut self, instructions: &[u32]) -> Result<*const u8, JitError> {
-        let bytes_len = emit_len(self.used, instructions.len(), self.publication_limit)?;
+        let bytes_len = self.reserve_emission(instructions.len())?;
 
         let emit_offset = self.used;
         let dst_ptr = unsafe { self.ptr.as_ptr().add(emit_offset) };
@@ -206,18 +228,18 @@ impl JitMemory {
         {
             return Err(JitError::InvalidBranchSite);
         }
-        let len = emit_len(self.used, instructions.len(), self.publication_limit)?;
+        let offset = self.used;
+        self.emit_block(instructions)?;
         let block = JitBlock {
             epoch: self.epoch,
-            offset: self.used,
-            len,
+            offset,
+            len: self.used - offset,
         };
         let sites = branch_word_indices.map(|index| JitBranchSite {
             epoch: self.epoch,
-            offset: self.used + index * 4,
+            offset: offset + index * 4,
             current_word: NOP,
         });
-        self.emit_block(instructions)?;
         Ok((block, sites))
     }
 
@@ -401,6 +423,14 @@ pub struct SharedCodeArena {
 }
 
 impl SharedCodeArena {
+    /// Configure a fresh arena before sharing it with sibling engines.
+    pub(crate) fn stage_publication(&mut self, initial: usize) {
+        let mut jit = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(jit.used(), 0);
+        jit.set_publication_limit(initial);
+        jit.grow_on_demand = initial < jit.capacity();
+    }
+
     pub fn new(capacity: usize) -> Result<Self, JitError> {
         Ok(Self {
             inner: std::sync::Arc::new(std::sync::Mutex::new(JitMemory::new(capacity)?)),
@@ -410,6 +440,9 @@ impl SharedCodeArena {
     /// Emit one block; the returned pointer stays valid for the arena's
     /// life and is never handed out twice.
     pub fn emit_block(&self, instructions: &[u32]) -> Result<*const u8, JitError> {
+        if instructions.is_empty() {
+            return Err(JitError::InvalidCodeHandle);
+        }
         self.inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -432,6 +465,9 @@ impl SharedCodeArena {
         instructions: &[u32],
         branch_word_indices: [usize; N],
     ) -> Result<(JitBlock, [JitBranchSite; N]), JitError> {
+        if instructions.is_empty() {
+            return Err(JitError::InvalidCodeHandle);
+        }
         self.inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -503,6 +539,35 @@ impl SharedCodeArena {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn staged_arena_grows_once_without_retiring_live_handles() {
+        let mut arena = SharedCodeArena::new(64 * 1024).unwrap();
+        arena.stage_publication(4);
+        let sibling = arena.clone();
+        let (first, _) = arena.emit_linkable_block(&[NOP], []).unwrap();
+        let entry = arena.entry_ptr(first).unwrap();
+        assert_eq!(sibling.emit_block(&[]), Err(JitError::InvalidCodeHandle));
+        assert_eq!(
+            sibling.emit_block(&vec![NOP; arena.capacity() / 4]),
+            Err(JitError::CapacityExceeded)
+        );
+        assert_eq!(arena.publication_limit(), 4);
+        let (second, _) = sibling.emit_linkable_block(&[NOP], [0]).unwrap();
+        assert_eq!(arena.publication_limit(), arena.capacity());
+        assert_eq!(arena.entry_ptr(first).unwrap(), entry);
+        assert_eq!(arena.entry_ptr(second).unwrap(), entry.wrapping_add(4));
+    }
+
+    #[test]
+    fn staged_arena_respects_a_subsequent_pressure_limit() {
+        let mut arena = SharedCodeArena::new(64 * 1024).unwrap();
+        arena.stage_publication(8);
+        arena.set_publication_limit(4);
+        arena.emit_block(&[NOP]).unwrap();
+        assert_eq!(arena.emit_block(&[NOP]), Err(JitError::CapacityExceeded));
+        assert_eq!(arena.used(), 4);
+    }
 
     #[test]
     fn dbt_pressure_publication_limit_applies_to_both_jit_entries() {

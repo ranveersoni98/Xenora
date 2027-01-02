@@ -641,7 +641,7 @@ struct TexHashRegistry {
     states: BTreeMap<SampledHashKey, SampledHashCheckState>,
     budget_frame: u64,
     budget_spent: u64,
-    first_write: FirstWriteProbeBudget,
+    first_write: BTreeMap<usize, FirstWriteProbeBudget>,
     uav_watch: UavWatch,
 }
 
@@ -662,8 +662,9 @@ impl TexHashRegistry {
         frame: u64,
         eligible: impl Fn(u64) -> bool,
     ) -> bool {
-        self.first_write.begin(frame, key.0, &self.states, eligible);
-        self.first_write.wants(key, &self.states)
+        let budget = self.first_write.entry(key.0).or_insert_with(FirstWriteProbeBudget::new);
+        budget.begin(frame, key.0, &self.states, eligible);
+        budget.wants(key, &self.states)
     }
 
     /// Resources a live UAV view names, cached per frame and descriptor
@@ -803,7 +804,7 @@ static TEX_HASH_REGISTRY: Mutex<TexHashRegistry> = Mutex::new(TexHashRegistry {
     states: BTreeMap::new(),
     budget_frame: u64::MAX,
     budget_spent: 0,
-    first_write: FirstWriteProbeBudget::new(),
+    first_write: BTreeMap::new(),
     uav_watch: UavWatch::new(),
 });
 /// At-use checks completed (budget-admitted), process-wide.
@@ -838,6 +839,7 @@ impl Drop for GraphicsContext {
             let mut registry = TEX_HASH_REGISTRY
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            registry.first_write.remove(&context);
             let keys: Vec<SampledHashKey> = registry
                 .states
                 .range((context, 0, 0)..=(context, u64::MAX, u32::MAX))
@@ -2340,7 +2342,7 @@ fn first_write_tracking_counts_blank_sight_and_changes() {
         states: BTreeMap::new(),
         budget_frame: u64::MAX,
         budget_spent: 0,
-        first_write: FirstWriteProbeBudget::new(),
+        first_write: BTreeMap::new(),
         uav_watch: UavWatch::new(),
     };
     let key = (11usize, 0x1_0000_0001u64, 0);
@@ -2387,7 +2389,7 @@ fn uav_watch_rescans_are_bounded_per_frame() {
         states: BTreeMap::new(),
         budget_frame: u64::MAX,
         budget_spent: 0,
-        first_write: FirstWriteProbeBudget::new(),
+        first_write: BTreeMap::new(),
         uav_watch: UavWatch::new(),
     };
     let scans = std::cell::Cell::new(0u64);

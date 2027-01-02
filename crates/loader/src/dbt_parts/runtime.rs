@@ -767,6 +767,8 @@ fn note_store(ctx: *mut BlockContext, address: u64, size: u64) {
     unsafe {
         if address < (*ctx).code_end
             && address.saturating_add(size) > (*ctx).code_start
+            && (*ctx).code_page_runs != 0
+            && (*ctx).epoch != STOPPED_EPOCH
             && CodePages::touches(
                 std::slice::from_raw_parts((*ctx).code_pages, (*ctx).code_page_runs),
                 address,

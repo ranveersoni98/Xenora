@@ -159,8 +159,8 @@ impl Stream {
         let frames = if cfg.process == 3 {
             len / (4 * n)
         } else {
-            // Opus kinds (1 decode, 2 decode+convert) have no codec in
-            // Xenora. Refuse them in the result record instead of
+            // Opus kinds (1 decode, 2 decode+convert) lack a verified
+            // packet-window mapping. Refuse them in the result record instead of
             // substituting silence for the requested packet window and
             // reporting success: emitted silence is indistinguishable
             // from a working decode to the guest, so the failure must be

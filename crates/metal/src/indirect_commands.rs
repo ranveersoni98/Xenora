@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Pure planning for `MTLIndirectCommandBuffer` (ICB) render batching.
+//! Indirect argument safety and `MTLIndirectCommandBuffer` (ICB) render planning.
 //!
 //! Xenora's draw submission path (`frame.rs::encode_pass` /
 //! `frame.rs::encode_draw`) sets every piece of state and issues every draw
@@ -14,8 +14,8 @@
 //! * <https://developer.apple.com/documentation/metal/mtlindirectrendercommand>
 //! * <https://developer.apple.com/documentation/metal/mtlindirectcommandbufferexecutionrange>
 //!
-//! This module is intentionally **pure**: it contains no Metal objects and can
-//! be unit-tested without a GPU. It provides three pieces:
+//! [`safety`] handles GPU-generated arguments separately from the pure ICB
+//! planner. The planner provides three pieces:
 //!
 //! * [`IcbDescriptorBuilder`] / [`IcbDescriptorPlan`] mirror the fields of
 //!   `MTLIndirectCommandBufferDescriptor` (command types, inherited pipeline
@@ -28,7 +28,7 @@
 //!
 //! # What a real ICB encode still needs from the GPU path
 //!
-//! Nothing in this module touches Metal. Turning a [`IndirectBatch`] into
+//! Turning an [`IndirectBatch`] into
 //! actual GPU work would require:
 //!
 //! 1. **Crate features.** `crates/metal/Cargo.toml` does not enable
@@ -59,7 +59,9 @@
 //!    execution; CPU writes need the usual command-buffer ordering.
 //! 6. **Integration point.** `frame.rs::encode_pass` is where a qualifying
 //!    run would be recorded instead of calling `encode_draw` per draw. That
-//!    wiring is deliberately out of scope here: this module only plans.
+//!    wiring is deliberately out of scope for the planner.
+
+pub mod safety;
 
 /// Upper bound on commands in one planned ICB.
 ///

@@ -10,6 +10,9 @@ pub(super) fn supports_unary(kind: U) -> bool {
     matches!(
         kind,
         U::Not
+            | U::SatPackU8I16
+            | U::ConvertF32ToI32
+            | U::ConvertF32ToU32
             | U::ReverseBits
             | U::FindHighUnsigned
             | U::FindHighSigned
@@ -28,6 +31,9 @@ pub(super) fn supports_binary(kind: B) -> bool {
         || matches!(
             kind,
             B::MinSigned
+                | B::PackB32F16
+                | B::MinF16
+                | B::MaxF16
                 | B::MaxSigned
                 | B::MinUnsigned
                 | B::MaxUnsigned
@@ -115,7 +121,8 @@ impl<'a> Body<'a> {
         debug_assert_eq!(self.records.last().map(|r| r.code), Some(44));
         let base = self.next + 1 - count as u64;
         let mut ids = vec![0; count];
-        let mut result = Vec::with_capacity(count);
+        let mut result: Vec<(u64, Vec<u64>)> = Vec::with_capacity(count);
+        let mut last_load = 0;
         let mut work = vec![(count - 1, false)];
         while let Some((i, ready)) = work.pop() {
             if ids[i] != 0 {
@@ -131,7 +138,25 @@ impl<'a> Body<'a> {
                 }
                 continue;
             }
+            // Recreate the cheap grid-index extension at a later GEP if
+            // keeping its 64-bit value live would span a device load. The
+            // grid index itself is already available as a kernel argument.
+            if record.code == 43 {
+                let index = (record.args[3] - base) as usize;
+                let old = ids[index];
+                if old < last_load {
+                    let (code, args) = &result[(old - base) as usize];
+                    if *code == 3 && args[1..] == [2, 1] {
+                        let new = base + result.len() as u64;
+                        result.push((3, vec![args[0] + new - old, 2, 1]));
+                        ids[index] = new;
+                    }
+                }
+            }
             let id = base + result.len() as u64;
+            if record.code == 20 {
+                last_load = id;
+            }
             for &slot in record.refs {
                 let val = record.args[slot];
                 let operand = if val < base {
@@ -157,6 +182,9 @@ impl<'a> Body<'a> {
         self.emit(3, vec![a, ty, op], &[0])
     }
     fn select(&mut self, pred: u64, a: u64, b: u64, yes: u64, no: u64) -> u64 {
+        if yes == no {
+            return yes;
+        }
         let cond = self.emit(28, vec![a, b, pred], &[0, 1]);
         self.emit(29, vec![yes, no, cond], &[0, 1, 2])
     }
@@ -185,6 +213,35 @@ impl<'a> Body<'a> {
     pub fn unary(&mut self, kind: U, a: u64) -> Option<u64> {
         Some(match kind {
             U::Not => self.invert(a),
+            U::SatPackU8I16 => {
+                let low = self.bin(7, a, self.c(16));
+                let [lo, hi] = [low, a].map(|v| {
+                    let signed = self.bin(9, v, self.c(16));
+                    let lower = self.extreme(signed, self.c(0xffffff80), true, true);
+                    let byte = self.extreme(lower, self.c(127), true, false);
+                    self.bin(10, byte, self.c(255))
+                });
+                let high = self.bin(7, hi, self.c(8));
+                self.bin(11, lo, high)
+            }
+            U::ConvertF32ToI32 | U::ConvertF32ToU32 => {
+                // Restrict the cast's input first: LLVM float-to-integer
+                // conversion outside the destination range produces poison.
+                let signed = kind == U::ConvertF32ToI32;
+                let mag = self.bin(10, a, self.c(0x7fffffff));
+                let (bound, min, max) = if signed {
+                    (0x4f000000, 0x80000000, 0x7fffffff)
+                } else {
+                    (0x4f800000, 0, u32::MAX)
+                };
+                let key = if signed { mag } else { a };
+                let safe = self.select(36, key, self.c(bound), a, self.c(0));
+                let f = self.cast(safe, 9, 11);
+                let integer = self.cast(f, 1, if signed { 4 } else { 3 });
+                let limit = self.select(40, a, self.c(0), self.c(min), self.c(max));
+                let result = self.select(36, key, self.c(bound), integer, limit);
+                self.select(34, mag, self.c(0x7f800000), self.c(0), result)
+            }
             U::ReverseBits => {
                 let mut x = a;
                 for (n, mask) in [
@@ -311,6 +368,12 @@ impl<'a> Body<'a> {
         Some(self.bin(10, result, self.c(65535)))
     }
 
+    pub fn canonical_half(&mut self, word: u64) -> u64 {
+        let low = self.bin(10, word, self.c(65535));
+        let mag = self.bin(10, word, self.c(0x7fff));
+        self.select(34, mag, self.c(0x7c00), self.c(0x7e00), low)
+    }
+
     pub fn binary(&mut self, kind: B, a: u64, b: u64) -> Option<u64> {
         if let Some(code) = super::opcode(kind) {
             // Integer identities only. FP flags and NaN/zero signs are observable.
@@ -325,6 +388,24 @@ impl<'a> Body<'a> {
             });
         }
         Some(match kind {
+            B::PackB32F16 => {
+                let lo = self.bin(10, a, self.c(65535));
+                let hi = self.bin(7, b, self.c(16));
+                self.bin(11, lo, hi)
+            }
+            B::MinF16 | B::MaxF16 => {
+                // Flip the sign bit on positives and complement negatives.
+                // Unsigned ordering then puts -0 directly before +0.
+                let [(x, kx, mx), (y, ky, my)] = [a, b].map(|v| {
+                    let bits = self.bin(10, v, self.c(65535));
+                    let mag = self.bin(10, v, self.c(0x7fff));
+                    let mask = self.select(34, bits, self.c(0x7fff), self.c(65535), self.c(0x8000));
+                    (bits, self.bin(12, bits, mask), mag)
+                });
+                let chosen = self.select(if kind == B::MinF16 { 36 } else { 34 }, kx, ky, x, y);
+                let largest = self.extreme(mx, my, false, true);
+                self.select(34, largest, self.c(0x7c00), self.c(0x7e00), chosen)
+            }
             B::MinSigned | B::MaxSigned | B::MinUnsigned | B::MaxUnsigned => self.extreme(
                 a,
                 b,
@@ -446,5 +527,132 @@ impl<'a> Body<'a> {
             }
             _ => return None,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Interpret the scheduled, relative LLVM records. Reject unsafe casts
+    /// even when a subsequent select would discard the result.
+    fn evaluator(
+        build: impl FnOnce(&mut Body<'_>, u64, u64) -> u64,
+    ) -> impl FnMut(u32, u32) -> u32 {
+        let mut values = vec![
+            0,
+            1,
+            8,
+            16,
+            127,
+            255,
+            65535,
+            0x7fff,
+            0x8000,
+            0x7c00,
+            0x7e00,
+            0xffffff80,
+            0x7fffffff,
+            0x80000000,
+            0x4f000000,
+            0x4f800000,
+            0x7f800000,
+            u32::MAX,
+        ];
+        let constants = values
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| (v, i as u64))
+            .collect();
+        let a = values.len() as u64;
+        let mut body = Body::new(a + 2, &constants);
+        let word = build(&mut body, a, a + 1);
+        body.emit(44, vec![0, word, 3, 0], &[0, 1]);
+        let records = body.schedule();
+        move |x, y| {
+            values.truncate(a as usize);
+            values.extend([x, y]);
+            for (code, args) in &records {
+                let get = |i: usize| values[values.len() - args[i] as usize];
+                let x = get(0);
+                let v = match (*code, args[2]) {
+                    (2, 7) => x << get(1),
+                    (2, 9) => ((x as i32) >> get(1)) as u32,
+                    (2, 10) => x & get(1),
+                    (2, 11) => x | get(1),
+                    (2, 12) => x ^ get(1),
+                    (3, 11) => x,
+                    (3, 3) => {
+                        let f = f32::from_bits(x);
+                        assert!((0.0..4294967296.0).contains(&f));
+                        f as u32
+                    }
+                    (3, 4) => {
+                        let f = f32::from_bits(x);
+                        assert!((-2147483648.0..2147483648.0).contains(&f));
+                        f as i32 as u32
+                    }
+                    (28, 34) => u32::from(x > get(1)),
+                    (28, 36) => u32::from(x < get(1)),
+                    (28, 38) => u32::from(x as i32 > get(1) as i32),
+                    (28, 40) => u32::from((x as i32) < get(1) as i32),
+                    (29, _) => {
+                        if get(2) != 0 {
+                            x
+                        } else {
+                            get(1)
+                        }
+                    }
+                    (44, _) => return get(1),
+                    _ => panic!("unexpected record {code} {args:?}"),
+                };
+                values.push(v);
+            }
+            panic!("missing store")
+        }
+    }
+
+    #[test]
+    fn saturating_conversions_cover_both_sides_of_each_exponent_boundary() {
+        let mut signed = evaluator(|b, x, _| b.unary(U::ConvertF32ToI32, x).unwrap());
+        let mut unsigned = evaluator(|b, x, _| b.unary(U::ConvertF32ToU32, x).unwrap());
+        for exponent in 0..512 {
+            for fraction in [0, 1, 0x400000, 0x7fffff] {
+                let x = exponent << 23 | fraction;
+                assert_eq!(signed(x, 0), f32::from_bits(x) as i32 as u32);
+                assert_eq!(unsigned(x, 0), f32::from_bits(x) as u32);
+            }
+        }
+    }
+
+    #[test]
+    fn half_order_roundtrip_and_packing_cover_every_low_word() {
+        let mut canonical = evaluator(|b, x, _| b.canonical_half(x));
+        let mut min = evaluator(|b, x, y| b.binary(B::MinF16, x, y).unwrap());
+        let mut max = evaluator(|b, x, y| b.binary(B::MaxF16, x, y).unwrap());
+        let mut pack = evaluator(|b, x, y| b.binary(B::PackB32F16, x, y).unwrap());
+        let mut sat = evaluator(|b, x, _| b.unary(U::SatPackU8I16, x).unwrap());
+        for x in 0..=65535u32 {
+            let y = x.reverse_bits() >> 16;
+            let word = x | y << 16;
+            let byte = |v: u32| (v as i16).clamp(-128, 127) as u8 as u32;
+            assert_eq!(sat(word, 0), byte(x) | byte(y) << 8);
+            assert_eq!(pack(word, !word), x | !x << 16);
+            let float = |v| f32::from_bits(super::super::half::widen(v));
+            let a = float(x);
+            assert_eq!(canonical(word, 0), if a.is_nan() { 0x7e00 } else { x });
+            for other in [y, 0, 0x8000, 0xfc00, 0x7c00, 0x7d00] {
+                let b = float(other);
+                let (lo, hi) = if a.is_nan() || b.is_nan() {
+                    (0x7e00, 0x7e00)
+                } else if a.total_cmp(&b).is_lt() {
+                    (x, other)
+                } else {
+                    (other, x)
+                };
+                assert_eq!(min(word, other), lo);
+                assert_eq!(max(word, other), hi);
+            }
+        }
     }
 }

@@ -173,17 +173,24 @@ impl GraphicsContext {
         Ok(())
     }
 
-    /// A placed buffer's views do not own its guest allocation. On final
+    /// Placed buffer and typed texture views do not own guest allocations. On final
     /// release invalidate every copy, including reverse lookup records,
     /// only when no other reference can still use the storage.
-    pub(crate) fn release_placed_buffer(&mut self, handle: GraphicsHandle) -> Result<(), GraphicsError> {
+    pub(crate) fn release_placed_resource(&mut self, handle: GraphicsHandle) -> Result<(), GraphicsError> {
         let refs = self.resource_references(handle);
         if refs.descriptors == 0 {
-            return self.release_recorded_buffer(handle);
+            return if self.resources.get(&handle).is_some_and(|r| r.desc.dimension == ResourceDimension::Buffer) {
+                self.release_recorded_buffer(handle)
+            } else {
+                self.destroy_resource(handle)
+            };
         }
         if refs.descriptors != refs.total()
             || !self.resources.get(&handle).is_some_and(|r|
-                r.desc.dimension == ResourceDimension::Buffer && r.guest_backing_addr.is_some())
+                r.guest_backing_addr.is_some() && (r.desc.dimension == ResourceDimension::Buffer
+                    || matches!((r.desc.dimension, r.dxgi_format),
+                        (ResourceDimension::Texture3D, 34 | 42 | 57 | 62)
+                        | (ResourceDimension::Texture1D, 41))))
         {
             return Err(GraphicsError::ResourceLifetimeViolation);
         }

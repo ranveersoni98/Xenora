@@ -5210,6 +5210,23 @@ fn a_warm_engine_retranslates_code_stored_on_a_page_above_the_stack() {
 }
 
 #[test]
+fn family_code_pages_refresh_only_for_new_coverage() {
+    let family = FamilyCodePages {
+        pages: std::sync::Mutex::new(CodePages::default()),
+        version: std::sync::atomic::AtomicU64::new(1),
+    };
+    let version = || family.version.load(std::sync::atomic::Ordering::Acquire);
+    family.record(0x1000, 0);
+    assert_eq!(version(), 1);
+    family.record(0x1000, 1);
+    family.record(0x1fff, 1);
+    assert_eq!(version(), 2);
+    family.record(0x1fff, 2);
+    assert_eq!(version(), 3);
+    assert_eq!(family.pages.lock().unwrap().runs, [(1, 3)]);
+}
+
+#[test]
 fn code_pages_merge_and_answer_page_granular_stores() {
     let mut pages = CodePages::default();
     pages.insert(0x1ffe, 4); // pages 1 and 2
@@ -5226,6 +5243,7 @@ fn code_pages_merge_and_answer_page_granular_stores() {
     assert_eq!(pages.runs, [(1, 6), (7, 8), (9, 10)]);
 
     let runs = &pages.runs;
+    assert!(!CodePages::touches(runs, 0x1001, 0));
     assert!(!CodePages::touches(runs, 0x0fff, 1));
     // A store that straddles into a code page touches it.
     assert!(CodePages::touches(runs, 0x0fff, 2));

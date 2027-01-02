@@ -144,6 +144,13 @@ struct LaunchConfiguration: Codable, Equatable, Sendable {
     var height: Int? = nil
     var fullscreen = false
 
+    func fullscreenPoolBytes(pixelWidth: Int, pixelHeight: Int) -> Int? {
+        guard presentWindow, fullscreen, pixelWidth > 0, pixelHeight > 0 else { return nil }
+        let (pixels, overflow) = pixelWidth.multipliedReportingOverflow(by: pixelHeight)
+        guard !overflow, pixels <= Int.max / 12 else { return nil }
+        return pixels * 12
+    }
+
     /// Nominal storage for three 32-bit drawables at the requested window size.
     /// Fullscreen follows the display backing size, which is unknown at launch.
     var windowPoolBytes: Int? {

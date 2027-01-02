@@ -491,8 +491,9 @@ pub(super) fn release(
                 }
                 Kind::Resource if object.cxxviii_placed_desc.is_some()
                         && object.resource.as_ref().is_some_and(|r|
-                            r.dimension == ResourceDimension::Buffer && r.maps == 0) => {
-                    graphics.release_placed_buffer(object.handle)
+                            r.maps == 0 && matches!(r.dimension, ResourceDimension::Buffer
+                                | ResourceDimension::Texture3D | ResourceDimension::Texture1D)) => {
+                    graphics.release_placed_resource(object.handle)
                 }
                 Kind::Resource => graphics.destroy_resource(object.handle),
                 Kind::ViewHeap => graphics.destroy_descriptor_heap(object.handle),

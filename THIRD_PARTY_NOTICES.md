@@ -2,6 +2,7 @@
 
 | Component | Version | License | Origin and notice |
 |---|---|---|---|
+| opus-pure | 0.2.6 | BSD-3-Clause | [Copyright and redistribution terms](licenses/opus-pure-LICENSE), [upstream attribution](licenses/opus-pure-ATTRIBUTION.md). |
 | AMD RDNA 2 machine-readable ISA | 2026-02-20, schema 1.1.1 | MIT | Generated opcode masks derive from the AMD source identified in the [RDNA 2 research notes](docs/research/rdna2.md). [AMD license and copyright](crates/isa/LICENSE-AMD). |
 | bitflags | 2.13.2 | MIT selected | [Upstream revision](https://github.com/bitflags/bitflags/tree/80ce9b545acb0bd42150695fc351889cac1d8eb4), [MIT license and copyright](licenses/bitflags-LICENSE-MIT). |
 | block2 | 0.6.2 | MIT | Optional Metal I/O completion binding. [Upstream revision](https://github.com/madsmtm/objc2/tree/b4167b582b2f75f9a1be75495c41b765344fd03c), [upstream licensing notice](licenses/objc2-LICENSE.md). |

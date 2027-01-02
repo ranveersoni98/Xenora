@@ -136,6 +136,69 @@ fn metadata(s: &mut Stream, constants: &BTreeMap<u32, u64>) {
     }
 }
 
+/// A widening immediately followed by narrowing preserves every half except
+/// NaNs, which the guest canonicalizes. Track the original half through SSA
+/// aliases. A forward walk reaches the fixed point because all uses follow
+/// their definitions, including in statically unrolled loops.
+fn narrow_half(ops: &[(usize, Op)]) -> Vec<Option<usize>> {
+    use xenora_decoder::VectorUnary as U;
+    let mut widened = vec![None; ops.len()];
+    let mut source = vec![None; ops.len()];
+    for (i, &(_, op)) in ops.iter().enumerate() {
+        match op {
+            Op::Unary(U::ConvertF16ToF32, v) => widened[i] = Some(v.0),
+            Op::Unary(U::ConvertF32ToF16, v) => source[i] = widened[v.0],
+            Op::Reuse(v) => widened[i] = widened[v.0],
+            Op::MergeLanes {
+                active, inactive, ..
+            } if widened[active.0] == widened[inactive.0] => {
+                widened[i] = widened[active.0];
+            }
+            _ => {}
+        }
+    }
+    source
+}
+
+#[test]
+fn narrowing_bypasses_only_exact_widenings_and_keeps_shared_uses() {
+    use crate::Value;
+    use xenora_decoder::VectorUnary as U;
+    let mut ops = [
+        (0, Op::Load(Load::Dword)),
+        (4, Op::Unary(U::ConvertF16ToF32, Value(0))),
+        (8, Op::Reuse(Value(1))),
+        (12, Op::Unary(U::ConvertF32ToF16, Value(2))),
+        (
+            16,
+            Op::Store {
+                value: Value(3),
+                width: Store::Dword,
+            },
+        ),
+    ];
+    assert_eq!(narrow_half(&ops)[3], Some(0));
+    let direct = write(&ops).unwrap();
+    ops[2].1 = Op::Reuse(Value(0));
+    assert_eq!(narrow_half(&ops)[3], None);
+    assert_ne!(write(&ops).unwrap(), direct);
+    ops[2].1 = Op::Reuse(Value(1));
+    ops[4].1 = Op::Binary(
+        Binary::Vector(xenora_decoder::VectorBinary::Xor),
+        Value(1),
+        Value(3),
+    );
+    let mut shared = ops.to_vec();
+    shared.push((
+        20,
+        Op::Store {
+            value: Value(4),
+            width: Store::Dword,
+        },
+    ));
+    assert!(write(&shared).unwrap().len() > direct.len());
+}
+
 pub(super) fn write(ops: &[(usize, Op)]) -> Result<Vec<u8>, Error> {
     if ops
         .iter()
@@ -147,6 +210,7 @@ pub(super) fn write(ops: &[(usize, Op)]) -> Result<Vec<u8>, Error> {
             offset: ops.last().map_or(0, |op| op.0),
         });
     }
+    let narrowed = narrow_half(ops);
     let mut live = vec![false; ops.len()];
     let mut operands = Vec::new();
     let mut constants = BTreeMap::new();
@@ -156,10 +220,41 @@ pub(super) fn write(ops: &[(usize, Op)]) -> Result<Vec<u8>, Error> {
     for (i, &(_, op)) in ops.iter().enumerate().rev() {
         live[i] |= matches!(op, Op::Store { .. });
         if live[i] {
-            if matches!(op, Op::Unary(kind, _) if super::half::conversion(kind)) {
+            if matches!(op, Op::Unary(kind, _) if super::half::conversion(kind))
+                || matches!(
+                    op,
+                    Op::Binary(
+                        Binary::Vector(
+                            xenora_decoder::VectorBinary::MinF16
+                                | xenora_decoder::VectorBinary::MaxF16
+                                | xenora_decoder::VectorBinary::PackB32F16
+                        ),
+                        ..
+                    )
+                )
+            {
                 for n in [
                     13, 16, 0x7c00, 0x7e00, 0x7fff, 0x8000, 0xffff, 0x7fffffff, 0x7f800000,
                     0xffff8000,
+                ] {
+                    constants.insert(n, 0);
+                }
+            }
+            if let Some(original) = narrowed[i] {
+                live[original] = true;
+                continue;
+            }
+            if matches!(
+                op,
+                Op::Unary(
+                    xenora_decoder::VectorUnary::ConvertF32ToI32
+                        | xenora_decoder::VectorUnary::ConvertF32ToU32
+                        | xenora_decoder::VectorUnary::SatPackU8I16,
+                    _
+                )
+            ) {
+                for n in [
+                    127, 0xffffff80, 0x7fffffff, 0x80000000, 0x4f000000, 0x4f800000, 0x7f800000,
                 ] {
                     constants.insert(n, 0);
                 }
@@ -206,6 +301,10 @@ pub(super) fn write(ops: &[(usize, Op)]) -> Result<Vec<u8>, Error> {
     let mut loaded = None;
     for (i, &(offset, op)) in ops.iter().enumerate() {
         if !live[i] {
+            continue;
+        }
+        if let Some(original) = narrowed[i] {
+            values[i] = body.canonical_half(values[original]);
             continue;
         }
         values[i] = match op {

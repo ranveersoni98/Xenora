@@ -1,6 +1,22 @@
 #[cfg(test)]
 mod tests {
     #[test]
+    fn empty_write_preserves_mapping_boundaries_and_fault_address() {
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(0x1000, 1, MemoryPermissions::READ_EXECUTE, &[0x90])
+            .unwrap();
+        assert_eq!(memory.write_bytes(0x1000, &[]), Ok(()));
+        assert_eq!(memory.write_bytes(0x1001, &[]), Ok(()));
+        assert_eq!(
+            memory.write_bytes(0x1002, &[]),
+            Err(MemoryError::UnmappedAddress(0x1002))
+        );
+        assert_eq!(memory.write_fault, Some(0x1002));
+        assert_eq!(memory.fetch_instruction_byte(0x1000), Ok(0x90));
+    }
+
+    #[test]
     fn image_verification_reuses_mapping_across_pages_and_rechecks_after_insert() {
         let mut memory = GuestMemory::new();
         let base = 0x10000;

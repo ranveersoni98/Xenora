@@ -3457,6 +3457,9 @@ mod proven_guest_backing_tests {
         // Same frame, guest rewrites the plane: no probe slot was spent and
         // the epoch is unchanged, so the once-per-frame gate serves the
         // legacy path (live bytes, no hash) and the stored state stands.
+        // A second context must not restart the first context's rotation.
+        let other = GraphicsContext::new();
+        assert!(!other.sampled_first_write_probe_wants(plane, 0));
         m.write_bytes(0x90000, &[7; 16]).unwrap();
         let (_, _, _, bytes, hash) = g
             .read_sampled_texture_level_with_hash(plane, &m, TextureFormat::R8Unorm, 0)

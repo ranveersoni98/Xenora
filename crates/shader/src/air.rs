@@ -58,7 +58,7 @@ impl Target {
             return Err(Error::UnprobedTarget);
         }
         let mut hash = Sha256::new();
-        hash.update(b"xenora/air27/mtlb28/word-v2");
+        hash.update(b"xenora/air27/mtlb28/word-v3");
         hash.update([u8::from(self.half_conversion_probe_passed)]);
         hash.update(self.apple_family.to_le_bytes());
         hash.update(super::translation_architecture_tag(arch));

@@ -7,8 +7,8 @@ use super::{BufferLoadWidth as Load, BufferStoreWidth as Store};
 use std::collections::BTreeMap;
 
 #[derive(Default)]
-struct Stream {
-    bytes: Vec<u8>,
+pub(crate) struct Stream {
+    pub(crate) bytes: Vec<u8>,
     pending: u64,
     bits: u32,
 }
@@ -39,7 +39,7 @@ impl Stream {
         self.put(value, width);
     }
 
-    fn block(&mut self, outer_width: u32, id: u64, body: impl FnOnce(&mut Self)) {
+    pub(crate) fn block(&mut self, outer_width: u32, id: u64, body: impl FnOnce(&mut Self)) {
         self.put(1, outer_width);
         self.vbr(id, 8);
         self.vbr(3, 4);
@@ -53,7 +53,7 @@ impl Stream {
         self.bytes[start..start + 4].copy_from_slice(&(words as u32).to_le_bytes());
     }
 
-    fn record(&mut self, code: u64, fields: &[u64]) {
+    pub(crate) fn record(&mut self, code: u64, fields: &[u64]) {
         self.put(3, 3);
         self.vbr(code, 6);
         self.vbr(fields.len() as u64, 6);
@@ -62,11 +62,11 @@ impl Stream {
         }
     }
 
-    fn text(&mut self, code: u64, text: &str) {
+    pub(crate) fn text(&mut self, code: u64, text: &str) {
         self.record(code, &text.bytes().map(u64::from).collect::<Vec<_>>());
     }
 
-    fn names(&mut self) {
+    pub(crate) fn names(&mut self, entry: &str) {
         self.put(2, 3); // DEFINE_ABBREV [literal STRTAB_BLOB, blob]
         self.vbr(2, 5);
         self.put(1, 1);
@@ -74,9 +74,9 @@ impl Stream {
         self.put(0, 1);
         self.put(5, 3);
         self.put(4, 3);
-        self.vbr(ENTRY_POINT.len() as u64, 6);
+        self.vbr(entry.len() as u64, 6);
         self.align();
-        self.bytes.extend(ENTRY_POINT.as_bytes());
+        self.bytes.extend(entry.as_bytes());
         self.bytes.resize(self.bytes.len().next_multiple_of(4), 0);
     }
 }
@@ -411,6 +411,6 @@ pub(super) fn write(ops: &[(usize, Op)]) -> Result<Vec<u8>, Error> {
             s.record(10, &[]);
         });
     });
-    s.block(2, 23, Stream::names);
+    s.block(2, 23, |s| s.names(ENTRY_POINT));
     Ok(s.bytes)
 }

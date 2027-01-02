@@ -47,11 +47,7 @@ impl Rng {
     }
 
     fn range(&mut self, n: u64) -> u64 {
-        if n == 0 {
-            0
-        } else {
-            self.next_u64() % n
-        }
+        if n == 0 { 0 } else { self.next_u64() % n }
     }
 }
 
@@ -646,7 +642,11 @@ fn run(workload: &Workload, policy: Policy, budget_slots: usize) -> Metrics {
     metrics.served = requests.iter().filter(|request| request.served).count() as u64;
     metrics.waits = requests
         .iter()
-        .filter_map(|request| request.served_at.map(|at| at.saturating_sub(request.arrive)))
+        .filter_map(|request| {
+            request
+                .served_at
+                .map(|at| at.saturating_sub(request.arrive))
+        })
         .collect();
     metrics
 }
@@ -786,7 +786,11 @@ fn wait_stats(waits: &[u64]) -> (u64, u64, u64) {
     }
     let mut sorted = waits.to_vec();
     sorted.sort_unstable();
-    (sorted[0], sorted[sorted.len() / 2], sorted[sorted.len() - 1])
+    (
+        sorted[0],
+        sorted[sorted.len() / 2],
+        sorted[sorted.len() - 1],
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -798,7 +802,10 @@ fn seeded_workloads_are_reproducible() {
     for workload in &WORKLOADS {
         let first = workload_digest(workload);
         let second = workload_digest(workload);
-        println!("{:<20} seed={:#x} digest={first:#018x}", workload.name, workload.seed);
+        println!(
+            "{:<20} seed={:#x} digest={first:#018x}",
+            workload.name, workload.seed
+        );
         assert_eq!(first, second, "{} is not reproducible", workload.name);
     }
     // Different seeds must produce different sequences, otherwise the seed is
@@ -814,8 +821,18 @@ fn seeded_workloads_are_reproducible() {
 fn capacity_sweep_keeps_invariants_and_reports_fairness() {
     println!(
         "{:<16} {:<20} {:>3} {:>5} {:>5} {:>5} {:>4} {:>7} {:>7} {:>7} {:>7} {}",
-        "policy", "workload", "cap", "alloc", "reuse", "unnec", "fall", "avgScan", "wMin",
-        "wMed", "wMax", "verdict"
+        "policy",
+        "workload",
+        "cap",
+        "alloc",
+        "reuse",
+        "unnec",
+        "fall",
+        "avgScan",
+        "wMin",
+        "wMed",
+        "wMax",
+        "verdict"
     );
 
     for workload in &WORKLOADS {

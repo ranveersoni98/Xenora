@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Synchronous XApu results with packed, little-endian guest records.
-//! PCM conversion (kind 3) is implemented; the Opus kinds (1 and 2) are
-//! refused with `UNSUPPORTED` in their result records, never silenced.
+//! Raw Opus decode (1), decode with pitch conversion (2), and PCM conversion (3).
 use crate::cpu::ExitReason;
 use crate::imports::{ImportRegistry, ServiceStatus, Win64Args};
 use crate::memory::{GuestMemory, PROCESS_HEAP};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
+use xenora_media::opus::{MAX_PACKET_BYTES, OpusDecoder, packet_frames};
 
 const DLL: &str = "xapu.dll";
 use super::{ServicesState, events};
@@ -85,6 +85,7 @@ fn address(b: &[u8], offset: usize) -> u64 {
 }
 
 struct Stream {
+    decoder: Option<Box<OpusDecoder>>,
     channels: usize,
     start: f32,
     pitch: f32,
@@ -100,6 +101,7 @@ impl Stream {
             1.
         };
         Self {
+            decoder: None,
             channels,
             start,
             pitch: start,
@@ -153,26 +155,37 @@ impl Stream {
         if dst == 0 || (cfg.process == 1 && len == 0) {
             return Err(INVALID);
         }
+        let first = word(b, 32) as usize;
+        if cfg.process != 3 && len != 0 && (first > 5760 || len > MAX_PACKET_BYTES) {
+            return Err(BAD_PACKET);
+        }
         if len > 0 {
             span(m, src, len, "read")?;
         }
+        let mut packet = Vec::new();
+        let mut duration = 0;
         let frames = if cfg.process == 3 {
             len / (4 * n)
+        } else if len == 0 {
+            // Empty conversion commands drain previously converted frames.
+            0
         } else {
-            // Opus kinds (1 decode, 2 decode+convert) lack a verified
-            // packet-window mapping. Refuse them in the result record instead of
-            // substituting silence for the requested packet window and
-            // reporting success: emitted silence is indistinguishable
-            // from a working decode to the guest, so the failure must be
-            // visible. (Decode with no packet was rejected above.)
-            let first = word(b, 32) as usize;
-            if first > 5760 {
-                return Err(BAD_PACKET);
+            packet.resize(len, 0);
+            m.read_bytes(src, &mut packet).map_err(|_| INVALID)?;
+            duration = packet_frames(&packet, 48_000).map_err(|_| BAD_PACKET)?;
+            // A lone TOC with no coded frame would request concealment.
+            if len == 1 {
+                return Err(UNSUPPORTED);
             }
-            return Err(UNSUPPORTED);
+            duration.saturating_sub(first).min(word(b, 36) as usize)
         };
         let planar = n == 2 && cfg.options & 4 != 0;
-        let chunk = cfg.chunk;
+        // Plain decode packs planes tightly. Conversion uses a fixed plane stride.
+        let chunk = if cfg.process == 1 {
+            frames.min(room / n)
+        } else {
+            cfg.chunk
+        };
         let limit = if planar {
             room.saturating_sub(chunk)
         } else {
@@ -191,7 +204,42 @@ impl Stream {
         if frames > 65536 || self.ready.len() + 8 * (self.input.len() + frames * n) > 1_048_576 {
             return Err(OOM);
         }
-        if cfg.process == 3 {
+        if !packet.is_empty() {
+            // Advance prediction across the full packet even for a cropped output.
+            let mut pcm = vec![0.; duration * n];
+            let mut decoder = match self.decoder.take() {
+                Some(d) => d,
+                None => Box::new(OpusDecoder::new(48_000, n).map_err(|_| INVALID)?),
+            };
+            if decoder
+                .decode_f32(&packet, &mut pcm)
+                .map_err(|_| BAD_PACKET)?
+                != duration
+            {
+                return Err(BAD_PACKET);
+            }
+            self.decoder = Some(decoder);
+            let start = first.min(duration) * n;
+            if cfg.process == 1 {
+                let mut bytes = Vec::with_capacity(chunk * n * 4);
+                for i in 0..chunk * n {
+                    let index = if planar {
+                        (i % chunk) * 2 + i / chunk
+                    } else {
+                        i
+                    };
+                    bytes.extend_from_slice(&pcm[start + index].to_le_bytes());
+                }
+                if !bytes.is_empty() {
+                    m.write_bytes(dst, &bytes).map_err(|_| INVALID)?;
+                }
+                put(r, 48, chunk as u32);
+                put(r, 52, bytes.len() as u32);
+                return Ok(());
+            }
+            self.input
+                .extend_from_slice(&pcm[start..start + frames * n]);
+        } else if cfg.process == 3 {
             let mut bytes = vec![0; frames * n * 4];
             if frames != 0 {
                 m.read_bytes(src, &mut bytes).map_err(|_| INVALID)?;
@@ -296,10 +344,12 @@ impl Connection {
             }
             4 => Ok(()),
             5 => {
-                if options & 4 == 0
-                    && let Some(s) = self.active.get_mut(&stream)
-                {
-                    *s = Stream::new(s.channels, s.start);
+                if let Some(s) = self.active.get_mut(&stream) {
+                    if options & 4 != 0 {
+                        s.decoder = None;
+                    } else {
+                        *s = Stream::new(s.channels, s.start);
+                    }
                 }
                 Ok(())
             }
@@ -508,6 +558,107 @@ mod tests {
         assert_eq!(address(&c.results[0], 16), 0x1234_5678_9abc_def0);
         assert_eq!(word(&c.results[0], 0), 4);
         assert_eq!(word(&c.results[1], 44), BAD_STREAM as u32);
+    }
+
+    #[test]
+    fn opus_queue_windows_conversion_and_reset() {
+        let mut m = GuestMemory::new();
+        let p = m.map_heap_allocation(PROCESS_HEAP, 16384).unwrap();
+        let src = p + 128;
+        let dst = p + 4097;
+        let mut encoder =
+            opus_pure::OpusEncoder::new(48000, 2, opus_pure::Application::Audio).unwrap();
+        let tone: Vec<_> = (0..960)
+            .flat_map(|i| [0.6 * (i as f32 * 0.13).sin(), 0.4 * (i as f32 * 0.21).cos()])
+            .collect();
+        let mut packet = [0; 3000];
+        let len = encoder.encode(&tone, 960, &mut packet).unwrap();
+        m.write_bytes(src, &packet[..len]).unwrap();
+        let mut c = Connection {
+            cfg: Config {
+                process: 1,
+                streams: 2,
+                capacity: 16,
+                bytes: 16384,
+                chunk: 0,
+                options: 0,
+            },
+            memory: p,
+            event: 0,
+            active: BTreeMap::new(),
+            queued: vec![0; 2],
+            results: VecDeque::new(),
+            accepted: 0,
+            dequeued: 0,
+        };
+        let submit = |c: &mut Connection, m: &mut GuestMemory, kind, stream, flags| {
+            m.write_u32(p, kind).unwrap();
+            m.write_u32(p + 4, stream).unwrap();
+            m.write_u32(p + 12, flags).unwrap();
+            c.enqueue(m, p).unwrap();
+            *c.results.back().unwrap()
+        };
+        m.write_u32(p + 24, 2).unwrap();
+        m.write_u32(p + 40, 1f32.to_bits()).unwrap();
+        for stream in 0..2 {
+            assert_eq!(word(&submit(&mut c, &mut m, 1, stream, 0), 44), 0);
+        }
+        m.write_u32(p + 24, 0).unwrap();
+        m.write_u32(p + 28, 1f32.to_bits()).unwrap();
+        m.write_u32(p + 32, 480).unwrap();
+        m.write_u32(p + 36, u32::MAX).unwrap();
+        m.write_u32(p + 40, len as u32).unwrap();
+        m.write_u64(p + 44, src).unwrap();
+        m.write_u32(p + 52, 7680).unwrap();
+        m.write_u64(p + 56, dst).unwrap();
+        let r = submit(&mut c, &mut m, 3, 0, 0);
+        assert_eq!((word(&r, 44), word(&r, 48), word(&r, 52)), (0, 480, 3840));
+        let mut interleaved = [0; 3840];
+        m.read_bytes(dst, &mut interleaved).unwrap();
+        let energy: f32 = (0..960)
+            .map(|i| f32::from_bits(word(&interleaved, i * 4)).powi(2))
+            .sum();
+        assert!(energy > 1.);
+        c.cfg.options = 4;
+        m.write_u32(p + 52, 83).unwrap();
+        m.write_u32(dst + 80, u32::MAX).unwrap();
+        let r = submit(&mut c, &mut m, 3, 1, 0);
+        assert_eq!((word(&r, 48), word(&r, 52)), (10, 80));
+        for i in 0..10 {
+            for ch in 0..2 {
+                assert_eq!(
+                    m.read_u32(dst + (i + ch * 10) as u64 * 4).unwrap(),
+                    word(&interleaved, i * 8 + ch * 4)
+                );
+            }
+        }
+        assert_eq!(m.read_u32(dst + 80).unwrap(), u32::MAX);
+
+        c.cfg.process = 2;
+        c.cfg.chunk = 256;
+        c.cfg.options = 0;
+        submit(&mut c, &mut m, 5, 0, 0);
+        m.write_u32(p + 52, 2048).unwrap();
+        m.write_u32(p + 36, 300).unwrap();
+        let r = submit(&mut c, &mut m, 3, 0, 0);
+        assert_eq!((word(&r, 48), word(&r, 52)), (256, 2048));
+        let mut converted = [0; 2048];
+        m.read_bytes(dst, &mut converted).unwrap();
+        assert_eq!(converted, interleaved[..2048]);
+        submit(&mut c, &mut m, 5, 0, 4);
+        assert!(c.active[&0].decoder.is_none());
+        assert!(c.active[&1].decoder.is_some());
+        m.write_u32(p + 40, 0).unwrap();
+        assert_eq!(word(&submit(&mut c, &mut m, 3, 0, 2), 48), 43);
+        submit(&mut c, &mut m, 5, 0, 0);
+        assert!(c.active[&0].input.is_empty());
+        m.write_bytes(src, &[0xfa, 100]).unwrap();
+        m.write_u32(p + 40, 2).unwrap();
+        m.write_u32(dst, u32::MAX).unwrap();
+        let r = submit(&mut c, &mut m, 3, 0, 0);
+        assert_eq!(word(&r, 44), BAD_PACKET as u32);
+        assert_eq!(m.read_u32(dst).unwrap(), u32::MAX);
+        assert!(c.active[&0].decoder.is_none());
     }
 
     #[test]

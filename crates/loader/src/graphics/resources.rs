@@ -1,3 +1,14 @@
+/// Gfx10Lib::Block4K_Log2_3d dimensions for metadata-only tiled views.
+/// RGBA16F lookup tables use their own view and lifetime path.
+pub(crate) fn tiled_view_block(format: u32) -> Option<[u64; 3]> {
+    match format {
+        62 => Some([16, 16, 16]),
+        57 => Some([8, 16, 16]),
+        26 | 28 | 34 | 42 => Some([8, 16, 8]),
+        _ => None,
+    }
+}
+
 /// Plane addresses already logged by `feed_bink_plane` (entry, bound and
 /// unresolved outcomes are logged once per address per process). Bounded:
 /// past the cap, further addresses are fed without logging.
@@ -712,7 +723,7 @@ impl GraphicsContext {
         }
         let end = base.checked_add(bytes).ok_or(GraphicsError::InvalidGpuAddress)?;
         let supported = match (desc.dimension, dxgi_format) {
-            (ResourceDimension::Texture3D, 10 | 34 | 42 | 57 | 62) => true,
+            (ResourceDimension::Texture3D, fmt) => fmt == 10 || tiled_view_block(fmt).is_some(),
             (ResourceDimension::Texture1D, 41) => desc.width == 4096 && desc.height == 1
                 && desc.depth_or_array_size == 1 && bytes == 65536 && base % 65536 == 0,
             _ => false,

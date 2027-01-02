@@ -2,6 +2,9 @@
 
 use std::fmt::Write;
 
+#[path = "graphics_parts/direct.rs"]
+pub mod direct;
+
 use xenora_decoder::{
     DecodedInstruction, ExportTarget, Instruction, InterpolationPhase, PackedSelect,
     VectorF16TernaryVop3Op, VectorF16Vop3Op, VectorPackedOp, VectorSource, VectorUnaryOp,

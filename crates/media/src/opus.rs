@@ -7,6 +7,14 @@ pub use opus_pure::Error;
 /// Host input limit including framing and padding. Larger padded packets are refused.
 pub const MAX_PACKET_BYTES: usize = 64 * 1024;
 
+/// Inspect duration before reserving output. Payload validation happens at decode.
+pub fn packet_frames(packet: &[u8], rate_hz: i32) -> Result<usize, Error> {
+    if packet.len() > MAX_PACKET_BYTES {
+        return Err(Error::InvalidArgument("Opus packet exceeds host limit"));
+    }
+    opus_pure::packet::samples(packet, rate_hz)
+}
+
 /// One stream's prediction history. Use a fresh decoder after a discontinuity.
 pub struct OpusDecoder {
     codec: opus_pure::OpusDecoder,
@@ -28,11 +36,15 @@ impl OpusDecoder {
     /// capacity before decoding. Empty packets never invoke loss concealment.
     /// Discard the stream on a codec failure; history may have changed.
     pub fn decode_s16(&mut self, packet: &[u8], output: &mut [i16]) -> Result<usize, Error> {
-        if packet.len() > MAX_PACKET_BYTES {
-            return Err(Error::InvalidArgument("Opus packet exceeds host limit"));
-        }
-        let frames = opus_pure::packet::samples(packet, self.rate)?;
+        let frames = packet_frames(packet, self.rate)?;
         self.codec.decode_s16(packet, frames, output)
+    }
+
+    /// Decode interleaved float PCM without integer quantization or soft clipping.
+    /// As with `decode_s16`, discard the decoder after a codec failure.
+    pub fn decode_f32(&mut self, packet: &[u8], output: &mut [f32]) -> Result<usize, Error> {
+        let frames = packet_frames(packet, self.rate)?;
+        self.codec.decode(packet, frames, output)
     }
 }
 

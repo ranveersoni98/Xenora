@@ -3295,7 +3295,7 @@ impl GraphicsContext {
         dest: CpuDescriptorHandle,
     ) -> Result<(), GraphicsError> {
         let r = self.resources.get(&resource).ok_or(GraphicsError::InvalidDescriptor)?;
-        if r.device != device || !matches!(r.dxgi_format, 34 | 42 | 57 | 62)
+        if r.device != device || tiled_view_block(r.dxgi_format).is_none()
             || r.desc.dimension != ResourceDimension::Texture3D
             || r.desc.mip_levels != 1 || r.guest_backing_addr.is_none()
             || slices.is_some_and(|(first, count)| {
@@ -3927,6 +3927,7 @@ impl GraphicsContext {
         // up live heap ranges. Destroying the maximal range lets the next
         // heap reuse it (see `DescriptorHeap::range_base`).
         if let Some(destroyed) = self.descriptor_heaps.remove(&heap.id) {
+            DESCRIPTOR_SLOT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             // Purge this heap's mirror records from the reverse index so
             // a plain-store copy of a destroyed heap's record cannot
             // resolve through a dead (heap, slot) candidate. Other slots

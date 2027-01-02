@@ -298,7 +298,8 @@ fn cxxviii_create_placed_resource_x(
             clear == 0 && a.r9 == 3 && read32(&raw, 48) == 0x300004
                 && raw[56..] == [0; 8]
                 && (volume_payload(base).is_some()
-                    || matches!(read32(base, 32), 42 | 57 | 62)
+                    || (read32(base, 32) != 34
+                        && crate::graphics::tiled_view_block(read32(base, 32)).is_some())
                     || (read32(base, 32) == 34 && read64(base, 8) == 0
                         && width == 30 && read32(base, 24) == 17 && read16(base, 28) == 32))
         })

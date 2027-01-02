@@ -357,7 +357,8 @@ fn rtv_method(
                         }
                         return placed_r32f_1d_view(&o, state, m, a, a.r9, false);
                     }
-                    if dimension == 8 && a.rdx != 0 && !packed && matches!(format, 10 | 34 | 42 | 57 | 62) {
+                    if dimension == 8 && a.rdx != 0 && !packed
+                        && (format == 10 || crate::graphics::tiled_view_block(format).is_some()) {
                         fields.copy_from_slice(&parsed[..4]);
                         let clamp = a.r8.checked_add(24).ok_or("volume SRV overflow")?;
                         if mapping != 5768 || fields[0] != 0 || !matches!(fields[1], 1 | u32::MAX)
@@ -866,7 +867,8 @@ fn rtv_method(
                 if dimension == 2 && a.rdx != 0 && !packed && format == 41 && fields[2] == 0 {
                     return placed_r32f_1d_view(&o, state, m, a, dest, true);
                 }
-                if dimension == 8 && a.rdx != 0 && !packed && matches!(format, 0 | 10 | 34 | 42 | 57 | 62) {
+                if dimension == 8 && a.rdx != 0 && !packed
+                    && (matches!(format, 0 | 10) || crate::graphics::tiled_view_block(format).is_some()) {
                     return placed_volume_view(&o, state, m, a, dest, format, Some(&fields));
                 }
                 if a.rdx == 0 {

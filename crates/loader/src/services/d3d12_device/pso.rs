@@ -3066,9 +3066,13 @@ fn slot86_register_deferred_retry(
 // `XENORA_PSO_PREWARM=0` disables the list with the pool: nothing is
 // loaded, checked, recorded, or written.
 const SLOT86_USED_PIPELINES_MAX: usize = 8192;
+const SLOT86_FIRST_BINDS_MAX: usize = 128;
 const SLOT86_USED_PIPELINES_FILE: &str = "pso-used-pipelines.txt";
 
 struct Slot86UsedPipelines {
+    // Keep last run's startup order stable while recording this run.
+    previous_first: VecDeque<[u8; 32]>,
+    first: VecDeque<[u8; 32]>,
     /// Most-recent-first order; the persisted file order.
     order: VecDeque<[u8; 32]>,
     set: std::collections::BTreeSet<[u8; 32]>,
@@ -3083,6 +3087,8 @@ struct Slot86UsedPipelines {
 }
 
 static SLOT86_USED_PIPELINES: Mutex<Slot86UsedPipelines> = Mutex::new(Slot86UsedPipelines {
+    previous_first: VecDeque::new(),
+    first: VecDeque::new(),
     order: VecDeque::new(),
     set: std::collections::BTreeSet::new(),
     loaded: false,
@@ -3124,6 +3130,8 @@ fn slot86_used_parse_hex(line: &str) -> Option<[u8; 32]> {
 impl Slot86UsedPipelines {
     fn new() -> Self {
         Self {
+            previous_first: VecDeque::new(),
+            first: VecDeque::new(),
             order: VecDeque::new(),
             set: std::collections::BTreeSet::new(),
             loaded: false,
@@ -3137,9 +3145,13 @@ impl Slot86UsedPipelines {
     /// the least-recent entry past the cap when new). Returns whether
     /// the order changed, i.e. whether the file needs a rewrite.
     fn note(&mut self, digest: [u8; 32]) -> bool {
+        let early = self.first.len() < SLOT86_FIRST_BINDS_MAX && !self.first.contains(&digest);
+        if early {
+            self.first.push_back(digest);
+        }
         if self.set.contains(&digest) {
             if self.order.front() == Some(&digest) {
-                return false;
+                return early;
             }
             if let Some(at) = self.order.iter().position(|held| *held == digest) {
                 self.order.remove(at);
@@ -3185,7 +3197,12 @@ fn slot86_used_pipelines_path() -> Option<std::path::PathBuf> {
     }
 }
 
+#[cfg(test)]
 fn slot86_used_load(path: &std::path::Path) -> VecDeque<[u8; 32]> {
+    slot86_load_hints(path, &mut VecDeque::new())
+}
+
+fn slot86_load_hints(path: &std::path::Path, first: &mut VecDeque<[u8; 32]>) -> VecDeque<[u8; 32]> {
     use std::io::BufRead as _;
     let mut order = VecDeque::new();
     let Ok(file) = std::fs::File::open(path) else {
@@ -3194,11 +3211,18 @@ fn slot86_used_load(path: &std::path::Path) -> VecDeque<[u8; 32]> {
     let mut seen = std::collections::BTreeSet::new();
     // The file is most-recent-first and we only ever write the capped
     // list, so scanning is bounded well past the cap for stray lines.
-    for line in std::io::BufReader::new(file)
+    for line in std::io::BufReader::new(std::io::Read::take(file, 1 << 20))
         .lines()
         .take(SLOT86_USED_PIPELINES_MAX * 2)
     {
         let Ok(line) = line else { break };
+        if let Some(hex) = line.strip_prefix("# first ")
+            && first.len() < SLOT86_FIRST_BINDS_MAX
+            && let Some(digest) = slot86_used_parse_hex(hex)
+            && !first.contains(&digest)
+        {
+            first.push_back(digest);
+        }
         let Some(digest) = slot86_used_parse_hex(line.trim()) else {
             continue;
         };
@@ -3212,7 +3236,7 @@ fn slot86_used_load(path: &std::path::Path) -> VecDeque<[u8; 32]> {
     order
 }
 
-fn slot86_used_save(path: &std::path::Path, order: &VecDeque<[u8; 32]>) -> std::io::Result<()> {
+fn slot86_used_save(path: &std::path::Path, order: &VecDeque<[u8; 32]>, first: &VecDeque<[u8;32]>) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
@@ -3220,6 +3244,12 @@ fn slot86_used_save(path: &std::path::Path, order: &VecDeque<[u8; 32]>) -> std::
     }
     let mut text = String::with_capacity(order.len() * 65 + 128);
     text.push_str("# pso used pipelines v2: BLAKE3(used identity) hex, most-recent-first\n");
+    // Older readers skip comments. Publish both lists in one atomic rename.
+    for digest in first {
+        text.push_str("# first ");
+        text.push_str(&slot86_used_hex(digest));
+        text.push('\n');
+    }
     for digest in order {
         text.push_str(&slot86_used_hex(digest));
         text.push('\n');
@@ -3240,7 +3270,7 @@ fn slot86_used_ensure_loaded(used: &mut Slot86UsedPipelines) {
     let Some(path) = slot86_used_pipelines_path() else {
         return;
     };
-    for digest in slot86_used_load(&path) {
+    for digest in slot86_load_hints(&path, &mut used.previous_first) {
         if used.set.insert(digest) {
             used.order.push_back(digest);
         }
@@ -3299,21 +3329,20 @@ fn slot86_used_pipelines_contains_digest(digest: &[u8; 32]) -> bool {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     slot86_used_ensure_loaded(&mut used);
-    used.set.contains(digest)
+    used.set.contains(digest) || used.previous_first.contains(digest)
 }
 
 /// Position of `digest` in a most-recent-first used list: `0` is the most
 /// recently bound pipeline. Pure so the priority-lane ordering test can
 /// pin it against a synthetic list. `None` (absent) is the common case for
-/// pipelines this run has never bound and keeps the lane FIFO.
+/// pipelines this run has never bound.
 fn slot86_used_rank_in(order: &VecDeque<[u8; 32]>, digest: &[u8; 32]) -> Option<usize> {
     order.iter().position(|held| held == digest)
 }
 
 /// [`slot86_used_rank_in`] over the process-wide list, loading the
 /// persisted file on first use. A missing or unreadable file leaves the
-/// list empty, so every digest ranks `None` and the priority lane keeps
-/// its previous FIFO order.
+/// list empty. Startup binds precede the recency list.
 fn slot86_used_rank(digest: &[u8; 32]) -> Option<usize> {
     if !slot86_prewarm_enabled() {
         return None;
@@ -3322,7 +3351,15 @@ fn slot86_used_rank(digest: &[u8; 32]) -> Option<usize> {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     slot86_used_ensure_loaded(&mut used);
-    slot86_used_rank_in(&used.order, digest)
+    used.rank(digest)
+}
+
+impl Slot86UsedPipelines {
+    fn rank(&self, digest: &[u8; 32]) -> Option<usize> {
+        slot86_used_rank_in(&self.previous_first, digest).or_else(|| {
+            slot86_used_rank_in(&self.order, digest).map(|rank| self.previous_first.len() + rank)
+        })
+    }
 }
 
 /// Whether the throttled writer should flush at `now`: at least 64
@@ -3353,7 +3390,7 @@ fn slot86_flush_used_to(used: &mut Slot86UsedPipelines, path: &std::path::Path) 
     if used.unsaved == 0 {
         return false;
     }
-    if slot86_used_save(path, &used.order).is_ok() {
+    if slot86_used_save(path, &used.order, &used.first).is_ok() {
         used.unsaved = 0;
         used.last_save = Some(Instant::now());
         used.first_unsaved_at = None;
@@ -3611,8 +3648,7 @@ struct Slot86PrewarmJob {
     key: Slot86DeferredRetryKey,
     snapshot: Arc<Slot86DeferredRetrySnapshot>,
     graphics: Arc<Mutex<crate::graphics::GraphicsContext>>,
-    /// Index of the snapshot's used digest in the most-recent-first
-    /// persisted used list at enqueue time (`None` when absent, which
+    /// Startup or recency rank at enqueue time (`None` when absent, which
     /// includes a missing/unreadable list file). Orders priority work
     /// and the speculative tail of the screen lane.
     used_rank: Option<usize>,
@@ -3674,8 +3710,7 @@ struct Slot86PrewarmInner {
     /// only be a speculative used-pipeline hint.
     bind_queue: VecDeque<Slot86PrewarmJob>,
     /// Used-pipeline hint and other bind-requested jobs, ordered by the
-    /// persisted used list's recency (most recently bound first; ties and
-    /// unranked jobs keep FIFO), popped after `bind_queue`.
+    /// persisted startup and recency ranks, then largest first.
     priority_queue: VecDeque<Slot86PrewarmJob>,
     /// Prefix of the screen queue promoted by live binds, in bind order.
     screen_requested: usize,
@@ -3757,17 +3792,22 @@ fn slot86_priority_yields(queued_rank: Option<usize>, rank: Option<usize>) -> bo
     }
 }
 
-/// Inserts `job` into the used-hint priority lane at its used-list recency
-/// position (see [`slot86_priority_yields`]) instead of the lane's tail.
+impl Slot86PrewarmJob {
+    fn weight(&self) -> usize {
+        self.snapshot.vertex_code.len().saturating_add(self.snapshot.pixel_code.len())
+    }
+
+    fn yields_to(&self, other: &Self) -> bool {
+        slot86_priority_yields(self.used_rank, other.used_rank)
+            || (self.used_rank == other.used_rank && self.weight() < other.weight())
+    }
+}
+
 fn slot86_priority_push(
     queue: &mut VecDeque<Slot86PrewarmJob>,
     job: Slot86PrewarmJob,
-    rank: Option<usize>,
 ) {
-    let at = queue
-        .iter()
-        .position(|queued| slot86_priority_yields(queued.used_rank, rank))
-        .unwrap_or(queue.len());
+    let at = queue.partition_point(|queued| !queued.yields_to(&job));
     queue.insert(at, job);
 }
 
@@ -3796,15 +3836,13 @@ fn slot86_push_screen(inner: &mut Slot86PrewarmInner, job: Slot86PrewarmJob, bin
     if bind {
         inner.screen_queue.insert(inner.screen_requested, job);
         inner.screen_requested += 1;
-    } else if job.used_rank.is_none() {
-        inner.screen_queue.push_back(job);
     } else {
         let at = inner
             .screen_queue
             .iter()
             .enumerate()
             .skip(inner.screen_requested)
-            .find(|(_, queued)| slot86_priority_yields(queued.used_rank, job.used_rank))
+            .find(|(_, queued)| queued.yields_to(&job))
             .map_or(inner.screen_queue.len(), |(at, _)| at);
         inner.screen_queue.insert(at, job);
     }
@@ -3965,7 +4003,7 @@ fn slot86_prewarm_try_enqueue(
     let priority = priority || snapshot.screen;
     // Recency of this pipeline in the persisted used list, resolved
     // before the pool lock so the used-list lock is never nested inside
-    // it. A missing list keeps speculative work FIFO in either lane.
+    // it. With no hints, speculative work runs largest first.
     let priority_rank = if priority && !bind_waited {
         slot86_used_rank(&snapshot.used_digest)
     } else {
@@ -4084,11 +4122,9 @@ fn slot86_prewarm_try_enqueue(
     } else if bind_waited {
         inner.bind_queue.push_back(job);
     } else if priority {
-        slot86_priority_push(&mut inner.priority_queue, job, priority_rank);
+        slot86_priority_push(&mut inner.priority_queue, job);
     } else {
-        slot86_push_largest_first(&mut inner.queue, job, |job| {
-            job.snapshot.vertex_code.len().saturating_add(job.snapshot.pixel_code.len())
-        });
+        slot86_push_largest_first(&mut inner.queue, job, Slot86PrewarmJob::weight);
     }
     drop(inner);
     if screen_lane {
@@ -8943,7 +8979,12 @@ mod pso_tests {
             std::env::temp_dir().join(format!("xenora-pso-used-{}-{unique}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(SLOT86_USED_PIPELINES_FILE);
-        slot86_used_save(&path, &used.order).unwrap();
+        slot86_used_save(&path, &used.order, &used.first).unwrap();
+        let mut loaded = Slot86UsedPipelines::new();
+        loaded.order = slot86_load_hints(&path, &mut loaded.previous_first);
+        assert_eq!(loaded.previous_first, [digest_a, digest_b]);
+        assert_eq!(loaded.rank(&digest_a), Some(0));
+        assert_eq!(loaded.rank(&digest_b), Some(1));
         assert_eq!(
             slot86_used_load(&path),
             used.order,

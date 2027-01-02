@@ -526,6 +526,8 @@ struct FirstWriteProbeBudget {
     limit: Option<u64>,
     cursor: Option<SampledHashKey>,
     admitted: Vec<SampledHashKey>,
+    next_scan: u64,
+    rest_shift: u8,
 }
 
 impl FirstWriteProbeBudget {
@@ -536,7 +538,14 @@ impl FirstWriteProbeBudget {
             limit: None,
             cursor: None,
             admitted: Vec::new(),
+            next_scan: 0,
+            rest_shift: 0,
         }
+    }
+
+    fn wake(&mut self) {
+        self.next_scan = 0;
+        self.rest_shift = 0;
     }
 
     fn limit(&mut self) -> u64 {
@@ -558,20 +567,33 @@ impl FirstWriteProbeBudget {
         if self.context != context {
             self.context = context;
             self.cursor = None;
+            self.wake();
+        } else if frame < self.frame {
+            self.wake();
         }
         self.frame = frame;
         self.admitted.clear();
+        if frame < self.next_scan {
+            return;
+        }
         let limit = self.limit();
         if limit == 0 {
             return;
         }
+        // Only skip rotation work when *all* states are cold. Eligibility
+        // can change independently of writes, so even an ineligible hot
+        // key prevents sleep. At-use hashes continue on their usual cadence.
         let keys: Vec<SampledHashKey> = states
             .range((context, 0, 0)..=(context, u64::MAX, u32::MAX))
+            .filter(|(_, state)| state.hot(frame))
             .map(|(&key, _)| key)
             .collect();
         if keys.is_empty() {
+            self.next_scan = frame.saturating_add(8 << self.rest_shift);
+            self.rest_shift = (self.rest_shift + 1).min(5);
             return;
         }
+        self.wake();
         // Resume after the last admitted key, wrapping to the first.
         let start = self
             .cursor
@@ -584,7 +606,7 @@ impl FirstWriteProbeBudget {
             }
             let key = keys[(start + step) % keys.len()];
             let state = &states[&key];
-            if state.last_probe_frame == frame || !state.hot(frame) || !eligible(key.1) {
+            if state.last_probe_frame == frame || !eligible(key.1) {
                 continue;
             }
             self.admitted.push(key);
@@ -723,7 +745,12 @@ impl TexHashRegistry {
         let state = self
             .states
             .entry(key)
-            .or_insert_with(|| SampledHashCheckState::new(frame, key.2));
+            .or_insert_with(|| {
+                if let Some(budget) = self.first_write.get_mut(&key.0) {
+                    budget.wake();
+                }
+                SampledHashCheckState::new(frame, key.2)
+            });
         state.last_check_frame = frame;
         if uav {
             state.uav_seen = true;
@@ -776,6 +803,9 @@ impl TexHashRegistry {
             };
         }
         state.last_hash = Some(hash);
+        if let Some(budget) = self.first_write.get_mut(&key.0) {
+            budget.wake();
+        }
         state.observed_writes = state.observed_writes.saturating_add(1);
         OBSERVED_WRITES_PENDING.fetch_add(1, Relaxed);
         let first_write = !state.written;
@@ -1041,6 +1071,7 @@ struct ParallelWriteRange {
 
 pub(crate) struct ParallelWriteTable {
     ranges: Vec<ParallelWriteRange>,
+    touched: Vec<std::sync::atomic::AtomicU64>,
     dirty: std::sync::atomic::AtomicBool,
 }
 
@@ -1067,11 +1098,12 @@ fn note_parallel_cpu_store(memory: &GuestMemory, address: u64, len: u64) {
         return;
     }
     let stop = ranges.partition_point(|range| range.base < end);
-    for range in ranges[..stop].iter().rev() {
+    for (index, range) in ranges[..stop].iter().enumerate().rev() {
         if range.prefix_end <= address {
             break;
         }
         if address < range.end && range.stores.fetch_add(1, Relaxed) == 0 {
+            table.touched[index / 64].fetch_or(1 << (index % 64), Relaxed);
             table.dirty.store(true, std::sync::atomic::Ordering::Release);
         }
     }
@@ -1082,6 +1114,9 @@ fn note_parallel_cpu_store(memory: &GuestMemory, address: u64, len: u64) {
 /// has already folded the old counters, so no count is lost.
 fn parallel_write_table(ranges: &[CpuWriteRange]) -> Arc<ParallelWriteTable> {
     Arc::new(ParallelWriteTable {
+        touched: (0..ranges.len().div_ceil(64))
+            .map(|_| std::sync::atomic::AtomicU64::new(0))
+            .collect(),
         dirty: std::sync::atomic::AtomicBool::new(false),
         ranges: ranges
             .iter()
@@ -1277,12 +1312,16 @@ impl GraphicsContext {
             return;
         }
         let table = Arc::clone(table);
-        for range in &table.ranges {
-            let stores = range.stores.swap(0, Relaxed);
-            if stores == 0 {
-                continue;
+        for (word, touched) in table.touched.iter().enumerate() {
+            let mut bits = touched.swap(0, Relaxed);
+            while bits != 0 {
+                let range = &table.ranges[word * 64 + bits.trailing_zeros() as usize];
+                bits &= bits - 1;
+                let stores = range.stores.swap(0, Relaxed);
+                if stores != 0 {
+                    publish_parallel_range(self, range, stores);
+                }
             }
-            publish_parallel_range(self, range, stores);
         }
     }
 
@@ -1644,6 +1683,33 @@ fn parallel_write_epochs_are_isolated_between_guest_address_spaces() {
     GraphicsContext::with_guest_write_epochs(&first, &mut a, |_| {});
     assert_eq!(second.lock().unwrap().guest_write_epoch(plane_b), Some(0));
     assert_eq!(first.lock().unwrap().guest_write_epoch(plane_a), Some(1));
+}
+
+#[test]
+fn parallel_dirty_words_publish_aliases_and_rearm() {
+    use crate::memory::MemoryPermissions;
+    let mut memory = GuestMemory::new();
+    memory.map_region(0x11000, 4096, MemoryPermissions::READ_WRITE).unwrap();
+    let mut g = GraphicsContext::new();
+    let device = g.create_device().unwrap();
+    let planes: Vec<_> = (0..66)
+        .map(|i| {
+            let base = if i < 63 { 0x11000 } else { 0x11100 };
+            g.create_committed_texture2d(device, 2, 2, 28, ResourceStates::COMMON, Some(base))
+                .unwrap()
+        })
+        .collect();
+    let graphics = Mutex::new(g);
+    GraphicsContext::with_guest_write_epochs(&graphics, &mut memory, |_| {});
+    for epoch in 1..=2 {
+        memory.write_bytes(0x11100, &[1]).unwrap();
+        let mut g = graphics.lock().unwrap();
+        g.fold_parallel_cpu_stores();
+        g.fold_parallel_cpu_stores();
+        for (i, &plane) in planes.iter().enumerate() {
+            assert_eq!(g.guest_write_epoch(plane), Some(if i < 63 { 0 } else { epoch }));
+        }
+    }
 }
 
 #[test]
@@ -2293,6 +2359,36 @@ fn note_guest_write_cpu_misses_do_not_publish() {
 }
 
 #[test]
+fn resting_rotation_backs_off_and_wakes_on_new_plane_or_change() {
+    let mut registry = TexHashRegistry {
+        states: BTreeMap::new(),
+        budget_frame: u64::MAX,
+        budget_spent: 0,
+        first_write: BTreeMap::new(),
+        uav_watch: UavWatch::new(),
+    };
+    let key = (7, 1, 0);
+    let mut budget = FirstWriteProbeBudget::new();
+    budget.limit = Some(2);
+    registry.first_write.insert(7, budget);
+    registry.record(key, 0, 16, (1, 2), 0, false, false, false);
+    registry.record(key, 1, 16, (3, 4), 0, false, false, false);
+    let frame = 1 + TEX_HASH_HOT_FRAMES;
+    for delta in [0, 1, 8] {
+        assert!(!registry.wants_first_write_probe(key, frame + delta, |_| true));
+    }
+    assert_eq!(registry.first_write[&7].next_scan, frame + 24);
+    assert!(registry.wants_check(key, frame + 9, 0));
+    registry.record(key, frame + 9, 16, (5, 6), 0, false, false, false);
+    assert!(registry.wants_first_write_probe(key, frame + 10, |_| true));
+    let later = frame + 10 + TEX_HASH_HOT_FRAMES;
+    assert!(!registry.wants_first_write_probe(key, later, |_| true));
+    let new = (7, 2, 0);
+    registry.record(new, later, 16, (0, 0), 0, true, false, false);
+    assert!(registry.wants_first_write_probe(new, later + 1, |_| true));
+}
+
+#[test]
 fn first_write_budget_rotates_and_resumes() {
     let mut budget = FirstWriteProbeBudget::new();
     budget.limit = Some(2);
@@ -2415,6 +2511,34 @@ fn uav_watch_rescans_are_bounded_per_frame() {
     assert_eq!(scans.get(), 4);
     // ...and the next frame resumes scanning.
     assert_eq!(ask(&mut registry, 5, 1), vec![5]);
+}
+
+#[test]
+fn descriptor_direct_cache_handles_collisions_compaction_and_replacement() {
+    let count = MAX_COM_DESCRIPTORS_PER_HEAP;
+    let mut slots = DescriptorSlots::new(count).unwrap();
+    let other = (1..4096).find(|&i| descriptor_bucket(i) == 0).unwrap();
+    let view = Descriptor::NullSrv {
+        dimension: SrvDimension::Texture2D,
+        format: 28,
+    };
+    slots.set(0, Some(Descriptor::NullCbv)).unwrap();
+    slots.set(other, Some(view)).unwrap();
+    for _ in 0..2 {
+        assert!(matches!(slots.get(0), Some(Descriptor::NullCbv)));
+        assert!(matches!(slots.get(other), Some(Descriptor::NullSrv { .. })));
+    }
+    slots.set(0, None).unwrap();
+    assert!(slots.get(0).is_none());
+    assert!(matches!(slots.get(other), Some(Descriptor::NullSrv { .. })));
+    slots.set(other, Some(Descriptor::NullCbv)).unwrap();
+    assert!(matches!(slots.get(other), Some(Descriptor::NullCbv)));
+    slots.set(other, None).unwrap();
+    assert!(slots.get(other).is_none());
+    slots.set(other, Some(view)).unwrap();
+    assert!(matches!(slots.get(other), Some(Descriptor::NullSrv { .. })));
+    drop(slots);
+    assert!(DescriptorSlots::new(count).unwrap().get(other).is_none());
 }
 
 #[test]
@@ -4119,6 +4243,10 @@ pub(crate) fn encode_xenora_buffer_srv_record(
 
 const DESCRIPTORS_PER_PAGE: usize = 4096;
 
+fn descriptor_bucket(index: usize) -> usize {
+    ((index as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as usize
+}
+
 // One-based offsets let a zero-filled page represent vacant slots. Only
 // populated descriptors occupy space in the packed vector.
 #[derive(Default)]
@@ -4165,6 +4293,9 @@ enum DescriptorSlots {
     Sparse {
         len: usize,
         pages: Vec<DescriptorPage>,
+        // One-based packed offsets, owned by this heap. A collision or
+        // swap_remove can only miss: always verify the full logical index.
+        direct: Vec<std::sync::atomic::AtomicU16>,
     },
 }
 
@@ -4187,7 +4318,11 @@ impl DescriptorSlots {
             pages.try_reserve_exact(count)
                 .map_err(|_| GraphicsError::Unsupported("descriptor heap allocation failed"))?;
             pages.resize_with(count, DescriptorPage::default);
-            return Ok(Self::Sparse { len, pages });
+            let mut direct = Vec::new();
+            direct.try_reserve_exact(256)
+                .map_err(|_| GraphicsError::Unsupported("descriptor heap allocation failed"))?;
+            direct.resize_with(256, std::sync::atomic::AtomicU16::default);
+            return Ok(Self::Sparse { len, pages, direct });
         }
         let mut slots = Vec::new();
         // Keep this exact message: the D3D12 heap service matches it to
@@ -4212,10 +4347,19 @@ impl DescriptorSlots {
         }
         match self {
             Self::Dense(slots) => slots[index],
-            Self::Sparse { pages, .. } => {
+            Self::Sparse { pages, direct, .. } => {
                 let page = &pages[index / DESCRIPTORS_PER_PAGE];
+                let bucket = &direct[descriptor_bucket(index)];
+                let cached = bucket.load(std::sync::atomic::Ordering::Relaxed);
+                if let Some(&(tag, view)) = page.entries.get(usize::from(cached).wrapping_sub(1))
+                    && tag == index
+                {
+                    return Some(view);
+                }
                 let offset = *page.offsets.get(index % DESCRIPTORS_PER_PAGE)?;
-                Some(page.entries[usize::from(offset).checked_sub(1)?].1)
+                let view = page.entries[usize::from(offset).checked_sub(1)?].1;
+                bucket.store(offset, std::sync::atomic::Ordering::Relaxed);
+                Some(view)
             }
         }
     }
@@ -4227,7 +4371,14 @@ impl DescriptorSlots {
         DESCRIPTOR_SLOT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         match self {
             Self::Dense(slots) => slots[index] = value,
-            Self::Sparse { pages, .. } => pages[index / DESCRIPTORS_PER_PAGE].set(index, value)?,
+            Self::Sparse { pages, direct, .. } => {
+                let page = &mut pages[index / DESCRIPTORS_PER_PAGE];
+                *direct[descriptor_bucket(index)].get_mut() = 0;
+                if value.is_none() && let Some(&(tail, _)) = page.entries.last() {
+                    *direct[descriptor_bucket(tail)].get_mut() = 0;
+                }
+                page.set(index, value)?;
+            }
         }
         Ok(())
     }

@@ -163,7 +163,7 @@ impl NativeCompute {
             let identity = library_identity(DEPTH_SOURCE, &options);
             let library_id = match &identity {
                 LibraryIdentity::Hashed(id) => Some(*id),
-                LibraryIdentity::Text(_) => None,
+                LibraryIdentity::Text(_) | LibraryIdentity::Air(_) => None,
             };
             let vertex = self.function_for_library(&library, library_id, "depth_vertex")?;
             let depth_format = if pass.clear_depth.is_some() {

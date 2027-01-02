@@ -377,6 +377,25 @@ fn batch_submission_matches_individual_word_results() {
 }
 
 #[test]
+fn one_batch_barrier_orders_two_interleaved_slots() {
+    let context = context();
+    let write = fixture("output[0] = input[0];");
+    let update = fixture("output[0] += input[0];");
+    let commands = [
+        (write.as_str(), "fixture", &[3_u32][..], 0),
+        (write.as_str(), "fixture", &[5][..], 1),
+        (update.as_str(), "fixture", &[11][..], 0),
+        (update.as_str(), "fixture", &[13][..], 1),
+    ];
+    let profiles = native(context.wait_batch(native(context.submit_words_batch(&commands))));
+    assert_eq!(context.last_batch_barriers(), 1);
+    assert_eq!(profiles.len(), 4);
+    for (profile, expected) in profiles.iter().zip([14, 18, 14, 18]) {
+        assert_eq!(profile.output, [expected]);
+    }
+}
+
+#[test]
 fn batch_barrier_orders_shared_output_slot() {
     let context = context();
     let write = fixture("output[0] = input[0];");

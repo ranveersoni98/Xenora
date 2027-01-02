@@ -22,9 +22,9 @@ use objc2::sel;
 use objc2_foundation::{NSRange, NSString};
 use objc2_metal::{
     MTLAllocation, MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandEncoder,
-    MTLCommandQueue, MTLDevice, MTLHeap, MTLHeapDescriptor, MTLHeapType, MTLLibrary, MTLOrigin,
-    MTLPixelFormat, MTLPurgeableState, MTLRegion, MTLResidencySet, MTLResidencySetDescriptor,
-    MTLResource, MTLResourceOptions, MTLSize, MTLStorageMode, MTLTexture, MTLTextureDescriptor,
+    MTLCommandQueue, MTLDevice, MTLHeap, MTLHeapDescriptor, MTLHeapType, MTLOrigin, MTLPixelFormat,
+    MTLPurgeableState, MTLRegion, MTLResidencySet, MTLResidencySetDescriptor, MTLResource,
+    MTLResourceOptions, MTLSize, MTLStorageMode, MTLTexture, MTLTextureDescriptor,
     MTLTextureSwizzle, MTLTextureSwizzleChannels, MTLTextureUsage,
 };
 use xenora_texture::{

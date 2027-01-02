@@ -131,12 +131,14 @@ struct LiveGuestDisplayView: View {
                     .disabled(telemetry.samples.isEmpty)
                 Toggle("Performance", isOn: $showPerformanceOverlay)
                     .toggleStyle(.checkbox)
-                GuestDisplayMenu()
             }
-            Text(statusLine)
-                .font(.callout)
-                .foregroundStyle(statusColor)
-                .lineLimit(2)
+            HStack {
+                GuestDisplayMenu()
+                Text(statusLine)
+                    .font(.callout)
+                    .foregroundStyle(statusColor)
+                    .lineLimit(2)
+            }
             if let screenshotMessage {
                 Text(screenshotMessage)
                     .font(.caption)
@@ -314,7 +316,7 @@ struct LiveGuestDisplayView: View {
                         GridRow { Text("Frame hash").foregroundStyle(.secondary); Text(String(frame.digestHex.prefix(24)) + "…").monospaced() }
                     }
                     if let controller = model.controller {
-                        GridRow { Text("Controller").foregroundStyle(.secondary); Text(controller.name) }
+                        GridRow { Text("Controller").foregroundStyle(.secondary); Text("\(controller.name) · D-pad/left stick and A/B only") }
                     }
                 }
                 .font(.caption)

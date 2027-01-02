@@ -155,6 +155,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1e0e367e4e7da84520dedcac1901e4da967309406d1e51017ae1abfb97adbd38"
 dependencies = [
  "bitflags",
+ "block2",
  "objc2",
 ]
 
@@ -432,6 +433,7 @@ checksum = "a0125f776a10d00af4152d74616409f0d4a2053a6f57fa5b7d6aa2854ac04794"
 dependencies = [
  "bitflags",
  "block2",
+ "dispatch2",
  "objc2",
  "objc2-core-foundation",
  "objc2-foundation",
@@ -877,12 +879,14 @@ dependencies = [
  "hmac",
  "libc",
  "md-5",
+ "opus-pure",
  "p256",
  "sha1",
  "sha2",
  "xenora-audio",
  "xenora-compress",
  "xenora-frame",
+ "xenora-media",
  "xenora-metal",
  "xenora-profile",
  "xenora-save",
@@ -904,6 +908,7 @@ name = "xenora-metal"
 version = "0.1.0"
 dependencies = [
  "block2",
+ "dispatch2",
  "objc2",
  "objc2-core-foundation",
  "objc2-foundation",

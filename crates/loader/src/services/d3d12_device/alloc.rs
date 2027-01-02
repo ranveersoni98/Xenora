@@ -19,11 +19,8 @@ fn dxgi_bytes_per_texel(fmt: u32) -> u64 {
 // Allocation metadata only: this does not define intra-block addressing.
 fn tiled_volume_allocation(raw: &[u8; 56]) -> Option<(u64, u64)> {
     let [bw, bh, bd] = match read32(raw, 32) {
-        62 => [16, 16, 16],
-        57 => [8, 16, 16],
-        34 | 42 => [8, 16, 8],
         10 => [8, 8, 8],
-        _ => return None,
+        fmt => crate::graphics::tiled_view_block(fmt)?,
     };
     if read32(raw, 0) != 4
         || !matches!(read64(raw, 8), 0 | 4096)

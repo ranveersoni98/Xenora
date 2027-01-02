@@ -8,12 +8,28 @@ exact revision and known limitations.
 
 ### Added
 
+- Added an experimental guest memory alias path and an opt-in motion reprojection pass for two intermediate frames. Native validation and guest integration remain outstanding.
+- The launcher reports refresh ranges and memory estimates. A CPU benchmark comparison tool checks paired measurements.
+
+- With presentation tracing enabled, `XENORA_LATE_FRAME_DIR` selects an absolute directory for up to four distinct nonblack, varied pixel samples after frame 120. These are loader pixels before window composition.
+
+- Added an sRGB-encoding present pipeline variant (`xenora_present_fragment_srgb`) in `xenora-metal` for `_sRGB` source textures rendered into non-sRGB drawables. The existing non-sRGB `RGBA8Unorm`/`BGRA8Unorm` path is unchanged.
+
+### Fixed
+
+- Depth, indexed and blend pipeline handling now accounts for AIR library identities.
+
+### Added
+
+- Single-level R11G11B10_FLOAT and RGBA8_UNORM volumes share the 32-bit tiled volume sizing, placement, descriptor and release checks. Shader execution for these views is still unsupported.
+- Experimental graphics AIR now supports a subset of vertex and fragment programs. Two local native Metal tests passed, including synthetic readback against the Metal Shading Language reference. This does not verify guest rendering.
+
 - Profile resolution and launch can write deterministic TOML manifests with `--manifest`. The frame comparison tool accepts timestamped XPF1 captures and checks their digests before measuring frames.
 
 - The app estimates fullscreen drawable memory by display, reports refresh ranges, maps DualSense touchpad clicks to Back, and exposes a local Doctor report. Active variable refresh and physical controller behavior remain unverified.
 - Added an ordered encoding coordinator and indirect argument validation, compaction and ring allocation components. Prepared submission and indirect replay integration remain incomplete.
 
-- The media crate decodes bounded mono and stereo Opus packets to signed 16-bit samples. Guest audio queue integration remains outstanding.
+- The media crate decodes bounded mono and stereo Opus packets. The guest XApu queue supports packet windows, pitch conversion and planar or interleaved output. Hardware equivalence remains unverified.
 - `xenora profiles resolve` previews layered settings with deterministic hashes and optional strict key validation. `xenora profiles launch [options] -- [run options]` applies them before runtime initialization.
 - Experimental AIR compute lowering adds saturating conversions, half packing, half min/max and grid-index rematerialization. Graphics AIR and native device validation remain outstanding.
 
@@ -47,6 +63,10 @@ exact revision and known limitations.
 - Device-backed builders record a provisional 80-byte batch format for float3 triangles (including 16- and 32-bit indices) and simple instances in guest-backed buffers. Queue execution reads live geometry, waits for Metal completion and retains the native structures. CPU tests cover descriptor rejection, index bounds and transform packing. Guest shader traversal and independent acceptance remain pending.
 
 ### Changed
+
+- The Metal frame encoder groups eligible non-indexed draws for indirect replay and combines adjacent color and depth clears with the following pass. Added explicit Metal 4 compute pipeline script capture and shared byte-range tracking for uploads.
+
+- Sparse descriptor heaps cache 256 recent lookup offsets and validate the slot on each hit. Cold texture probes back off between checks, and shared guest writes use dirty bitmaps to select resources for epoch updates.
 
 - Texture first-write probe budgets now belong to individual graphics contexts. Interleaving contexts no longer restarts a frame's probe rotation.
 

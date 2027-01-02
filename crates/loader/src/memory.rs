@@ -1670,6 +1670,10 @@ include!("memory_parts/heap.rs");
 
 include!("memory_parts/access.rs");
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[path = "memory_parts/stitch.rs"]
+mod stitch;
+
 include!("memory_parts/virtual.rs");
 
 include!("memory_parts/tests.rs");

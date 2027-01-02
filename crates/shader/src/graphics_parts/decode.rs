@@ -799,7 +799,7 @@ pub fn compile_graphics_with_stage_abi_and_enabled_color_targets(
             vertex_abi,
             pixel_abi,
             enabled_color_targets,
-        )
+        ).map(|linked| linked.reference)
     })
 }
 
@@ -877,6 +877,14 @@ fn push_graphics_abi_cache_key(abi: &GraphicsAbi, key: &mut Vec<u8>) {
     }
 }
 
+struct LinkedGraphics {
+    reference: CompiledShader,
+    vertex: StageIr,
+    pixel: StageIr,
+    flat_attributes: u16,
+    split_attribute: Option<u8>,
+}
+
 fn compile_graphics_with_stage_abi_and_enabled_color_targets_uncached(
     architecture: Architecture,
     vertex: &[u8],
@@ -884,7 +892,7 @@ fn compile_graphics_with_stage_abi_and_enabled_color_targets_uncached(
     vertex_abi: &GraphicsAbi,
     pixel_abi: &GraphicsAbi,
     enabled_color_targets: Option<u8>,
-) -> Result<CompiledShader, CompileError> {
+) -> Result<LinkedGraphics, CompileError> {
     validate_graphics_abi(vertex_abi)?;
     validate_graphics_abi(pixel_abi)?;
     for cb in &pixel_abi.constant_buffers {
@@ -1353,13 +1361,14 @@ fn compile_graphics_with_stage_abi_and_enabled_color_targets_uncached(
         .collect();
     used_sampler_slots.sort_unstable();
     used_sampler_slots.dedup();
-    Ok(CompiledShader {
+    let reference = CompiledShader {
         disassembly: disassembly.into(),
         ir: ir.into(),
         msl: msl.into(),
         compute_output: None,
         used_sampler_slots,
-    })
+    };
+    Ok(LinkedGraphics { reference, vertex, pixel, flat_attributes, split_attribute })
 }
 
 /// Offset of `CB_SHADER_MASK` within a pixel stage's stage-data slice. The

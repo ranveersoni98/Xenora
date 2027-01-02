@@ -39,9 +39,21 @@ fn expected(format: C, red: bool) -> Vec<u8> {
         }
         C::R8Unorm => vec![if red { 255 } else { 0 }],
         C::A8Unorm => vec![255],
-        C::Rg8Unorm => if red { vec![255, 0] } else { vec![0, 255] },
+        C::Rg8Unorm => {
+            if red {
+                vec![255, 0]
+            } else {
+                vec![0, 255]
+            }
+        }
         C::R16Float => vec![0, if red { 60 } else { 0 }],
-        C::Rg16Float => if red { vec![0, 60, 0, 0] } else { vec![0, 0, 0, 60] },
+        C::Rg16Float => {
+            if red {
+                vec![0, 60, 0, 0]
+            } else {
+                vec![0, 0, 0, 60]
+            }
+        }
         C::Rgba16Float => {
             if red {
                 vec![0, 60, 0, 0, 0, 0, 0, 60]

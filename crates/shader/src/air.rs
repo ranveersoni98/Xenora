@@ -3,10 +3,11 @@
 //! one-dimensional grid, distinct input/output buffers, groups of at most 64.
 //! The caller must probe library and pipeline creation before enabling this path.
 
-mod bitcode;
+pub(crate) mod bitcode;
+pub use crate::graphics::direct as graphics;
 pub mod half;
 pub mod prebuild;
-mod words;
+pub(crate) mod words;
 
 use super::{
     Architecture, Binary, BufferLoadWidth, BufferStoreWidth, CompileError, CompileOptions,
@@ -134,7 +135,11 @@ fn opcode(kind: VectorBinary) -> Option<u64> {
 }
 
 fn wrap(raw: &[u8]) -> Vec<u8> {
-    // Single kernel, no public/private reflection payloads. The hash covers
+    wrap_stage(raw, ENTRY_POINT, 2)
+}
+
+pub(crate) fn wrap_stage(raw: &[u8], entry: &str, stage: u8) -> Vec<u8> {
+    // Single function, no public/private reflection payloads. The hash covers
     // the LLVM wrapper and all alignment padding, unlike the raw size field.
     let mut body = Vec::new();
     for word in [0x0b17_c0de, 0, 20, raw.len() as u32, u32::MAX] {
@@ -149,8 +154,8 @@ fn wrap(raw: &[u8]) -> Vec<u8> {
         tags.extend((data.len() as u16).to_le_bytes());
         tags.extend_from_slice(data);
     };
-    tag(b"NAME", format!("{ENTRY_POINT}\0").as_bytes());
-    tag(b"TYPE", &[2]);
+    tag(b"NAME", format!("{entry}\0").as_bytes());
+    tag(b"TYPE", &[stage]);
     tag(b"HASH", &Sha256::digest(&body));
     tag(b"MDSZ", &size.to_le_bytes());
     tag(b"OFFT", &[0; 24]);

@@ -146,6 +146,35 @@ fn flat(x: f32, y: f32, colour: [f32; 4]) -> Corner {
 }
 
 #[test]
+fn indirect_ranges_replay_in_order_and_stop_at_constant_changes() {
+    use xenora_metal::indirect_commands::DEFAULT_INDIRECT_DRAW_THRESHOLD as N;
+    let mut gpu = metal();
+    let mut corners = Vec::new();
+    for color in [[1., 0., 0., 1.], [0., 1., 0., 1.]] {
+        corners.extend([
+            flat(-1., -1., color),
+            flat(3., -1., color),
+            flat(-1., 3., color),
+        ]);
+    }
+    let mut base = draw(8, 8, &corners);
+    base.elements = Elements::Range { first: 0, count: 3 };
+    let mut draws = vec![base; N];
+    draws[N - 1].elements = Elements::Range { first: 3, count: 3 };
+    let mut changed = draws[N - 1].clone();
+    changed.pixel_constants = constants(&[0., 0., 0., 1.]);
+    draws.push(changed);
+    assert_eq!(
+        render(&mut gpu, 8, 8, draws.clone()),
+        [0, 0, 0, 255].repeat(64)
+    );
+    assert_eq!(gpu.indirect_draw_count(), N);
+    draws.pop();
+    assert_eq!(render(&mut gpu, 8, 8, draws), [0, 255, 0, 255].repeat(64));
+    assert_eq!(gpu.indirect_draw_count(), 2 * N);
+}
+
+#[test]
 fn a_shared_diagonal_follows_the_top_left_rule_on_the_gpu() {
     let red = [1.0, 0.0, 0.0, 1.0];
     let green = [0.0, 1.0, 0.0, 1.0];
@@ -738,7 +767,9 @@ fn depth_tested_instances_match_the_reference_at_720p() {
         },
     ];
     let expected = passes(&mut SoftwareBackend::new(), &textures, &ops);
-    let actual = passes(&mut metal(), &textures, &ops);
+    let mut gpu = metal();
+    let actual = passes(&mut gpu, &textures, &ops);
+    assert_eq!(gpu.last_render_encoder_count(), 1);
     // Interpolated channels within one step; pixels on an edge may differ in
     // coverage by the rasteriser's subpixel precision, so count them.
     let mut off = 0usize;

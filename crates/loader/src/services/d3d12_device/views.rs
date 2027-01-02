@@ -116,7 +116,7 @@ fn placed_volume_view(
         return Err("volume no longer backed");
     }
     let dest = CpuDescriptorHandle(dest);
-    if matches!(info.format, 34 | 42 | 57 | 62) {
+    if crate::graphics::tiled_view_block(info.format).is_some() {
         m.validate_access(base, size as usize, "read").map_err(|_| "unreadable tiled volume")?;
         let slices = if let Some(words) = uav {
             if words[2] != 0 || !m.can_write(base, size as usize) {

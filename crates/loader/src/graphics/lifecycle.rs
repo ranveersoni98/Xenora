@@ -187,10 +187,12 @@ impl GraphicsContext {
         }
         if refs.descriptors != refs.total()
             || !self.resources.get(&handle).is_some_and(|r|
-                r.guest_backing_addr.is_some() && (r.desc.dimension == ResourceDimension::Buffer
-                    || matches!((r.desc.dimension, r.dxgi_format),
-                        (ResourceDimension::Texture3D, 34 | 42 | 57 | 62)
-                        | (ResourceDimension::Texture1D, 41))))
+                r.guest_backing_addr.is_some() && match r.desc.dimension {
+                    ResourceDimension::Buffer => true,
+                    ResourceDimension::Texture3D => tiled_view_block(r.dxgi_format).is_some(),
+                    ResourceDimension::Texture1D => r.dxgi_format == 41,
+                    _ => false,
+                })
         {
             return Err(GraphicsError::ResourceLifetimeViolation);
         }

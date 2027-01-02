@@ -165,6 +165,7 @@ mod descriptors;
 mod lanczos;
 mod options;
 pub mod pacing;
+pub mod thirds;
 mod routing;
 mod spatial;
 #[cfg(test)]

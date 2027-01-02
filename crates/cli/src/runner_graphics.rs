@@ -972,6 +972,32 @@ fn present_dump_sequence(sequence: u64) -> bool {
     sequence <= 8 || sequence == 120
 }
 
+/// Keep at most four distinct late samples even when the window is offscreen.
+/// The source is the loader's pixel packet, not the composited desktop.
+#[derive(Default)]
+struct LateSamples(Vec<u64>);
+
+impl LateSamples {
+    fn admit(&mut self, hash: u64, varied: bool, nonblack: usize) -> bool {
+        if !varied || nonblack == 0 || self.0.len() >= 4 || self.0.contains(&hash) {
+            return false;
+        }
+        self.0.push(hash);
+        true
+    }
+}
+
+fn late_sample_dir(hash: u64, varied: bool, nonblack: usize) -> Option<&'static PathBuf> {
+    static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+    static SAMPLES: std::sync::Mutex<LateSamples> =
+        std::sync::Mutex::new(LateSamples(Vec::new()));
+    let dir = DIR.get_or_init(|| {
+        present_dump_dir_from_env(std::env::var_os("XENORA_LATE_FRAME_DIR").as_deref())
+            .filter(|path| path.is_absolute())
+    }).as_ref()?;
+    SAMPLES.lock().ok()?.admit(hash, varied, nonblack).then_some(dir)
+}
+
 /// Parse the `XENORA_DUMP_PRESENT_FRAMES` directory value: unset or
 /// empty disables dumping entirely; anything else is the directory
 /// dumps are written into (created on first dump). Pure so the
@@ -3369,9 +3395,12 @@ fn install_metal_backend(
             // the seam stats hash just computed, never recomputed.
             // A failed dump logs loudly and the present proceeds
             // unchanged — evidence collection must not break a present.
-            if present_dump_sequence(sequence)
-                && let Some(dir) = present_dump_dir()
-            {
+            let dump_dir = if present_dump_sequence(sequence) {
+                present_dump_dir()
+            } else {
+                late_sample_dir(hash, varied, nonblack)
+            };
+            if let Some(dir) = dump_dir {
                 match write_present_dump_ppm(dir, sequence, pixels, width, height) {
                     Ok(path) => eprintln!(
                         "[PHOENIX-PRESENT-DUMP] seq={sequence} path={} width={width} height={height} hash={hash:016x} varied={varied} nonblack_texels={nonblack} route={route:?}; RGBA8 pixels as-is, alpha stripped, rows top-to-bottom in stored order",
@@ -5045,6 +5074,20 @@ fn present_seam_stats_count_nonblack_rgb_texels() {
         present_seam_content_stats(&[]),
         (0xcbf29ce484222325, false, 0)
     );
+}
+
+#[cfg(test)]
+#[test]
+fn late_samples_skip_blank_and_duplicate_frames_and_stop_at_four() {
+    let mut samples = LateSamples::default();
+    assert!(!samples.admit(1, false, 0));
+    assert!(!samples.admit(1, true, 0));
+    assert!(!samples.admit(1, false, 100));
+    for hash in 1..=4 {
+        assert!(samples.admit(hash, true, 20));
+        assert!(!samples.admit(hash, true, 20));
+    }
+    assert!(!samples.admit(5, true, 20));
 }
 
 #[cfg(test)]

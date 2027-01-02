@@ -158,6 +158,22 @@ fragment float4 xenora_present_fragment(
 {
     return source.sample(samp, in.uv);
 }
+
+static float3 xenora_linear_to_srgb(float3 linear) {
+    float3 c = clamp(linear, 0.0f, 1.0f);
+    float3 low = c * 12.92f;
+    float3 high = 1.055f * pow(c, float3(1.0f / 2.4f)) - 0.055f;
+    return select(high, low, c <= 0.0031308f);
+}
+
+fragment float4 xenora_present_fragment_srgb(
+    PresentVarying in [[stage_in]],
+    texture2d<float> source [[texture(0)]],
+    sampler samp [[sampler(0)]])
+{
+    float4 c = source.sample(samp, in.uv);
+    return float4(xenora_linear_to_srgb(c.rgb), c.a);
+}
 ";
 
 /// Standard 16:9 native Metal presentation presets.
@@ -1306,10 +1322,19 @@ struct CachedSourceTexture {
 /// cached independently: asking for one format or filter never builds its
 /// siblings, and a failed build leaves only its own slot empty so the next
 /// request retries it.
+fn is_srgb_pixel_format(format: MTLPixelFormat) -> bool {
+    matches!(
+        format,
+        MTLPixelFormat::RGBA8Unorm_sRGB | MTLPixelFormat::BGRA8Unorm_sRGB
+    )
+}
+
 #[derive(Default)]
 struct PresentPipelines {
     pso_rgba8: Option<Retained<ProtocolObject<dyn MTLRenderPipelineState>>>,
     pso_bgra8: Option<Retained<ProtocolObject<dyn MTLRenderPipelineState>>>,
+    pso_rgba8_srgb: Option<Retained<ProtocolObject<dyn MTLRenderPipelineState>>>,
+    pso_bgra8_srgb: Option<Retained<ProtocolObject<dyn MTLRenderPipelineState>>>,
     sampler_nearest: Option<MetalSampler>,
     sampler_bilinear: Option<MetalSampler>,
     /// Cached quad render-pass descriptor, configured on first demand
@@ -1325,20 +1350,26 @@ impl PresentPipelines {
     fn pso(
         &self,
         format: MTLPixelFormat,
+        encode_srgb: bool,
     ) -> Option<&Retained<ProtocolObject<dyn MTLRenderPipelineState>>> {
-        match format {
-            LAYER_PIXEL_FORMAT => self.pso_bgra8.as_ref(),
-            _ => self.pso_rgba8.as_ref(),
+        match (format, encode_srgb) {
+            (LAYER_PIXEL_FORMAT, false) => self.pso_bgra8.as_ref(),
+            (LAYER_PIXEL_FORMAT, true) => self.pso_bgra8_srgb.as_ref(),
+            (_, false) => self.pso_rgba8.as_ref(),
+            (_, true) => self.pso_rgba8_srgb.as_ref(),
         }
     }
 
     fn pso_slot(
         &mut self,
         format: MTLPixelFormat,
+        encode_srgb: bool,
     ) -> &mut Option<Retained<ProtocolObject<dyn MTLRenderPipelineState>>> {
-        match format {
-            LAYER_PIXEL_FORMAT => &mut self.pso_bgra8,
-            _ => &mut self.pso_rgba8,
+        match (format, encode_srgb) {
+            (LAYER_PIXEL_FORMAT, false) => &mut self.pso_bgra8,
+            (LAYER_PIXEL_FORMAT, true) => &mut self.pso_bgra8_srgb,
+            (_, false) => &mut self.pso_rgba8,
+            (_, true) => &mut self.pso_rgba8_srgb,
         }
     }
 
@@ -2373,14 +2404,20 @@ impl MetalPresenter {
         &mut self,
         format: MTLPixelFormat,
         filter: UpscaleFilter,
+        encode_srgb: bool,
     ) -> Result<&PresentPipelines, MetalError> {
-        if self.pipelines.pso(format).is_none() {
+        if self.pipelines.pso(format, encode_srgb).is_none() {
             let device = &self.device;
-            get_or_try_init(self.pipelines.pso_slot(format), || {
+            get_or_try_init(self.pipelines.pso_slot(format, encode_srgb), || {
                 let options = compile_options()?;
                 let library = compile_static_library(device, PRESENT_SHADER_SOURCE, &options)?;
                 let vertex = find_function(&library, "xenora_present_vertex")?;
-                let fragment = find_function(&library, "xenora_present_fragment")?;
+                let fragment_name = if encode_srgb {
+                    "xenora_present_fragment_srgb"
+                } else {
+                    "xenora_present_fragment"
+                };
+                let fragment = find_function(&library, fragment_name)?;
                 build_present_pso(device, &vertex, &fragment, format)
             })?;
         }
@@ -3458,8 +3495,14 @@ impl PresentFrame<'_> {
         target_extent: (usize, usize),
     ) -> Result<PresentationStageDesc, MetalError> {
         let target_format = self.texture.pixelFormat();
-        let pipelines = self.presenter.ensure_present_quad(target_format, filter)?;
-        let pso = pipelines.pso(target_format).expect("ensured above");
+        let encode_srgb = is_srgb_pixel_format(sampled_texture.pixelFormat())
+            && !is_srgb_pixel_format(target_format);
+        let pipelines = self
+            .presenter
+            .ensure_present_quad(target_format, filter, encode_srgb)?;
+        let pso = pipelines
+            .pso(target_format, encode_srgb)
+            .expect("ensured above");
         let sampler = pipelines.sampler(filter).expect("ensured above").raw();
 
         autoreleasepool(|_| {
@@ -5594,7 +5637,7 @@ mod tests {
 
         let cold = Instant::now();
         presenter
-            .ensure_present_quad(PRESENT_PIXEL_FORMAT, UpscaleFilter::Nearest)
+            .ensure_present_quad(PRESENT_PIXEL_FORMAT, UpscaleFilter::Nearest, false)
             .unwrap();
         let cold = cold.elapsed();
         // Exactly the requested format and filter exist; no sibling variant.
@@ -5613,7 +5656,7 @@ mod tests {
         let nearest = presenter.pipelines.sampler_nearest.as_ref().unwrap() as *const MetalSampler;
         let warm = Instant::now();
         presenter
-            .ensure_present_quad(PRESENT_PIXEL_FORMAT, UpscaleFilter::Nearest)
+            .ensure_present_quad(PRESENT_PIXEL_FORMAT, UpscaleFilter::Nearest, false)
             .unwrap();
         let warm = warm.elapsed();
         assert_eq!(
@@ -5629,7 +5672,7 @@ mod tests {
 
         // A different format creates only that missing PSO.
         presenter
-            .ensure_present_quad(LAYER_PIXEL_FORMAT, UpscaleFilter::Nearest)
+            .ensure_present_quad(LAYER_PIXEL_FORMAT, UpscaleFilter::Nearest, false)
             .unwrap();
         assert!(presenter.pipelines.pso_bgra8.is_some());
         assert!(
@@ -5639,7 +5682,7 @@ mod tests {
 
         // A different filter creates only that missing sampler.
         presenter
-            .ensure_present_quad(LAYER_PIXEL_FORMAT, UpscaleFilter::Bilinear)
+            .ensure_present_quad(LAYER_PIXEL_FORMAT, UpscaleFilter::Bilinear, false)
             .unwrap();
         assert!(presenter.pipelines.sampler_bilinear.is_some());
         let allocated_after = gpu.device().currentAllocatedSize();
@@ -5678,7 +5721,7 @@ mod tests {
         let mut prebuilt = gpu.new_headless_presenter(8, 4).unwrap();
         // Build the unrelated bilinear sampler before the nearest present.
         prebuilt
-            .ensure_present_quad(PRESENT_PIXEL_FORMAT, UpscaleFilter::Bilinear)
+            .ensure_present_quad(PRESENT_PIXEL_FORMAT, UpscaleFilter::Bilinear, false)
             .unwrap();
         let prebuilt_pixels = render(&mut prebuilt);
 
@@ -5718,7 +5761,11 @@ mod tests {
             "the cache must hand back the same compiled library"
         );
         let names = first.functionNames();
-        for entry in ["xenora_present_vertex", "xenora_present_fragment"] {
+        for entry in [
+            "xenora_present_vertex",
+            "xenora_present_fragment",
+            "xenora_present_fragment_srgb",
+        ] {
             assert!(
                 names.iter().any(|name| name.to_string() == entry),
                 "{entry} must exist in the shared library"
@@ -5730,6 +5777,15 @@ mod tests {
             "present library: cold={cold:?} warm={warm:?} shared_functions={}",
             names.len()
         );
+    }
+
+    #[test]
+    fn is_srgb_pixel_format_matches_only_srgb_variants() {
+        assert!(is_srgb_pixel_format(MTLPixelFormat::RGBA8Unorm_sRGB));
+        assert!(is_srgb_pixel_format(MTLPixelFormat::BGRA8Unorm_sRGB));
+        assert!(!is_srgb_pixel_format(MTLPixelFormat::RGBA8Unorm));
+        assert!(!is_srgb_pixel_format(MTLPixelFormat::BGRA8Unorm));
+        assert!(!is_srgb_pixel_format(MTLPixelFormat::RGBA16Float));
     }
 
     #[test]

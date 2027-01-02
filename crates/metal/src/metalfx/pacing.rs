@@ -85,6 +85,11 @@ impl<T> Default for PresentQueue<T> {
 }
 
 impl<T> PresentQueue<T> {
+    /// Check before allocating or encoding another pair of generated frames.
+    pub fn is_full(&self) -> bool {
+        self.batches.len() == 2
+    }
+
     /// Flush pending pictures on discontinuities, resize or mode changes.
     pub fn reset(&mut self) {
         self.batches.clear();
@@ -99,7 +104,7 @@ impl<T> PresentQueue<T> {
         interval: Duration,
         pictures: Pictures<T>,
     ) -> Result<(), Pictures<T>> {
-        if self.batches.len() == 2 {
+        if self.is_full() {
             return Err(pictures);
         }
         let interval = interval.clamp(Duration::from_millis(4), Duration::from_millis(125));

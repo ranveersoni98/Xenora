@@ -221,6 +221,8 @@ pub struct MetalFrameBackend {
     samplers: Vec<MetalSampler>,
     cache: PipelineCacheStats,
     last_render_encoders: usize,
+    indirect_supported: bool,
+    indirect_draws: usize,
     prewarm: bool,
     history: Option<history::History>,
 }
@@ -274,7 +276,7 @@ fn upload_run(ops: &[Op], id: u64, mut region: Region, row: usize) -> (Region, u
     {
         return (region, 1);
     }
-    let mut ranges = Vec::<std::ops::Range<usize>>::new();
+    let mut ranges = crate::ranges::Ranges::new();
     let mut count = 1;
     for (i, op) in ops.iter().take(64).enumerate() {
         let Op::UploadTexture {
@@ -289,15 +291,9 @@ fn upload_run(ops: &[Op], id: u64, mut region: Region, row: usize) -> (Region, u
             break;
         }
         let start = r.y as usize * row;
-        let mut span = start..start + bytes.len();
-        let first = ranges.partition_point(|old| old.end < span.start);
-        while first < ranges.len() && ranges[first].start <= span.end {
-            let old = ranges.remove(first);
-            span.start = span.start.min(old.start);
-            span.end = span.end.max(old.end);
-        }
-        ranges.insert(first, span);
-        if let [whole] = ranges.as_slice() {
+        ranges.insert(start, start + bytes.len(), 0);
+        if let &[(from, to)] = ranges.as_slice() {
+            let whole = from..to;
             // Never turn several small allocations into one oversized blit.
             if whole.len() > MAX_POOLED_UPLOAD_BYTES {
                 break;
@@ -555,6 +551,8 @@ impl MetalFrameBackend {
             let options = compile_options()?;
             let library = compile_static_library(&device, PROGRAMS, &options)?;
             Ok(Self {
+                indirect_supported: device.supportsFamily(objc2_metal::MTLGPUFamily::Apple7),
+                indirect_draws: 0,
                 device,
                 timeline,
                 library,
@@ -608,6 +606,11 @@ impl MetalFrameBackend {
         self.last_render_encoders
     }
 
+    /// Cumulative draws encoded through indirect command buffers, before commit.
+    pub fn indirect_draw_count(&self) -> usize {
+        self.indirect_draws
+    }
+
     /// Compile frame pipelines at explicit creation time instead of first use.
     pub fn set_pipeline_prewarming(&mut self, enabled: bool) {
         self.prewarm = enabled;
@@ -649,6 +652,40 @@ impl MetalFrameBackend {
             // Planes a depth clear does not name keep a load action.
             let mut color_clear = None;
             let mut depth_clear = None;
+            // A pair of independent clears can share the next encoder in
+            // either order. Require both destinations to match that pass.
+            if let [
+                a,
+                b,
+                Op::RenderPass {
+                    color: Some(c),
+                    depth: Some(d),
+                    ..
+                },
+                ..,
+            ] = ops
+                && let (
+                    Op::ClearColor {
+                        id: color_id,
+                        color,
+                    },
+                    Op::ClearDepthStencil {
+                        id: depth_id,
+                        depth,
+                        stencil,
+                    },
+                ) = if matches!(a, Op::ClearColor { .. }) {
+                    (a, b)
+                } else {
+                    (b, a)
+                }
+                && color_id == c
+                && depth_id == d
+            {
+                color_clear = Some(*color);
+                depth_clear = Some((*depth, *stencil));
+                ops = &ops[2..];
+            }
             if let (
                 Op::ClearColor { id, color },
                 Some(Op::RenderPass {
@@ -883,6 +920,7 @@ impl MetalFrameBackend {
                 .ok_or_else(|| failed("newFunctionWithName"))
         };
         let descriptor = MTLRenderPipelineDescriptor::new();
+        descriptor.setSupportIndirectCommandBuffers(self.indirect_supported);
         descriptor.setVertexFunction(Some(&*function("xenora_frame_vertex")?));
         if let Some(format) = desc.color_format {
             let fragment = match desc.program {
@@ -1232,9 +1270,17 @@ impl MetalFrameBackend {
             let Op::RenderPass { draws, .. } = op else {
                 return Err(FrameError::Invalid("non-render operation in render pass"));
             };
-            draws
-                .iter()
-                .try_for_each(|draw| self.encode_draw(&encoder, extent, draw))
+            let mut remaining = draws.as_slice();
+            while let Some(first) = remaining.first() {
+                let count = if self.indirect_supported {
+                    indirect_run(remaining)
+                } else {
+                    1
+                };
+                self.encode_draw(&encoder, extent, first, &remaining[1..count])?;
+                remaining = &remaining[count..];
+            }
+            Ok(())
         });
         // An encoder must end even when a draw failed.
         encoder.endEncoding();
@@ -1246,6 +1292,7 @@ impl MetalFrameBackend {
         encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
         desc: TextureDesc,
         draw: &Draw,
+        followers: &[Draw],
     ) -> Result<(), FrameError> {
         let pipeline = self.pipeline(draw.pipeline, false)?;
         let depth_state = draw
@@ -1346,6 +1393,11 @@ impl MetalFrameBackend {
             if let Some(texture) = &occluders {
                 encoder.setFragmentTexture_atIndex(Some(texture), 1);
             }
+            if !followers.is_empty() {
+                replay_ranges(&self.device, encoder, draw, followers)?;
+                self.indirect_draws = self.indirect_draws.saturating_add(1 + followers.len());
+                return Ok(());
+            }
             match (&draw.elements, &indices) {
                 (Elements::Range { first, .. }, _) => {
                     encoder.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
@@ -1373,6 +1425,92 @@ impl MetalFrameBackend {
         }
         Ok(())
     }
+}
+
+// Shared storage identity avoids comparing arbitrarily large vertex snapshots.
+// Constants are bounded and frequently captured separately for each draw.
+fn indirect_run(draws: &[Draw]) -> usize {
+    use crate::indirect_commands::{DEFAULT_INDIRECT_DRAW_THRESHOLD, MAX_INDIRECT_COMMANDS};
+    let first = &draws[0];
+    if draws.len() < DEFAULT_INDIRECT_DRAW_THRESHOLD
+        || first.instances.is_some()
+        || !matches!(first.elements, Elements::Range { count: 3.., .. })
+    {
+        return 1;
+    }
+    let stream = &first.vertices.data;
+    let count = draws
+        .iter()
+        .take(MAX_INDIRECT_COMMANDS)
+        .take_while(|draw| {
+            let data = &draw.vertices.data;
+            matches!(draw.elements, Elements::Range { count: 3.., .. })
+                && draw.instances.is_none()
+                && draw.pipeline == first.pipeline
+                && draw.viewport == first.viewport
+                && draw.scissor == first.scissor
+                && draw.stencil_reference == first.stencil_reference
+                && draw.texture == first.texture
+                && draw.sampler == first.sampler
+                && draw.occluders == first.occluders
+                && draw.vertices.stride == first.vertices.stride
+                && data.offset == stream.offset
+                && data.len == stream.len
+                && Arc::ptr_eq(&data.bytes, &stream.bytes)
+                && draw.vertex_constants.as_slice() == first.vertex_constants.as_slice()
+                && draw.pixel_constants.as_slice() == first.pixel_constants.as_slice()
+        })
+        .count();
+    if count >= DEFAULT_INDIRECT_DRAW_THRESHOLD {
+        count
+    } else {
+        1
+    }
+}
+
+fn replay_ranges(
+    device: &ProtocolObject<dyn MTLDevice>,
+    encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+    first: &Draw,
+    followers: &[Draw],
+) -> Result<(), FrameError> {
+    use crate::indirect_commands::{
+        IcbDescriptorBuilder, IndirectBatch, IndirectCommand, IndirectCommandTypes, replay,
+    };
+    let draws = followers.len() + 1;
+    let descriptor = IcbDescriptorBuilder::new(draws)
+        .command_types(IndirectCommandTypes::DRAW)
+        .inherit_buffers(true)
+        .inherit_pipeline_state(true)
+        .build()
+        .map_err(|_| failed("indirect draw descriptor"))?;
+    let mut commands = Vec::with_capacity(draws);
+    for draw in std::iter::once(first).chain(followers) {
+        let Elements::Range { first, count } = draw.elements else {
+            return Err(failed("indexed draw in indirect range"));
+        };
+        commands.push(IndirectCommand::Draw {
+            vertex_start: first,
+            vertex_count: count / 3 * 3,
+            instance_count: draw.instance_count,
+            base_instance: draw.start_instance,
+        });
+    }
+    let batch = IndirectBatch {
+        descriptor,
+        commands,
+        draws,
+    };
+    let icb = replay::allocate_icb(
+        device,
+        &batch.descriptor,
+        MTLResourceOptions::StorageModeShared,
+    )
+    .ok_or_else(|| failed("newIndirectCommandBuffer"))?;
+    let recorded = replay::record_batch(&icb, &batch, MTLPrimitiveType::Triangle, |_| None)
+        .ok_or_else(|| failed("record indirect range"))?;
+    replay::execute_icb(encoder, &icb, recorded);
+    Ok(())
 }
 
 /// # Safety

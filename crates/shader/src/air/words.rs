@@ -79,7 +79,7 @@ struct Record {
     refs: &'static [usize],
 }
 
-pub(super) struct Body<'a> {
+pub(crate) struct Body<'a> {
     records: Vec<Record>,
     next: u64,
     constants: &'a BTreeMap<u32, u64>,
@@ -107,18 +107,18 @@ impl<'a> Body<'a> {
             self.pure.insert(key, id);
         }
         self.records.push(Record { code, args, refs });
-        self.next += u64::from(code != 44);
+        self.next += u64::from(!matches!(code, 10 | 44));
         id
     }
 
     /// Iterative postorder schedules each definition immediately before its
-    /// first consumer's subtree closes. Start at the single output store so
+    /// first consumer's subtree closes. Start at the single store or return so
     /// identities exposed during lowering cannot leave unused reads behind.
     /// The two buffers are disjoint and all preceding instructions are pure
     /// or nonvolatile loads. No scheduling across control or memory effects.
     pub fn schedule(mut self) -> Vec<(u64, Vec<u64>)> {
         let count = self.records.len();
-        debug_assert_eq!(self.records.last().map(|r| r.code), Some(44));
+        debug_assert!(matches!(self.records.last().map(|r| r.code), Some(10 | 44)));
         let base = self.next + 1 - count as u64;
         let mut ids = vec![0; count];
         let mut result: Vec<(u64, Vec<u64>)> = Vec::with_capacity(count);

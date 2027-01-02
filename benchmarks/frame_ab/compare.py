@@ -3,13 +3,64 @@
 import argparse
 from collections import deque
 import ctypes
+import hashlib
 import json
 import math
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import sys
+import tempfile
+
+
+def unpack_session(source, folder, ids):
+    """Decode xenora-pe-session --present output, including a warm-up frame."""
+    def take(size):
+        data = source.read(size)
+        if len(data) != size:
+            raise ValueError("truncated XPF1 capture")
+        return data
+
+    if take(9) != b"XPF1R\0\0\0\0":
+        raise ValueError("expected XPF1 ready")
+    previous = None
+    intervals = {}
+    for seq in range(1, ids.stop):
+        tag, length = struct.unpack("<cI", take(5))
+        if tag != b"F" or not 56 <= length <= 56 + 256 * 256 * 4:
+            raise ValueError("invalid XPF1 frame header")
+        number, width, height, timestamp, digest = struct.unpack("<QIIQ32s", take(56))
+        if (number != seq or not 1 <= min(width, height) <= max(width, height) <= 256
+                or length != 56 + width * height * 4):
+            raise ValueError("invalid XPF1 sequence or extent")
+        rgba = take(length - 56)
+        if hashlib.sha256(rgba).digest() != digest:
+            raise ValueError("XPF1 pixel digest mismatch")
+        if previous is not None and timestamp <= previous:
+            raise ValueError("non-increasing XPF1 supervisor time")
+        if seq in ids:
+            intervals[seq] = (timestamp - previous) / 1_000_000
+            rgb = bytearray(width * height * 3)
+            for channel in range(3):
+                rgb[channel::3] = rgba[channel::4]
+            header = f"P6\n{width} {height}\n255\n".encode()
+            (folder / f"present-seq{seq}.ppm").write_bytes(header + rgb)
+        previous = timestamp
+    if take(13) != struct.pack("<cIQ", b"D", 8, ids.stop - 1) or source.read(1):
+        raise ValueError("expected exact XPF1 completion count and EOF")
+    (folder / "present.json").write_text(json.dumps(intervals))
+
+
+def compare_sessions(a, b, ids, budget):
+    with tempfile.TemporaryDirectory() as root:
+        folders = [Path(root) / arm for arm in "AB"]
+        for path, folder in zip((a, b), folders):
+            folder.mkdir()
+            with path.open("rb") as source:
+                unpack_session(source, folder, ids)
+        return compare(*folders, ids, budget)
 
 
 def read_frame(path):
@@ -153,11 +204,19 @@ def collect(args):
             caches[k] = prepare_cache(seed, cache)
             env = dict(os.environ, XENORA_DUMP_PRESENT_FRAMES=str(folder),
                        XENORA_DBT_CACHE_DIR=str(cache / "dbt"),
+                       XENORA_BINARY_ARCHIVE_DIR=str(cache / "archive"),
                        XDG_CACHE_HOME=str(cache / "xdg"),
+                       FRAME_AB_MANIFEST=str(folder / "profile.toml"),
                        FRAME_AB_TRIAL=str(trial), FRAME_AB_ARM=k)
+            command = [getattr(args, k).resolve()]
             with (folder / "driver.log").open("wb") as log:
-                subprocess.run([getattr(args, k).resolve()], env=env, check=True,
-                               stdout=log, stderr=subprocess.STDOUT)
+                if args.xpf1:
+                    env.pop("XENORA_DUMP_PRESENT_FRAMES")
+                    folders[k] = folder / "present.xpf1"
+                    with folders[k].open("xb") as capture:
+                        subprocess.run(command, env=env, check=True, stdout=capture, stderr=log)
+                else:
+                    subprocess.run(command, env=env, check=True, stdout=log, stderr=subprocess.STDOUT)
         yield folders["A"], folders["B"], order, caches
 
 
@@ -171,7 +230,10 @@ def main():
     parser.add_argument("--out", type=Path, help="run executable drivers in AB/BA pairs")
     parser.add_argument("--pairs", type=int)
     parser.add_argument("--seed", type=Path)
+    parser.add_argument("--xpf1", action="store_true", help="use session --present streams")
     args = parser.parse_args()
+    if args.xpf1 and args.first < 2:
+        parser.error("XPF1 needs a preceding frame; use --first 2 or later")
     if args.first < 0 or args.frames < 3 or not 0 < args.budget_ms < math.inf:
         parser.error("need nonnegative first, >=3 frames and positive finite budget")
     if not args.out and (args.pairs is not None or args.seed):
@@ -186,12 +248,14 @@ def main():
     for a, b, order, caches in trials:
         if a.samefile(b):
             raise ValueError("distinct captures required")
-        result = compare(a, b, ids, args.budget_ms)
+        analyze = compare_sessions if args.xpf1 else compare
+        result = analyze(a, b, ids, args.budget_ms)
         if results and result["size"] != results[0]["size"]:
             raise ValueError("extent changed between trials")
         results.append(dict(order=order, caches=caches, **result))
     identical = all(f["identical"] for r in results for f in r["frames"])
     print(json.dumps(dict(pixel_match=identical, budget_ms=args.budget_ms,
+                          timing_source="supervisor_receive_ns" if args.xpf1 else "present.json",
                           mode="observe", trials=results), allow_nan=False))
     return 0 if identical else 1
 

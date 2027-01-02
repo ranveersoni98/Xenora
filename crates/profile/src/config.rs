@@ -55,6 +55,8 @@ pub type Settings = BTreeMap<&'static str, bool>;
 /// A fully validated plan. Resolution never mutates the process environment.
 #[derive(Debug)]
 pub struct Plan {
+    /// Input facts retained even when no policy table matches.
+    pub hardware: Hardware,
     /// Matched policy tables, lowest priority first.
     pub matched: Vec<String>,
     /// User intent before mandatory fallbacks.
@@ -63,6 +65,38 @@ pub struct Plan {
     pub effective: Settings,
     /// Ignored keys and applied safety constraints.
     pub diagnostics: Vec<String>,
+}
+
+impl Plan {
+    /// Deterministic TOML of requested launch switches. Missing facts are unknown.
+    pub fn manifest(&self) -> String {
+        let mut text = format!(
+            "schema = 1\nintent_hash = \"{}\"\neffective_hash = \"{}\"\nmatched = {:?}\n\n[hardware]\n",
+            fingerprint(&self.intent),
+            fingerprint(&self.effective),
+            self.matched
+        );
+        let hw = self.hardware;
+        if let Some(generation) = hw.generation {
+            text.push_str(&format!("generation = {generation}\n"));
+        }
+        if let Some(ram) = hw.ram_gib {
+            text.push_str(&format!("ram_gib = {ram}\n"));
+        }
+        if let Some(fanless) = hw.fanless {
+            text.push_str(&format!("fanless = {fanless}\n"));
+        }
+        if let Some(supported) = hw.concurrent_compile_supported {
+            text.push_str(&format!("concurrent_compile_supported = {supported}\n"));
+        }
+        for (name, settings) in [("intent", &self.intent), ("effective", &self.effective)] {
+            text.push_str(&format!("\n[{name}]\n"));
+            for (key, value) in settings {
+                text.push_str(&format!("{key} = {value}\n"));
+            }
+        }
+        text
+    }
 }
 
 /// BLAKE3 of sorted `KEY=0\n` or `KEY=1\n` records with a schema prefix.
@@ -208,6 +242,7 @@ impl Layers<'_> {
             }
         }
         Ok(Plan {
+            hardware: hw,
             matched,
             intent,
             effective,

@@ -8,6 +8,8 @@ exact revision and known limitations.
 
 ### Added
 
+- Profile resolution and launch can write deterministic TOML manifests with `--manifest`. The frame comparison tool accepts timestamped XPF1 captures and checks their digests before measuring frames.
+
 - The app estimates fullscreen drawable memory by display, reports refresh ranges, maps DualSense touchpad clicks to Back, and exposes a local Doctor report. Active variable refresh and physical controller behavior remain unverified.
 - Added an ordered encoding coordinator and indirect argument validation, compaction and ring allocation components. Prepared submission and indirect replay integration remain incomplete.
 

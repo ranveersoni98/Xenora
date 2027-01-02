@@ -1,4 +1,6 @@
+import hashlib
 import json
+import struct
 import math
 from pathlib import Path
 import subprocess
@@ -41,6 +43,27 @@ class Comparison(unittest.TestCase):
         self.assertIsNone(result["frames"][0]["psnr_db"])
         self.assertEqual(result["frames"][0]["ssim"], 1)
 
+    def test_session_capture(self):
+        self.a, self.b = self.root / "a.xpf1", self.root / "b.xpf1"
+        rgba = bytes([20, 30, 40, 255]) * 64
+        stream = b"XPF1R\0\0\0\0"
+        for seq, ms in enumerate((7, 17, 57, 98), 1):
+            stream += struct.pack("<cIQIIQ", b"F", 312, seq, 8, 8, ms * 1_000_000)
+            stream += hashlib.sha256(rgba).digest() + rgba
+        stream += struct.pack("<cIQ", b"D", 8, 4)
+        self.a.write_bytes(stream)
+        self.b.write_bytes(stream)
+        flags = ("--xpf1", "--first", "2")
+        result, = self.cli(0, *flags)
+        self.assertEqual(result["A"]["p50_ms"], 40)
+        self.assertEqual(result["B"]["hitches"], 1)
+        self.assertEqual(result["frames"][0]["sequence"], 2)
+        self.cli(2, "--xpf1")
+        for bad in (stream[:-1], stream + b"x", stream.replace(rgba, bytes(256)),
+                    stream.replace(struct.pack("<Q", 17000000), bytes(8))):
+            self.b.write_bytes(bad)
+            self.cli(2, *flags)
+
     def test_flash(self):
         self.middle.write_bytes(self.middle.read_bytes()[:-3] + bytes([100])*3)
         (self.b / "present.json").write_text('{"1":10,"2":10,"3":10}')
@@ -81,6 +104,10 @@ class Comparison(unittest.TestCase):
 import os, shutil
 from pathlib import Path
 token = Path(os.environ["XENORA_DBT_CACHE_DIR"]) / "token"
+archive = Path(os.environ["XENORA_BINARY_ARCHIVE_DIR"])
+assert archive == token.parent.parent / "archive"
+archive.mkdir()
+Path(os.environ["FRAME_AB_MANIFEST"]).touch(exist_ok=False)
 assert token.read_text() == "original"
 token.write_text("changed")
 src = Path(__file__).parent

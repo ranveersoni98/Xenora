@@ -598,6 +598,26 @@ mod tests {
     }
 
     #[test]
+    fn republishing_at_nonzero_byte_offset_executes_replacement() {
+        let mut jit = JitMemory::new(64 * 1024).unwrap();
+        let offset = jit.page_size + 12;
+        let padding = vec![NOP; offset / size_of::<u32>()];
+        for value in [7, 19] {
+            jit.clear();
+            jit.emit_block(&padding).unwrap();
+            let mut code = crate::arm64::Arm64Assembler::new();
+            code.movz_64(crate::arm64::X0, value, 0);
+            code.ret();
+            let entry = jit.emit_block(code.instructions()).unwrap();
+            assert_eq!(entry, jit.as_ptr().wrapping_add(offset));
+            // SAFETY: the published function returns the immediate in X0.
+            // No entry escapes this iteration or runs during the next write.
+            let run: unsafe extern "C" fn() -> u64 = unsafe { std::mem::transmute(entry) };
+            assert_eq!(unsafe { run() }, u64::from(value));
+        }
+    }
+
+    #[test]
     fn dbt_pressure_advises_only_whole_inactive_suffix_pages() {
         let mut jit = JitMemory::new(4 * 1024 * 1024).unwrap();
         let page = jit.page_size;

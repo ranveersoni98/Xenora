@@ -2270,7 +2270,8 @@ impl<'a> SharedMemory<'a> {
                 let pieces = self.shared_walk(index, address, end, "write")?;
                 self.write_shared_pieces(address, src, pieces.as_slice())?;
             }
-            SharedSpan::Empty => {}
+            // shared_span already checked the address. No store to report.
+            SharedSpan::Empty => return Ok(()),
         }
         self.report_store(address, src);
         Ok(())
@@ -2333,7 +2334,7 @@ impl<'a> SharedMemory<'a> {
                 let pieces = self.shared_walk(index, address, end, "write")?;
                 self.fill_shared_pieces(address, byte, pieces.as_slice())?;
             }
-            SharedSpan::Empty => self.fill_shared_pieces(address, byte, &[])?,
+            SharedSpan::Empty => return Ok(()),
         }
         crate::graphics::note_cpu_store(self.memory, address, len);
         crate::host_threads::note_guest_store(address, len as u64);
@@ -3269,6 +3270,10 @@ mod shared_memory_tests {
         assert!(shared.write_bytes(0x3002, &[1, 2]).is_err());
         assert_eq!(memory.read_u32(0x3000).unwrap(), 0xaaaa_aaaa);
         assert!(shared.write_bytes(0x9000, &[]).is_err());
+        assert!(shared.fill_bytes(0x9000, 1, 0).is_err());
+        assert_eq!(shared.write_bytes(0x3004, &[]), Ok(()));
+        assert_eq!(shared.fill_bytes(0x3004, 1, 0), Ok(()));
+        assert_eq!(memory.read_u32(0x3000).unwrap(), 0xaaaa_aaaa);
     }
 
     /// The shared read agrees with the exclusive read on a multi-region layout

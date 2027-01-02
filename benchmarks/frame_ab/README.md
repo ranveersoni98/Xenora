@@ -21,6 +21,21 @@ warm-up present before the first measured interval. The driver must measure
 these intervals and align the same scene and sequence numbers across runs.
 Pixel dumps alone contain no timing information. Capture overhead can affect timing.
 
+For binary captures from `xenora-pe-session --present`, use:
+
+```sh
+python3 benchmarks/frame_ab/compare.py A.xpf1 B.xpf1 --xpf1 --first 2 --frames 3
+```
+
+Record stdout separately from diagnostics. Both streams must contain frames
+1 through 4 in this example, followed by the matching completion record and
+EOF. All frame digests and timestamps are checked. Frame 1 supplies the
+preceding timestamp; the comparison uses RGB from frames 2–4. Intervals use
+monotonic supervisor receipt times and include input and transport delays.
+They do not measure display scanout. Use identical input replay across arms.
+With `--out --xpf1`, each wrapper emits that binary stream to stdout, saved
+as `present.xpf1` beside the stderr log. The pixel dump variable is unset.
+
 For live collection, provide two trusted executable wrappers taking no arguments:
 
 ```sh
@@ -34,8 +49,14 @@ frames under `$XENORA_DUMP_PRESENT_FRAMES` before exiting successfully.
 Pairs alternate AB then BA (default two pairs, even counts only). See
 `<out>/<trial>/<arm>/driver.log` for stdout and stderr.
 
-Every invocation gets fresh `XENORA_DBT_CACHE_DIR` and `XDG_CACHE_HOME`
-paths under its cache directory (`dbt/` and `xdg/`). Optionally supply
+Wrappers using `xenora profiles launch` can pass `--manifest "$FRAME_AB_MANIFEST"`
+before `--` to record the resolved TOML beside each log. The manifest captures
+supplied hardware facts and requested switches before and after constraints;
+it cannot establish which optimizations ran.
+
+Every invocation gets fresh `XENORA_DBT_CACHE_DIR`, `XENORA_BINARY_ARCHIVE_DIR`
+and `XDG_CACHE_HOME` paths under its cache directory (`dbt/`, `archive/`
+and `xdg/`). Optionally supply
 `--seed artifacts/cache-seed` with that layout, writable contents and no
 symlinks. Keep the seed unchanged. macOS attempts `clonefile` for copy-on-write
 isolation on supported volumes; the report records ordinary copies and reasons

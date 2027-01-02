@@ -14,7 +14,7 @@ usage: xenora profiles list [--root PATH]
        Supply --root PATH or set XENORA_PROFILE_ROOT to an absolute path.
        xenora profiles resolve [--chip m1..m5] [--ram-gib N] [--cooling active|fanless]
           [--profile FILE] [--settings FILE] [--workarounds FILE] [--set KEY=0|1]...
-          [--strict] [--safe]
+          [--strict] [--safe] [--manifest NEW_FILE]
        xenora profiles launch [resolve options] -- [xenora run options]
        resolve previews settings; launch applies them to a fresh run process.
        Supply hardware facts explicitly. Files use TOML booleans.
@@ -26,6 +26,7 @@ fn resolve(mut args: impl Iterator<Item = OsString>, launch: bool) -> Result<(),
     let mut seen = std::collections::BTreeSet::new();
     let mut overrides = Vec::new();
     let mut run_args = Vec::new();
+    let mut manifest = None;
     let (mut profile, mut settings, mut workarounds) =
         (String::new(), String::new(), String::new());
     while let Some(flag) = args.next() {
@@ -44,6 +45,7 @@ fn resolve(mut args: impl Iterator<Item = OsString>, launch: bool) -> Result<(),
         match flag.as_str() {
             "--strict" => layers.strict = true,
             "--safe" => layers.safe = true,
+            "--manifest" => manifest = Some(PathBuf::from(next()?)),
             "--chip" => {
                 hardware.generation = Some(
                     profile_text(next()?)?
@@ -95,6 +97,15 @@ fn resolve(mut args: impl Iterator<Item = OsString>, launch: bool) -> Result<(),
     layers.workarounds = &workarounds;
     layers.explicit = &overrides;
     let plan = layers.resolve()?;
+    if launch && run_args.is_empty() {
+        return Err("launch requires -- followed by xenora run options".into());
+    }
+    if let Some(path) = manifest {
+        use std::io::Write;
+        std::fs::File::create_new(&path)
+            .and_then(|mut file| file.write_all(plan.manifest().as_bytes()))
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+    }
     for message in plan.diagnostics {
         eprintln!("xenora profiles: {message}");
     }
@@ -105,9 +116,6 @@ fn resolve(mut args: impl Iterator<Item = OsString>, launch: bool) -> Result<(),
         fingerprint(&plan.effective)
     );
     if launch {
-        if run_args.is_empty() {
-            return Err("launch requires -- followed by xenora run options".into());
-        }
         let binary = std::env::current_exe().map_err(|error| error.to_string())?;
         let mut child = std::process::Command::new(binary);
         child.arg("run").args(run_args);

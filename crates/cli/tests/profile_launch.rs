@@ -36,6 +36,31 @@ fn safe_preview_and_launch_agree_before_run_argument_validation() {
 }
 
 #[test]
+fn preview_manifest_matches_report_and_refuses_overwrite() {
+    let path = std::env::temp_dir().join(format!("xenora-profile-{}.toml", std::process::id()));
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_xenora"));
+    cmd.args(["profiles", "resolve", "--safe", "--manifest"])
+        .arg(&path);
+    let first = cmd.output().unwrap();
+    assert!(first.status.success(), "{:?}", first.stderr);
+    let report = String::from_utf8(first.stdout).unwrap();
+    let manifest = std::fs::read_to_string(&path).unwrap();
+    for name in ["intent", "effective"] {
+        let hash = report
+            .split_once(&format!("{name}="))
+            .unwrap()
+            .1
+            .split_whitespace()
+            .next()
+            .unwrap();
+        assert!(manifest.contains(&format!("{name}_hash = \"{hash}\"")));
+    }
+    assert_eq!(cmd.output().unwrap().status.code(), Some(2));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), manifest);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn missing_run_arguments_never_launch() {
     let output = Command::new(env!("CARGO_BIN_EXE_xenora"))
         .args(["profiles", "launch", "--"])

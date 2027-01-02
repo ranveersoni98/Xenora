@@ -106,6 +106,7 @@ fn rollback_covers_registry_and_order_does_not_change_hash() {
     assert_eq!(plan.effective.len(), SWITCHES.len());
     assert!(plan.effective.values().all(|enabled| !enabled));
     assignments.reverse();
+    assert_eq!(plan.manifest(), resolve(&assignments).unwrap().manifest());
     assert_eq!(
         fingerprint(&plan.intent),
         fingerprint(&resolve(&assignments).unwrap().intent)
@@ -122,4 +123,27 @@ fn rollback_covers_registry_and_order_does_not_change_hash() {
     assignments.push(format!("{PREWARM}=1"));
     assert!(resolve(&assignments).is_err());
     assert!(resolve(&[format!("{PREWARM}=true")]).is_err());
+}
+
+#[test]
+fn manifest_records_unmatched_facts_and_fallbacks() {
+    let plan = Layers {
+        hardware: Hardware {
+            generation: Some(6),
+            concurrent_compile_supported: Some(false),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+    .resolve()
+    .unwrap();
+    let manifest: toml::Table = plan.manifest().parse().unwrap();
+    assert_eq!(manifest["hardware"]["generation"].as_integer(), Some(6));
+    assert!(manifest["hardware"].get("fanless").is_none());
+    assert_eq!(manifest["intent"][COMPILE].as_bool(), Some(true));
+    assert_eq!(manifest["effective"][COMPILE].as_bool(), Some(false));
+    assert_eq!(
+        manifest["effective_hash"].as_str().unwrap(),
+        fingerprint(&plan.effective)
+    );
 }

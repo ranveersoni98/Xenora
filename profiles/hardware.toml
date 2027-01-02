@@ -1,4 +1,7 @@
-# Preview policy only. Limit speculative work on smaller memory budgets.
+# Explicit launch policy. Limit speculative work on smaller memory budgets.
+# Generation and active cooling are recorded for reproducibility. Leave
+# overrides empty until paired captures justify a generation-specific change.
+# No table establishes runtime device support.
 # Matching tables overlay in order: generation, memory, cooling.
 [m1]
 [m2]

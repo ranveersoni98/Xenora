@@ -8,6 +8,7 @@ use crate::cpu::ExitReason;
 use crate::memory::{GuestMemory, MemoryError};
 use crate::services::msvc_ios_lifecycle::{BASIC_IOS_LAST_FIELD, field};
 
+#[cfg(test)]
 const ISTREAM_IOS: u64 = 24;
 
 // ios_base offsets (x64)
@@ -27,11 +28,7 @@ const OCT: u32 = 0x0400;
 const HEX: u32 = 0x0800;
 const BASEFIELD: u32 = DEC | OCT | HEX;
 
-// basic_streambuf<char> x64 offsets (Microsoft STL)
-// _Pfirst (gptr-array base) = 24, _IGfirst = 24, _IGnext = 40, _IGcount = 56
-// In msvc_streambuf.rs: _Gfirst = 24, _Gnext = 40, _Gcount = 56 (i32)
-const STREAMBUF_GNEXT_PTR: u64 = 40;
-const STREAMBUF_GCOUNT_PTR: u64 = 56;
+use super::msvc_streambuf::{IGCOUNT as STREAMBUF_GCOUNT_PTR, IGNEXT as STREAMBUF_GNEXT_PTR};
 
 #[derive(Clone, Copy)]
 enum IntKind {
@@ -128,7 +125,7 @@ fn extract_int(
     out_ptr: u64,
     kind: IntKind,
 ) -> Result<u64, ExitReason> {
-    let ios = field(istream, ISTREAM_IOS)?;
+    let ios = super::msvc_ios_lifecycle::input_ios(memory, istream)?;
     memory
         .read_u64(field(ios, BASIC_IOS_LAST_FIELD)?)
         .map_err(ExitReason::MemoryFault)?;
@@ -484,6 +481,8 @@ mod tests {
             .map_region(base, 0x4000, crate::memory::MemoryPermissions::READ_WRITE)
             .expect("map");
         let istream = base;
+        memory.write_u64(istream, base + 0x800).unwrap();
+        memory.write_u32(base + 0x804, 24).unwrap();
         let ios = istream + ISTREAM_IOS;
         let rdbuf = base + 0x1000;
         let gnext_ptr = base + 0x1200;
@@ -514,6 +513,20 @@ mod tests {
             .expect("write rdbuf");
 
         (memory, istream, out_ptr)
+    }
+
+    #[test]
+    fn derived_stream_extracts_through_virtual_base_and_indirect_get_fields() {
+        let (mut mem, stream, out) = setup_istream(b"42", DEC);
+        mem.write_u32(stream + 0x804, 152).unwrap();
+        mem.write_u64(stream + 152 + 72, stream + 0x1000).unwrap();
+        mem.write_u32(stream + 152 + 24, DEC).unwrap();
+        mem.write_u32(stream + 24 + 16, 0x1234).unwrap();
+        assert_eq!(extract_int(&mut mem, stream, out, IntKind::U32), Ok(stream));
+        assert_eq!(mem.read_u32(out).unwrap(), 42);
+        assert_eq!(mem.read_u32(stream + 40).unwrap(), 0x1234);
+        assert_eq!(mem.read_u64(stream + 0x1000 + 56).unwrap(), stream + 0x1200);
+        assert_eq!(mem.read_u64(stream + 0x1000 + 80).unwrap(), stream + 0x1208);
     }
 
     #[test]

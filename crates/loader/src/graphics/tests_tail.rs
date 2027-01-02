@@ -1283,6 +1283,9 @@ fn clxxxiii_sampler_word_admitted(index: usize, word: u32) -> bool {
         // Words observed as one.
         6..=8 | 13 | 16 => word == 1,
         10 => word == 0x4140_0000,
+        // Secondary bias, retained verbatim for descriptor copies. The
+        // executable sampler translator still rejects nonzero secondary bias.
+        12 => matches!(word, 0 | 0xbfca_e00d),
         // Words 17..=20 are an LOD/border float group observed as 0.0 and
         // 1.0 (runs 56-57 witnesses).
         17..=20 => word == 0 || word == 0x3f80_0000,
@@ -1343,15 +1346,19 @@ fn phoenix_v36_6_sampler_address_modes() {
 }
 
 // Console field offsets cross-checked against ReVIctory sampler.rs.
-// Only plain point/bilinear modes are translated; no guessed anisotropy,
-// comparison, reduction, or alternate border semantics.
+// Startup traces pair anisotropic bilinear filters with linear mip selection
+// and observed ratios of 4:1 and 8:1. Admit these fields together, never
+// independently; other ratios remain unsupported until observed or derived.
+fn console_aniso(words: &[u32; 21]) -> bool {
+    words[1..=4] == [3, 3, 2, 2] && matches!(words[13], 4 | 8)
+}
+
 fn phoenix_v368_sampler(words: &[u32; 21]) -> Result<SamplerDesc, GraphicsError> {
+    let aniso = console_aniso(words);
     if words[0] != 0
-        || words[1] > 1
-        || words[2] > 1
+        || (!aniso && (words[1] > 1 || words[2] > 1 || words[13] != 1))
         || words[3] > 2
         || words[5] != 0
-        || words[13] != 1
         || !matches!(words[16], 0 | 1 | 8)
         || !words[6..9].iter().all(|x| (1..=5).contains(x))
         || words[11] != 0
@@ -1374,7 +1381,11 @@ fn phoenix_v368_sampler(words: &[u32; 21]) -> Result<SamplerDesc, GraphicsError>
         }
     }
     Ok(SamplerDesc {
-        filter: (words[2] << 4) | (words[1] << 2) | u32::from(words[3] == 2),
+        filter: if aniso {
+            0x55
+        } else {
+            (words[2] << 4) | (words[1] << 2) | u32::from(words[3] == 2)
+        },
         address_u: words[6],
         address_v: words[7],
         address_w: words[8],
@@ -1382,7 +1393,7 @@ fn phoenix_v368_sampler(words: &[u32; 21]) -> Result<SamplerDesc, GraphicsError>
         min_lod: 0.0,
         max_lod: if words[3] == 0 { 0.0 } else { max },
         border_color,
-        max_aniso_ratio_log2: 0,
+        max_aniso_ratio_log2: if aniso { words[13].ilog2() } else { 0 },
     })
 }
 #[cfg(test)]
@@ -1427,7 +1438,11 @@ fn clxxxiii_check_console_sampler(
         });
     }
 
+    let aniso = console_aniso(words);
     for (index, &word) in words.iter().enumerate() {
+        if aniso && matches!(index, 1 | 2 | 13) {
+            continue;
+        }
         if !clxxxiii_sampler_word_admitted(index, word)
             && !phoenix_v36_6_sampler_address_word(
                 index,
@@ -1460,6 +1475,44 @@ fn clxxxiii_validate_console_sampler(
 #[cfg(test)]
 mod phoenix_clxxxiii_tests {
     use super::*;
+
+    #[test]
+    fn observed_secondary_bias_is_metadata_only() {
+        let mut words = [
+            0, 1, 1, 2, 2, 0, 1, 1, 1, 0, 0x4140_0000, 0, 0xbfca_e00d, 1, 0, 0, 1, 0, 0, 0, 0,
+        ];
+        clxxxiii_validate_console_sampler(&words, 1, 65, 104).unwrap();
+        assert!(phoenix_v368_sampler(&words).is_err());
+        for unknown in [0xbfca_e00e, f32::NAN.to_bits(), f32::INFINITY.to_bits()] {
+            words[12] = unknown;
+            assert!(clxxxiii_validate_console_sampler(&words, 1, 65, 104).is_err());
+        }
+    }
+
+    #[test]
+    fn observed_anisotropic_sampler_requires_matching_fields() {
+        for (ratio, log2) in [(4, 2), (8, 3)] {
+            let mut words = [
+                0, 3, 3, 2, 2, 0, 1, 1, 1, 0, 0x4140_0000, 0, 0, ratio, 0, 0, 1, 0, 0, 0, 0,
+            ];
+            clxxxiii_validate_console_sampler(&words, 1, 3, 104).unwrap();
+            let desc = phoenix_v368_sampler(&words).unwrap();
+            assert_eq!(desc.filter, 0x55);
+            assert_eq!(desc.max_aniso_ratio_log2, log2);
+            assert_eq!(desc.max_lod, 12.0);
+            assert!(clxxxiii_validate_console_sampler(&words, 1, 3, 2).is_err());
+            words[13] = 16;
+            assert!(clxxxiii_validate_console_sampler(&words, 1, 3, 104).is_err());
+            assert!(phoenix_v368_sampler(&words).is_err());
+            words[13] = ratio;
+            for index in [1, 2, 3, 4, 5, 13] {
+                let mut invalid = words;
+                invalid[index] = 1;
+                assert!(clxxxiii_validate_console_sampler(&invalid, 1, 3, 104).is_err());
+                assert!(phoenix_v368_sampler(&invalid).is_err());
+            }
+        }
+    }
 
     /// The two runtime observations with the arguments and destination
     /// slots they were observed with.
@@ -2827,6 +2880,10 @@ fn phoenix_v23_structured_bounds_and_live_snapshot() {
         GraphicsContext::phoenix_v23_structured_range(base, 2048, 0, 1, 2048),
         Some((base, 2048))
     );
+    g.phoenix_v23_create_structured_srv(d, &m, base, 104, 0, 1, 104, 1, dst)
+        .unwrap();
+    let (elements, stride, data) = g.phoenix_v23_structured_snapshot(d, &m, dst).unwrap();
+    assert_eq!((elements, stride, data.len()), (1, 104, 104));
     g.phoenix_v23_create_structured_srv(d, &m, base, 4096, 1, 1, 2048, 0, dst)
         .unwrap();
     m.write_bytes(base + 2048, &[1, 2, 3, 4]).unwrap();
@@ -3530,6 +3587,58 @@ fn phoenix_v27_direct_extent_plan() {
 }
 
 // PHOENIX_FIRST_LIGHT_V27
+
+#[cfg(test)]
+#[test]
+fn placed_buffer_release_invalidates_only_its_views() {
+    let mut g = GraphicsContext::new();
+    let d = g.create_device().unwrap();
+    let desc = ResourceDesc {
+        dimension: ResourceDimension::Buffer,
+        width: 3072,
+        height: 1,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format_rgba8: false,
+    };
+    let h = g.create_committed_resource(d, desc, ResourceStates::COMMON, Some(0x10000)).unwrap();
+    let heap = g.create_com_descriptor_heap_at(d, 0, 3, true, Some(0x20_000)).unwrap();
+    for offset in [0, 64] {
+        g.create_raw_buffer_unordered_access_view(h, 0, 768, CpuDescriptorHandle(0x20_000 + offset)).unwrap();
+    }
+    g.create_null_constant_buffer_view(CpuDescriptorHandle(0x20_020)).unwrap();
+    assert_eq!(g.destroy_resource(h), Err(GraphicsError::ResourceLifetimeViolation));
+    g.release_placed_resource(h).unwrap();
+    let slots = &g.descriptor_heaps[&heap.id].slots;
+    assert!(slots.get(0).is_none() && slots.get(2).is_none());
+    assert!(slots.get(1).is_some());
+    assert!(!g.resources.contains_key(&h));
+}
+
+#[cfg(test)]
+#[test]
+fn placed_buffer_release_keeps_recorded_storage_until_list_destruction() {
+    let mut g = GraphicsContext::new();
+    let d = g.create_device().unwrap();
+    let a = g.create_command_allocator(d, CommandListType::Direct).unwrap();
+    let l = g.create_command_list(d, a, CommandListType::Direct).unwrap();
+    let desc = ResourceDesc {
+        dimension: ResourceDimension::Buffer,
+        width: 3072,
+        height: 1,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format_rgba8: false,
+    };
+    let h = g.create_committed_resource(d, desc, ResourceStates::COMMON, Some(0x10000)).unwrap();
+    g.cmd_resource_barrier(l, h, ResourceStates::COMMON, ResourceStates::COPY_SOURCE).unwrap();
+    g.close_command_list(l).unwrap();
+    assert_eq!(g.destroy_resource(h), Err(GraphicsError::ResourceLifetimeViolation));
+    g.release_placed_resource(h).unwrap();
+    assert!(g.resources.contains_key(&h));
+    g.destroy_command_list(l).unwrap();
+    assert!(!g.resources.contains_key(&h));
+}
 
 #[cfg(test)]
 #[test]
@@ -4994,6 +5103,68 @@ mod phoenix_v44_rect_e2e_tests {
                 .unwrap();
         assert_eq!(outcome.draw_count, 1);
         assert_expanded(&fx.captured, [slots[2], slots[1], slots[0]]);
+    }
+
+    #[test]
+    fn v44_each_draw_resolves_active_pipeline_once() {
+        let mut fx = rect_fixture();
+        let verts = [
+            [0.0f32, 0.0, 10.0, 1.0],
+            [0.0, 1.0, 20.0, 1.0],
+            [1.0, 1.0, 30.0, 1.0],
+            [1.0, 0.0, 40.0, 1.0],
+        ];
+        let mut vb_bytes = Vec::new();
+        for v in verts {
+            vb_bytes.extend_from_slice(&vert4(v[0], v[1], v[2], v[3]));
+        }
+        let vb = buffer(
+            &mut fx.g,
+            fx.device,
+            256,
+            ResourceStates::VERTEX_AND_CONSTANT_BUFFER,
+            &vb_bytes,
+        );
+        let mut ib_bytes = Vec::new();
+        for idx in [2u16, 1, 0] {
+            ib_bytes.extend_from_slice(&idx.to_le_bytes());
+        }
+        let ib = buffer(
+            &mut fx.g,
+            fx.device,
+            64,
+            ResourceStates::INDEX_BUFFER,
+            &ib_bytes,
+        );
+
+        let alloc =
+            fx.g.create_command_allocator(fx.device, CommandListType::Direct)
+                .unwrap();
+        let list =
+            fx.g.create_command_list(fx.device, alloc, CommandListType::Direct)
+                .unwrap();
+        fx.g.cmd_set_graphics_root_signature(list, fx.root).unwrap();
+        fx.g.cmd_set_pipeline_state(list, fx.pipeline).unwrap();
+        fx.g.cmd_set_viewport(list, VIEWPORT, VIEWPORT).unwrap();
+        fx.g.cmd_set_render_targets(list, Some(fx.target), [0, 0, 0, 255])
+            .unwrap();
+        fx.g.cmd_set_vertex_buffer(list, vb, 0, 16).unwrap();
+        fx.g.cmd_draw_instanced(list, 3, 1, 0, 0).unwrap();
+        fx.g.cmd_set_index_buffer(list, ib, 0, 57).unwrap(); // R16_UINT
+        fx.g.cmd_draw_indexed_instanced(list, 3, 1, 0, 0, 0)
+            .unwrap();
+        fx.g.close_command_list(list).unwrap();
+
+        reset_active_pipeline_lookup_count();
+        let outcome =
+            fx.g.execute_command_list(fx.queue, list, &GuestMemory::new())
+                .unwrap();
+        assert_eq!(outcome.draw_count, 2);
+        assert_eq!(
+            active_pipeline_lookup_count(),
+            2,
+            "each draw arm must resolve its active pipeline exactly once"
+        );
     }
 
     /// The account-picker UI shape: a texture and static sampler, root

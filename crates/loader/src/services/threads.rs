@@ -178,6 +178,11 @@ pub(crate) struct SchedulerHooks {
     /// parker, so an idle wait returns on the signal instead of a timed
     /// sleep. Empty (one branch in `signal`) on the cooperative default.
     parker: std::sync::OnceLock<crate::host_threads::HostParker>,
+    /// Test probe run at the top of [`Self::signal`], before any wake work.
+    /// A test installs one to observe what the wake site holds (for example,
+    /// that the guest thread table is already unlocked).
+    #[cfg(test)]
+    pub(crate) signal_probe: Mutex<Option<Box<dyn Fn() + Send>>>,
 }
 
 // `attached` and `switch` are read together and may share a line, but
@@ -251,6 +256,10 @@ impl SchedulerHooks {
     /// retry stays authoritative, so a bump with no waiter costs one
     /// counted instruction.
     pub(super) fn signal(&self) {
+        #[cfg(test)]
+        if let Some(probe) = self.signal_probe.lock().expect("signal probe").as_ref() {
+            probe();
+        }
         self.generation.fetch_add(1, Ordering::Relaxed);
         self.wake_parker();
         // Release-driven host parks (`XENORA_PREEMPTIVE_WAITS`): a blocked
@@ -919,6 +928,8 @@ pub(crate) struct ThreadTable {
     /// pending state the scheduler and wake pass can consult instead of
     /// inferring it from a missing CPU. `end_thread` removes the entry.
     direct: BTreeSet<u32>,
+    /// Direct threads whose CPU has not yet been taken by a host worker.
+    pub(crate) pending_direct: BTreeSet<u32>,
     /// Threads whose DLL notification is owned by a live
     /// [`NotificationStep`]. APCs stay queued while an id is here, even at
     /// nested block boundaries inside the notification's callbacks.
@@ -985,7 +996,7 @@ fn guest_lock_parking_enabled() -> bool {
 impl ThreadTable {
     /// Whether created guest threads run on direct host bodies instead of
     /// the cooperative ready queue.
-    pub(super) fn direct_bodies(&self) -> bool {
+    pub(crate) fn direct_bodies(&self) -> bool {
         self.direct_bodies
     }
 
@@ -1001,6 +1012,14 @@ impl ThreadTable {
     /// has no ready-queue entry.
     pub(super) fn is_direct(&self, id: u32) -> bool {
         self.direct.contains(&id)
+    }
+
+    /// The threads created for direct execution, for the scheduler's
+    /// bookkeeping assertion: a direct body owns its thread's CPU while it
+    /// runs, so such a thread is Ready without a queue slot by design and
+    /// must be exempt rather than reported lost.
+    pub(crate) fn direct_ids(&self) -> impl Iterator<Item = u32> + '_ {
+        self.direct.iter().copied()
     }
 
     pub(crate) fn cix_defer_sleep(&self, id: u32, now: u64) -> bool {
@@ -2204,6 +2223,7 @@ impl ServicesState {
         table.threads.clear();
         table.queue.clear();
         table.direct.clear();
+        table.pending_direct.clear();
         table.waits.clear();
         drop(table);
         self.hooks.switch.store(SWITCH_NONE, Ordering::SeqCst);
@@ -2301,10 +2321,19 @@ impl ServicesState {
         let Some(caller) = caller else {
             return;
         };
-        if let Waitable::Thread { exit_code, .. } =
-            &mut *caller.lock().expect("guest waitable state")
-        {
-            *exit_code = Some(code);
+        let published = {
+            let mut object = caller.lock().expect("guest waitable state");
+            if let Waitable::Thread { exit_code, .. } = &mut *object
+                && exit_code.is_none()
+            {
+                *exit_code = Some(code);
+                true
+            } else {
+                false
+            }
+        };
+        if published {
+            super::events::notify_thread_object_exit(self, &caller);
         }
     }
 
@@ -2339,6 +2368,7 @@ impl ServicesState {
             let mut thread = table.threads.remove(&id)?;
             table.queue.retain(|&queued| queued != id);
             table.direct.remove(&id);
+            table.pending_direct.remove(&id);
             table.waits.remove(&thread.teb);
             table.apcs.remove(&id);
             table.alerted.remove(&id);
@@ -2350,11 +2380,21 @@ impl ServicesState {
         };
         // Process shutdown may have signaled this object already, before
         // the caller left the dispatcher and the scheduler reclaimed it.
-        if let Waitable::Thread { exit_code, .. } =
-            &mut *thread.object.lock().expect("guest waitable state")
-            && exit_code.is_none()
-        {
-            *exit_code = Some(code);
+        let published = {
+            let mut object = thread.object.lock().expect("guest waitable state");
+            if let Waitable::Thread { exit_code, .. } = &mut *object
+                && exit_code.is_none()
+            {
+                *exit_code = Some(code);
+                true
+            } else {
+                false
+            }
+        };
+        // A thread handle wait must wake exactly when the thread ends, not
+        // on the bounded backstop: publish the same wake a signal would.
+        if published {
+            super::events::notify_thread_object_exit(self, &thread.object);
         }
         super::msvc_xnotify::drain_thread_exit(self, memory, id, thread.teb);
         self.abandon_mutexes(thread.teb);
@@ -2521,27 +2561,36 @@ impl ServicesState {
     /// sleep whose timeout has passed is over and takes no wake-up.
     pub(super) fn wake_condition(&self, variable: u64, all: bool) {
         let now = self.clock.performance_count();
-        let mut table = self.threads.lock().expect("guest thread table");
-        let mut asleep: Vec<(u64, u64)> = table
-            .waits
-            .iter()
-            .filter_map(|(&teb, pending)| match pending {
-                Pending::Condition(sleep)
-                    if sleep.variable == variable
-                        && sleep.phase == SleepPhase::Asleep
-                        && sleep.deadline.is_none_or(|deadline| now < deadline) =>
-                {
-                    Some((sleep.ticket, teb))
-                }
-                _ => None,
-            })
-            .collect();
-        asleep.sort_unstable();
-        asleep.truncate(if all { asleep.len() } else { 1 });
-        for (_, teb) in asleep {
-            table.end_sleep(teb, SleepPhase::Woken);
+        let woken = {
+            let mut table = self.threads.lock().expect("guest thread table");
+            let mut asleep: Vec<(u64, u64)> = table
+                .waits
+                .iter()
+                .filter_map(|(&teb, pending)| match pending {
+                    Pending::Condition(sleep)
+                        if sleep.variable == variable
+                            && sleep.phase == SleepPhase::Asleep
+                            && sleep.deadline.is_none_or(|deadline| now < deadline) =>
+                    {
+                        Some((sleep.ticket, teb))
+                    }
+                    _ => None,
+                })
+                .collect();
+            asleep.sort_unstable();
+            asleep.truncate(if all { asleep.len() } else { 1 });
+            for (_, teb) in &asleep {
+                table.end_sleep(*teb, SleepPhase::Woken);
+            }
+            !asleep.is_empty()
+        };
+        if super::synch::sync_trace_wanted(variable) {
+            eprintln!(
+                "[sync] wake var={variable:#x} all={all} woken={woken} ticket_hint"
+            );
+        }
+        if woken {
             self.hooks.signal();
-            self.hooks.bump_wake_generation();
         }
     }
 
@@ -2549,48 +2598,47 @@ impl ServicesState {
     /// An expired or suspended waiter does not consume a wake.
     pub(crate) fn wake_address(&self, address: u64, all: bool) {
         let now = self.clock.performance_count();
-        let mut guard = self.threads.lock().expect("guest thread table");
-        let table = &mut *guard;
-        // One pass over the live threads builds the runnable TEB set, so the
-        // waiter filter is O(waiters) instead of O(waiters x threads) while
-        // the table lock is held. A waiter is eligible exactly when its TEB
-        // belongs to a thread that is not suspended, which is what the
-        // per-waiter scan tested.
-        let runnable: BTreeSet<u64> = table
-            .threads
-            .values()
-            .filter(|thread| thread.suspend == 0)
-            .map(|thread| thread.teb)
-            .collect();
-        let eligible = table.waits.iter_mut().filter_map(|(&teb, pending)| {
-            let Pending::Address(wait) = pending else {
-                return None;
-            };
-            (wait.address == address
-                && !wait.woken
-                && wait.deadline.is_none_or(|deadline| now < deadline)
-                && runnable.contains(&teb))
-            .then_some(wait)
-        });
-        let mut woken = false;
-        if all {
-            for wait in eligible {
+        let woken = {
+            let mut guard = self.threads.lock().expect("guest thread table");
+            let table = &mut *guard;
+            // One pass over the live threads builds the runnable TEB set, so the
+            // waiter filter is O(waiters) instead of O(waiters x threads) while
+            // the table lock is held. A waiter is eligible exactly when its TEB
+            // belongs to a thread that is not suspended, which is what the
+            // per-waiter scan tested.
+            let runnable: BTreeSet<u64> = table
+                .threads
+                .values()
+                .filter(|thread| thread.suspend == 0)
+                .map(|thread| thread.teb)
+                .collect();
+            let eligible = table.waits.iter_mut().filter_map(|(&teb, pending)| {
+                let Pending::Address(wait) = pending else {
+                    return None;
+                };
+                (wait.address == address
+                    && !wait.woken
+                    && wait.deadline.is_none_or(|deadline| now < deadline)
+                    && runnable.contains(&teb))
+                .then_some(wait)
+            });
+            let mut woken = false;
+            if all {
+                for wait in eligible {
+                    wait.woken = true;
+                    woken = true;
+                }
+            } else if let Some(wait) = eligible.min_by_key(|wait| wait.ticket) {
                 wait.woken = true;
                 woken = true;
-                self.hooks.signal();
-                self.hooks.bump_wake_generation();
             }
-        } else if let Some(wait) = eligible.min_by_key(|wait| wait.ticket) {
-            wait.woken = true;
-            woken = true;
-            self.hooks.signal();
-            self.hooks.bump_wake_generation();
-        }
-        drop(guard);
-        // A waiter parked on the word itself (preemptive host park) does not
-        // observe the generation bump: wake its Mach wait directly. The
-        // table lock is dropped first (word watch is a leaf after it).
+            woken
+        };
         if woken {
+            self.hooks.signal();
+            // A waiter parked on the word itself (preemptive host park) does not
+            // observe the generation bump: wake its Mach wait directly. The
+            // table lock is dropped first (word watch is a leaf after it).
             crate::host_threads::wake_watched_word(address);
         }
     }
@@ -2641,6 +2689,13 @@ impl ServicesState {
     /// and `repair_teb_client_id` completes the main thread's before the
     /// guest runs on. A zero or unreadable CLIENT_ID keeps the old answer.
     pub(super) fn thread_id_at(&self, teb: u64, memory: &GuestMemory) -> u32 {
+        match memory.read_u32(teb + TEB_CLIENT_THREAD) {
+            Ok(id) if id != 0 => id,
+            _ => self.thread_id_of(teb),
+        }
+    }
+
+    pub(super) fn thread_id_shared(&self, teb: u64, memory: &crate::memory::SharedMemory<'_>) -> u32 {
         match memory.read_u32(teb + TEB_CLIENT_THREAD) {
             Ok(id) if id != 0 => id,
             _ => self.thread_id_of(teb),
@@ -2849,6 +2904,7 @@ impl ServicesState {
         // (the default) is unchanged and queues every created thread.
         if table.direct_bodies() {
             table.direct.insert(id);
+            table.pending_direct.insert(id);
         } else {
             table.queue.push_back(id);
         }
@@ -3055,7 +3111,11 @@ impl ServicesState {
                 thread.start, thread.teb, previous, thread.suspend
             );
         }
+        let woke = resume && previous > 0 && thread.suspend == 0;
         drop(table);
+        if woke {
+            crate::host_threads::notify_wait_park();
+        }
         self.hooks.signal();
         Ok(u64::from(previous))
     }
@@ -3528,6 +3588,7 @@ pub(crate) fn rescue_wait_manager_class(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use phoenix_cix_tests::attached_with_worker;
 
     #[test]
     fn shutdown_caller_stays_mapped_until_scheduler_reclaims_it() {
@@ -4558,6 +4619,94 @@ mod tests {
         state.detach_scheduler(&mut memory, None);
     }
 
+    /// Install a probe that records whether the guest thread table can be
+    /// locked at the moment `signal` runs.
+    fn install_lock_probe(state: &Arc<ServicesState>) -> Arc<AtomicBool> {
+        let lock_free = Arc::new(AtomicBool::new(false));
+        let weak = Arc::downgrade(state);
+        let seen = Arc::clone(&lock_free);
+        *state.hooks.signal_probe.lock().unwrap() = Some(Box::new(move || {
+            if let Some(state) = weak.upgrade() {
+                seen.store(state.threads.try_lock().is_ok(), Ordering::SeqCst);
+            }
+        }));
+        lock_free
+    }
+
+    #[test]
+    fn wake_condition_signals_once_after_releasing_the_thread_table() {
+        let (state, mut memory, _main_teb, worker_teb, _worker_id) = attached_with_worker();
+        const VARIABLE: u64 = 0x11000;
+        {
+            let mut table = state.threads.lock().unwrap();
+            table.waits.insert(
+                worker_teb,
+                Pending::Condition(ConditionSleep {
+                    variable: VARIABLE,
+                    lock: SleepLock::Section(0x10000),
+                    recursion: 1,
+                    deadline: None,
+                    phase: SleepPhase::Asleep,
+                    ticket: 1,
+                }),
+            );
+        }
+        let lock_free = install_lock_probe(&state);
+        let before = state.hooks.wake_generation();
+        state.wake_condition(VARIABLE, true);
+        let after = state.hooks.wake_generation();
+        state.hooks.signal_probe.lock().unwrap().take();
+        assert!(
+            lock_free.load(Ordering::SeqCst),
+            "signal must run after the thread-table lock is dropped"
+        );
+        assert_eq!(
+            after - before,
+            1,
+            "one condition wake must bump the wake generation once"
+        );
+        state.detach_scheduler(&mut memory, None);
+    }
+
+    #[test]
+    fn wake_address_signals_once_after_releasing_the_thread_table() {
+        let (state, mut memory, _main_teb, worker_teb, _worker_id) = attached_with_worker();
+        const ADDRESS: u64 = 0x5_0000;
+        {
+            let mut table = state.threads.lock().unwrap();
+            table.waits.insert(
+                worker_teb,
+                Pending::Address(AddressWait {
+                    address: ADDRESS,
+                    deadline: None,
+                    ticket: 1,
+                    woken: false,
+                    compare: [0; 8],
+                    size: 4,
+                }),
+            );
+        }
+        let lock_free = install_lock_probe(&state);
+        let before = state.hooks.wake_generation();
+        state.wake_address(ADDRESS, false);
+        let after = state.hooks.wake_generation();
+        state.hooks.signal_probe.lock().unwrap().take();
+        assert!(
+            lock_free.load(Ordering::SeqCst),
+            "signal must run after the thread-table lock is dropped"
+        );
+        assert_eq!(
+            after - before,
+            1,
+            "one address wake must bump the wake generation once"
+        );
+        assert!(matches!(
+            state.threads.lock().unwrap().waits.get(&worker_teb),
+            Some(Pending::Address(wait)) if wait.woken
+        ));
+        state.detach_scheduler(&mut memory, None);
+    }
+
     // ---- Guest-memory recursive-lock emulation (H4) ----
     //
     // The emulated guest lock is `{owner_id u32, recursion u32}` in guest
@@ -5046,7 +5195,8 @@ mod phoenix_cix_tests {
 
     /// A state with the main thread attached and one created worker:
     /// `(state, memory, main TEB, worker TEB, worker id)`.
-    fn attached_with_worker() -> (Arc<ServicesState>, GuestMemory, u64, u64, u32) {
+    /// Visible to the sibling `tests` module, which shares it.
+    pub(super) fn attached_with_worker() -> (Arc<ServicesState>, GuestMemory, u64, u64, u32) {
         let state = Arc::new(ServicesState::new(Arc::new(super::super::MockClock::new(
             0,
         ))));
@@ -5484,6 +5634,7 @@ mod phoenix_cix_tests {
             let table = state.threads.lock().unwrap();
             let thread = table.threads.get(&id).expect("direct thread");
             assert!(table.is_direct(id), "the direct thread was not marked");
+            assert!(table.pending_direct.contains(&id));
             assert!(
                 !table.queue.contains(&id),
                 "the direct thread was pushed to the ready queue"

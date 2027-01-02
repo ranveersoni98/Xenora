@@ -335,6 +335,7 @@ fn compile_decoded_impl(
     #pragma clang fp reassociate(off)
     if(width!=64u) return;
     threadgroup uint scratch[64]; threadgroup uint scratch_valid[64];
+    threadgroup uint2 first_lane[2]; uint exchange=0u;
     threadgroup uint dpp[64]; threadgroup uint dpp_valid[64];
     threadgroup uchar lds[{LDS_BYTES}]; threadgroup uint lds_stamp[{LDS_BYTES}];
     threadgroup ulong ds_address[64]; threadgroup uint ds_payload[64];
@@ -625,12 +626,21 @@ mod tests {
             d(8, Instruction::EndProgram),
         ];
         let msl = compile_decoded(&nodes, &abi).unwrap();
-        // V_READFIRSTLANE_B32 is FindFirst1fromLSB(exec): the published EXEC
-        // bits pick the lane, not this thread's lane and not slot 0.
-        assert!(msl.contains("scratch[lane]=active?1u:0u"));
-        assert!(msl.contains("uint first=64u; for(uint i=0u;i<64u;i++)"));
-        assert!(msl.contains("first=(first==64u)?0u:first"));
-        assert!(msl.contains("if(scratch_valid[first]==0u) fault=true; uint value=scratch[first]"));
+        // Both EXEC words participate, low first, and only an empty mask
+        // picks lane zero unconditionally. The validity bit travels with v8.
+        assert!(msl.contains("s[126]!=0u?ctz(s[126]):(s[127]!=0u?32u+ctz(s[127]):0u)"));
+        assert!(msl.contains("if(lane==first) first_lane[exchange]=uint2(v[8],uint(vvalid[8]))"));
+        let handoff = msl
+            .split_once("uint first=")
+            .unwrap()
+            .1
+            .split_once("exchange^=1u")
+            .unwrap()
+            .0;
+        assert_eq!(handoff.matches("threadgroup_barrier").count(), 1);
+        assert!(handoff.contains(
+            "uint2 pair=first_lane[exchange]; if(pair.y==0u) fault=true; uint value=pair.x"
+        ));
         assert!(!msl.contains("if(scratch_valid[0u]==0u) fault=true; uint value=scratch[0u]"));
     }
 

@@ -6,8 +6,8 @@
 //! 32 bits hold that slot's generation, so a stale handle never reaches a reused slot.
 //! Every exported function catches panics and reports them as `XENORA_INTERNAL_ERROR`.
 
-use std::fmt::Write as _;
 mod frame_loop;
+mod host_memory;
 mod input;
 mod input_recognize;
 
@@ -81,6 +81,11 @@ pub use frame_loop::XINPUT_FEATURE_VIBRATION as XENORA_XINPUT_FEATURE_VIBRATION;
 pub use frame_loop::XInputBattery as xenora_xinput_battery;
 pub use frame_loop::XInputSnapshot as xenora_xinput_state;
 pub use frame_loop::XInputVibration as xenora_xinput_vibration;
+pub use host_memory::{
+    HostMemory as xenora_host_memory, XENORA_HOST_MEMORY_COMPRESSED,
+    XENORA_HOST_MEMORY_PEAK_FOOTPRINT, XENORA_HOST_MEMORY_PHYSICAL_FOOTPRINT,
+    XENORA_HOST_MEMORY_PURGEABLE_VOLATILE, XENORA_HOST_MEMORY_RESIDENT,
+};
 pub use input::*;
 pub use input_recognize::*;
 

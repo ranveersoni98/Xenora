@@ -221,6 +221,8 @@ pub struct MetalFrameBackend {
     samplers: Vec<MetalSampler>,
     cache: PipelineCacheStats,
     last_render_encoders: usize,
+    indirect_supported: bool,
+    indirect_draws: usize,
     prewarm: bool,
     history: Option<history::History>,
 }
@@ -239,9 +241,11 @@ fn failed(operation: &'static str) -> FrameError {
 trait StagingBuffer {
     /// Allocated length in bytes.
     fn length(&self) -> usize;
-    /// Overwrite the first `bytes.len()` bytes; the caller only passes a
-    /// slice that fits.
-    fn write_upload(&mut self, bytes: &[u8]);
+    fn write_at(&mut self, offset: usize, bytes: &[u8]);
+
+    fn write_upload(&mut self, bytes: &[u8]) {
+        self.write_at(0, bytes);
+    }
 }
 
 impl StagingBuffer for Buffer {
@@ -249,18 +253,81 @@ impl StagingBuffer for Buffer {
         MTLBuffer::length(&**self)
     }
 
-    fn write_upload(&mut self, bytes: &[u8]) {
-        debug_assert!(self.length() >= bytes.len());
-        // SAFETY: the buffer is exclusively checked out and spans at least
-        // `bytes.len()` bytes of shared storage; the source and destination
-        // do not overlap.
+    fn write_at(&mut self, offset: usize, bytes: &[u8]) {
+        assert!(offset <= self.length() && bytes.len() <= self.length() - offset);
+        // SAFETY: the checked range lies in exclusively checked out shared
+        // storage and the source is a separate CPU allocation.
         unsafe {
             std::ptr::copy_nonoverlapping(
                 bytes.as_ptr(),
-                self.contents().cast::<u8>().as_ptr(),
+                self.contents().cast::<u8>().as_ptr().add(offset),
                 bytes.len(),
             );
         }
+    }
+}
+
+/// Validated, packed strips with the same horizontal extent. Track byte
+/// intervals relative to the top of that strip. Only emit a prefix whose
+/// union has no holes: untouched rows may contain GPU-written data.
+fn upload_run(ops: &[Op], id: u64, mut region: Region, row: usize) -> (Region, usize) {
+    if !matches!(ops.get(1), Some(Op::UploadTexture { id: next, region: r, .. })
+        if *next == id && (r.level, r.x, r.width) == (region.level, region.x, region.width))
+    {
+        return (region, 1);
+    }
+    let mut ranges = crate::ranges::Ranges::new();
+    let mut count = 1;
+    for (i, op) in ops.iter().take(64).enumerate() {
+        let Op::UploadTexture {
+            id: next,
+            region: r,
+            bytes,
+        } = op
+        else {
+            break;
+        };
+        if *next != id || (r.level, r.x, r.width) != (region.level, region.x, region.width) {
+            break;
+        }
+        let start = r.y as usize * row;
+        ranges.insert(start, start + bytes.len(), 0);
+        if let &[(from, to)] = ranges.as_slice() {
+            let whole = from..to;
+            // Never turn several small allocations into one oversized blit.
+            if whole.len() > MAX_POOLED_UPLOAD_BYTES {
+                break;
+            }
+            region.y = (whole.start / row) as u32;
+            region.height = (whole.len() / row) as u32;
+            count = i + 1;
+        }
+    }
+    (region, count)
+}
+
+/// The final strip remains valid across reads within
+/// this command buffer. Borrowing the packet keeps its immutable bytes live.
+fn resting_upload(previous: &Op, next: &Op) -> bool {
+    matches!((previous, next),
+        (Op::UploadTexture { id, region, bytes },
+         Op::UploadTexture { id: other, region: r, bytes: b })
+        if id == other && region == r && Arc::ptr_eq(bytes, b))
+}
+
+fn stage_strips(buffer: &mut impl StagingBuffer, region: Region, row: usize, run: &[Op]) {
+    // Preserve last-writer order even when later strips bridge earlier gaps.
+    for (i, op) in run.iter().enumerate() {
+        if i > 0 && resting_upload(&run[i - 1], op) {
+            continue;
+        }
+        let Op::UploadTexture {
+            region: r, bytes, ..
+        } = op
+        else {
+            unreachable!()
+        };
+        buffer.write_at((r.y - region.y) as usize * row, bytes);
     }
 }
 
@@ -437,8 +504,8 @@ fn clip_rect(draw: &Draw, desc: TextureDesc) -> Option<MTLScissorRect> {
 /// (`compute_parts/core_dispatch.rs`): the same content id
 /// ([`crate::archive::library_cache_id`]) over the source and scalar compile
 /// options, the same device-scoped in-memory LRU, and the same bounded serial
-/// compile gate around a cold miss (with a re-check under the gate so a
-/// waiter adopts the leader's result). The persisted-metallib half is not
+/// compile gate around a cold miss. Concurrent callers share the elected
+/// leader's result. The persisted-metallib half is not
 /// reachable here because its directory is derived from the attached
 /// binary-archive save paths, which are private to the compute context.
 pub(crate) fn compile_static_library(
@@ -449,31 +516,24 @@ pub(crate) fn compile_static_library(
     let id = crate::archive::library_options_cache_eligible(options)
         .then(|| crate::archive::library_cache_id(source, options));
     let device_registry_id = device.registryID();
-    if let Some(id) = &id
-        && let Some(library) = crate::archive::hashed_library_memory_hit(device_registry_id, id)
-    {
-        return Ok(library);
-    }
-    crate::archive::with_serial_library_compile(|| {
-        // Another thread may have compiled this content while this one
-        // waited for a compile permit; adopt its library instead of a
-        // duplicate compile.
-        if let Some(id) = &id
-            && let Some(library) = crate::archive::hashed_library_memory_hit(device_registry_id, id)
-        {
-            return Ok(library);
-        }
-        let library = device
-            .newLibraryWithSource_options_error(&NSString::from_str(source), Some(options))
-            .map_err(|error| {
-                MetalError::new(
-                    "newLibraryWithSource",
-                    error.localizedDescription().to_string(),
-                )
-            })?;
-        if let Some(id) = &id {
-            crate::archive::store_hashed_library(device_registry_id, id, &library);
-        }
+    let compile = || {
+        crate::archive::with_serial_library_compile(|| {
+            device
+                .newLibraryWithSource_options_error(&NSString::from_str(source), Some(options))
+                .map_err(|error| {
+                    MetalError::new(
+                        "newLibraryWithSource",
+                        error.localizedDescription().to_string(),
+                    )
+                })
+        })
+    };
+    let Some(id) = id else {
+        return compile();
+    };
+    crate::compute::resolve_hashed_library((device_registry_id, id), || {
+        let library = compile()?;
+        crate::archive::store_hashed_library(device_registry_id, &id, &library);
         Ok(library)
     })
 }
@@ -491,6 +551,8 @@ impl MetalFrameBackend {
             let options = compile_options()?;
             let library = compile_static_library(&device, PROGRAMS, &options)?;
             Ok(Self {
+                indirect_supported: device.supportsFamily(objc2_metal::MTLGPUFamily::Apple7),
+                indirect_draws: 0,
                 device,
                 timeline,
                 library,
@@ -544,6 +606,11 @@ impl MetalFrameBackend {
         self.last_render_encoders
     }
 
+    /// Cumulative draws encoded through indirect command buffers, before commit.
+    pub fn indirect_draw_count(&self) -> usize {
+        self.indirect_draws
+    }
+
     /// Compile frame pipelines at explicit creation time instead of first use.
     pub fn set_pipeline_prewarming(&mut self, enabled: bool) {
         self.prewarm = enabled;
@@ -565,7 +632,15 @@ impl MetalFrameBackend {
         let mut readbacks = Vec::new();
         let mut encoders = 0;
         let mut staging = StagingRetirement::new(Arc::clone(&self.upload_staging));
+        let mut last_upload: Option<&Op> = None;
         while let Some((op, tail)) = ops.split_first() {
+            if last_upload.is_some_and(|previous| resting_upload(previous, op)) {
+                ops = tail;
+                continue;
+            }
+            if !matches!(op, Op::ReadTexture { .. }) {
+                last_upload = None;
+            }
             // Validation forbids sampling a bound attachment. There are no
             // guest fences inside a submission, and an upload, clear, readback
             // or attachment change always ends a run. Never clone draw packets.
@@ -577,6 +652,40 @@ impl MetalFrameBackend {
             // Planes a depth clear does not name keep a load action.
             let mut color_clear = None;
             let mut depth_clear = None;
+            // A pair of independent clears can share the next encoder in
+            // either order. Require both destinations to match that pass.
+            if let [
+                a,
+                b,
+                Op::RenderPass {
+                    color: Some(c),
+                    depth: Some(d),
+                    ..
+                },
+                ..,
+            ] = ops
+                && let (
+                    Op::ClearColor {
+                        id: color_id,
+                        color,
+                    },
+                    Op::ClearDepthStencil {
+                        id: depth_id,
+                        depth,
+                        stencil,
+                    },
+                ) = if matches!(a, Op::ClearColor { .. }) {
+                    (a, b)
+                } else {
+                    (b, a)
+                }
+                && color_id == c
+                && depth_id == d
+            {
+                color_clear = Some(*color);
+                depth_clear = Some((*depth, *stencil));
+                ops = &ops[2..];
+            }
             if let (
                 Op::ClearColor { id, color },
                 Some(Op::RenderPass {
@@ -635,7 +744,20 @@ impl MetalFrameBackend {
             }
             match op {
                 Op::UploadTexture { id, region, bytes } => {
-                    self.encode_upload(command, *id, *region, bytes, &mut staging)?;
+                    let row = bytes.len() / region.height as usize;
+                    let (area, count) = upload_run(ops, *id, *region, row);
+                    last_upload = Some(&ops[count - 1]);
+                    self.encode_upload(
+                        command,
+                        *id,
+                        area,
+                        |buffer| {
+                            stage_strips(buffer, area, row, &ops[..count]);
+                        },
+                        &mut staging,
+                    )?;
+                    ops = &ops[count..];
+                    continue;
                 }
                 Op::ClearColor { id, color } => {
                     Self::encode_clear(command, &self.texture(*id)?.texture, *color)?;
@@ -798,6 +920,7 @@ impl MetalFrameBackend {
                 .ok_or_else(|| failed("newFunctionWithName"))
         };
         let descriptor = MTLRenderPipelineDescriptor::new();
+        descriptor.setSupportIndirectCommandBuffers(self.indirect_supported);
         descriptor.setVertexFunction(Some(&*function("xenora_frame_vertex")?));
         if let Some(format) = desc.color_format {
             let fragment = match desc.program {
@@ -957,29 +1080,26 @@ impl MetalFrameBackend {
         command: &ProtocolObject<dyn MTLCommandBuffer>,
         id: u64,
         region: Region,
-        bytes: &[u8],
+        fill: impl FnOnce(&mut Buffer),
         staging: &mut StagingRetirement<Buffer>,
     ) -> Result<(), FrameError> {
-        if bytes.is_empty() {
-            return Err(failed("empty buffer"));
-        }
         let target = self.texture(id)?;
+        let row = region.width as usize * target.desc.format.bytes_per_texel();
         // Check out from the pool and rewrite every byte the blit reads. The
         // buffer is not returned until this command buffer completes.
         let mut buffer = self
             .upload_staging
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .checkout(bytes.len(), |length| {
+            .checkout(row * region.height as usize, |length| {
                 self.device
                     .newBufferWithLength_options(length, MTLResourceOptions::StorageModeShared)
                     .ok_or_else(|| failed("newBufferWithLength"))
             })?;
-        buffer.write_upload(bytes);
+        fill(&mut buffer);
         let blit = command
             .blitCommandEncoder()
             .ok_or_else(|| failed("blitCommandEncoder"))?;
-        let row = region.width as usize * target.desc.format.bytes_per_texel();
         // SAFETY: Validation placed the rectangle inside its level and sized
         // the staging bytes to its tightly packed rows.
         unsafe {
@@ -1150,9 +1270,17 @@ impl MetalFrameBackend {
             let Op::RenderPass { draws, .. } = op else {
                 return Err(FrameError::Invalid("non-render operation in render pass"));
             };
-            draws
-                .iter()
-                .try_for_each(|draw| self.encode_draw(&encoder, extent, draw))
+            let mut remaining = draws.as_slice();
+            while let Some(first) = remaining.first() {
+                let count = if self.indirect_supported {
+                    indirect_run(remaining)
+                } else {
+                    1
+                };
+                self.encode_draw(&encoder, extent, first, &remaining[1..count])?;
+                remaining = &remaining[count..];
+            }
+            Ok(())
         });
         // An encoder must end even when a draw failed.
         encoder.endEncoding();
@@ -1164,6 +1292,7 @@ impl MetalFrameBackend {
         encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
         desc: TextureDesc,
         draw: &Draw,
+        followers: &[Draw],
     ) -> Result<(), FrameError> {
         let pipeline = self.pipeline(draw.pipeline, false)?;
         let depth_state = draw
@@ -1264,6 +1393,11 @@ impl MetalFrameBackend {
             if let Some(texture) = &occluders {
                 encoder.setFragmentTexture_atIndex(Some(texture), 1);
             }
+            if !followers.is_empty() {
+                replay_ranges(&self.device, encoder, draw, followers)?;
+                self.indirect_draws = self.indirect_draws.saturating_add(1 + followers.len());
+                return Ok(());
+            }
             match (&draw.elements, &indices) {
                 (Elements::Range { first, .. }, _) => {
                     encoder.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
@@ -1291,6 +1425,92 @@ impl MetalFrameBackend {
         }
         Ok(())
     }
+}
+
+// Shared storage identity avoids comparing arbitrarily large vertex snapshots.
+// Constants are bounded and frequently captured separately for each draw.
+fn indirect_run(draws: &[Draw]) -> usize {
+    use crate::indirect_commands::{DEFAULT_INDIRECT_DRAW_THRESHOLD, MAX_INDIRECT_COMMANDS};
+    let first = &draws[0];
+    if draws.len() < DEFAULT_INDIRECT_DRAW_THRESHOLD
+        || first.instances.is_some()
+        || !matches!(first.elements, Elements::Range { count: 3.., .. })
+    {
+        return 1;
+    }
+    let stream = &first.vertices.data;
+    let count = draws
+        .iter()
+        .take(MAX_INDIRECT_COMMANDS)
+        .take_while(|draw| {
+            let data = &draw.vertices.data;
+            matches!(draw.elements, Elements::Range { count: 3.., .. })
+                && draw.instances.is_none()
+                && draw.pipeline == first.pipeline
+                && draw.viewport == first.viewport
+                && draw.scissor == first.scissor
+                && draw.stencil_reference == first.stencil_reference
+                && draw.texture == first.texture
+                && draw.sampler == first.sampler
+                && draw.occluders == first.occluders
+                && draw.vertices.stride == first.vertices.stride
+                && data.offset == stream.offset
+                && data.len == stream.len
+                && Arc::ptr_eq(&data.bytes, &stream.bytes)
+                && draw.vertex_constants.as_slice() == first.vertex_constants.as_slice()
+                && draw.pixel_constants.as_slice() == first.pixel_constants.as_slice()
+        })
+        .count();
+    if count >= DEFAULT_INDIRECT_DRAW_THRESHOLD {
+        count
+    } else {
+        1
+    }
+}
+
+fn replay_ranges(
+    device: &ProtocolObject<dyn MTLDevice>,
+    encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+    first: &Draw,
+    followers: &[Draw],
+) -> Result<(), FrameError> {
+    use crate::indirect_commands::{
+        IcbDescriptorBuilder, IndirectBatch, IndirectCommand, IndirectCommandTypes, replay,
+    };
+    let draws = followers.len() + 1;
+    let descriptor = IcbDescriptorBuilder::new(draws)
+        .command_types(IndirectCommandTypes::DRAW)
+        .inherit_buffers(true)
+        .inherit_pipeline_state(true)
+        .build()
+        .map_err(|_| failed("indirect draw descriptor"))?;
+    let mut commands = Vec::with_capacity(draws);
+    for draw in std::iter::once(first).chain(followers) {
+        let Elements::Range { first, count } = draw.elements else {
+            return Err(failed("indexed draw in indirect range"));
+        };
+        commands.push(IndirectCommand::Draw {
+            vertex_start: first,
+            vertex_count: count / 3 * 3,
+            instance_count: draw.instance_count,
+            base_instance: draw.start_instance,
+        });
+    }
+    let batch = IndirectBatch {
+        descriptor,
+        commands,
+        draws,
+    };
+    let icb = replay::allocate_icb(
+        device,
+        &batch.descriptor,
+        MTLResourceOptions::StorageModeShared,
+    )
+    .ok_or_else(|| failed("newIndirectCommandBuffer"))?;
+    let recorded = replay::record_batch(&icb, &batch, MTLPrimitiveType::Triangle, |_| None)
+        .ok_or_else(|| failed("record indirect range"))?;
+    replay::execute_icb(encoder, &icb, recorded);
+    Ok(())
 }
 
 /// # Safety
@@ -1539,7 +1759,7 @@ impl FrameBackend for MetalFrameBackend {
                         command,
                         id,
                         Region::whole(&desc, level),
-                        &zeros,
+                        |buffer| buffer.write_upload(&zeros),
                         &mut staging,
                     )
                 }),
@@ -1900,6 +2120,89 @@ mod readback_allocation_tests {
 mod upload_staging_tests {
     use super::*;
 
+    fn strip(y: u32, rows: &[u8]) -> Op {
+        Op::UploadTexture {
+            id: 7,
+            region: Region {
+                x: 1,
+                y,
+                width: 1,
+                height: rows.len() as u32,
+                level: 0,
+            },
+            bytes: Arc::new(rows.iter().flat_map(|&v| [v; 4]).collect()),
+        }
+    }
+
+    #[test]
+    fn merged_strips_bridge_gaps_and_overwrite_in_order() {
+        let ops = [
+            strip(4, &[4, 5]),
+            strip(2, &[2]),
+            strip(3, &[3, 9]),
+            strip(7, &[7]),
+        ];
+        let Op::UploadTexture { region, .. } = &ops[0] else {
+            unreachable!()
+        };
+        let (area, count) = upload_run(&ops, 7, *region, 4);
+        assert_eq!((area.y, area.height, count), (2, 4, 3));
+        let mut buffer = FakeBuffer {
+            bytes: vec![0xff; 20],
+        };
+        stage_strips(&mut buffer, area, 4, &ops[..count]);
+        assert_eq!(
+            buffer.bytes,
+            [[2; 4], [3; 4], [9; 4], [5; 4], [255; 4]].concat()
+        );
+        assert_eq!(upload_run(&ops[..2], 7, *region, 4), (*region, 1));
+        let split = [
+            ops[0].clone(),
+            Op::ReadTexture { id: 7, level: 0 },
+            strip(6, &[6]),
+        ];
+        assert_eq!(upload_run(&split, 7, *region, 4), (*region, 1));
+    }
+
+    #[test]
+    fn strip_plans_match_sequential_writes_for_every_four_row_order() {
+        for order in 0..256usize {
+            let mut expected = [0xff; 16];
+            let ops: Vec<_> = (0..4)
+                .map(|i| {
+                    let y = (order >> (2 * i)) & 3;
+                    expected[y * 4..y * 4 + 4].fill(i as u8);
+                    strip(y as u32, &[i as u8])
+                })
+                .collect();
+            let mut pending = ops.as_slice();
+            let mut actual = [0xff; 16];
+            while let Some(Op::UploadTexture { region, .. }) = pending.first() {
+                let (area, count) = upload_run(pending, 7, *region, 4);
+                let mut buffer = FakeBuffer {
+                    bytes: vec![0xaa; area.height as usize * 4],
+                };
+                stage_strips(&mut buffer, area, 4, &pending[..count]);
+                let start = area.y as usize * 4;
+                actual[start..start + buffer.bytes.len()].copy_from_slice(&buffer.bytes);
+                pending = &pending[count..];
+            }
+            assert_eq!(actual, expected, "order {order}");
+        }
+    }
+
+    #[test]
+    fn resting_upload_requires_same_storage_and_destination() {
+        let first = strip(1, &[1]);
+        assert!(resting_upload(&first, &first.clone()));
+        assert!(!resting_upload(&first, &strip(1, &[2])));
+        let mut moved = first.clone();
+        if let Op::UploadTexture { region, .. } = &mut moved {
+            region.y += 1;
+        }
+        assert!(!resting_upload(&first, &moved));
+    }
+
     /// A CPU stand-in for a staging buffer. The pool bookkeeping and upload
     /// copy are the same code the Metal path runs; only the buffer object
     /// differs, so this proves reuse accounting and byte preservation
@@ -1913,9 +2216,8 @@ mod upload_staging_tests {
             self.bytes.len()
         }
 
-        fn write_upload(&mut self, bytes: &[u8]) {
-            assert!(self.bytes.len() >= bytes.len());
-            self.bytes[..bytes.len()].copy_from_slice(bytes);
+        fn write_at(&mut self, offset: usize, bytes: &[u8]) {
+            self.bytes[offset..offset + bytes.len()].copy_from_slice(bytes);
         }
     }
 

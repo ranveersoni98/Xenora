@@ -7,11 +7,10 @@
 //! [`crate::x86_float`], the string compares are in [`crate::x86_strings`].
 
 use crate::cpu::{CpuState, ExitReason, Mxcsr, RFlags};
-use crate::memory::GuestMemory;
 use crate::x86_avx;
 use crate::x86_decode::{Encoding, Insn, RegOperand, RmOperand};
 use crate::x86_exec::{
-    address, canonical_access, read_mem, read_reg, rm_operand, write_mem, write_reg,
+    ExecMemory, address, canonical_access, read_mem, read_reg, rm_operand, write_mem, write_reg,
 };
 use crate::x86_float;
 use crate::x86_strings;
@@ -34,6 +33,35 @@ fn signed(value: u64, bits: u32) -> i64 {
 fn build(bits: u32, f: impl Fn(u32) -> u64) -> u128 {
     (0..128 / bits).fold(0, |out, index| {
         out | (u128::from(f(index)) & lane_mask(bits)) << (bits * index)
+    })
+}
+
+pub(crate) fn dot_product(
+    kind: crate::x86_decode::DotProduct,
+    old: u128,
+    a: u128,
+    b: u128,
+) -> u128 {
+    use crate::x86_decode::DotProduct::*;
+    let bytes = matches!(kind, Vpdpbusd | Vpdpbusds);
+    let bits = if bytes { 8 } else { 16 };
+    let count = 32 / bits;
+    build(32, |i| {
+        // Saturate only after adding the accumulator and all products.
+        let mut sum = signed(lane(old, 32, i), 32);
+        for j in i * count..(i + 1) * count {
+            let left = lane(a, bits, j);
+            let left = if bytes {
+                left as i64
+            } else {
+                signed(left, bits)
+            };
+            sum += left * signed(lane(b, bits, j), bits);
+        }
+        if matches!(kind, Vpdpbusds | Vpdpwssds) {
+            sum = sum.clamp(i64::from(i32::MIN), i64::from(i32::MAX));
+        }
+        sum as u32 as u64
     })
 }
 
@@ -63,12 +91,50 @@ fn saturate_unsigned(value: i64, bits: u32) -> i64 {
 }
 
 /// Narrow the lanes of `a` then `b`, each `bits` wide, to half width.
-fn pack(a: u128, b: u128, bits: u32, narrow: impl Fn(i64, u32) -> i64) -> u128 {
-    let count = 128 / bits;
-    build(bits / 2, |index| {
-        let source = if index < count { a } else { b };
-        narrow(signed(lane(source, bits, index % count), bits), bits / 2) as u64
-    })
+fn pack<const BITS: u32>(a: u128, b: u128, narrow: impl Fn(i64, u32) -> i64) -> u128 {
+    let width = BITS / 2;
+    let mask = lane_mask(width) as u64;
+    let half = |source| {
+        (0..128 / BITS).fold(0u64, |out, index| {
+            let value = signed(lane(source, BITS, index), BITS);
+            out | (narrow(value, width) as u64 & mask) << (width * index)
+        })
+    };
+    u128::from(half(a)) | u128::from(half(b)) << 64
+}
+
+#[test]
+fn packed_signed_dwords_preserve_adjacent_lanes_at_limits() {
+    let a = 0xffff_8001_ffff_8000_ffff_7fff_0000_0001;
+    let b = 0x0000_8000_0000_7fff_0000_7ffe_ffff_ffff;
+    assert_eq!(
+        packed(Op::Packssdw, a, b),
+        0x7fff7fff7ffeffff_8001800080000001
+    );
+}
+
+#[test]
+fn packed_narrowing_clamps_both_inputs_in_order() {
+    let a = 0x0001_0000_ffff_ff80_ff7f_007f_0080_0100;
+    let b = 0x7fff_8000_00ff_00fe_0004_0003_0002_0001;
+    assert_eq!(
+        packed(Op::Packsswb, a, b),
+        0x7f807f7f04030201_0100ff80807f7f7f
+    );
+    assert_eq!(
+        packed(Op::Packuswb, a, b),
+        0xff00fffe04030201_01000000007f80ff
+    );
+    let a = 0x00010000_0000ffff_ffff8000_ffff7fff;
+    let b = 0x7fffffff_80000000_00008000_00007fff;
+    assert_eq!(
+        packed(Op::Packssdw, a, b),
+        0x7fff80007fff7fff_7fff7fff80008000
+    );
+    assert_eq!(
+        packed(Op::Packusdw, a, b),
+        0xffff000080007fff_ffffffff00000000
+    );
 }
 
 /// Interleave the low or high halves of `a` and `b`.
@@ -297,7 +363,7 @@ pub(crate) fn packed(op: Op, a: u128, b: u128) -> u128 {
             let low = |value| signed(lane(value, 32, 2 * index), 32);
             (low(a) * low(b)) as u64
         }),
-        Op::Packusdw => pack(a, b, 32, saturate_unsigned),
+        Op::Packusdw => pack::<32>(a, b, saturate_unsigned),
         Op::Phminposuw => smallest_word(b),
         Op::Pmovsxbw => widen(b, 8, 16, true),
         Op::Pmovsxbd => widen(b, 8, 32, true),
@@ -316,9 +382,9 @@ pub(crate) fn packed(op: Op, a: u128, b: u128) -> u128 {
                 .map(|at| lane(a, 8, 8 * half + at).abs_diff(lane(b, 8, 8 * half + at)))
                 .sum()
         }),
-        Op::Packsswb => pack(a, b, 16, saturate),
-        Op::Packssdw => pack(a, b, 32, saturate),
-        Op::Packuswb => pack(a, b, 16, saturate_unsigned),
+        Op::Packsswb => pack::<16>(a, b, saturate),
+        Op::Packssdw => pack::<32>(a, b, saturate),
+        Op::Packuswb => pack::<16>(a, b, saturate_unsigned),
         Op::Punpcklbw => unpack(a, b, 8, false),
         Op::Punpcklwd => unpack(a, b, 16, false),
         Op::Punpckldq => unpack(a, b, 32, false),
@@ -603,9 +669,9 @@ pub(crate) fn shift_by(op: Op, value: u128, count: u64) -> u128 {
 
 /// `old` with the lane that the immediate selects, modulo their number, taken from a
 /// general register or memory.
-pub(crate) fn insert_general(
+pub(crate) fn insert_general<M: ExecMemory>(
     cpu: &CpuState,
-    memory: &mut GuestMemory,
+    memory: &mut M,
     insn: &Insn,
     old: u128,
 ) -> Result<u128, ExitReason> {
@@ -641,7 +707,7 @@ fn aligned_address(cpu: &CpuState, insn: &Insn) -> Result<Option<u64>, ExitReaso
     Ok(Some(address))
 }
 
-fn read_vector(memory: &mut GuestMemory, address: u64, size: u8) -> Result<u128, ExitReason> {
+fn read_vector<M: ExecMemory>(memory: &mut M, address: u64, size: u8) -> Result<u128, ExitReason> {
     if size < 16 {
         return read_mem(memory, address, size).map(u128::from);
     }
@@ -655,8 +721,8 @@ fn read_vector(memory: &mut GuestMemory, address: u64, size: u8) -> Result<u128,
     Ok(u128::from_le_bytes(bytes))
 }
 
-fn write_vector(
-    memory: &mut GuestMemory,
+fn write_vector<M: ExecMemory>(
+    memory: &mut M,
     address: u64,
     size: u8,
     value: u128,
@@ -677,9 +743,9 @@ fn xmm(reg: RegOperand) -> usize {
 }
 
 /// Full XMM register, or zero-extended memory, named by ModRM `rm`.
-pub(crate) fn read_rm(
+pub(crate) fn read_rm<M: ExecMemory>(
     cpu: &CpuState,
-    memory: &mut GuestMemory,
+    memory: &mut M,
     insn: &Insn,
 ) -> Result<u128, ExitReason> {
     match (aligned_address(cpu, insn)?, rm_operand(insn)?) {
@@ -699,9 +765,9 @@ pub(crate) fn lane_immediate(insn: &Insn) -> u64 {
 }
 
 /// Execute a vector instruction. RIP is advanced by the caller.
-pub(crate) fn execute(
+pub(crate) fn execute<M: ExecMemory>(
     cpu: &mut CpuState,
-    memory: &mut GuestMemory,
+    memory: &mut M,
     insn: &Insn,
 ) -> Result<(), ExitReason> {
     match insn.vex {
@@ -710,13 +776,26 @@ pub(crate) fn execute(
     }
 }
 
+/// These bit copies must complete all fault checks before changing registers:
+/// the execution transaction omits its extended snapshot for these forms.
+#[inline]
+pub(crate) fn move_commits_after_read(insn: &Insn) -> bool {
+    matches!(
+        (insn.op, insn.encoding),
+        (
+            Op::Movaps | Op::Movups | Op::Movdqa | Op::Movdqu | Op::Movss | Op::Movsd | Op::Movq,
+            Encoding::XmmRm | Encoding::RmXmm
+        ) | (Op::Movd, Encoding::XmmGpr | Encoding::GprXmm)
+    )
+}
+
 /// Execute a legacy instruction, or a VEX-encoded one whose result is not a vector.
-pub(crate) fn execute_legacy(
+pub(crate) fn execute_legacy<M: ExecMemory>(
     cpu: &mut CpuState,
-    memory: &mut GuestMemory,
+    memory: &mut M,
     insn: &Insn,
 ) -> Result<(), ExitReason> {
-    if x86_float::execute(cpu, memory, insn)? {
+    if !move_commits_after_read(insn) && x86_float::execute(cpu, memory, insn)? {
         return Ok(());
     }
     let reg = xmm(insn.reg);

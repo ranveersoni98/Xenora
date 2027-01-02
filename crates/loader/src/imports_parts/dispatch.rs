@@ -229,7 +229,7 @@ impl ImportRegistry {
         args: [u64; 4],
     ) -> Result<(), ExitReason> {
         let key = (cpu.gs_base, slot + 8);
-        if callback_depth(memory, cpu.gs_base) >= MAX_CALLBACK_DEPTH
+        if callback_depth_limit_reached(memory, cpu.gs_base)
             || memory.callback_frames.contains_key(&key)
         {
             return Err(ExitReason::ServiceAbiViolation);
@@ -242,9 +242,7 @@ impl ImportRegistry {
         // the dispatcher recognizes them when execution reaches them. Any
         // other entry must be backed by guest memory, exactly as jumping to
         // unmapped memory faults on Windows.
-        let trampoline = self.trampoline_to_service.get(entry).is_some()
-            || self.dynamic_trampolines.get(entry).is_some();
-        if !trampoline {
+        if self.trampoline_index(entry).is_none() {
             memory
                 .fetch_instruction_byte(entry)
                 .map_err(ExitReason::MemoryFault)?;
@@ -256,7 +254,9 @@ impl ImportRegistry {
         // The fixed task frame reserves five stack-argument slots at
         // slot+40..slot+80; more is an ABI violation rather than a
         // silently spilled argument.
-        if let Some(task) = &frame.task {
+        if !frame.register_only
+            && let Some(task) = &frame.task
+        {
             let task = task.lock().expect("guest callback task");
             let stack_arguments = task.stack_arguments();
             if stack_arguments.len() > 5 {
@@ -306,16 +306,10 @@ impl ImportRegistry {
             return (rip - crate::exceptions::VECTORED_RETURN)
                 .is_multiple_of(IMPORT_TRAMPOLINE_STRIDE);
         }
-        let offset = rip - IMPORT_TRAMPOLINE_BASE_VA;
-        if offset % IMPORT_TRAMPOLINE_STRIDE != 0 {
-            return false;
-        }
-        let Ok(index) = usize::try_from(offset / IMPORT_TRAMPOLINE_STRIDE) else {
-            return false;
-        };
-        if index >= self.handlers.len() {
-            return false;
-        }
+        self.trampoline_index(rip).is_some()
+    }
+
+    fn trampoline_exposed(&self, index: usize) -> bool {
         self.trampoline_to_service.contains(index) || self.dynamic_trampolines.contains_index(index)
     }
 
@@ -335,27 +329,58 @@ impl ImportRegistry {
         cpu: &mut CpuState,
         access: &mut crate::dbt::GuestAccess<'_>,
     ) -> Option<Result<(), ExitReason>> {
-        if let Some(index) = self.trampoline_index(rip)
-            && self.handlers[index].shared_handler.is_some()
+        // Check immutable eligibility first. Exclusive calls validate exposure
+        // inside the window, after any revocation while waiting for access.
+        if let Some(index) = trampoline_index(rip)
+            && let Some(handler) = self.handlers.get(index)
+            && handler.shared_handler.is_some()
             && self.callback_task(index).is_none()
             && self.method_entry(index).is_none()
             && !self.is_context_service(index)
+            && self.trampoline_exposed(index)
         {
             let memory = access.shared_memory();
-            return Some(self.dispatch_shared(index, cpu, &memory));
+            let _service = crate::dbt::SharedServiceGuard::enter();
+            let result = self.dispatch_shared(index, cpu, &memory);
+            if matches!(
+                result,
+                Err(ExitReason::MemoryFault(
+                    MemoryError::PermissionViolation {
+                        required: "dense-shared",
+                        ..
+                    }
+                ))
+            ) {
+                return access.measured_exclusive(crate::dbt::windows::Source::DenseFallback(rip), |memory| {
+                    self.dispatch(rip, cpu, memory)
+                });
+            }
+            if let Err(reason @ (ExitReason::MemoryFault(_) | ExitReason::IllegalInstruction(0xFE))) = &result {
+                self.log_dispatch_faults(index, cpu, access.read(), reason);
+            }
+            return Some(result);
         }
-        access.with_exclusive(|memory| self.dispatch(rip, cpu, memory))
+        access.measured_exclusive(crate::dbt::windows::Source::Import(rip), |memory| {
+            self.dispatch(rip, cpu, memory)
+        })
+    }
+
+    /// Human-readable service or callback-return label,
+    /// for diagnostics that sample a parked or spinning thread's RIP.
+    pub(crate) fn trampoline_label(&self, rip: u64) -> Option<String> {
+        if rip == CALLBACK_RETURN {
+            return Some("callback-return".into());
+        }
+        let index = self.trampoline_index(rip)?;
+        let descriptor = self.handlers.get(index)?;
+        Some(format!("{}!{}", descriptor.module, descriptor.symbol))
     }
 
     /// Resolve a RIP in the trampoline range to its service index, without
     /// accepting return sentinels (those are below the base).
     fn trampoline_index(&self, rip: u64) -> Option<usize> {
-        if rip < IMPORT_TRAMPOLINE_BASE_VA {
-            return None;
-        }
-        self.trampoline_to_service
-            .get(rip)
-            .or_else(|| self.dynamic_trampolines.get(rip))
+        let index = trampoline_index(rip)?;
+        (index < self.handlers.len() && self.trampoline_exposed(index)).then_some(index)
     }
 
     /// Run one plain service over the region-locked memory view. Mirrors the
@@ -469,34 +494,35 @@ impl ImportRegistry {
                 .callback_frames
                 .remove(&key)
                 .ok_or(ExitReason::IllegalInstruction(0xff))?;
-            if Nonvolatile::of(cpu) != frame.preserved {
+            if !frame.preserved.matches(cpu) {
                 return Err(ExitReason::ServiceAbiViolation);
             }
-            let Some(task) = frame.task.clone() else {
+            let Some(task) = frame.task.as_ref() else {
                 cpu.set(Register::Rax, 1);
                 cpu.rip = frame.resume;
                 return Ok(());
             };
             let result = cpu.get(Register::Rax);
-            let step =
-                match task
-                    .lock()
-                    .expect("guest callback task")
-                    .resume(result, cpu.gs_base, memory)
-                {
-                    Ok(step) => step,
-                    Err(reason @ ExitReason::GuestBlocked) => {
-                        // The task parked itself (e.g. a threadpool drain
-                        // waiting for escape-parallel workers). Restore the
-                        // frame this dispatch removed so the woken thread
-                        // re-enters `resume` at CALLBACK_RETURN instead of
-                        // faulting on a missing frame; tasks that park must
-                        // make their re-entry idempotent.
-                        memory.callback_frames.insert(key, frame);
-                        return Err(reason);
-                    }
-                    Err(reason) => return Err(reason),
-                };
+            // Borrow the task and release the lock before moving the
+            // frame back into the table or locking it for stack arguments.
+            let resumed = task
+                .lock()
+                .expect("guest callback task")
+                .resume(result, cpu.gs_base, memory);
+            let step = match resumed {
+                Ok(step) => step,
+                Err(reason @ ExitReason::GuestBlocked) => {
+                    // The task parked itself (e.g. a threadpool drain
+                    // waiting for escape-parallel workers). Restore the
+                    // frame this dispatch removed so the woken thread
+                    // re-enters `resume` at CALLBACK_RETURN instead of
+                    // faulting on a missing frame; tasks that park must
+                    // make their re-entry idempotent.
+                    memory.callback_frames.insert(key, frame);
+                    return Err(reason);
+                }
+                Err(reason) => return Err(reason),
+            };
             return match step {
                 CallbackStep::Call { entry, args } => {
                     let slot = key.1 - 8;
@@ -522,9 +548,7 @@ impl ImportRegistry {
         memory: &mut GuestMemory,
     ) -> Result<(), ExitReason> {
         let service_idx = self
-            .trampoline_to_service
-            .get(rip)
-            .or_else(|| self.dynamic_trampolines.get(rip))
+            .trampoline_index(rip)
             .ok_or(ExitReason::IllegalInstruction(0xFF))?;
         let descriptor = &self.handlers[service_idx];
         log_park_trace(cpu, memory, descriptor);
@@ -617,15 +641,37 @@ impl ImportRegistry {
                 );
             }
             if let Err(reason) = &result {
-                self.log_dispatch_faults(service_idx, cpu, memory, reason);
+                self.log_exclusive_fault(service_idx, cpu, memory, reason);
             }
             return result;
         }
         let result = self.dispatch_service(service_idx, cpu, memory);
         if let Err(reason) = &result {
-            self.log_dispatch_faults(service_idx, cpu, memory, reason);
+            self.log_exclusive_fault(service_idx, cpu, memory, reason);
         }
         result
+    }
+
+    fn log_exclusive_fault(
+        &self,
+        service_idx: usize,
+        cpu: &CpuState,
+        memory: &mut GuestMemory,
+        reason: &ExitReason,
+    ) {
+        // Normal scheduler stops have no fault diagnostics, even with tracing.
+        if matches!(
+            reason,
+            ExitReason::GuestYield | ExitReason::GuestBlocked | ExitReason::ProcessExit(_)
+        ) {
+            return;
+        }
+        self.log_dispatch_faults(service_idx, cpu, memory, reason);
+        // The scheduler may collect the worker before reporting the stop.
+        // Walk the live return chain while the exclusive permit still holds.
+        if matches!(reason, ExitReason::MemoryFault(_)) && fault_trace_enabled() {
+            crate::stack_walk::dump_context(memory, cpu, "service-fault");
+        }
     }
 
     /// Name the Xenora service behind a failed dispatch: the unconditional
@@ -702,15 +748,10 @@ impl ImportRegistry {
             }
             // Record the invocation without changing the call: the registered
             // handler still decides whether to refuse, and no return value is
-            // synthesized for a contract we do not implement.
-            self.record_diagnostic(ImportDiagnostic {
-                module: descriptor.module.clone(),
-                symbol: descriptor.symbol.clone(),
-                kind: descriptor.kind,
-                image: None,
-                iat_rva: None,
-                status: ImportDiagnosticStatus::UnsupportedStub,
-            });
+            // synthesized for a contract we do not implement. The entry is
+            // shared after the first call, so this path allocates no strings
+            // while tracing is off (or on: only a snapshot copies them).
+            self.record_stub_diagnostic(service_idx, descriptor);
         }
 
         // Read the return address first, so a call that cannot return has no effect.
@@ -733,7 +774,6 @@ impl ImportRegistry {
         if self.is_context_service(service_idx) {
             return (descriptor.handler)(&args, cpu, memory).map(|_| ());
         }
-        let preserved = Nonvolatile::of(cpu);
         if let Some(start) = self.callback_task(service_idx) {
             let slot = after
                 .checked_sub(TASK_FRAME)
@@ -756,19 +796,23 @@ impl ImportRegistry {
                     return self.end_call();
                 }
                 CallbackStart::Call { task, entry, args } => {
-                    let mut preserved = preserved;
+                    // Task starters receive no CPU access. An immediate return
+                    // needs no saved registers.
+                    let mut preserved = Nonvolatile::of(cpu);
                     preserved.gpr[4] = slot + 8;
-                    let frame = CallbackFrame {
+                    let frame = Arc::new(CallbackState {
+                        register_only: task.register_only(),
                         resume: ret_addr,
                         preserved,
-                        task: Some(Arc::new(Mutex::new(task))),
+                        task: Some(Mutex::new(task)),
                         after,
-                    };
+                    });
                     self.enter_task_callback(cpu, memory, frame, slot, entry, args)?;
                 }
             }
             return Ok(());
         }
+        let preserved = Nonvolatile::of(cpu);
         let value = (descriptor.handler)(&args, cpu, memory)?;
         if !preserved.matches(cpu) {
             return Err(ExitReason::ServiceAbiViolation);
@@ -803,6 +847,237 @@ mod shared_dispatch_tests {
     use crate::dbt::GuestAccess;
     use crate::memory::MemoryPermissions;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn callback_return_label_does_not_resolve_as_a_service() {
+        let registry = ImportRegistry::new();
+        assert_eq!(
+            registry.trampoline_label(CALLBACK_RETURN).as_deref(),
+            Some("callback-return")
+        );
+        assert_eq!(registry.trampoline_index(CALLBACK_RETURN), None);
+        assert_eq!(registry.trampoline_label(CALLBACK_RETURN + 1), None);
+    }
+
+    #[test]
+    fn revoked_shared_handler_cannot_run_from_its_encoded_index() {
+        let mut registry = ImportRegistry::new();
+        registry.register("test.dll", "Revoked", |_, _, _| panic!("exclusive call"));
+        registry.set_shared_handler("test.dll", "Revoked", |_, _, _| panic!("shared call"));
+        let index = registry.service_index("test.dll", "Revoked").unwrap();
+        let table = registry.dynamic_trampolines();
+        let address = table.expose(index);
+        table.revoke(std::iter::once(index));
+        let memory = GuestMemory::new();
+        let mut access = GuestAccess::shared(&memory).unwrap();
+        let mut cpu = CpuState::new(address, 0x1000);
+        assert!(matches!(
+            registry.dispatch_with_access(address, &mut cpu, &mut access),
+            Some(Err(ExitReason::IllegalInstruction(0xff)))
+        ));
+    }
+
+    #[test]
+    fn callback_depth_limit_counts_only_the_current_thread() {
+        let mut memory = GuestMemory::new();
+        let frame = Arc::new(CallbackState {
+            register_only: false,
+            resume: 0,
+            preserved: Nonvolatile::of(&CpuState::new(0, 0)),
+            task: None,
+            after: 0,
+        });
+        for slot in 0..MAX_CALLBACK_DEPTH as u64 - 1 {
+            memory.callback_frames.insert((1, slot), frame.clone());
+        }
+        assert!(!callback_depth_limit_reached(&memory, 1));
+        memory.callback_frames.insert((2, 0), frame.clone());
+        assert!(!callback_depth_limit_reached(&memory, 1));
+        memory.callback_frames.insert((1, u64::MAX), frame);
+        assert!(callback_depth_limit_reached(&memory, 1));
+        assert!(!callback_depth_limit_reached(&memory, 2));
+    }
+
+    #[test]
+    fn callback_return_rejects_changed_nonvolatile_registers() {
+        let registry = ImportRegistry::new();
+        for vector in [false, true] {
+            let mut memory = GuestMemory::new();
+            let mut cpu = CpuState::new(CALLBACK_RETURN, 0x1800);
+            memory.callback_frames.insert(
+                (cpu.gs_base, 0x1800),
+                Arc::new(CallbackState {
+                    register_only: false,
+                    resume: 0x4000,
+                    preserved: Nonvolatile::of(&cpu),
+                    task: None,
+                    after: 0x1900,
+                }),
+            );
+            if vector {
+                cpu.xmm[15] ^= 1;
+            } else {
+                cpu.set(Register::R15, cpu.get(Register::R15) ^ 1);
+            }
+            assert!(matches!(
+                registry.dispatch(CALLBACK_RETURN, &mut cpu, &mut memory),
+                Err(ExitReason::ServiceAbiViolation)
+            ));
+            assert!(memory.callback_frames.is_empty());
+        }
+    }
+
+    #[test]
+    fn chained_callback_reuses_frame_and_revalidates_entry() {
+        struct Repeat(u64);
+        impl CallbackTask for Repeat {
+            fn resume(
+                &mut self,
+                result: u64,
+                _: u64,
+                _: &mut GuestMemory,
+            ) -> Result<CallbackStep, ExitReason> {
+                Ok(CallbackStep::Call {
+                    entry: self.0,
+                    args: [result, 2, 3, 4],
+                })
+            }
+        }
+
+        let mut registry = ImportRegistry::new();
+        registry.register("test.dll", "Compare", |_, _, _| Ok(0));
+        let index = registry.service_index("test.dll", "Compare").unwrap();
+        let table = registry.dynamic_trampolines();
+        let entry = table.expose(index);
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x1000, 0x1000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let mut cpu = CpuState::new(CALLBACK_RETURN, 0x1800);
+        cpu.set(Register::Rax, 41);
+        let key = (cpu.gs_base, 0x1800);
+        let frame = Arc::new(CallbackState {
+            register_only: true,
+            resume: 0x4000,
+            preserved: Nonvolatile::of(&cpu),
+            task: Some(Mutex::new(Box::new(Repeat(entry)))),
+            after: 0x1900,
+        });
+        memory.callback_frames.insert(key, Arc::clone(&frame));
+        registry.dispatch(CALLBACK_RETURN, &mut cpu, &mut memory).unwrap();
+        assert!(Arc::ptr_eq(&memory.callback_frames[&key], &frame));
+        assert_eq!(cpu.rip, entry);
+        assert_eq!(cpu.get(Register::Rcx), 41);
+        assert_eq!(cpu.get(Register::Rsp), 0x17f8);
+        assert_eq!(memory.read_u64(0x17f8).unwrap(), CALLBACK_RETURN);
+        registry.dispatch(entry, &mut cpu, &mut memory).unwrap();
+        table.revoke(std::iter::once(index));
+        assert!(matches!(
+            registry.dispatch(CALLBACK_RETURN, &mut cpu, &mut memory),
+            Err(ExitReason::MemoryFault(_))
+        ));
+        assert!(memory.callback_frames.is_empty());
+    }
+
+    #[test]
+    fn parked_callback_resumes_once_per_dispatch_and_consumes_its_frame() {
+        struct ParkOnce(bool);
+        impl CallbackTask for ParkOnce {
+            fn resume(
+                &mut self,
+                result: u64,
+                _: u64,
+                _: &mut GuestMemory,
+            ) -> Result<CallbackStep, ExitReason> {
+                if std::mem::replace(&mut self.0, true) {
+                    Ok(CallbackStep::Return(result + 1))
+                } else {
+                    Err(ExitReason::GuestBlocked)
+                }
+            }
+        }
+        let registry = ImportRegistry::new();
+        let mut memory = GuestMemory::new();
+        let mut cpu = CpuState::new(CALLBACK_RETURN, 0x1800);
+        cpu.set(Register::Rax, 41);
+        memory.callback_frames.insert(
+            (cpu.gs_base, 0x1800),
+            Arc::new(CallbackState {
+                register_only: false,
+                resume: 0x4000,
+                preserved: Nonvolatile::of(&cpu),
+                task: Some(Mutex::new(Box::new(ParkOnce(false)))),
+                after: 0x1900,
+            }),
+        );
+        assert!(matches!(
+            registry.dispatch(CALLBACK_RETURN, &mut cpu, &mut memory),
+            Err(ExitReason::GuestBlocked)
+        ));
+        assert_eq!(memory.callback_frames.len(), 1);
+        registry.dispatch(CALLBACK_RETURN, &mut cpu, &mut memory).unwrap();
+        assert_eq!(cpu.get(Register::Rax), 42);
+        assert_eq!(cpu.get(Register::Rsp), 0x1900);
+        assert_eq!(cpu.rip, 0x4000);
+        assert!(memory.callback_frames.is_empty());
+        assert!(matches!(
+            registry.dispatch(CALLBACK_RETURN, &mut cpu, &mut memory),
+            Err(ExitReason::IllegalInstruction(0xff))
+        ));
+    }
+
+    #[test]
+    fn shared_release_mutex_preserves_ownership_and_thread_errors() {
+        const STACK: u64 = 0x1800;
+        const OWNER: u64 = 0x5000;
+        const OTHER: u64 = 0x6000;
+        let clock = Arc::new(crate::MockClock::new(0));
+        let state = Arc::new(crate::ServicesState::new(clock));
+        state.set_direct_bodies(true);
+        let mut registry = ImportRegistry::new();
+        crate::register_standard_services(&mut registry, state.clone());
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x1000, 0x1000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory.write_u64(STACK, 0x4000).unwrap();
+        let create = registry
+            .service_index("kernel32.dll", "CreateMutexW")
+            .unwrap();
+        let address = registry.dynamic_trampolines().expose(create);
+        let mut cpu = CpuState::new(address, STACK);
+        cpu.gs_base = OWNER;
+        cpu.set(Register::Rdx, 1);
+        registry.dispatch(address, &mut cpu, &mut memory).unwrap();
+        let handle = cpu.get(Register::Rax);
+        assert_ne!(handle, 0);
+
+        let access = GuestAccess::shared(&memory).unwrap();
+        let shared = access.shared_memory();
+        let call = |symbol: &str, teb, arg| {
+            let index = registry.service_index("kernel32.dll", symbol).unwrap();
+            let mut cpu = CpuState::new(registry.dynamic_trampolines().expose(index), STACK);
+            cpu.gs_base = teb;
+            cpu.set(Register::Rcx, arg);
+            cpu.set(Register::Rdx, 0);
+            let result = registry.dispatch_shared(index, &mut cpu, &shared);
+            assert!(matches!(result, Ok(()) | Err(ExitReason::GuestYield)));
+            assert_eq!(cpu.rip, 0x4000);
+            assert_eq!(cpu.get(Register::Rsp), STACK + 8);
+            cpu.get(Register::Rax)
+        };
+        assert_eq!(call("WaitForSingleObject", OWNER, handle), 0);
+        assert_eq!(call("ReleaseMutex", OTHER, handle), 0);
+        assert_eq!(state.last_error(OTHER), 288); // ERROR_NOT_OWNER
+        assert_eq!(call("ReleaseMutex", OWNER, 0), 0);
+        assert_eq!(state.last_error(OWNER), 6); // ERROR_INVALID_HANDLE
+        assert_eq!(call("ReleaseMutex", OWNER, handle), 1);
+        assert_eq!(call("WaitForSingleObject", OTHER, handle), 258); // WAIT_TIMEOUT
+        assert_eq!(call("ReleaseMutex", OWNER, handle), 1);
+        assert_eq!(state.last_error(OWNER), 6);
+        assert_eq!(call("WaitForSingleObject", OTHER, handle), 0);
+        assert_eq!(call("ReleaseMutex", OTHER, handle), 1);
+    }
 
     /// A service with a shared handler must run while another thread is
     /// active in a shared slice. The exclusive path cannot: it waits for that
@@ -863,6 +1138,70 @@ mod shared_dispatch_tests {
         assert_eq!(cpu.get(Register::Rax), 0x99);
         assert_eq!(cpu.rip, RETURN);
         assert_eq!(memory.read_u64(OUT).unwrap(), 0x1234);
+    }
+
+    /// The per-call lookup reads the published bitmap without taking the
+    /// table's writer lock, and a registration published concurrently is
+    /// still visible afterwards. The read path has no lock of its own: the
+    /// only lock in `TrampolineTable` is the writer's, counted by the test
+    /// hook.
+    #[test]
+    fn repeated_dynamic_dispatch_takes_no_table_lock_and_sees_new_registration() {
+        const STACK: u64 = 0x1000;
+        const RETURN: u64 = 0x2000;
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(STACK, 0x100, MemoryPermissions::READ_WRITE)
+            .unwrap();
+
+        let mut registry = ImportRegistry::new();
+        registry.register("test.dll", "First", |_, _, _| Ok(0x11));
+        registry.register("test.dll", "Second", |_, _, _| Ok(0x22));
+        let first = registry.service_index("test.dll", "First").unwrap();
+        let second = registry.service_index("test.dll", "Second").unwrap();
+        let table = registry.dynamic_trampolines();
+        let first_address = table.expose(first);
+        let baseline = table.write_acquisitions();
+
+        let mut cpu = CpuState::new(first_address, STACK);
+        let mut call = |address: u64| {
+            memory.write_u64(STACK, RETURN).unwrap();
+            cpu.rip = address;
+            cpu.set(Register::Rsp, STACK);
+            registry
+                .dispatch(address, &mut cpu, &mut memory)
+                .unwrap();
+            cpu.get(Register::Rax)
+        };
+
+        for _ in 0..1000 {
+            assert_eq!(call(first_address), 0x11);
+        }
+        assert_eq!(
+            table.write_acquisitions(),
+            baseline,
+            "the lookup path took the table's writer lock"
+        );
+
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let table = table.clone();
+            scope.spawn(move || {
+                table.expose(second);
+                ready_tx.send(()).unwrap();
+            });
+            let mut spins = 0u32;
+            while ready_rx.try_recv().is_err() {
+                assert_eq!(call(first_address), 0x11);
+                spins += 1;
+                assert!(spins < 1_000_000, "the concurrent registration never finished");
+            }
+        });
+
+        // The concurrent expose took exactly one writer lock, and its bit is
+        // now visible to an ordinary dispatch.
+        assert_eq!(table.write_acquisitions(), baseline + 1);
+        assert_eq!(call(trampoline_address(second)), 0x22);
     }
 }
 

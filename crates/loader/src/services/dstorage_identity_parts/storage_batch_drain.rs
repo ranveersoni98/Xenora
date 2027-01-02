@@ -1024,38 +1024,43 @@ impl FilePipeline {
             in_flight,
             handed_total,
         } = self;
-        loop {
-            // Find the next fresh copy in queue order first, then
-            // choose its slot by locality among the free ones. The
-            // scan itself, the staging-refusal stop below and the
-            // one-outstanding-job-per-slot rule are unchanged; only
-            // which free slot carries the copy can differ from
-            // first-free (see `pick_locality_slot`).
-            let Some(position) = items.iter().position(|item| {
-                matches!(
-                    item,
-                    PipeItem::Copy {
-                        charged: false,
-                        submitted: false,
-                        submit_failed: false,
-                        ..
-                    }
-                )
-            }) else {
+        // No completion can free a slot during this pass. Each attempted
+        // copy becomes charged or failed, so visit the prefix only once.
+        static GROUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let grouped = workers.len() >= 16
+            && *GROUP.get_or_init(|| std::env::var("XENORA_DS_GROUP_READS").as_deref() == Ok("1"));
+        let free = workers.len() - *in_flight;
+        let refill_limit = ReadGroup::refill_limit(workers.len());
+        if grouped && free < refill_limit {
+            if free == 0 {
+                return *in_flight;
+            }
+            // Peek only at the first fresh run. Admission below still
+            // charges every request in order and stops at the first refusal.
+            let mut fresh = items.iter().skip_while(|item| {
+                !matches!(item, PipeItem::Copy { charged: false, .. })
+            }).peekable();
+            let Some(PipeItem::Copy { transfer: first, .. }) = fresh.peek().copied() else {
+                return *in_flight;
+            };
+            let (id, _) = transfer_source_locality(first);
+            let ranges = fresh.map_while(|item| {
+                let PipeItem::Copy { transfer, charged: false, .. } = item else {
+                    return None;
+                };
+                let (source, offset) = transfer_source_locality(transfer);
+                (source == id).then_some((offset, transfer.input))
+            });
+            if !ReadGroup::refill_ready(free, refill_limit, ranges) {
+                return *in_flight;
+            }
+        }
+        let mut pending = Vec::new();
+        let mut segment = 0usize;
+        for item in items.iter_mut() {
+            if *in_flight == workers.len() {
                 break;
-            };
-            let (source_id, offset) = match &items[position] {
-                PipeItem::Copy { transfer, .. } => transfer_source_locality(transfer),
-                _ => unreachable!("the scan only selects fresh copies"),
-            };
-            let Some(slot) =
-                pick_locality_slot(busy, slot_locality, workers.len(), source_id, offset)
-            else {
-                break;
-            };
-            let Some(item) = items.iter_mut().nth(position) else {
-                unreachable!("position was just found in items");
-            };
+            }
             let PipeItem::Copy {
                 transfer,
                 slot: item_slot,
@@ -1065,7 +1070,18 @@ impl FilePipeline {
                 submit_failed,
             } = item
             else {
-                unreachable!("the scan only selects fresh copies");
+                segment += 1;
+                continue;
+            };
+            if *charged || *submitted || *submit_failed {
+                segment += 1;
+                continue;
+            }
+            let (source_id, offset) = transfer_source_locality(transfer);
+            let Some(slot) =
+                pick_locality_slot(busy, slot_locality, workers.len(), source_id, offset)
+            else {
+                break;
             };
             let source_end = offset.saturating_add(transfer.input as u64);
             let staged_bytes = transfer.staging_bytes();
@@ -1082,6 +1098,14 @@ impl FilePipeline {
             }
             *staged = staged_bytes;
             *charged = true;
+            // A lone slot cannot form a group. Sparse runs frequently
+            // refill one slot at a time; skip allocating a pending list.
+            if grouped && free > 1 {
+                busy[slot] = true;
+                *in_flight += 1;
+                pending.push((segment, slot, &*transfer, item_slot, submitted, submit_failed));
+                continue;
+            }
             let scratch = std::mem::take(&mut inputs[slot]);
             match workers.submit(slot, transfer, scratch) {
                 Ok(()) => {
@@ -1097,6 +1121,55 @@ impl FilePipeline {
                 Err(returned) => {
                     inputs[slot] = returned;
                     *submit_failed = true;
+                    if grouped {
+                        // The single-slot batch exhausted its admission
+                        // window even though dispatch failed.
+                        break;
+                    }
+                }
+            }
+        }
+        let mut rest = pending.as_mut_slice();
+        while !rest.is_empty() {
+            let (segment, _, first, ..) = rest[0];
+            let (id, start) = transfer_source_locality(first);
+            let mut end = start.saturating_add(first.input as u64);
+            let mut count = 1;
+            if matches!(&first.source, Source::File(file, _) if file.is_host_stream()) {
+                for &(next_segment, _, next, ..) in &rest[1..] {
+                    let (next_id, offset) = transfer_source_locality(next);
+                    if next_segment != segment || id != next_id { break; }
+                    let Some(limit) = ReadGroup::extend(start, end, offset, next.input) else { break };
+                    end = limit;
+                    count += 1;
+                }
+            }
+            let group = (count > 1).then(|| Arc::new(ReadGroup {
+                start,
+                len: (end - start) as usize,
+                data: std::sync::OnceLock::new(),
+            }));
+            let (batch, remaining) = rest.split_at_mut(count);
+            rest = remaining;
+            for (_, slot, transfer, item_slot, submitted, failed) in batch {
+                let slot = *slot;
+                let scratch = std::mem::take(&mut inputs[slot]);
+                match workers.submit_group(slot, transfer, scratch, group.clone()) {
+                    Ok(()) => {
+                        let (_, offset) = transfer_source_locality(transfer);
+                        if id != 0 {
+                            slot_locality[slot] = Some((id, offset.saturating_add(transfer.input as u64)));
+                        }
+                        **item_slot = Some(slot);
+                        **submitted = true;
+                        *handed_total += 1;
+                    }
+                    Err(returned) => {
+                        inputs[slot] = returned;
+                        busy[slot] = false;
+                        *in_flight -= 1;
+                        **failed = true;
+                    }
                 }
             }
         }
@@ -1486,6 +1559,30 @@ fn drain_lane_scoped(
         }
     }
     let mut items: VecDeque<PipeItem> = cmds.into_iter().map(PipeItem::from_command).collect();
+    if items.len() >= 256 && std::env::var_os("XENORA_DS_LOCALITY").is_some() {
+        let mut previous = None;
+        let mut reads = 0usize;
+        let mut adjacent = 0usize;
+        let mut nearby = 0usize;
+        for item in &items {
+            let PipeItem::Copy { transfer, .. } = item else {
+                previous = None;
+                continue;
+            };
+            let (source, offset) = transfer_source_locality(transfer);
+            if source == 0 {
+                previous = None;
+                continue;
+            }
+            reads += 1;
+            if let Some((id, end)) = previous && source == id {
+                adjacent += usize::from(offset == end);
+                nearby += usize::from(offset.abs_diff(end) <= 4096);
+            }
+            previous = offset.checked_add(transfer.input as u64).map(|end| (source, end));
+        }
+        eprintln!("[ds-locality] queue={p:#x} reads={reads} adjacent={adjacent} within_4k={nearby}");
+    }
     if let Some(pipe) = pipeline.as_mut() {
         let peak = pipe.prime(f, p, priority, &mut items);
         stats.widest_batch = stats.widest_batch.max(peak);
@@ -1592,6 +1689,10 @@ fn drain_lane_scoped(
                                     }
                                     let bytes = match &data {
                                         FileData::Plain => scratch.as_slice(),
+                                        FileData::Grouped(group, range) => group.data.get()
+                                            .and_then(Option::as_ref)
+                                            .and_then(|bytes| bytes.get(range.clone()))
+                                            .ok_or(FAIL)?,
                                         FileData::Decoded(bytes) => bytes.as_slice(),
                                     };
                                     transfer.land(m, bytes)
@@ -1970,7 +2071,8 @@ fn drain_lane_scoped(
             "[DS-SLOW-DRAIN] queue={p:#x} elapsed_ms={} completed={} failed={} cancelled={} \
              fence_signaled={} fence_failed={} output_bytes={} replay_copies={replay_copies} \
              staging_deferred={staging_deferred} publish_deferred={publish_deferred} \
-             lane_held={} lane_unsubmitted={} lane_running={}",
+             lane_held={} lane_unsubmitted={} lane_running={} worker_batch={} \
+             worker_read_bytes={} summed_worker_read_ms={} summed_worker_decode_ms={}",
             elapsed.as_millis(),
             stats.completed,
             stats.failed,
@@ -1981,6 +2083,10 @@ fn drain_lane_scoped(
             counts.held,
             counts.unsubmitted,
             counts.running,
+            stats.widest_batch,
+            stats.io.read_bytes,
+            stats.io.read_time.as_millis(),
+            stats.io.decode_time.as_millis(),
         );
     }
     if std::env::var_os("XENORA_DS_REQUEST_TRACE").is_some()

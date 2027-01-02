@@ -4,6 +4,25 @@ import Testing
 @testable import Xenora
 
 struct LaunchConfigurationTests {
+    @Test func presentationMemoryTracksWindowSize() {
+        var config = LaunchConfiguration()
+        #expect(config.windowPoolBytes == nil)
+        config.presentWindow = true
+        #expect(config.windowPoolBytes == 11_059_200)
+        config.resolution = "720p"
+        #expect(config.validationError(backend: "metal") == nil)
+        #expect(config.windowPoolBytes == 11_059_200)
+        config.resolution = "1440p"
+        #expect(config.windowPoolBytes == 44_236_800)
+        config.width = 800
+        #expect(config.windowPoolBytes == nil)
+        config.resolution = nil
+        config.height = 600
+        #expect(config.windowPoolBytes == 5_760_000)
+        config.fullscreen = true
+        #expect(config.windowPoolBytes == nil)
+    }
+
     @Test func emptyConfigurationEmitsNothing() {
         #expect(LaunchConfiguration().arguments().isEmpty)
         #expect(LaunchConfiguration().validationError(backend: "reference") == nil)

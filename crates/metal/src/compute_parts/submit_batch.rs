@@ -77,8 +77,8 @@ impl NativeCompute {
     /// independent and receive their own output buffers; a reused slot shares
     /// one output buffer. Dispatches are encoded with the concurrent dispatch
     /// type when the runtime offers it, so independent dispatches may overlap.
-    /// Whenever slots are reused, a buffer-scope barrier is encoded between
-    /// consecutive dispatches so a later dispatch can read an earlier write.
+    /// A buffer-scope barrier precedes a dispatch that reuses a slot written
+    /// since the last barrier, so the dispatch can read the earlier write.
     /// Slots must be below the batch length. The trusted-kernel requirements of
     /// [`Self::submit_words`] apply to every command. Use [`Self::wait_batch`]
     /// with the returned token to collect every output.
@@ -307,16 +307,24 @@ impl NativeCompute {
         };
         // Resolve the barrier selector once per batch, not once per barrier.
         let has_buffer_barrier = encoder.respondsToSelector(sel!(memoryBarrierWithScope:));
-        // Distinct slots give every dispatch its own input and output buffer,
-        // so no dispatch can observe another's write and none needs a barrier.
-        // A reused slot shares one output buffer, so keep a barrier between
-        // every consecutive pair (conservative across the whole batch).
-        let dependent = !batch_slots_are_distinct(commands);
+        let mut hazards = BatchWrites::new(slot_count);
         // A compute encoder keeps its bindings until they change, so a batch
         // that repeats a pipeline or an output slot would otherwise re-encode
         // the same state once per dispatch. Barriers do not reset bindings.
         let mut bindings = BatchBindings::default();
         for (index, fixture) in commands.iter().enumerate() {
+            if hazards.record(fixture.output_slot) {
+                if !has_buffer_barrier {
+                    encoder.endEncoding();
+                    drop(table);
+                    self.recycle_buffers(vec![RetiredBuffers { inputs, outputs }]);
+                    return Err(MetalError::new(
+                        "memoryBarrierWithScope",
+                        "this Metal runtime lacks compute buffer barriers",
+                    ));
+                }
+                encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+            }
             if bindings.pipeline_changed(Retained::as_ptr(&pipelines[index]) as usize) {
                 encoder.setComputePipelineState(&pipelines[index]);
             }
@@ -334,22 +342,11 @@ impl NativeCompute {
                 size(fixture.input.len()),
                 size(widths[index]),
             );
-            if dependent && index + 1 < commands.len() {
-                if !has_buffer_barrier {
-                    drop(table);
-                    self.recycle_buffers(vec![RetiredBuffers { inputs, outputs }]);
-                    return Err(MetalError::new(
-                        "memoryBarrierWithScope",
-                        "this Metal runtime lacks compute buffer barriers",
-                    ));
-                }
-                encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
-            }
         }
         encoder.endEncoding();
         let encode_seconds = encode_start.elapsed().as_secs_f64();
-        let barriers = if dependent { commands.len() - 1 } else { 0 };
-        self.batch_barriers.store(barriers, Ordering::Relaxed);
+        self.batch_barriers
+            .store(hazards.barriers, Ordering::Relaxed);
         self.batch_concurrent_dispatches
             .store(concurrent_dispatches, Ordering::Relaxed);
 
@@ -547,18 +544,27 @@ impl NativeCompute {
     }
 }
 
-/// Whether every command in a batch writes a distinct output slot.
-///
-/// Distinct slots mean each dispatch owns its input and output buffers, so no
-/// dispatch can observe another's write and they may run concurrently without
-/// a barrier. A reused slot shares one output buffer, so the batch keeps a
-/// buffer barrier between consecutive dispatches.
-fn batch_slots_are_distinct(commands: &[BatchCommandSpec<'_>]) -> bool {
-    commands.iter().enumerate().all(|(index, command)| {
-        commands[..index]
-            .iter()
-            .all(|earlier| earlier.output_slot != command.output_slot)
-    })
+/// A buffer-scope barrier orders all preceding writes. Each input has its
+/// own allocation; only output slots can be shared between dispatches.
+struct BatchWrites {
+    last_write: Vec<Option<usize>>,
+    barriers: usize,
+}
+
+impl BatchWrites {
+    fn new(slots: usize) -> Self {
+        Self {
+            last_write: vec![None; slots],
+            barriers: 0,
+        }
+    }
+
+    fn record(&mut self, slot: usize) -> bool {
+        let conflict = self.last_write[slot] == Some(self.barriers);
+        self.barriers += usize::from(conflict);
+        self.last_write[slot] = Some(self.barriers);
+        conflict
+    }
 }
 
 /// Encoder state that survives between dispatches in one batch.
@@ -596,19 +602,20 @@ impl BatchBindings {
 #[cfg(test)]
 #[test]
 fn batch_slots_are_distinct_only_without_reuse() {
-    fn spec(slot: usize) -> BatchCommandSpec<'static> {
-        BatchCommandSpec {
-            source: "",
-            entry: "",
-            input: &[],
-            output_slot: slot,
-        }
+    fn batch_slots_are_distinct(slots: &[usize]) -> bool {
+        let mut writes = BatchWrites::new(3);
+        slots.iter().all(|&slot| !writes.record(slot))
     }
     // Independent dispatches: unique slots, no barrier needed.
-    assert!(batch_slots_are_distinct(&[spec(0), spec(1), spec(2)]));
+    assert!(batch_slots_are_distinct(&[0, 1, 2]));
     // Any reuse makes the batch dependent, even non-adjacent reuse.
-    assert!(!batch_slots_are_distinct(&[spec(0), spec(1), spec(0)]));
-    assert!(!batch_slots_are_distinct(&[spec(2), spec(2)]));
+    assert!(!batch_slots_are_distinct(&[0, 1, 0]));
+    assert!(!batch_slots_are_distinct(&[2, 2]));
+    let mut writes = BatchWrites::new(2);
+    assert_eq!(
+        [0, 1, 0, 1, 1].map(|slot| writes.record(slot)),
+        [false, false, true, false, true]
+    );
 }
 
 #[cfg(test)]

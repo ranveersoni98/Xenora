@@ -72,13 +72,12 @@ impl ServicesState {
             return Err("too many stream archives");
         }
         let mut created = Vec::new();
-        let components: Vec<&str> = key.split('\\').collect();
         let mut parent_failed = false;
-        for depth in 1..components.len() {
-            let prefix = components[..depth].join("\\");
-            match objects.drive_entry(&prefix) {
+        for (end, _) in key.match_indices('\\') {
+            let prefix = &key[..end];
+            match objects.drive_entry(prefix) {
                 DriveEntry::Directory => {}
-                DriveEntry::Missing { parent: true } if objects.drive_create_dir(&prefix) => {
+                DriveEntry::Missing { parent: true } if objects.drive_create_dir(prefix) => {
                     created.push(prefix);
                 }
                 _ => {

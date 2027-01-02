@@ -13,6 +13,8 @@ retired prototype's fixture and coverage record is in
 
 ## Architecture and technical design
 
+- [Asset decode comparison](../benchmarks/asset_decode/README.md) — Reproduce the synthetic allocator and decompression measurements.
+
 - [AURORA handoff](architecture/aurora-handoff.md), [performance plan](architecture/aurora-performance-plan.md), [repository audit](research/aurora-repository-audit.md), [Apple Metal research](research/aurora-apple-performance.md), [evidence matrix](research/aurora-evidence.csv), and [exploratory LZ4 baseline](benchmarks/aurora/README.md) — Research in progress, ownership and measurement limits.
 
 - [Phoenix V76 handoff](phoenix-v76-handoff.md) — Pinned wave101 baseline, current native fixture evidence, unresolved rendering blockers, and next P0 work.
@@ -115,6 +117,8 @@ retired prototype's fixture and coverage record is in
 - [Proposed repository tree](architecture/proposed-repository-tree.md), [module migration map](architecture/module-migration-map.md), [dependency analysis](architecture/dependency-analysis.md), and [refactoring roadmap](architecture/refactoring-roadmap.md) — the read-only restructuring proposal for a future authorized campaign. No files have been moved.
 
 ## Testing, validation, and benchmarks
+
+- [Present capture A/B comparisons](../benchmarks/frame_ab/README.md) — Compare recorded pixels and present intervals or run alternating paired trials.
 
 - [Testing and acceptance index](testing/README.md) — Entry point for test procedures, evidence and review records.
 - [Vertical acceptance](testing/acceptance.md) — Original guest workloads for milestones V1 to V8, their evidence records and blocked cases.

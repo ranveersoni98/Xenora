@@ -30,6 +30,7 @@ const MAX_QUEUE_WAITS: usize = 8;
 const MAX_FENCE_WAIT: Duration = Duration::from_secs(1);
 const MAX_FENCE_EVENTS: usize = 256;
 
+mod ray_build;
 include!("graphics/handles.rs");
 include!("graphics/pipelines.rs");
 include!("graphics/lru.rs");

@@ -62,13 +62,17 @@ fn initialize(
     args: &Win64Args,
     memory: &GuestMemory,
 ) -> u64 {
-    trace(format_args!(
-        "api={name} raw-args rcx={:#018x} rdx={:#018x} r8={:#018x} r9={:#018x}",
+    eprintln!(
+        "[runtime-private] api={name} raw-args rcx={:#018x} rdx={:#018x} r8={:#018x} r9={:#018x}",
         args.rcx, args.rdx, args.r8, args.r9
-    ));
+    );
     let request = match decode_init_request(generation, args, memory) {
         Ok(request) => request,
         Err(reject) => {
+            eprintln!(
+                "[runtime-private] api={name} result=rejected reason={} generation={generation} hresult={:#x}",
+                reject.reason, reject.hresult
+            );
             // Name the exact rejected input on one line (effective flags,
             // options pointer and, when readable, its payload words), but
             // sample repeats of the identical argument set so a guest retry

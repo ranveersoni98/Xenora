@@ -454,7 +454,7 @@ pub(crate) struct SampledHashCheckState {
     /// Observed content changes, monotonic.
     pub observed_writes: u64,
     /// `observed_writes` already published into the resource's
-    /// `guest_write_epoch` (see `publish_observed_guest_writes`).
+    /// `guest_write_epoch` (see `take_observed_guest_writes`).
     pub published_writes: u64,
     /// A descriptor heap named this resource through a UAV: a dispatch
     /// may rewrite it, so it is never treated as a movie plane again.
@@ -526,6 +526,8 @@ struct FirstWriteProbeBudget {
     limit: Option<u64>,
     cursor: Option<SampledHashKey>,
     admitted: Vec<SampledHashKey>,
+    next_scan: u64,
+    rest_shift: u8,
 }
 
 impl FirstWriteProbeBudget {
@@ -536,7 +538,14 @@ impl FirstWriteProbeBudget {
             limit: None,
             cursor: None,
             admitted: Vec::new(),
+            next_scan: 0,
+            rest_shift: 0,
         }
+    }
+
+    fn wake(&mut self) {
+        self.next_scan = 0;
+        self.rest_shift = 0;
     }
 
     fn limit(&mut self) -> u64 {
@@ -558,20 +567,33 @@ impl FirstWriteProbeBudget {
         if self.context != context {
             self.context = context;
             self.cursor = None;
+            self.wake();
+        } else if frame < self.frame {
+            self.wake();
         }
         self.frame = frame;
         self.admitted.clear();
+        if frame < self.next_scan {
+            return;
+        }
         let limit = self.limit();
         if limit == 0 {
             return;
         }
+        // Only skip rotation work when *all* states are cold. Eligibility
+        // can change independently of writes, so even an ineligible hot
+        // key prevents sleep. At-use hashes continue on their usual cadence.
         let keys: Vec<SampledHashKey> = states
             .range((context, 0, 0)..=(context, u64::MAX, u32::MAX))
+            .filter(|(_, state)| state.hot(frame))
             .map(|(&key, _)| key)
             .collect();
         if keys.is_empty() {
+            self.next_scan = frame.saturating_add(8 << self.rest_shift);
+            self.rest_shift = (self.rest_shift + 1).min(5);
             return;
         }
+        self.wake();
         // Resume after the last admitted key, wrapping to the first.
         let start = self
             .cursor
@@ -584,7 +606,7 @@ impl FirstWriteProbeBudget {
             }
             let key = keys[(start + step) % keys.len()];
             let state = &states[&key];
-            if state.last_probe_frame == frame || !state.hot(frame) || !eligible(key.1) {
+            if state.last_probe_frame == frame || !eligible(key.1) {
                 continue;
             }
             self.admitted.push(key);
@@ -641,7 +663,7 @@ struct TexHashRegistry {
     states: BTreeMap<SampledHashKey, SampledHashCheckState>,
     budget_frame: u64,
     budget_spent: u64,
-    first_write: FirstWriteProbeBudget,
+    first_write: BTreeMap<usize, FirstWriteProbeBudget>,
     uav_watch: UavWatch,
 }
 
@@ -662,8 +684,9 @@ impl TexHashRegistry {
         frame: u64,
         eligible: impl Fn(u64) -> bool,
     ) -> bool {
-        self.first_write.begin(frame, key.0, &self.states, eligible);
-        self.first_write.wants(key, &self.states)
+        let budget = self.first_write.entry(key.0).or_insert_with(FirstWriteProbeBudget::new);
+        budget.begin(frame, key.0, &self.states, eligible);
+        budget.wants(key, &self.states)
     }
 
     /// Resources a live UAV view names, cached per frame and descriptor
@@ -722,7 +745,12 @@ impl TexHashRegistry {
         let state = self
             .states
             .entry(key)
-            .or_insert_with(|| SampledHashCheckState::new(frame, key.2));
+            .or_insert_with(|| {
+                if let Some(budget) = self.first_write.get_mut(&key.0) {
+                    budget.wake();
+                }
+                SampledHashCheckState::new(frame, key.2)
+            });
         state.last_check_frame = frame;
         if uav {
             state.uav_seen = true;
@@ -775,6 +803,9 @@ impl TexHashRegistry {
             };
         }
         state.last_hash = Some(hash);
+        if let Some(budget) = self.first_write.get_mut(&key.0) {
+            budget.wake();
+        }
         state.observed_writes = state.observed_writes.saturating_add(1);
         OBSERVED_WRITES_PENDING.fetch_add(1, Relaxed);
         let first_write = !state.written;
@@ -803,7 +834,7 @@ static TEX_HASH_REGISTRY: Mutex<TexHashRegistry> = Mutex::new(TexHashRegistry {
     states: BTreeMap::new(),
     budget_frame: u64::MAX,
     budget_spent: 0,
-    first_write: FirstWriteProbeBudget::new(),
+    first_write: BTreeMap::new(),
     uav_watch: UavWatch::new(),
 });
 /// At-use checks completed (budget-admitted), process-wide.
@@ -838,6 +869,7 @@ impl Drop for GraphicsContext {
             let mut registry = TEX_HASH_REGISTRY
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            registry.first_write.remove(&context);
             let keys: Vec<SampledHashKey> = registry
                 .states
                 .range((context, 0, 0)..=(context, u64::MAX, u32::MAX))
@@ -981,8 +1013,34 @@ struct CpuWriteRange {
 
 struct CpuWriteScope {
     memory: usize,
-    ranges: Vec<CpuWriteRange>,
+    ranges: Arc<Vec<CpuWriteRange>>,
     dirty: bool,
+    touched: Vec<std::ops::Range<usize>>,
+}
+
+// Merge adjacent table indices so publication skips untouched resources.
+// Store counts remain per resource, including overlapping guest aliases.
+fn touch_write_range(touched: &mut Vec<std::ops::Range<usize>>, index: usize) {
+    let at = touched.partition_point(|r| r.end < index);
+    if at == touched.len() || touched[at].start > index + 1 {
+        touched.insert(at, index..index + 1);
+        return;
+    }
+    touched[at].start = touched[at].start.min(index);
+    touched[at].end = touched[at].end.max(index + 1);
+    if at + 1 < touched.len() && touched[at].end == touched[at + 1].start {
+        let next = touched.remove(at + 1);
+        touched[at].end = next.end;
+    }
+}
+
+#[test]
+fn dirty_runs_merge_in_both_directions() {
+    let mut runs = Vec::new();
+    for i in [6, 2, 4, 3, 3, 1, 9, 5] {
+        touch_write_range(&mut runs, i);
+    }
+    assert_eq!(runs, [1..7, 9..10]);
 }
 
 thread_local! {
@@ -1011,52 +1069,19 @@ struct ParallelWriteRange {
     stores: std::sync::atomic::AtomicU64,
 }
 
-struct ParallelWriteTable {
+pub(crate) struct ParallelWriteTable {
     ranges: Vec<ParallelWriteRange>,
-}
-
-/// Latest counted-store table published by an exclusive slice. Parallel
-/// slices read it through the thread-local cache below.
-static PARALLEL_WRITE_TABLE: Mutex<Option<Arc<ParallelWriteTable>>> = Mutex::new(None);
-
-/// Bumped whenever [`PARALLEL_WRITE_TABLE`] is replaced, so a slice's cached
-/// table is refreshed instead of counting into an abandoned one.
-static PARALLEL_WRITE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-thread_local! {
-    /// `(epoch, table)` cached per slice thread: the epoch check is one
-    /// atomic load per store, and the mutex is taken only on a refresh.
-    static PARALLEL_WRITES: std::cell::RefCell<Option<(u64, Option<Arc<ParallelWriteTable>>)>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-/// The shared counted-store table for this slice thread, refreshing the
-/// thread-local cache when a newer table was published.
-fn parallel_write_table() -> Option<Arc<ParallelWriteTable>> {
-    let epoch = PARALLEL_WRITE_EPOCH.load(std::sync::atomic::Ordering::Acquire);
-    PARALLEL_WRITES.with_borrow_mut(|slot| {
-        if let Some((cached, table)) = slot
-            && *cached == epoch
-        {
-            return table.as_ref().map(Arc::clone);
-        }
-        let table = PARALLEL_WRITE_TABLE
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .as_ref()
-            .map(Arc::clone);
-        *slot = Some((epoch, table.clone()));
-        table
-    })
+    touched: Vec<std::sync::atomic::AtomicU64>,
+    dirty: std::sync::atomic::AtomicBool,
 }
 
 /// Count one store from a parallel wave slice against the shared table.
 /// The overlap walk mirrors [`note_cpu_store`]'s exclusive-scope path: the
 /// prefix maxima reject gaps between disjoint spans, and only ranges the
 /// store actually overlaps are advanced.
-fn note_parallel_cpu_store(address: u64, len: u64) {
+fn note_parallel_cpu_store(memory: &GuestMemory, address: u64, len: u64) {
     use std::sync::atomic::Ordering::Relaxed;
-    let Some(table) = parallel_write_table() else {
+    let Some(table) = &memory.parallel_writes else {
         return;
     };
     let ranges = &table.ranges;
@@ -1073,12 +1098,13 @@ fn note_parallel_cpu_store(address: u64, len: u64) {
         return;
     }
     let stop = ranges.partition_point(|range| range.base < end);
-    for range in ranges[..stop].iter().rev() {
+    for (index, range) in ranges[..stop].iter().enumerate().rev() {
         if range.prefix_end <= address {
             break;
         }
-        if address < range.end {
-            range.stores.fetch_add(1, Relaxed);
+        if address < range.end && range.stores.fetch_add(1, Relaxed) == 0 {
+            table.touched[index / 64].fetch_or(1 << (index % 64), Relaxed);
+            table.dirty.store(true, std::sync::atomic::Ordering::Release);
         }
     }
 }
@@ -1086,8 +1112,12 @@ fn note_parallel_cpu_store(address: u64, len: u64) {
 /// Publish an exclusive slice's range snapshot for parallel slices to count
 /// into, replacing the previous table. The caller holds the graphics lock and
 /// has already folded the old counters, so no count is lost.
-fn publish_parallel_write_table(ranges: &[CpuWriteRange]) {
-    let table = ParallelWriteTable {
+fn parallel_write_table(ranges: &[CpuWriteRange]) -> Arc<ParallelWriteTable> {
+    Arc::new(ParallelWriteTable {
+        touched: (0..ranges.len().div_ceil(64))
+            .map(|_| std::sync::atomic::AtomicU64::new(0))
+            .collect(),
+        dirty: std::sync::atomic::AtomicBool::new(false),
         ranges: ranges
             .iter()
             .map(|range| ParallelWriteRange {
@@ -1100,11 +1130,7 @@ fn publish_parallel_write_table(ranges: &[CpuWriteRange]) {
                 stores: std::sync::atomic::AtomicU64::new(0),
             })
             .collect(),
-    };
-    *PARALLEL_WRITE_TABLE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::new(table));
-    PARALLEL_WRITE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
+    })
 }
 
 /// Publish `stores` counted by parallel slices against one table entry. The
@@ -1147,7 +1173,7 @@ pub(crate) fn note_cpu_store(memory: &GuestMemory, address: u64, len: usize) {
     // (they share one `&GuestMemory` view), so their stores count into the
     // shared table instead and are folded into epochs at the wave join.
     if CPU_WRITES.with_borrow(Option::is_none) {
-        note_parallel_cpu_store(address, len as u64);
+        note_parallel_cpu_store(memory, address, len as u64);
         return;
     }
     CPU_WRITES.with_borrow_mut(|slot| {
@@ -1169,11 +1195,17 @@ pub(crate) fn note_cpu_store(memory: &GuestMemory, address: u64, len: usize) {
         // Prefix maxima also reject gaps between disjoint spans. Overlapping
         // views can begin before the immediate predecessor of this write.
         let stop = ranges.partition_point(|r| r.base < end);
-        for r in ranges[..stop].iter_mut().rev() {
+        if stop == 0 || ranges[stop - 1].prefix_end <= address {
+            return;
+        }
+        for (index, r) in Arc::make_mut(ranges)[..stop].iter_mut().enumerate().rev() {
             if r.prefix_end <= address {
                 break;
             }
             if address < r.end {
+                if r.stores == 0 {
+                    touch_write_range(&mut scope.touched, index);
+                }
                 r.stores = r.stores.saturating_add(1);
                 scope.dirty = true;
             }
@@ -1195,7 +1227,7 @@ impl Drop for PublishCpuWrites<'_> {
             return;
         }
         let mut graphics = self.graphics.lock().unwrap_or_else(|e| e.into_inner());
-        for range in scope.ranges {
+        for range in scope.touched.into_iter().flat_map(|run| &scope.ranges[run]) {
             if range.stores == 0 {
                 continue;
             }
@@ -1273,20 +1305,23 @@ impl GraphicsContext {
     /// re-based or destroyed since the table was published is not bumped.
     pub(crate) fn fold_parallel_cpu_stores(&mut self) {
         use std::sync::atomic::Ordering::Relaxed;
-        let table = PARALLEL_WRITE_TABLE
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .as_ref()
-            .map(Arc::clone);
-        let Some(table) = table else {
+        let Some(table) = self.parallel_writes.as_ref() else {
             return;
         };
-        for range in &table.ranges {
-            let stores = range.stores.swap(0, Relaxed);
-            if stores == 0 {
-                continue;
+        if !table.dirty.swap(false, std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        let table = Arc::clone(table);
+        for (word, touched) in table.touched.iter().enumerate() {
+            let mut bits = touched.swap(0, Relaxed);
+            while bits != 0 {
+                let range = &table.ranges[word * 64 + bits.trailing_zeros() as usize];
+                bits &= bits - 1;
+                let stores = range.stores.swap(0, Relaxed);
+                if stores != 0 {
+                    publish_parallel_range(self, range, stores);
+                }
             }
-            publish_parallel_range(self, range, stores);
         }
     }
 
@@ -1299,21 +1334,26 @@ impl GraphicsContext {
         let nested = CPU_WRITES.with_borrow(Option::is_some);
         // The sorted table is rebuilt only when its version (or the
         // resource/heap counts) changed since the cached build;
-        // otherwise the cached table is cloned (entries carry
-        // `stores == 0`) and counted into per slice. The rebuild —
+        // otherwise the slice shares the zero-count snapshot until
+        // the first overlapping store needs a private copy. The rebuild —
         // snapshot, proven-mapping resolution per resource, heap
         // scan and sort — ran under the graphics lock on every
         // 1024-instruction scheduler slice.
-        let mut ranges: Vec<CpuWriteRange> = {
+        let ranges: Arc<Vec<CpuWriteRange>> = {
             let mut graphics = graphics.lock().unwrap_or_else(|e| e.into_inner());
             // Content changes the sampled-read check observed since the last
             // slice become epochs here, at the one &mut graphics point on the
             // guest execution path (the read path holds &self).
-            graphics.publish_observed_guest_writes();
+            let observed = graphics.take_observed_guest_writes();
             // Stores counted by parallel wave slices since the last fold join
             // here: the atomics are drained into the resources' epochs before
             // the table below is (re)published.
             graphics.fold_parallel_cpu_stores();
+            for (handle, observed_epoch) in observed {
+                if let Some(resource) = graphics.resources.get_mut(&handle) {
+                    resource.guest_write_epoch = resource.guest_write_epoch.max(observed_epoch);
+                }
+            }
             let key = (
                 graphics.range_table_version,
                 graphics.resources.len(),
@@ -1322,7 +1362,7 @@ impl GraphicsContext {
             let key_matches = graphics.range_table_cache.as_ref().is_some_and(
                 |(version, resources, heaps, _)| (*version, *resources, *heaps) == key,
             );
-            if key_matches {
+            let ranges = if key_matches {
                 graphics
                     .range_table_cache
                     .as_ref()
@@ -1390,17 +1430,23 @@ impl GraphicsContext {
                     max_end = max_end.max(range.end);
                     range.prefix_end = max_end;
                 }
+                let ranges = Arc::new(ranges);
                 graphics.range_table_cache = Some((key.0, key.1, key.2, ranges.clone()));
-                if !nested {
-                    publish_parallel_write_table(&ranges);
-                }
                 ranges
+            };
+            if !nested {
+                if !key_matches || graphics.parallel_writes.is_none() {
+                    graphics.parallel_writes = Some(parallel_write_table(&ranges));
+                }
+                memory.parallel_writes.clone_from(&graphics.parallel_writes);
             }
+            ranges
         };
         let scope = CpuWriteScope {
             memory: std::ptr::from_ref(memory) as usize,
             ranges,
             dirty: false,
+            touched: Vec::new(),
         };
         let _publish = PublishCpuWrites {
             graphics,
@@ -1478,18 +1524,13 @@ impl GraphicsContext {
         Arc::as_ptr(&self.last_presentation) as usize
     }
 
-    /// Publish content changes observed at sampled reads into their
-    /// resources' `guest_write_epoch`. Runs at scheduler-slice entry
-    /// (`with_guest_write_epochs`, under the graphics lock) and only when
-    /// the pending counter says some observed change has not been
-    /// published. The epoch only ever advances: a change the counted-store
-    /// scope also saw is bumped twice at worst, never missed, and caches
-    /// keyed on `(handle, epoch)` invalidate either way. Entries for
-    /// destroyed resources are retired without touching a resource.
-    fn publish_observed_guest_writes(&mut self) {
+    /// Compute epoch floors before folding the parallel stores for this wave.
+    /// A sampled change can observe the same store. The join must cover both
+    /// counts without adding a second epoch for that observation.
+    fn take_observed_guest_writes(&mut self) -> Vec<(GraphicsHandle, u64)> {
         use std::sync::atomic::Ordering::Relaxed;
         if OBSERVED_WRITES_PENDING.load(Relaxed) == 0 {
-            return;
+            return Vec::new();
         }
         let context = self.sampled_registry_context();
         let mut publications: Vec<(GraphicsHandle, u64)> = Vec::new();
@@ -1517,9 +1558,11 @@ impl GraphicsContext {
             }
             published
         };
+        let mut floors = std::collections::HashMap::new();
         for (handle, pending) in publications {
-            if let Some(resource) = self.resources.get_mut(&handle) {
-                resource.guest_write_epoch = resource.guest_write_epoch.saturating_add(pending);
+            if let Some(resource) = self.resources.get(&handle) {
+                let floor = floors.entry(handle).or_insert(resource.guest_write_epoch);
+                *floor = floor.saturating_add(pending);
             }
         }
         OBSERVED_WRITES_PENDING
@@ -1527,6 +1570,7 @@ impl GraphicsContext {
                 Some(pending.saturating_sub(published))
             })
             .ok();
+        floors.into_iter().collect()
     }
 
     /// Freshness key for one level of a CPU-written (guest-backed) sampled
@@ -1616,6 +1660,56 @@ fn guest_write_epoch_cpu_stores_publish_once_per_overlap() {
     assert_eq!(g.guest_write_epoch(a), Some(4));
     assert_eq!(g.guest_write_epoch(b), Some(4));
     assert_eq!(g.guest_write_epoch(c), Some(0));
+}
+
+#[test]
+fn parallel_write_epochs_are_isolated_between_guest_address_spaces() {
+    let make = || {
+        let mut memory = GuestMemory::new();
+        memory.map_region(0x11000, 4096, crate::memory::MemoryPermissions::READ_WRITE).unwrap();
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        let plane = g.create_committed_texture2d(
+            device, 2, 2, 28, ResourceStates::COMMON, Some(0x11000),
+        ).unwrap();
+        let graphics = Mutex::new(g);
+        GraphicsContext::with_guest_write_epochs(&graphics, &mut memory, |_| {});
+        (graphics, memory, plane)
+    };
+    let (first, mut a, plane_a) = make();
+    let (second, mut b, plane_b) = make();
+    a.write_bytes(0x11000, &[1; 4]).unwrap();
+    GraphicsContext::with_guest_write_epochs(&second, &mut b, |_| {});
+    GraphicsContext::with_guest_write_epochs(&first, &mut a, |_| {});
+    assert_eq!(second.lock().unwrap().guest_write_epoch(plane_b), Some(0));
+    assert_eq!(first.lock().unwrap().guest_write_epoch(plane_a), Some(1));
+}
+
+#[test]
+fn parallel_dirty_words_publish_aliases_and_rearm() {
+    use crate::memory::MemoryPermissions;
+    let mut memory = GuestMemory::new();
+    memory.map_region(0x11000, 4096, MemoryPermissions::READ_WRITE).unwrap();
+    let mut g = GraphicsContext::new();
+    let device = g.create_device().unwrap();
+    let planes: Vec<_> = (0..66)
+        .map(|i| {
+            let base = if i < 63 { 0x11000 } else { 0x11100 };
+            g.create_committed_texture2d(device, 2, 2, 28, ResourceStates::COMMON, Some(base))
+                .unwrap()
+        })
+        .collect();
+    let graphics = Mutex::new(g);
+    GraphicsContext::with_guest_write_epochs(&graphics, &mut memory, |_| {});
+    for epoch in 1..=2 {
+        memory.write_bytes(0x11100, &[1]).unwrap();
+        let mut g = graphics.lock().unwrap();
+        g.fold_parallel_cpu_stores();
+        g.fold_parallel_cpu_stores();
+        for (i, &plane) in planes.iter().enumerate() {
+            assert_eq!(g.guest_write_epoch(plane), Some(if i < 63 { 0 } else { epoch }));
+        }
+    }
 }
 
 #[test]
@@ -1860,6 +1954,32 @@ fn srv_create_seeds_console_record_round_tripping_through_parser() {
     assert_eq!(encode_console_srv_record(0, 4, 2), None);
 }
 
+#[test]
+fn shared_exponent_placed_srv_requires_matching_format_and_mip() {
+    let mut g = GraphicsContext::new();
+    let device = g.create_device().unwrap();
+    g.set_phoenix_v16_msaa_factory(|_, _| Ok(std::sync::Arc::new(1u32)));
+    let mut clear = [0; 20];
+    clear[..4].copy_from_slice(&67u32.to_le_bytes());
+    let placed = g.create_phoenix_v16_msaa(device, PhoenixV16MsaaDesc {
+        base: 0x185f4e0000, bytes: 0x7f0000, width: 1920, height: 1080,
+        samples: 1, mip_levels: 1, depth: false, clear,
+    }).unwrap();
+    let heap = g.create_descriptor_heap(device, 0, 4, true).unwrap();
+    let start = g.cpu_descriptor_handle_for_heap_start(heap).unwrap();
+    let mut view = ShaderResourceViewDesc {
+        format: 67, view_dimension: SrvDimension::Texture2D,
+        most_detailed_mip: 0, mip_levels: 1,
+    };
+    g.create_shader_resource_view(placed, &view, start).unwrap();
+    view.format = 26;
+    assert!(g.create_shader_resource_view(placed, &view, start).is_err());
+    view.format = 67;
+    view.mip_levels = 2;
+    assert!(g.create_shader_resource_view(placed, &view, start).is_err());
+}
+
+#[cfg(test)]
 #[test]
 fn placed_texture_srv_record_round_trips_and_literal_bytes_parse() {
     // wr114 slot100: placed (phoenix_v16_msaa, not `resources`) DXGI28
@@ -2229,9 +2349,43 @@ fn note_guest_write_cpu_misses_do_not_publish() {
         for addr in [0x100fc, 0x10110, 0x10800, 0x10dfc, 0x10e10] {
             m.guest_write_u32(addr, 42).unwrap();
         }
-        CPU_WRITES.with_borrow(|slot| assert!(!slot.as_ref().unwrap().dirty));
+        CPU_WRITES.with_borrow(|slot| {
+            let scope = slot.as_ref().unwrap();
+            assert!(!scope.dirty);
+            assert!(Arc::ptr_eq(&scope.ranges, &_held.range_table_cache.as_ref().unwrap().3));
+        });
     });
     CPU_WRITES.with_borrow(|slot| assert!(slot.is_none()));
+}
+
+#[test]
+fn resting_rotation_backs_off_and_wakes_on_new_plane_or_change() {
+    let mut registry = TexHashRegistry {
+        states: BTreeMap::new(),
+        budget_frame: u64::MAX,
+        budget_spent: 0,
+        first_write: BTreeMap::new(),
+        uav_watch: UavWatch::new(),
+    };
+    let key = (7, 1, 0);
+    let mut budget = FirstWriteProbeBudget::new();
+    budget.limit = Some(2);
+    registry.first_write.insert(7, budget);
+    registry.record(key, 0, 16, (1, 2), 0, false, false, false);
+    registry.record(key, 1, 16, (3, 4), 0, false, false, false);
+    let frame = 1 + TEX_HASH_HOT_FRAMES;
+    for delta in [0, 1, 8] {
+        assert!(!registry.wants_first_write_probe(key, frame + delta, |_| true));
+    }
+    assert_eq!(registry.first_write[&7].next_scan, frame + 24);
+    assert!(registry.wants_check(key, frame + 9, 0));
+    registry.record(key, frame + 9, 16, (5, 6), 0, false, false, false);
+    assert!(registry.wants_first_write_probe(key, frame + 10, |_| true));
+    let later = frame + 10 + TEX_HASH_HOT_FRAMES;
+    assert!(!registry.wants_first_write_probe(key, later, |_| true));
+    let new = (7, 2, 0);
+    registry.record(new, later, 16, (0, 0), 0, true, false, false);
+    assert!(registry.wants_first_write_probe(new, later + 1, |_| true));
 }
 
 #[test]
@@ -2284,7 +2438,7 @@ fn first_write_tracking_counts_blank_sight_and_changes() {
         states: BTreeMap::new(),
         budget_frame: u64::MAX,
         budget_spent: 0,
-        first_write: FirstWriteProbeBudget::new(),
+        first_write: BTreeMap::new(),
         uav_watch: UavWatch::new(),
     };
     let key = (11usize, 0x1_0000_0001u64, 0);
@@ -2331,7 +2485,7 @@ fn uav_watch_rescans_are_bounded_per_frame() {
         states: BTreeMap::new(),
         budget_frame: u64::MAX,
         budget_spent: 0,
-        first_write: FirstWriteProbeBudget::new(),
+        first_write: BTreeMap::new(),
         uav_watch: UavWatch::new(),
     };
     let scans = std::cell::Cell::new(0u64);
@@ -2357,6 +2511,34 @@ fn uav_watch_rescans_are_bounded_per_frame() {
     assert_eq!(scans.get(), 4);
     // ...and the next frame resumes scanning.
     assert_eq!(ask(&mut registry, 5, 1), vec![5]);
+}
+
+#[test]
+fn descriptor_direct_cache_handles_collisions_compaction_and_replacement() {
+    let count = MAX_COM_DESCRIPTORS_PER_HEAP;
+    let mut slots = DescriptorSlots::new(count).unwrap();
+    let other = (1..4096).find(|&i| descriptor_bucket(i) == 0).unwrap();
+    let view = Descriptor::NullSrv {
+        dimension: SrvDimension::Texture2D,
+        format: 28,
+    };
+    slots.set(0, Some(Descriptor::NullCbv)).unwrap();
+    slots.set(other, Some(view)).unwrap();
+    for _ in 0..2 {
+        assert!(matches!(slots.get(0), Some(Descriptor::NullCbv)));
+        assert!(matches!(slots.get(other), Some(Descriptor::NullSrv { .. })));
+    }
+    slots.set(0, None).unwrap();
+    assert!(slots.get(0).is_none());
+    assert!(matches!(slots.get(other), Some(Descriptor::NullSrv { .. })));
+    slots.set(other, Some(Descriptor::NullCbv)).unwrap();
+    assert!(matches!(slots.get(other), Some(Descriptor::NullCbv)));
+    slots.set(other, None).unwrap();
+    assert!(slots.get(other).is_none());
+    slots.set(other, Some(view)).unwrap();
+    assert!(matches!(slots.get(other), Some(Descriptor::NullSrv { .. })));
+    drop(slots);
+    assert!(DescriptorSlots::new(count).unwrap().get(other).is_none());
 }
 
 #[test]
@@ -3643,6 +3825,22 @@ impl RootSignature {
 /// One filled descriptor.
 #[derive(Clone, Copy, Debug)]
 enum Descriptor {
+    /// Deferred metadata only. No address extraction or sampling until
+    /// the tiled backing and its layout have been resolved.
+    #[allow(dead_code)]
+    ReservedTexture {
+        dimension: u32,
+        layers: u16,
+        first_slice: u32,
+        slice_count: u32,
+        address: u64,
+        format: u32,
+        width: u32,
+        height: u32,
+        levels: u16,
+        first: u32,
+        count: u32,
+    },
     // V23 non-owning structured buffer view, distinct from raw/typed SRVs.
     PhoenixV23Structured {
         base: u64,
@@ -3678,12 +3876,27 @@ enum Descriptor {
         _arg4: u64,
         _arg5: u64,
     },
+    /// Single-level DXGI 67 view. No guest encoding or shader sampling yet.
+    SharedExponentSrv { resource: GraphicsHandle },
+    R32Float1DView { resource: GraphicsHandle, _writable: bool },
+    TiledVolumeView {
+        resource: GraphicsHandle,
+        // None is a whole-volume SRV; UAVs select a range of W slices.
+        _uav_slices: Option<(u16, u16)>,
+    },
     /// Large texture descriptor; native sampling remains unsupported.
     LargeTextureSrv {
         resource: GraphicsHandle,
         _format: TextureFormat,
         _first_mip: u32,
         _mip_count: u32,
+    },
+    /// Typed buffer view with a byte offset and an element count.
+    TypedBufferUav {
+        resource: GraphicsHandle,
+        format: u32,
+        offset: u64,
+        count: u32,
     },
     /// Resource-backed raw unordered access view.
     RawBufferUav {
@@ -3735,8 +3948,18 @@ enum Descriptor {
         _bytes: u64,
         _width: u32,
         _height: u32,
+        _depth: u16,
     },
-    SparseR16UintSrv {
+    // Metadata only. Never expose the volume address as a buffer UAV.
+    Rgba16FloatVolumeUav {
+        _edge: u16,
+        _address: u64,
+        _first_w: u16,
+        _w_size: u16,
+    },
+    /// Non-owning typed buffer metadata; shader execution requires a live resource.
+    SparseTypedSrv {
+        _format: u32,
         _allocation_base: u64,
         _allocation_size: u64,
         _address: u64,
@@ -3754,18 +3977,17 @@ enum Descriptor {
         _offset: u64,
         _element_count: u32,
     },
+    TypedBufferSrv {
+        resource: GraphicsHandle,
+        format: u32,
+        _offset: u64,
+        _element_count: u32,
+    },
     /// Typed R8_UINT buffer view (DXGI 62, 1 byte per element).
     /// Creation does not imply shader execution support.
     R8UintBufferSrv {
         resource: GraphicsHandle,
         _offset: u64,
-        _element_count: u32,
-    },
-    /// Non-owning sparse R8_UINT view; admission only.
-    SparseR8UintSrv {
-        _allocation_base: u64,
-        _allocation_size: u64,
-        _address: u64,
         _element_count: u32,
     },
     /// Non-owning sparse texture view over a live guest span whose owning
@@ -3906,6 +4128,42 @@ pub(crate) const BUFFER_SRV_FORMAT_RAW: u32 = 0;
 pub(crate) const BUFFER_SRV_FORMAT_R16_UINT: u32 = 1;
 pub(crate) const BUFFER_SRV_FORMAT_R32_UINT: u32 = 2;
 pub(crate) const BUFFER_SRV_FORMAT_R8_UINT: u32 = 3;
+pub(crate) const BUFFER_SRV_FORMAT_RGBA32_FLOAT: u32 = 5;
+
+/// DXGI element sizes for resource-backed typed buffer views. Excludes
+/// typeless, depth/stencil, compressed and sRGB texture formats.
+pub(crate) fn typed_buffer_element_bytes(format: u32) -> Option<u64> {
+    match format {
+        2..=4 => Some(16),                // RGBA32
+        6..=8 => Some(12),                // RGB32
+        10..=14 | 16..=18 => Some(8),     // RGBA16, RG32
+        24..=26 | 28 | 30..=32 | 34..=38 | 41..=43 => Some(4),
+        49..=52 | 54 | 56..=59 => Some(2), // RG8, R16
+        61..=64 => Some(1),               // R8
+        _ => None,
+    }
+}
+
+// Preserve existing record tags. Additional private tags start at 8 + DXGI.
+fn typed_buffer_code(format: u32) -> Option<u32> {
+    typed_buffer_element_bytes(format)?;
+    Some(match format {
+        2 => BUFFER_SRV_FORMAT_RGBA32_FLOAT,
+        42 => BUFFER_SRV_FORMAT_R32_UINT,
+        57 => BUFFER_SRV_FORMAT_R16_UINT,
+        62 => BUFFER_SRV_FORMAT_R8_UINT,
+        _ => 8 + format,
+    })
+}
+
+fn extended_buffer_format(code: u32) -> Option<u32> {
+    let format = if code == BUFFER_SRV_FORMAT_RGBA32_FLOAT {
+        2
+    } else {
+        code.checked_sub(8)?
+    };
+    (typed_buffer_code(format)? == code).then_some(format)
+}
 /// Base dword3 tag of the Xenora-private buffer-SRV record. The
 /// parser checks low 16 bits and top byte and recovers the format
 /// code by `((dword3 >> 16) & 0xFF).wrapping_sub(0x42)`; see
@@ -3931,7 +4189,7 @@ pub(crate) const PRIVATE_BUFFER_SRV_TAG: u32 = 0x5842_4531;
 ///   checks low 16 bits `0x4531` and top byte `0x58`, then
 ///   `format_code = ((dword3 >> 16) & 0xFF).wrapping_sub(0x42)`).
 /// - dword4: extent — byte count for raw (element count × 4),
-///   element count for R32/R16/R8_UINT. Matches the landed parser.
+///   element count for typed views.
 /// - dword5: flags; bit 0 set only for the raw format.
 /// - dwords 6–7: zero.
 ///
@@ -3958,7 +4216,9 @@ pub(crate) fn encode_xenora_buffer_srv_record(
         || offset_bytes > u64::from(u32::MAX)
         || stride_bytes > 0x3FFF
         || count_elements == 0
-        || format_code > BUFFER_SRV_FORMAT_R8_UINT
+        || (format_code > BUFFER_SRV_FORMAT_R8_UINT
+            && extended_buffer_format(format_code).and_then(typed_buffer_element_bytes)
+                != Some(u64::from(stride_bytes)))
         || raw != (format_code == BUFFER_SRV_FORMAT_RAW)
     {
         return None;
@@ -3981,12 +4241,61 @@ pub(crate) fn encode_xenora_buffer_srv_record(
     Some(record)
 }
 
+const DESCRIPTORS_PER_PAGE: usize = 4096;
+
+fn descriptor_bucket(index: usize) -> usize {
+    ((index as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as usize
+}
+
+// One-based offsets let a zero-filled page represent vacant slots. Only
+// populated descriptors occupy space in the packed vector.
+#[derive(Default)]
+struct DescriptorPage {
+    offsets: Vec<u16>,
+    entries: Vec<(usize, Descriptor)>,
+}
+
+impl DescriptorPage {
+    fn set(&mut self, index: usize, value: Option<Descriptor>) -> Result<(), GraphicsError> {
+        let slot = index % DESCRIPTORS_PER_PAGE;
+        let old = self.offsets.get(slot).copied().unwrap_or(0);
+        let failed = |_| GraphicsError::Unsupported("descriptor heap allocation failed");
+        match (usize::from(old).checked_sub(1), value) {
+            (Some(at), Some(view)) => self.entries[at].1 = view,
+            (None, Some(view)) => {
+                if self.offsets.is_empty() {
+                    self.offsets.try_reserve_exact(DESCRIPTORS_PER_PAGE).map_err(failed)?;
+                    self.offsets.resize(DESCRIPTORS_PER_PAGE, 0);
+                }
+                self.entries.try_reserve(1).map_err(failed)?;
+                self.entries.push((index, view));
+                self.offsets[slot] = self.entries.len() as u16;
+            }
+            (Some(at), None) => {
+                self.entries.swap_remove(at);
+                self.offsets[slot] = 0;
+                if let Some(&(moved, _)) = self.entries.get(at) {
+                    self.offsets[moved % DESCRIPTORS_PER_PAGE] = old;
+                }
+                if self.entries.is_empty() {
+                    *self = Self::default();
+                }
+            }
+            (None, None) => {}
+        }
+        Ok(())
+    }
+}
+
 /// Large COM heaps reserve logical indices without materializing empty slots.
 enum DescriptorSlots {
     Dense(Vec<Option<Descriptor>>),
     Sparse {
         len: usize,
-        filled: HashMap<usize, Descriptor>,
+        pages: Vec<DescriptorPage>,
+        // One-based packed offsets, owned by this heap. A collision or
+        // swap_remove can only miss: always verify the full logical index.
+        direct: Vec<std::sync::atomic::AtomicU16>,
     },
 }
 
@@ -4004,10 +4313,16 @@ impl DescriptorSlots {
         }
         let len = count as usize;
         if count > DENSE_DESCRIPTOR_SLOT_LIMIT {
-            return Ok(Self::Sparse {
-                len,
-                filled: HashMap::new(),
-            });
+            let count = len.div_ceil(DESCRIPTORS_PER_PAGE);
+            let mut pages = Vec::new();
+            pages.try_reserve_exact(count)
+                .map_err(|_| GraphicsError::Unsupported("descriptor heap allocation failed"))?;
+            pages.resize_with(count, DescriptorPage::default);
+            let mut direct = Vec::new();
+            direct.try_reserve_exact(256)
+                .map_err(|_| GraphicsError::Unsupported("descriptor heap allocation failed"))?;
+            direct.resize_with(256, std::sync::atomic::AtomicU16::default);
+            return Ok(Self::Sparse { len, pages, direct });
         }
         let mut slots = Vec::new();
         // Keep this exact message: the D3D12 heap service matches it to
@@ -4032,7 +4347,20 @@ impl DescriptorSlots {
         }
         match self {
             Self::Dense(slots) => slots[index],
-            Self::Sparse { filled, .. } => filled.get(&index).copied(),
+            Self::Sparse { pages, direct, .. } => {
+                let page = &pages[index / DESCRIPTORS_PER_PAGE];
+                let bucket = &direct[descriptor_bucket(index)];
+                let cached = bucket.load(std::sync::atomic::Ordering::Relaxed);
+                if let Some(&(tag, view)) = page.entries.get(usize::from(cached).wrapping_sub(1))
+                    && tag == index
+                {
+                    return Some(view);
+                }
+                let offset = *page.offsets.get(index % DESCRIPTORS_PER_PAGE)?;
+                let view = page.entries[usize::from(offset).checked_sub(1)?].1;
+                bucket.store(offset, std::sync::atomic::Ordering::Relaxed);
+                Some(view)
+            }
         }
     }
 
@@ -4043,17 +4371,13 @@ impl DescriptorSlots {
         DESCRIPTOR_SLOT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         match self {
             Self::Dense(slots) => slots[index] = value,
-            Self::Sparse { filled, .. } => {
-                if let Some(value) = value {
-                    if !filled.contains_key(&index) {
-                        filled.try_reserve(1).map_err(|_| {
-                            GraphicsError::Unsupported("descriptor heap allocation failed")
-                        })?;
-                    }
-                    filled.insert(index, value);
-                } else {
-                    filled.remove(&index);
+            Self::Sparse { pages, direct, .. } => {
+                let page = &mut pages[index / DESCRIPTORS_PER_PAGE];
+                *direct[descriptor_bucket(index)].get_mut() = 0;
+                if value.is_none() && let Some(&(tail, _)) = page.entries.last() {
+                    *direct[descriptor_bucket(tail)].get_mut() = 0;
                 }
+                page.set(index, value)?;
             }
         }
         Ok(())
@@ -4062,16 +4386,16 @@ impl DescriptorSlots {
     fn any(&self, predicate: impl Fn(Descriptor) -> bool) -> bool {
         match self {
             Self::Dense(slots) => slots.iter().flatten().copied().any(predicate),
-            Self::Sparse { filled, .. } => filled.values().copied().any(predicate),
+            Self::Sparse { pages, .. } => pages.iter().flat_map(|p| &p.entries).any(|&(_, view)| predicate(view)),
         }
     }
 
     /// Call `visit` for every filled slot (dense: in index order; sparse:
-    /// in map order). Used by the UAV write watch.
+    /// in page order). Used by the UAV write watch.
     fn visit(&self, mut visit: impl FnMut(Descriptor)) {
         match self {
             Self::Dense(slots) => slots.iter().flatten().copied().for_each(&mut visit),
-            Self::Sparse { filled, .. } => filled.values().copied().for_each(&mut visit),
+            Self::Sparse { pages, .. } => pages.iter().flat_map(|p| &p.entries).for_each(|&(_, view)| visit(view)),
         }
     }
 }
@@ -4183,6 +4507,20 @@ fn handles_com_root_table_admits_title_scale_but_public_does_not() {
             capacity: MAX_COM_DESCRIPTORS_PER_HEAP,
         }) if count == MAX_COM_DESCRIPTORS_PER_HEAP + 1
     ));
+}
+
+#[test]
+fn descriptor_page_removal_repairs_moved_slot() {
+    let mut slots = DescriptorSlots::new(MAX_COM_DESCRIPTORS_PER_HEAP).unwrap();
+    for i in [0, 4095, 4096] {
+        slots.set(i, Some(Descriptor::NullCbv)).unwrap();
+    }
+    slots.set(0, None).unwrap();
+    assert!(slots.get(0).is_none());
+    assert!(matches!(slots.get(4095), Some(Descriptor::NullCbv)));
+    slots.set(4095, None).unwrap();
+    assert!(slots.get(4095).is_none());
+    assert!(matches!(slots.get(4096), Some(Descriptor::NullCbv)));
 }
 
 #[test]
@@ -4493,6 +4831,13 @@ impl GraphicsContext {
                     2,
                     _element_count,
                     false,
+                )?
+            }
+            Descriptor::TypedBufferSrv { resource, format, _offset, _element_count } => {
+                let base = self.resources.get(&resource)?.guest_backing_addr?;
+                encode_xenora_buffer_srv_record(
+                    base, _offset, typed_buffer_code(format)?,
+                    typed_buffer_element_bytes(format)? as u32, _element_count, false,
                 )?
             }
             Descriptor::R32UintBufferSrv {
@@ -4972,6 +5317,7 @@ struct Rdna2PipelineEntry<C = Arc<CompiledRdna2Pipeline>> {
 /// Primitive Draw Command recorded in a Command List.
 #[derive(Clone, Debug)]
 pub enum GraphicsCommand {
+    BuildAccelerationStructures(Arc<ray_build::Batch>),
     // V30: console memory synchronization in the ordered guest executor.
     PhoenixV30WaitValue {
         address: u64,
@@ -5457,14 +5803,9 @@ struct PendingFenceEvent {
     event: u64,
 }
 
-/// A Win32 event handle named by a console submission token.
+/// An explicitly registered queue completion event.
 ///
-/// `ExecuteCommandLists` with the observed flags=3 shape carries a fourth
-/// argument the guest later names in `WaitForSingleObject`. The guest
-/// creates that event, hands its handle to the execute call, and expects
-/// the driver to signal it when the batch's GPU work is done, so the
-/// registration is a queue-drain condition rather than a fence value:
-/// `target` is the queue's submitted-list count at submission time and the
+/// `target` is the queue's submitted-list count at registration and the
 /// event becomes ready once the queue has retired that many lists.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PendingQueueCompletion {
@@ -5578,6 +5919,29 @@ struct GpuAddressSpace {
     ranges: BTreeMap<u64, GpuAddressRange>,
 }
 
+#[test]
+fn batch_unmap_validates_before_mutation() {
+    let mut g = GraphicsContext::new();
+    let device = g.create_device().unwrap();
+    let plane = g.create_committed_texture2d(device, 2, 2, 28, ResourceStates::COMMON, None).unwrap();
+    for base in [0x1000, 0x1010] {
+        g.reserve_gpu_address(device, base, 16).unwrap();
+        g.map_gpu_address(device, base, 16, plane, 0).unwrap();
+    }
+    assert_eq!(g.reserve_gpu_address(device, 0xffc, 8), Err(GraphicsError::GpuAddressConflict));
+    assert!(g.translate_gpu_address(device, 0x100c, 8).is_err());
+    let version = g.range_table_version();
+    for bases in [[0x1000, 0x1000], [0x1010, 0x1020]] {
+        assert!(g.unmap_gpu_addresses(device, &bases).is_err());
+        assert_eq!(g.range_table_version(), version);
+    }
+    g.unmap_gpu_addresses(device, &[0x1010, 0x1000]).unwrap();
+    assert_eq!(g.range_table_version(), version + 1);
+    for base in [0x1000, 0x1010] {
+        g.release_gpu_address(device, base).unwrap();
+    }
+}
+
 impl GpuAddressSpace {
     fn checked_range(base: u64, size: u64) -> Result<(u64, u64), GraphicsError> {
         if base == 0 || !base.is_multiple_of(GPU_ADDRESS_ALIGNMENT) || size == 0 {
@@ -5590,9 +5954,11 @@ impl GpuAddressSpace {
     }
 
     fn overlaps(&self, base: u64, end: u64) -> bool {
+        // Reservations are disjoint; only the last start below end can intersect.
         self.ranges
-            .values()
-            .any(|range| base < range.base + range.size && range.base < end)
+            .range(..end)
+            .next_back()
+            .is_some_and(|(_, range)| base < range.base + range.size)
     }
 
     fn reserve(
@@ -5685,10 +6051,10 @@ impl GpuAddressSpace {
             .ok_or(GraphicsError::InvalidGpuAddress)?;
         let range = self
             .ranges
-            .values()
-            .find(|range| {
-                range.device == device && range.base <= address && end <= range.base + range.size
-            })
+            .range(..=address)
+            .next_back()
+            .map(|(_, range)| range)
+            .filter(|range| range.device == device && end <= range.base + range.size)
             .ok_or(GraphicsError::GpuAddressNotMapped)?;
         let (resource, offset) = range.mapped.ok_or(GraphicsError::GpuAddressNotMapped)?;
         let relative =
@@ -5774,6 +6140,7 @@ pub type PhoenixV40FragmentBackend = Arc<
 >;
 
 pub struct GraphicsContext {
+    ray_structures: BTreeMap<u64, ray_build::Entry>,
     phoenix_v16_msaa: HashMap<GraphicsHandle, PhoenixV16MsaaEntry>,
     phoenix_v16_msaa_factory: Option<PhoenixV16MsaaFactory>,
     phoenix_v18_clear: Option<PhoenixV18ClearBackend>,
@@ -5856,7 +6223,8 @@ pub struct GraphicsContext {
     /// keyed by `(range_table_version, resources.len(),
     /// descriptor_heaps.len())`. Entries carry `stores == 0`; each
     /// slice clones the table and counts into its own copy.
-    range_table_cache: Option<(u64, usize, usize, Vec<CpuWriteRange>)>,
+    range_table_cache: Option<(u64, usize, usize, Arc<Vec<CpuWriteRange>>)>,
+    parallel_writes: Option<Arc<ParallelWriteTable>>,
     /// Descriptor heaps by handle ID, which descriptor handles encode.
     descriptor_heaps: HashMap<u32, DescriptorHeap>,
     /// Reverse index over every heap's `mirror_records`: guest record

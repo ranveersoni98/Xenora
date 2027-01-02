@@ -8,6 +8,468 @@ exact revision and known limitations.
 
 ### Added
 
+- Added bounded shader archive discovery, native AIR compute probes and additional graphics AIR lowering. The exhaustive half-conversion probe is opt-in.
+
+- Added an experimental guest memory alias path and an opt-in motion reprojection pass for two intermediate frames. Native validation and guest integration remain outstanding.
+- The launcher reports refresh ranges and memory estimates. A CPU benchmark comparison tool checks paired measurements.
+
+- With presentation tracing enabled, `XENORA_LATE_FRAME_DIR` selects an absolute directory for up to four distinct nonblack, varied pixel samples after frame 120. These are loader pixels before window composition.
+
+- Added an sRGB-encoding present pipeline variant (`xenora_present_fragment_srgb`) in `xenora-metal` for `_sRGB` source textures rendered into non-sRGB drawables. The existing non-sRGB `RGBA8Unorm`/`BGRA8Unorm` path is unchanged.
+
+### Fixed
+
+- Depth, indexed and blend pipeline handling now accounts for AIR library identities.
+
+### Added
+
+- Single-level R11G11B10_FLOAT and RGBA8_UNORM volumes share the 32-bit tiled volume sizing, placement, descriptor and release checks. Shader execution for these views is still unsupported.
+- Experimental graphics AIR now supports a subset of vertex and fragment programs. Two local native Metal tests passed, including synthetic readback against the Metal Shading Language reference. This does not verify guest rendering.
+
+- Profile resolution and launch can write deterministic TOML manifests with `--manifest`. The frame comparison tool accepts timestamped XPF1 captures and checks their digests before measuring frames.
+
+- The app estimates fullscreen drawable memory by display, reports refresh ranges, maps DualSense touchpad clicks to Back, and exposes a local Doctor report. Active variable refresh and physical controller behavior remain unverified.
+- Added an ordered encoding coordinator and indirect argument validation, compaction and ring allocation components. Prepared submission and indirect replay integration remain incomplete.
+
+- The media crate decodes bounded mono and stereo Opus packets. The guest XApu queue supports packet windows, pitch conversion and planar or interleaved output. Hardware equivalence remains unverified.
+- `xenora profiles resolve` previews layered settings with deterministic hashes and optional strict key validation. `xenora profiles launch [options] -- [run options]` applies them before runtime initialization.
+- Experimental AIR compute lowering adds saturating conversions, half packing, half min/max and grid-index rematerialization. Graphics AIR and native device validation remain outstanding.
+
+- Extended integer volume tests through placement, read and write views, out-of-range slice rejection and release.
+
+- The launcher estimates memory for three window drawables and explains fullscreen sizing. The estimate excludes guest resources.
+- Added a standalone ARM64 allocator and decompression benchmark. Local synthetic results retain the system allocator and zlib defaults.
+
+- Single-mip R8_UINT, R16_UINT and R32_UINT volumes now use 4 KiB block sizing and placed-view validation. Tiled volume shader execution remains unsupported.
+- Added an interleaved A/B capture benchmark with isolated caches, image and flicker comparisons, and frame-budget reporting. Five synthetic tests passed locally; real workload performance remains unverified.
+
+- Experimental direct AIR 2.7 compute emission packages supported kernels in MTLB 2.8 containers. The existing Metal Shading Language path remains available. Native execution and graphics shader support are outstanding.
+
+- `XENORA_EXPERIMENTAL_UAV_ALIGN16=1` also permits 52-byte placed buffers with flags `0x20004` at 16-byte boundaries. Default alignment and backing checks remain unchanged.
+
+- `cargo build -p xenora --profile diag --features diagnostics` logs drawable size changes alongside the startup resolution and display scale. Release builds retain line tables, and development builds optimize external dependencies.
+- Workspace lints deny unused must-use results and warn about undocumented unsafe blocks in Clippy.
+
+- Metal presentation defaults to 1280×720. The CLI and app accept `720p`, `1080p` and `1440p`. This controls presentation size; guest render targets can differ.
+
+- Added AVX-VNNI byte and word dot products with wrapping and saturating accumulation for 128- and 256-bit vectors.
+
+- `xenora run` supports an authenticated shader-container inflation cache with 256 slots and a 128 MiB payload limit. Set `XENORA_XBCH_CACHE_DIR` to a dedicated private directory and `XENORA_XBCH_KEY_FILE` to a private file containing 32 random bytes outside it. Use absolute paths. Cached shader data is stored in plaintext.
+
+- `XENORA_DBT_HOT_PROFILE=<file>` enables background ARM64 pretranslation for up to 64 frequently used immutable guest blocks. Profiles store addresses, lengths and digests. Xenora checks live executable bytes before publishing regenerated code.
+
+- The CPU decoder accepts SSE4a `MOVNTSS` and `MOVNTSD` memory stores through the scalar store paths in both engines. The non-temporal cache hint is ignored.
+
+- The Metal backend can query acceleration structure sizes for instances, triangles and bounding boxes, build triangle and instance structures, and run an opaque closest-hit diagnostic. Native GPU verification is pending.
+
+- Device-backed builders record a provisional 80-byte batch format for float3 triangles (including 16- and 32-bit indices) and simple instances in guest-backed buffers. Queue execution reads live geometry, waits for Metal completion and retains the native structures. CPU tests cover descriptor rejection, index bounds and transform packing. Guest shader traversal and independent acceptance remain pending.
+
+### Changed
+
+- The Metal frame encoder groups eligible non-indexed draws for indirect replay and combines adjacent color and depth clears with the following pass. Added explicit Metal 4 compute pipeline script capture and shared byte-range tracking for uploads.
+
+- Sparse descriptor heaps cache 256 recent lookup offsets and validate the slot on each hit. Cold texture probes back off between checks, and shared guest writes use dirty bitmaps to select resources for epoch updates.
+
+- Texture first-write probe budgets now belong to individual graphics contexts. Interleaving contexts no longer restarts a frame's probe rotation.
+
+- Final release of a placed typed texture clears its remaining descriptor copies and reverse lookups when no other references are live. Guest backing remains owned by the caller.
+
+- Concurrent translated code publication grows from a 512 MiB initial limit within a 1 GiB reservation. Empty writes avoid store notifications, and duplicate translated pages avoid refreshing sibling snapshots.
+- Temporal scaling checks device-specific limits and input dimensions. Added pacing and depth eligibility checks; guest frame generation still requires suitable inputs and presenter integration.
+
+- Metal staging combines compatible texture uploads within a submission. The shader source identity cache now limits retained source data to 16 MiB and hashes outside the lock.
+
+- Guest breakpoint diagnostics omit the pool-exhaustion hint when the apparent request size duplicates the pool end address. Breakpoint handling is unchanged.
+
+- The loader allocates descriptor storage in pages, coalesces dirty-resource publication and uses ordered GPU address lookups. Speculative pipeline builds prioritize larger inputs behind live bind requests.
+
+- Compute pipeline creation releases the archive-list lock during compilation and checks attachment identity before harvesting. Archive searches reuse singleton arrays, and residency sweeps release the registry lock before visiting arenas. Render-target reuse now responds to memory pressure.
+
+- Prepared Metal batches share one constants upload across shader stages. Parallel encoding uses the submitting thread for one range and closes partial encoders on setup failure. Archive searches allocate fewer temporary vectors.
+
+- Borrowed linear and tiled textures initialize their shadow directly, avoiding a second full-size zero buffer and copy before guest backing validation.
+
+- Hot-block profiling skips a redundant background job for the current full block and reports queued, validated and stale lookups. `XENORA_ASSET_ORDER_TRACE=1` reports directory order reuse and sorting counts.
+
+- Address-based 2D views preserve single-level R16_UNORM and RGBA32_FLOAT metadata and validate allocation bounds. Sampling these views remains unsupported.
+
+- Presentation carries owned texture frames through the mailbox, including optional temporal inputs. Current guest producers supply color only; temporal scaling and interpolation remain disabled for guest runs.
+
+- Directory searches reuse session indexes and read sizes only for matching entries. Stream provisioning borrows parent path prefixes.
+
+- Texture reads borrow host-owned tiled bytes and reuse completed block-compressed detile buffers. Guest-backed reads still sample live memory.
+
+- Graphics pipeline preparation shares one cache-key constructor, with regression coverage for distinct state, concurrent failures and retry.
+
+- Indexed draws report their first recording, submission, suppression and pipeline-related drops, so missing menu draws can be traced across command processing.
+
+- Startup asset discovery caches validated directory ordering and rechecks file types, names, collisions and sizes on each launch. Asset contents remain uncached.
+
+- Concurrent Metal shader-library requests share compilation and disk lookups. Screen prewarming prioritizes live bindings, then recently used pipelines, while preserving lazy creation.
+
+- Metal device snapshots query GPU families through Apple11, sample counts, filtering, raster-order groups, barycentrics and ray tracing independently. Unqueried features remain distinguishable from unsupported ones.
+
+- Metal stencil uploads pack records directly into reusable, device-specific shared buffers. Only successful GPU completion returns a buffer to the pool.
+
+- Guest presentation rejects temporal MetalFX and frame interpolation selections when only color frames are available, including selections through the environment. Native temporal stages validate their inputs separately.
+
+- Address-based typed buffer views use the same element sizes as resource-backed views across scalar, vector and packed formats. Sparse descriptors retain the exact format as metadata. Placed views recheck physical or sparse backing before installation.
+
+- `XENORA_EXPERIMENTAL_UAV_ALIGN16=1` allows 16-byte placement alignment for buffers with flags `0x4` whose size is a positive multiple of 16. Default alignment checks remain unchanged.
+
+- Guest BVH batch counts use the low 32 bits of the argument. Fixture outputs reject partial overlaps with live device-backed builders.
+
+- Direct execution reports the first observed account-picker callback registration on recognized builds. Screen visibility is tracked separately.
+
+- Sampled draw diagnostics compare native output with the previous render target before writeback and report the target address and dimensions.
+
+- Root-signature serialization logs the first rejected descriptor header when the caller omits the error blob. Optional tracing includes bounded descriptor-range details.
+
+- Import dispatch skips a duplicate lookup for exclusive services and labels callback returns in service timing logs.
+
+- Cooperative queue submission looks up each command stream once during resource collection and avoids allocating resource storage for short marker-only lists.
+
+- Placed resources now share one object-table scan for budget and overlap checks, preserving rejection priority.
+
+- Texture and sparse buffer view creation reuse the validated device lookup. The local launcher accepts `RUN_DISPLAY_LINK=0` for presentation comparisons.
+
+- Placed buffers with zero resource flags accept whole 16-byte units at 16-byte alignment and whole four-byte units at 64-byte alignment. They cannot be used for unordered-access views.
+
+- `CreateRawSrvX` recognizes typed R32_UINT buffer views with extension 0 or 0x18, checks four-byte element ranges and preserves the format on placed and sparse backing. The first successful guest BVH sizing response is logged separately from builder creation.
+
+- Device-backed bounding volume hierarchy builders can query Metal for result, build scratch and update scratch sizes from guest instance or contiguous geometry descriptors. Unsupported streams and failed queries stop without writing fixture sizes.
+
+- Direct waits skip redundant thread lookups when ready and only check sleep eligibility for finite waits that are still pending.
+
+- `XENORA_CXI_IO_TRACE` formats each successful offset read as a complete line before writing it to standard error.
+
+- Local launch diagnostics now default to the built-in BVH service. `RUN_BVH_MODE=image` selects the guest library and enables root-signature tracing. The local progress monitor skips redundant searches; replay preserved milestone and fault reporting. These scripts live under ignored `artifacts/`.
+
+- Deferred graphics pipeline registration skips a redundant lookup below the retry limit. Lazy and terminal registrations also skip the creation-time prewarm priority lookup.
+
+- The C runtime and its math API set expose `_isnan` for double-precision arguments, including signaling and quiet NaNs.
+
+- `CreateSrv` accepts resource-backed R32 typeless raw buffer views with the raw flag, checked four-byte element offsets and full range validation.
+
+- Placed buffers with flags `0x20004` and a whole number of 16-byte units accept 16-byte-aligned addresses, including 256-byte views.
+
+- Plain unordered-access buffers made of whole 32-byte units can start on 32-byte boundaries. One to four 32-bit words can use 16-byte alignment. Placement still validates the entire guest span.
+
+- Final placed-buffer release invalidates descriptor-only views and their reverse lookup records. Buffers referenced only by recorded commands retain storage until list reset or destruction. Release failures report reference counts, including structured buffer views.
+
+- Accept the observed 32-byte-aligned placement of 52-byte unordered-access buffers with flags `0x20004`, retaining backing and overlap checks.
+
+- Depth32Float/Stencil8 pipelines validate front and back stencil operations separately and pass both faces to Metal. Invalid comparison and operation codes still reject the pipeline.
+
+- Extended graphics pipelines preserve RG16 float, RG8 normalized and R16 float render targets through native format selection and byte sizing.
+
+- Structured buffer shader-resource views retain the observed `0x18` extension as opaque metadata. Existing range and backing checks still apply.
+
+- Single-sample RGBA8 render targets with unordered access retain explicit mip counts through placement and native texture creation. Placement checks the entire allocation and rejects chains longer than the dimensions permit.
+
+- Experimental placement and unordered-access descriptors retain the observed 64³ RGBA16F texture size and validate slices against its full 2 MiB footprint. Guest shader writes remain unsupported.
+- Raw buffer views filter disjoint uploads before placement checks. Draw staging, descriptor refresh, translated block lookup, event waits and two-element guest sorts reduce repeated host work.
+
+- Direct workers avoid copying CPU state on permit retries. Translated execution reuses block context storage within a slice, resetting counters and image spans between calls.
+- Guest callback dispatch reuses saved frames across chained calls and avoids register snapshots for immediate returns.
+- Grouped storage reads can collect up to 16 nearby requests within existing span limits. Single-slot refills avoid a temporary list, and decoded buffer searches stop on an exact fit.
+
+- Presentation recognizes cleared BGRA8, RGB10A2 and RGBA16F planes and skips fully transparent zero rows during composition. Equal-width overlays avoid horizontal rescaling.
+
+- Shared execution retains evicted sparse page locks in a bounded secondary cache and avoids repeated parking updates while waiting for an exclusive window.
+- Vector helpers reuse floating-point classification and pack the two source halves separately. Graphics queue submission collects in-flight snapshots in one pass and avoids allocating a target set for single-target retirement.
+
+- Consecutive translated blocks in one shared slice reuse checked page mappings. Exclusive windows invalidate the mappings before the next block can access them.
+
+- Interpreter fallback accesses reuse validated scalar and vector mappings within the same shared execution permit, including dense memory first reached by a load.
+
+- Masked draws check coverage in 64-pixel blocks and copy fully covered clipped rows in one operation. Mixed rows retain per-pixel coverage checks.
+
+- Guest `ReadFile` skips the write timestamp lookup and an extra object lock. Single-chunk streamed offset reads validate the destination once and skip the chunk loop.
+
+- Legacy and VEX vector arithmetic, shifts and shuffles skip extended register snapshots when all operand reads precede register updates. Gathers retain rollback protection.
+
+- Graphics pipeline preparation borrows admitted numeric shader bytes from cached extractions, avoiding a full code copy per stage while retaining per-attempt validation.
+
+- Full-plane draw commits avoid rewriting byte-identical RGBA shadows while preserving each draw output and presentation callback.
+
+- Hinted translation lookups skip the exclusive ownership attempt when sibling engines share the cache. Shared lookups still take the shard read lock.
+
+- Explicit linear color attachment placement accounts for 256-byte row padding before rounding to 64 KiB pages, including narrow textures whose padding crosses a page boundary.
+
+- The experimental texture computer accepts explicit linear single-layer, single-mip color attachments and unordered-access textures with 64 KiB allocation alignment. Copies preserve row padding.
+
+- Corrected two-channel 16-bit texture allocation to use four bytes per texel in the general and display-microtile sizing paths.
+
+- Experimental 2D texture addressing covers additional uncompressed float, integer and normalized formats. Display microtiles use public GFX10 address patterns; 32-bit texels are limited to the common 4×4 region where the published variants agree.
+
+- Experimental texture addressing supports single-texel RGBA32F sampled surfaces on selected 2D layouts. Rejected texture-computer requests now log their descriptor fields without full tracing.
+
+- Typed unordered-access buffer descriptors retain the DXGI format and checked first-element offset across the same format set as typed read views. This covers descriptor creation, not compute shader writes.
+
+- Resource-backed typed buffer views preserve float, integer, normalized and packed DXGI formats and element bounds through private descriptor copies. Shader execution remains unverified.
+
+- Experimental buffer placement accepts 32-byte alignment for 32- and 1,024-byte unordered-access buffers with flags `0x4`, retaining guest backing checks.
+
+- Enabled the read-only engagement listener check for an additional exact executable hash. Disassembly supports the hub, event and callback addresses; live registration and visible presentation remain unverified.
+
+- When one engine owns the translated-block cache, the CPU dispatcher can reuse a matching slot and update its access and verification stamps without acquiring a shard lock.
+
+- The experimental texture computer copies single-layer, single-mip RGBA32F display microtiles using the public GFX10 pixel order for layout `0x102` and flags `0x300004`. This is a host model without console hardware verification.
+
+- Shared guest stores within one private sparse page bypass the multi-page write planner. Interpreter fallback loads and stores of 16 or 32 bytes reuse checked mappings from the same native block.
+
+- The ARM64 translator lowers 128-bit VEX VMOVSS and VMOVSD directly, including register merges and checked scalar loads and stores.
+
+- Guest CRT sort and binary search callbacks skip a second task lock for stack arguments. Their comparators use registers for every call, including the secure variants’ context argument.
+
+- Experimental grouped storage reads can refill workers as soon as the next span fits, with the existing bulk refill at eight free slots.
+
+- Legacy and VEX scalar MOVSS, MOVSD, MOVD and MOVQ skip the extended CPU snapshot. Legacy forms also bypass floating-point dispatch.
+
+- `XENORA_DS_GROUP_READS=1` experimentally combines nearby, staged host-file reads within a queue segment into spans up to 256 KiB. Decompression and plain guest copies read directly from the shared span. A failed combined read retries each original range separately. This uses extra temporary host memory and requires at least 16 workers.
+
+- macOS storage workers can queue 4,096 read-ahead hints and combine overlapping or adjacent ranges on the same source up to 256 KiB. Guest reads and completion ordering are unchanged.
+- Experimental placement tracks the observed 4,096-texel linear R32F texture and its single-mip views using the allocation query’s 64 KiB footprint. Shader access remains unsupported.
+- `XENORA_DS_LOCALITY` reports adjacent and nearby file reads in storage batches of at least 256 commands.
+
+- Raw buffer views check for overlapping uploads during the placed-buffer search, avoiding a second pass over live objects for sparse addresses.
+- Texture views collect and sort nearby upload addresses only when reporting a missing backing resource.
+
+- Experimental allocation queries size single-mip RG16F volumes in 8×16×8 blocks for layout `0x105`. Placement tracks the observed 30×17×32 volume, its guest backing and resource-backed view metadata. Shader access remains unsupported.
+
+- Memory-only queues read command fields in place, avoiding command clones on repeated waits and a temporary vector when only one queue is active.
+
+- Mixed queue submission skips a redundant wait-command scan. Single active queues and immediate single-list submissions avoid temporary vectors, and queue diagnostics format list names only when tracing is enabled.
+
+- A checked scalar store can cache a readable dense mapping or resident sparse page lock for subsequent loads and stores in the same shared execution permit.
+
+- Full-block translation cache hits use a separate dispatcher path from compilation, publication retries and budget-limited lookups.
+
+- Descriptor writes to different slots in one view heap reuse the heap owner lookup. Each destination is still decoded and checked against the live heap and device.
+
+- Batch command submission reuses queue and list lookups and avoids copying frame pixels into an unused return value. Single-list callers still receive their pixels.
+
+- Console sampler descriptors preserve the observed secondary bias `0xbfcae00d` for copying. Executing a sampler with that bias remains unsupported.
+- Presentation avoids copying all-zero RGBA shadows and reuses frame statistics when overlays contribute nothing. Deferred pipelines can reuse a live shader digest after exact byte comparison.
+
+- The CPU dispatcher groups diagnostic checks per slice and keeps watch-hit reporting outside the common execution path.
+
+- `QueryApiImpl` stages the 16-byte object header on the stack, avoiding one temporary heap allocation per object.
+
+- Translation cache lookups still compare image bytes when a sibling has verified a newer epoch, but skip the redundant atomic update of that epoch.
+
+- Streamed file reads of up to 4 KiB that require staging now use a stack buffer instead of allocating on the heap.
+
+- The executor reuses permit counter assignments and defers deadline calculations on uncontended entry. Each translation engine caches validated slot hints for full blocks.
+- ARM64 emission avoids redundant 32-bit result copies. `XENORA_DBT_INTEGER_REGIONS=1` also groups eligible 32-bit accumulator operations in runs of up to 16 instructions.
+
+- `ReleaseMutex` uses the existing mutex ownership and wake checks without requiring exclusive access to guest memory.
+
+- Eligible zero- and one-element repeated string operations use shared memory access. Cross-page copies can also stay shared when their destination needs no page allocation or reclamation.
+
+- Block selection reuses the lookup hash, direct worker scans avoid temporary ID lists, and callback returns avoid a reference-count update and unnecessary depth scans.
+
+- Shared scalar accesses calculate the end address once when checking up to four cached mappings per execution permit. Each access still locks the backing.
+- Single-level placed DXGI 67 textures retain matching shader resource view metadata. Guest descriptor encoding and sampling remain unsupported.
+
+- Single-sample color placement maps DXGI format 67 to Metal `RGB9E5Float`, preserving the shared exponent. This covers texture allocation only.
+
+- Guest memory lookups now use a single fallback search and reserve the full precedence walk for mappings that share a base address.
+
+- Set `XENORA_SERVICE_WINDOWS=1` to report exclusive memory access counts, retries, wait time and hold time at direct scheduler shutdown. Reports distinguish guest services, instruction retries and faults.
+
+- Repeated native returns can link to a verified translated block after reading the guest stack and matching the destination. A changed return address goes back through dispatch.
+
+- The executor tracks how many workers still hold active permits, so exclusive access checks no longer scan every worker under the gate lock. Debug builds cross-check the count against the original scan.
+
+- Experimental placement accepts 16-byte alignment for 16- and 48-byte unordered access buffers with flags `0x4` and 20-, 32-, 80- and 128-byte buffers with flags `0x20004`. Other buffers retain the 64-byte alignment requirement.
+
+- The experimental placement service retains the descriptor and full backing range for single-mip 33³ RGBA16F volumes with initial layout 3. Object-backed shader resource and unordered access views validate that placement and record metadata. 3D shader execution remains unsupported.
+- Direct workers reuse the execution mode observed after parking. Translation cache hits avoid redundant access-stamp updates, and selected VEX integer operations bypass floating-point dispatch.
+- Lazy pipeline registration retains up to four weak shader references per hash bucket and checks the full bytecode before reuse. Full-frame draw commits can initialize a dropped shadow directly from the output.
+
+- Shared scalar loads and stores reuse one dense region and one resident private page lookup within a translated block chain. Stores require write permission and retain locking, snapshot isolation and notifications.
+
+- Atomic updates within one resident private sparse page use its write lock without pausing other workers. Missing pages and cross-page operands still require exclusive access.
+
+- Sparse guest writes, RGBA8 upload checks, overlay composition and frame hashing now check zero-filled spans in 128-byte groups, preserving every channel and trailing byte.
+
+- VEX floating-point arithmetic avoids copying the full extended register state before each interpreted operation. Memory faults still precede destination writes, and unmasked SIMD exceptions retain their status flags.
+
+- Concurrent guest timestamp reads use one atomic counter per address space, preserving the synthetic sequence without requiring an exclusive memory window.
+
+- Direct workers batch up to 64 forward repeated move or fill elements per exclusive retry on checked dense memory. Remaining slice budget limits each batch, and watched accesses retain individual steps.
+
+- Shared workers reuse two read-only image ranges per native block chain. The dispatcher skips redundant floating-point control writes and acquires execution permission before changing the host rounding mode.
+
+- The native compute probe reports the FSPX resource count and first eight raw bindings. Malformed records produce a separate diagnostic while code inspection remains available. Guest compute execution remains unsupported.
+
+- Deferred pipelines share identical shader buffers through a bounded weak-reference cache. Full byte comparisons distinguish hash collisions.
+
+- Translated code verification reuses a validated mapping index across executable pages while checking live permissions and source bytes on every comparison.
+
+- Experimental placed views record shader resource and unordered access metadata for single-level 33³ RGBA16F volumes. They validate the full logical span and UAV slice range. Binding these views for execution remains unsupported.
+
+- Exclusive instruction retries decode directly from guest memory without allocating a temporary translation block and source buffer.
+
+- Shared translated blocks skip the gate mutex on exit while an exclusive request still needs live slices to park. Writers arm exit notifications before checking the in-flight block counters.
+
+- Same-source 128-bit VSHUFPS splats use ARM64 DUP. The encoder now handles nonzero lane indices and even source registers correctly.
+
+- Sequential guest memory lookups reuse the previous window’s mapping index after validating it against the current address space.
+
+- Register-only VEX integer unpack operations now use native ARM64 vector instructions for both vector widths.
+
+- Dense guest memory uses fixed-size copies for 16- and 32-byte vector accesses. Physical reads within one page avoid walking multiple views.
+
+- Parallel DirectStorage queues issue bounded asynchronous read-ahead hints on macOS while retaining ordered completion and exact reads.
+- Packed vector moves avoid unnecessary register snapshots and floating-point dispatch. Shared memory uses fixed-width vector copies and skips redundant zero writes when residency is unchanged.
+
+- Fault tracing captures the guest call chain on exclusive service memory faults before worker cleanup can discard the stack.
+
+- Physical page residency checks stop scanning once they find a nonzero group of bytes.
+
+- Direct threads record a blocked wait and inspect its parking address under one thread-table lock. The lock is released before parking.
+
+- Translation-cache verification rechecks the original slot before probing again, falling back to a key lookup if the entry moved.
+
+- The direct scheduler checks only workers awaiting startup each turn. Suspended workers remain pending until their CPU state is handed to a host thread.
+
+- DirectStorage fills available file workers in one pass over queued requests, retaining queue order and stopping at the first staging refusal. Slow batches report read volume and cumulative worker read and decode times.
+
+- Single-page guest reads skip the multi-page loop for page-backed allocations. Sparse storage uses fixed-size copies for common scalar widths.
+
+- CPU tests check locked instruction emission in both exclusive and concurrent modes and validate the thread and timestamp in shared watch traces.
+- Inline-cache tests explicitly select exclusive execution. The synchronization test waits for the holder to queue before releasing the worker, removing a race in the test setup.
+
+- Fault tracing records the depth format and stencil descriptor bytes when pipeline creation rejects stencil state.
+
+- Guest memory lookups skip the peer scan for cached mappings with a unique base and no competing successor.
+
+- Shared CPU reads of verified read-only image spans reuse the published byte pointer. Writable mappings still use the region lock.
+
+- Root-table binding reuses validated descriptor ownership. Four root-binding commands now borrow their recorded arguments instead of copying them at execution.
+
+- Direct worker faults now identify the registered import even after stack collection. Shared services also report memory faults through the existing fault trace.
+
+- Graphics slices share the cached address ranges until a store overlaps them, and skip scanning parallel write counters when the wave made no tracked stores.
+
+- Short translated blocks in read-only images can recheck their live bytes during one cache lookup once the image pointer is available. Writable and split mappings keep the existing verification path.
+
+- Large streamed reads on macOS request bounded read-ahead. Storage watchdog checks avoid temporary interval lists and stop at the first held page. Heap and sparse allocation checks skip redundant counts when the full region table is below the cap.
+
+- Native draws with a completely zeroed RGBA8 input use a transparent attachment clear instead of uploading the same pixels. The draw still executes.
+
+- Scatter unmapping now groups contiguous pages and compacts physical storage once per batch. First-fit allocation avoids rebuilding the full reservation list, and translated code validation reuses the read-only image pointer while still comparing instruction bytes. End-to-end startup gains remain unmeasured.
+
+- Plain DirectStorage enqueues skip the guest memory snapshot when no queue has held or deferred work. The first held page request still captures memory for the watchdog.
+
+- The first four DirectStorage enqueue failures include request sizes, offsets and the error code even when detailed tracing is disabled.
+
+- Reserved color views validate typed formats against their resource family. Volume metadata accounts for decreasing depth at each mip, including compressed volumes with independently rounded blocks per slice. Tiled sampling remains unsupported.
+
+- Reserved 2D descriptors now retain BGRA and BGRX formats, packed color formats and three-channel 32-bit components. Payload validation preserves the view’s format without enabling sampling.
+
+- User-service diagnostics distinguish sign-in requests from successful handle delivery. Neither event confirms that the picker is visible.
+
+- Reserved single-slice 2D views also retain matching typed color formats, including sRGB. Logical mip sizes use the existing format table; committed textures keep their normal validation path.
+
+- Packed integer narrowing now specializes the guest lane width at compile time for signed and unsigned saturation.
+
+- Raw array views resolve all-remaining slice counts before existing shape checks. Reserved block-compressed views can select a typed format from the matching typeless family.
+
+- Direct scheduling scans a sorted list of started worker IDs. Translated blocks initialize fallback counters only when histogram collection is enabled.
+
+- Raw texture views resolve inherited formats and all-remaining mip counts before validation. Successful structured view logs now require descriptor tracing; errors remain visible.
+
+- Translated execution skips disabled diagnostics and unnecessary address searches. Scalar stores use fixed-width copies under lock, and sequential accesses reuse validated 64 KiB region hints.
+
+- Experimental volume metadata can reference a single uncommitted GPU reservation without mapping pages. These views cannot supply raw buffer addresses or sampled pixels.
+
+- Full resource copies transfer the completed buffer into the destination shadow. Swapchain presentation skips cloning pixels for disabled frame history.
+
+- Volume metadata accepts readable, non-executable guest allocations and mapped views when one region covers the payload without physical overlays.
+
+- Probe tests select exclusive execution explicitly when checking writable span caching, independent of the default thread mode.
+
+- Direct execution can reuse a checked read-only image span within one translated block chain. Writable mappings and overlapping successors stay on the locked path.
+
+- Shared memory accesses now return a compact region result. Only split or faulting spans enter the full piece walk.
+
+- Full-viewport clears and copies reuse frame storage or transfer the copy buffer directly. Partial sources retain clear-color padding.
+
+- Queue retirement skips unused clear-color frames and moves rendered pixels into presentation storage when the caller needs no separate copy.
+
+- Shared dense memory reads select fixed-size copies for 1-, 2-, 4- and 8-byte loads before taking the region read lock. Writable regions retain the same synchronization.
+- Display composition skips blending fully zeroed overlay buffers after validating every plane. Nonzero premultiplied colors still contribute at zero alpha.
+
+- The default guest memory cache stores one atomic region index per slot and checks coverage and overlay precedence against the live mappings.
+- Vector instruction rollback reuses the saved scalar registers and captures extended registers once. Event tracing borrows its cached handle filter on each lookup.
+
+### Fixed
+
+- Guest-drive persistence tests isolate temporary save roots per thread to prevent parallel file tests from recreating deleted settings.
+
+- Failed presentation workers can exit without waiting for another display tick. Shutdown reports queued frames as dropped and preserves the original worker error.
+
+- Allocation queries size single-mip RGBA16F volumes in standard 4 KiB blocks, including partial blocks on all three axes. This covers allocation metadata only.
+
+- Formatted input and output resolve the shared `basic_ios` base through the guest virtual base table and use the stream buffer’s indirect cursor and count fields. This prevents error flags from corrupting embedded buffer ownership in derived streams.
+
+- A failed JIT publication now preserves newer records allocated by sibling workers and reports cache exhaustion without panicking.
+
+- Loader tests now check watch timestamps and thread names, verify exact memory helper counts in cooperative and direct modes, and exercise the hosted JIT cache override boundary at 1024 MiB.
+
+- Shared translations retain decoded helper operands after the translating worker exits, preventing sibling workers from reading freed instruction data.
+
+- Both depth/stencil descriptor layouts now ignore alignment padding after the stencil masks. Nonzero padding no longer rejects otherwise supported pipelines.
+
+- Parallel graphics write tracking is scoped to the guest address space. Independent sessions no longer overwrite one another’s counters, and a sampled change and parallel store in the same wave advance the resource epoch together.
+
+- DirectStorage file requests using zlib alone can now accept up to 32 MiB of input and output with a matching staging configuration. Other copy formats retain the 16 MiB limit.
+
+- Native sampled draws accept alpha-only A8 textures and expand them on cache misses. Their cache entries are distinct from red-channel R8 textures with identical bytes.
+
+- `qsort` and `qsort_s` accept arrays up to 64 MiB while retaining the existing 1,048,576-record ceiling. Permutation allocation failures now return a memory fault.
+
+- Explicit-length runtime copies and comparisons can exceed the 1 MiB string scan limit. Copies validate both spans and preserve overlap with a snapshot capped at 512 MiB; comparisons use bounded chunks.
+
+- Structured buffer views accept and retain extension word `1`, observed on a single 104-byte element. Range and backing checks still apply. The extension's shader semantics remain unknown.
+
+- Graphics submissions with flags `3` no longer signal unrelated guest events when a sequential submission token matches a handle. Explicit fence notifications remain unchanged. The full console token contract remains unverified.
+
+### Added
+
+- Reserved texture metadata retains 2D array slices and cube faces. Validation checks the full logical mip chain across all layers and rejects overflowing or out-of-range views.
+
+- Experimental single-slice BC1–BC7 texture descriptors retain typed mip ranges over reserved GPU addresses. Logical block sizes are checked per mip; tiled sampling remains unsupported.
+
+- Experimental single-mip RGBA16F volume views retain depth and validate the logical payload against live backing. Tiled volume layout and sampling remain unsupported.
+
+- Filtered event traces identify the host signal caller and thread. Offset read traces include the completion event, request address and guest thread.
+
+- Set `XENORA_SHARED_SPARSE_STORES`, `XENORA_SHARED_SPARSE_FILLS` or `XENORA_SHARED_PHYSICAL_STORES` to `0` to compare each operation independently against exclusive retries.
+
+- `XENORA_CXI_IO_TRACE` reports failed `ReadFile` requests with the guest error and offset. Streamed assets without a completion port now handle sequential and offset reads across the full 32-bit byte-count range in 1 MiB chunks. Writes and pipes retain their 1 MiB limit.
+
+- The executor gate now wakes waiting readers when queued writers finish,
+  with a separate wakeup for writers recovering from a timeout. During
+  normal handoffs it wakes one writer once all other slices are idle.
+  Writers defer scanning native block counters until all slices are blocked.
+
+- The experimental direct executor runs guest workers on dedicated host threads.
+  Workers run DLL thread notifications, park
+  on pending waits and signal completed thread handles during execution.
+  The executor services queued callbacks and audio during main-thread waits and reports
+  graphics pump errors and worker stop reasons. The controller checks for
+  the guest's menu listener even when tracing is off. Account-picker rendering
+  remains unverified.
+
+- DLL thread notifications now count in-flight sequences instead of holding one boolean, so an overlapping attach cannot clear another sequence's exclusion, and `begin_thread_notification_overlapping` can start a second attach after a bounded retry. The ordinary start still refuses a second notification; the scheduler half that waits before using the overlap is not applied because `scheduler.rs` is owned by another change. Verified by the module notification tests (5 passed); no PE or GPU run.
+
+- ttdb file-open diagnostics: `[file-path]` now logs every `ttdb` path the file entrances read, and a capped `[ttdb-open]` trace records each `CreateFile` attempt on the text database set with its access/share/disposition/flags, the resolved drive key, admission refusals and the opened handle (`crates/loader/src/services/files_parts/{paths,create_file}.rs`). Verified by the drive-letter tests (4 passed) and three bounded title runs (180 s, 300 s, 600 s, each killed and its process group verified gone) in which no ttdb path was ever requested; the runs made no GPU work claim.
+
 - APC and DLL-notification safe points for a continuous guest body: a body that never returns to a scheduler can poll one safe point at each translated-block boundary or before it blocks. Queued user APCs are taken together with the wait they interrupt under one thread-table hold, the table is released before the APC task is built, and APCs stay queued while a DLL thread notification is in flight. `begin_apc` now goes through the same safe point, so alertable waits keep the notification ordering. Verified by three new loader unit tests (a direct body taking the APC at its next boundary, a blocked body taking it at the block wait, and notification priority); the threads suite is 35 passed and the events suite 60 passed. No PE or GPU run was made.
 
 - The CLI now wires `xenora-userdata` in: `xenora game where|list` resolves a title's directory from `MicrosoftGame.config`/PE metadata, `xenora config get|set|list` edits the per-game `config.json`, and `xenora run` feeds per-game/global file values into unset environment switches (environment and CLI still win). Covered by CLI tests for identity, config round-trip, precedence and a corrupt `game.json`.
@@ -122,6 +584,56 @@ exact revision and known limitations.
 
 ### Changed
 
+- Translated block lookups now use 16 independently locked cache shards so workers accessing different shards can proceed concurrently.
+
+- Guest `memcpy` and `memmove` use a stack buffer for copies up to 16 bytes in both shared and exclusive dispatch.
+- Shared `memset` fills dense memory and resident sparse pages without a bounce buffer or stopping other guest workers. Allocation and page reclamation still use an exclusive window.
+- Zeroing part of a sparse guest heap now visits only resident pages in the requested range, reducing work while other guest threads wait.
+- Direct workers can update a resident private sparse page under a page lock. Snapshot writes detach the shared bytes, and changes to page residency still require exclusive access.
+
+- Direct guest threads can update a single physical backing page under its shared store lock without stopping other workers. Allocation, reclamation and cross-page writes still require exclusive access.
+
+- Large zero writes to physical guest memory skip per-page allocation planning and skip empty backing ranges during writeback.
+
+- Guest memory snapshots share private sparse page contents until a write or fill changes them. Each snapshot keeps its own page table and resident budget accounting.
+
+- Sparse writes and partial page clears compare long zero runs in bulk before allocating or releasing backing storage.
+
+- Guest memory lookups skip the first four regions when a distinct following base proves none can contain the address. Equal-base mappings retain their original precedence.
+
+- Graphics pipeline creation now reports when shader sample pairs produce an
+  empty texture plan, including the census and dynamic-resource counts, to
+  diagnose missing texture bindings without altering draw behavior.
+
+- DirectStorage file requests no longer repeat the same advisory range
+  prefetch immediately before every read; submission-time advice remains in
+  place, preserving read ordering and error behavior while avoiding redundant
+  host calls.
+
+- The executor gate releases its mutex before waking readers and timed-out writers after an exclusive window. Startup performance remains unmeasured for this change.
+
+- Guest writes contained in one region no longer allocate a list for a single write plan. Sparse memory checks still run before the write.
+
+- Direct worker discovery compares the ordered thread lists in one pass, retaining suspended workers for later starts.
+
+- The direct main thread can park on an unsignaled infinite object wait until the next callback pump. Object signals still wake it early; finite waits retain their deadlines.
+
+- Direct execution reports the failing thread and captures its guest stack before shutdown releases worker memory. Service-pump failures are identified separately.
+
+- Direct callback and audio worker discovery collects only unstarted IDs and keeps the started set on the main thread. Shared reads and writes use the first checked dense region directly when it covers the whole span. Startup and frame delivery effects remain unmeasured.
+
+- Sampled presentation diagnostics reuse the hash of verified zero-filled chunks before the first mixed chunk. Startup and frame delivery effects remain unmeasured.
+
+- Frame diagnostics now compute the same hash faster for buffers verified to contain only zeros. Local CPU measurements cover hashing only; the effect on frame rate remains unverified.
+
+- Expanded the guest memory region cache and changed address hashing to reduce collisions between regularly spaced allocations. Local lookup benchmarks improved for small working sets and regressed for 4,096 adjacent allocations. Startup performance remains unverified.
+
+- The persistent translation cache is now shared by every engine of a thread family (`Arc<PersistentTranslationCache>` plus the identity in `sibling()`) instead of staying per engine. Before, only the main engine ever consulted the on-disk cache, so the per-thread engines re-translated blocks the main engine had already stored. Verified by `sibling_shares_the_persistent_translation_cache` (Arc identity, identity clone, and detach isolation). It stays opt-in (`XENORA_DBT_CACHE_DIR`): the recorded microbenchmark measured a warm verified hit at about 1,778 ns, slower than plain translation, so defaulting it on needs a cold-versus-warm title measurement first.
+
+- Concurrent execution now sizes the shared JIT code arena to a 1 GiB family default instead of a hard 256 MiB floor, and `XENORA_JIT_CACHE_MIB` accepts 1-1024 (it was clamped to 256, so the override could never exceed the floor). A long title run exhausted the 256 MiB arena (`JitCacheExhausted`) at about 5.1B steps; for scale, the reference native runtime ahead-of-time lifts the same title into roughly 3 GiB of translated code. Verified by the override-range unit test; a title run with the larger arena has been started but not yet reported.
+
+- README: the project-status table now describes the current tree (shared per-thread DBT engines, 1:1 host-thread scheduling with a cooperative fallback, object-condition waits, the parallel wave, multiplane present, XMA2 metadata only, typed SRVs admitted but not all executable, host-memory telemetry, and the added tracing switches), and the badge block was refreshed. `AGENTS.md` now requires pull requests to follow `.github/PULL_REQUEST_TEMPLATE.md`, including a `Closes #<n>` or `No linked issue: <reason>` line and an honest verification table. Documentation only; no code or test change.
+
 - Repository hygiene: the default persistent data root is now neutral, `~/Documents/Xenora/ExampleGame/` (`saves/` for XGameSave and guest settings, `pso-cache/` for the binary archive), instead of a folder named after a third-party title or publisher. `XENORA_SAVE_ROOT`, `XENORA_GUEST_DRIVE_ROOT` and `XENORA_BINARY_ARCHIVE_DIR` still override it. There is no migration: data already written under the old path is no longer found automatically and must be moved by hand. The reference-trace script's environment variables and default paths were also renamed to neutral names (`NATIVE_LAUNCHER`, `WINE_DIR`, `WINE_LAUNCHER`, `GUEST_GAME_EXE`), and title, publisher and sibling-project names in comments and research prose were replaced with neutral wording. External repository URLs in research provenance documents were left unchanged so their citations stay valid.
 
 - Repository hygiene: a third-party title name was replaced with neutral examples in non-functional comments, tests and documentation. Functional Documents save and cache path defaults are unchanged. Commit messages on this branch were rewritten, so its published history is force-updated.
@@ -153,6 +665,39 @@ exact revision and known limitations.
 - Prepared-pipeline recency stamps now live on the cached pipeline itself instead of a global side table, so a cache hit refreshes recency with one relaxed atomic store: the hit path no longer acquires a second mutex or re-hashes the full key right after the cache lookup hashed it. Eviction still chooses the least-recently-used entry, now by scanning the live cache under its lock, so stale side entries cannot exist. A randomized test drives 2,000 mixed insert/hit/evict steps against the previous stamp-map model and asserts the same victim at every eviction; the prepared-cache tests pass (8 passed, 1 ignored). A component microbenchmark of 1,000,000 refreshes over 8,192 keys measured 186.5 → 2.8 ns/touch (66.7×) in a release build and 1430.1 → 15.6 ns/touch (91.7×) in a debug build. Component cost only; no end-to-end frame-rate claim.
 
 ### Fixed
+
+- Scheduler parks convert guest deadlines to host time using the configured clock rate, retaining the existing retry limit. This avoids premature retries with slow clocks and excessive waits with fast clocks.
+- Direct workers waiting in finite `Sleep` calls no longer retry on unrelated event signals. The scheduler still bounds each sleep to service callbacks and shutdown.
+
+- `CreateSamplerX` accepts the observed 4× and 8× anisotropic bilinear filter combinations and translates them for native sampling. Mismatched filter and ratio fields remain unsupported.
+
+- Audio allocations can exceed 32 MiB within the configured cached and uncached heap budgets, device address range and guest memory limits. Allocation failures now report the requested size and heap usage.
+
+- `XMemMapPhysicalPages` can map a single 64 KiB page inside an ordinary guest GPU reservation, in free guest GPU address space or over a writable demand-backed page. Adjacent reserved spans and data are preserved.
+
+- Menu detection reads the 32-bit event bucket count so adjacent data
+  cannot hide a registered account-picker callback.
+
+- The experimental physical memory reservation path selects its page count alongside the guest memory budget: 63,632 for Series S and 99,776 for Series X. The reservation stays sparse until the guest maps pages.
+
+- Display texture allocation and scoped clears now accept the Series S guest flag value `0x00c00005` alongside `0x00300005`. Other descriptor checks remain in place. This addresses the observed allocation rejection; picker rendering remains unverified.
+- The experimental Series X and Series S display allocator rounds each RGBA8 dimension to whole 128×128 tiles before aligning guest backing to 64 KiB. Host pixel dimensions stay unchanged.
+
+- Multisampled 2D texture footprint queries and placement preflight now size and align through the console layout model instead of a fixed 4 MiB MSAA alignment: the resource flags select the 64 KiB render-target or depth swizzle (or 4 KiB otherwise), dimensions pad to the thin MSAA block, depth-stencil formats place the stencil plane at the next block boundary, and both console presets share the geometry. The observed 1×1 4× MSAA RGBA8 target is 64 KiB and the depth-stencil target 128 KiB, both 64 KiB aligned, so the guest's `0x1857200000` placement passes while genuinely misaligned bases are refused. Verified by the focused shape and preflight unit test; live picker rendering remains unverified.
+
+- Xbox Series S and Series X console behavior now comes from one shared profile selector (`XENORA_CONSOLE=series-s` or `series-x`, default Series X). Registry `ConsoleMode` (`0x60`/`0x64`), DXGI adapter memory split, XMem title-memory budgets, the physical reservation aperture (63,632 or 99,776 pages), system analytics naming and runtime device type all select together for either profile. Unit tests cover both profiles' distinct values; no title run or hardware verification is claimed for the change.
+
+- `CreateCommittedResource` now accepts the observed Xbox READBACK heap record (abstract READBACK type, UNKNOWN CPU-page property, UMA pool L0) while continuing to reject unobserved pool and CPU-page combinations, and the generic committed-resource budget no longer counts CXLIX display surfaces that have their own 256 MiB budget. This removes the `0x1524840c5` startup crash's null callback-table entries caused by READBACK creation returning an error. Verified by the focused loader regression test; a live Series S run remains required to confirm the title reaches the account picker in Xenora.
+
+- The present readback guard no longer measures the resolved frame against a deferred snapshot's deliberately empty pixel buffer. When admission predicted the texture route but the resolve hook refused it (a busy ring slot), the CPU readback returned the full plane and was rejected as a length mismatch, so the cleared black plane was presented instead. The guard now compares against the plane's extent conversion, which admission already proved equals the shadow length. The present-resolve ring also grew from 6 to 12 slots, so it exceeds the 6-packet mailbox plus 3 in-flight presents instead of starving permanently after the first few frames. Verified by `present_resolve_readback_survives_texture_hook_refusal` (fails before the guard change, passes after) and the ring model tests (`2 passed`). A live run then showed zero resolve fallbacks or rejects across 5.5B steps (previously over a thousand fallbacks per run).
+
+- `XMemAllocatePhysicalPages` now admits the `0x180` flag shape the title requests during boot instead of refusing it with `ERROR_NOT_SUPPORTED`, which made the guest assert. The reference model ignores the flag word entirely and Xenora only records it per page (no consumer branches on it), so no mapping behaviour changes; a shape no reference has used stays refused. The flag-validation test covers the new shape.
+
+- The stall breaker no longer self-deadlocks: `arm_word_wake` re-locked the guest thread table that its caller already held (`std::sync::Mutex` is not reentrant), so the first long-parked futex-manager waiter with a readable word hung the scheduler thread under `XENORA_STALL_BREAKER=1`. It is split into `arm_word_wake` (takes the guard) and `arm_word_wake_locked` (runs under the held guard, used by the forced-wake loop). The debug bookkeeping assertion also exempts direct host bodies (`ThreadTable::direct_ids`), which own their thread's CPU outside the ready queue by design and previously tripped `ready_not_queued`. Verified by `cargo check --release -p xenora-loader --all-targets` and the scheduler suite (137 passed); no PE or GPU run was made.
+
+- An address wait under the concurrent executor now hands its slice back instead of sleeping inside the wait while holding the DBT exclusive window. The in-slice Mach ULW park kept the quiescence gate for up to two 100 ms slices per retry, so every other wave slice was held at a block boundary and the guest thread that would store the watched word could not run; the waiter then re-parked forever and the scheduler waited in `SlicePool::dispatch_with` for a completion that never arrived. The 1:1 host-thread stress ring reproduces this on an unmodified checkout (first run) and passes ten of ten runs with only this handback; the concurrent address-wait tests pass. No game-execution claim is made.
+
+- The bounded handle trace (`XENORA_HANDLE_TRACE_RANGE`) no longer samples out inserts and releases. Only waits are thinned (first 200 per handle, then every 1000th); a release or insert always prints. In the phase-sync handshake the main thread had already waited on semaphore D 12,000 times, so the guest's actual `ReleaseSemaphore` at PE `0x1423cf2c4` was assigned sequence 12,001 and silently dropped, making a completed C->D handshake read as "D was never posted". Verified by a focused sampling test; the events suite passes (61).
 
 - A controller profile text with a leading UTF-8 byte-order mark is now read instead of being rejected as a bad header, so a profile saved by an editor that writes a BOM is not refused and the pad keeps its intended mapping. Verified by a focused profile-format test: the marked and unmarked texts parse to the same profile, and the profile-format suite passes (10).
 

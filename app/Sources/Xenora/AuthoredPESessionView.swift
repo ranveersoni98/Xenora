@@ -19,32 +19,32 @@ struct AuthoredPESessionView: View {
     let inspectionURL: URL?
     let inspectedExecutable: URL?
     let model: AuthoredPESessionModel
-    @State private var selectedExecutable: URL?
-    @State private var companions: [Companion] = []
-    @State private var environment: [GuestEnvironmentEntry] = []
-    @State private var replayInputFile: URL?
-    @State private var programArguments: [ProgramArgument] = []
-    @State private var standardInputFile: URL?
-    @State private var guestFilePath = ""
-    @State private var guestFileDestination: URL?
-    @State private var exportSelection: UUID?
-    @State private var backend: AuthoredPESessionBackend = .reference
-    @State private var pickerTarget: PickerTarget = .executable
-    @State private var pickerExecutable: URL?
-    @State private var picking = false
-    @State private var selectionError: String?
-    @State private var exportingResult = false
-    @State private var resultExportError: String?
-    @State private var input = ""
-    @State private var advSHA256 = ""
-    @State private var advDigests: [String] = []
-    @State private var advStartupFiles: [StartupFileEntry] = []
-    @State private var advGdkSynthetic = false
-    @State private var advPhaseText = ""
-    @State private var advStepsText = ""
-    @State private var advFrameProfile = false
-    @State private var advDeterministic = true
-    @State private var advRecordReplay: URL?
+    @ViewState private var selectedExecutable: URL?
+    @ViewState private var companions: [Companion] = []
+    @ViewState private var environment: [GuestEnvironmentEntry] = []
+    @ViewState private var replayInputFile: URL?
+    @ViewState private var programArguments: [ProgramArgument] = []
+    @ViewState private var standardInputFile: URL?
+    @ViewState private var guestFilePath = ""
+    @ViewState private var guestFileDestination: URL?
+    @ViewState private var exportSelection: UUID?
+    @ViewState private var backend: AuthoredPESessionBackend = .reference
+    @ViewState private var pickerTarget: PickerTarget = .executable
+    @ViewState private var pickerExecutable: URL?
+    @ViewState private var picking = false
+    @ViewState private var selectionError: String?
+    @ViewState private var exportingResult = false
+    @ViewState private var resultExportError: String?
+    @ViewState private var input = ""
+    @ViewState private var advSHA256 = ""
+    @ViewState private var advDigests: [String] = []
+    @ViewState private var advStartupFiles: [StartupFileEntry] = []
+    @ViewState private var advGdkSynthetic = false
+    @ViewState private var advPhaseText = ""
+    @ViewState private var advStepsText = ""
+    @ViewState private var advFrameProfile = false
+    @ViewState private var advDeterministic = true
+    @ViewState private var advRecordReplay: URL?
 
     private var executable: URL? { selectedExecutable ?? inspectedExecutable }
 

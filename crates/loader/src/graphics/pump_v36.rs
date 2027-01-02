@@ -126,14 +126,15 @@ impl GraphicsContext {
         }
         let q = self.queues.get_mut(&queue).unwrap();
         for &list in lists {
-            // Same capacity heuristic as the synchronous executor
-            // (submit_sync.rs): most lists name few resources, and the
-            // upfront bound avoids repeated growth reallocations while
-            // collecting. The Vec is still the in-flight attribution, so
-            // the collect/sort/dedup itself is unchanged.
-            let capacity = self.command_lists[&list].commands.len().min(32);
-            let mut resources = Vec::with_capacity(capacity);
-            for cmd in &self.command_lists[&list].commands {
+            let commands = &self.command_lists[&list].commands;
+            // As in synchronous submission, short marker lists can retire
+            // without allocating storage for resource handles.
+            let mut resources = if commands.len() <= 4 {
+                Vec::new()
+            } else {
+                Vec::with_capacity(commands.len().min(32))
+            };
+            for cmd in commands {
                 Self::collect_command_resources(cmd, &mut resources);
             }
             resources.sort_by_key(|h| h.id);
@@ -316,7 +317,7 @@ impl GraphicsContext {
                     // instead of poisoning the queue (see preflight).
                     let mut st = state.unwrap_or_else(PhoenixV36ExecState::new);
                     let backend_id = self.backend_id;
-                    if let Err(e) = self.phoenix_v36_finish_list(
+                    if let Err(e) = self.phoenix_v36_finish_list::<false>(
                         queue,
                         list,
                         &mut st,
@@ -395,16 +396,23 @@ impl GraphicsContext {
                 };
                 let mut cursor = next;
                 let mut applied_count = 0usize;
+                let mut validation = TableValidation::default();
                 loop {
                     debug_assert!(cursor < len);
-                    match self.phoenix_v36_apply_command_at(&mut ctx, &mut st, list, cursor) {
+                    match self.phoenix_v36_apply_command_at(
+                        &mut ctx,
+                        &mut st,
+                        list,
+                        cursor,
+                        &mut validation,
+                    ) {
                         Ok(true) => {
                             cursor += 1;
                             applied_count += 1;
                             if cursor == len {
                                 drop(ctx);
                                 let backend_id = self.backend_id;
-                                if let Err(e) = self.phoenix_v36_finish_list(
+                                if let Err(e) = self.phoenix_v36_finish_list::<false>(
                                     queue,
                                     list,
                                     &mut st,
@@ -600,19 +608,26 @@ impl GraphicsContext {
         // run here once every list of the batch has closed, before this
         // pump advances the queues.
         self.run_deferred_executes()?;
-        let mut queues: Vec<_> = self
+        let mut active = self
             .queues
             .iter()
             .filter(|(_, q)| !q.phoenix_v36_jobs.is_empty())
-            .map(|(&h, _)| h)
-            .collect();
-        queues.sort_by_key(|h| h.to_u64());
-        if queues.is_empty() {
+            .map(|(&h, _)| h);
+        let Some(first) = active.next() else {
             return self.phoenix_sync_fence_cells(memory, fence_cells);
-        }
+        };
+        let mut multiple;
+        let queues = if let Some(second) = active.next() {
+            multiple = vec![first, second];
+            multiple.extend(active);
+            multiple.sort_by_key(|h| h.to_u64());
+            multiple.as_slice()
+        } else {
+            std::slice::from_ref(&first)
+        };
         for _ in 0..4096 {
             let mut progress = false;
-            for &queue in &queues {
+            for &queue in queues {
                 match self.phoenix_v36_step(queue, memory, fence_cells) {
                     Ok(v) => progress |= v,
                     Err(e) => {
@@ -939,6 +954,7 @@ mod phoenix_v36_run_to_boundary_tests {
             lists.push(list);
         }
         g.phoenix_v36_enqueue(q, &lists).unwrap();
+        assert_eq!(g.queues[&q].in_flight[0].resources.capacity(), 0);
         g.phoenix_v36_pump(&mut m).unwrap();
         assert!(!g.phoenix_v36_pending(q));
         assert_eq!(g.queue_retired_submissions(q).unwrap(), 88);

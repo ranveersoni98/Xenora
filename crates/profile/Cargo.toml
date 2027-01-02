@@ -10,6 +10,8 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+blake3 = { version = "1", features = ["pure"] }
+toml = { version = "1", default-features = false, features = ["parse", "std", "serde"] }
 xenora-checksum = { path = "../checksum" }
 
 [target.'cfg(unix)'.dependencies]

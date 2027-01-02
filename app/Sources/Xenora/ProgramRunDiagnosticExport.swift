@@ -84,13 +84,37 @@ struct ProgramRunDiagnosticExport: FileDocument {
 
 @MainActor
 struct ProgramRunDiagnosticExportView: View {
+    @ViewState private var doctor = BundledToolModel()
     let result: ProgramRunResult?
-    @State private var exporting = false
-    @State private var document: ProgramRunDiagnosticExport?
-    @State private var exportError: String?
+    @ViewState private var exporting = false
+    @ViewState private var document: ProgramRunDiagnosticExport?
+    @ViewState private var exportError: String?
 
     var body: some View {
         VStack(alignment: .leading) {
+            Button("Run host diagnostics") {
+                doctor.runCLI(ToolCommands.doctor(json: true), timeout: 60, parseDoctorJSON: true)
+            }
+            .disabled(doctor.running)
+            if doctor.running {
+                ProgressView("Running Doctor…")
+            } else if let error = doctor.launchError {
+                Text(error).foregroundStyle(.red)
+            } else if doctor.timedOut || doctor.truncated {
+                Text("Doctor timed out or exceeded the output limit. Report incomplete.").foregroundStyle(.red)
+            } else if let status = doctor.status {
+                Text("Doctor exit status: \(status)")
+                if let report = doctor.doctorReport {
+                    DoctorReportView(report: report)
+                    DisclosureGroup("Review local JSON before sharing") {
+                        ScrollView {
+                            Text(doctor.stdoutText).font(.caption.monospaced()).textSelection(.enabled)
+                        }.frame(maxHeight: 180)
+                    }
+                } else {
+                    Text("Doctor returned no readable report. See Tools for detailed diagnostics.")
+                }
+            }
             if let result {
                 Button("Save diagnostic report…") {
                     exportError = nil

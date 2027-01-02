@@ -267,7 +267,7 @@ impl Inner {
         let Ok(address) = memory.map_heap_allocation(heap, OBJECT_HEADER) else {
             return Ok(None);
         };
-        let mut data = vec![0_u8; OBJECT_HEADER];
+        let mut data = [0_u8; OBJECT_HEADER];
         data[..8].copy_from_slice(&vtable.to_le_bytes());
         data[8..12].copy_from_slice(&1_u32.to_le_bytes());
         data[12..16].copy_from_slice(&self.next_serial.to_le_bytes());

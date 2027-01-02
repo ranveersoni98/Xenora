@@ -245,6 +245,9 @@ pub(super) struct Object {
     cxviii_queue_desc: Option<[u8; 16]>,
     cxx_list_desc: Option<[u8; 16]>,
     cxxviii_placed_desc: Option<[u8; 64]>,
+    /// Created through the generic `CreateCommittedResource` path, so its
+    /// bytes count against `MAX_TOTAL_RESOURCE_BYTES`.
+    pub(super) generic_resource_budgeted: bool,
     clxvi_backing: Option<(u64, u64)>,
     pub(super) dxgi: Option<super::dxgi::DxgiObject>,
 }
@@ -377,6 +380,7 @@ pub(super) fn allocate(
             cxviii_queue_desc: None,
             cxx_list_desc: None,
             cxxviii_placed_desc: None,
+            generic_resource_budgeted: false,
             clxxi_query_heap: None,
             clxxix_signature: None,
             clxxxvi_page_pools: ClxxxviPagePools::default(),
@@ -483,7 +487,13 @@ pub(super) fn release(
                     graphics.destroy_fence(object.handle)
                 }
                 Kind::Resource if released_buffers.contains(&cur) => {
-                    graphics.release_swapchain_buffer(object.handle)
+                    graphics.release_recorded_buffer(object.handle)
+                }
+                Kind::Resource if object.cxxviii_placed_desc.is_some()
+                        && object.resource.as_ref().is_some_and(|r|
+                            r.maps == 0 && matches!(r.dimension, ResourceDimension::Buffer
+                                | ResourceDimension::Texture3D | ResourceDimension::Texture1D)) => {
+                    graphics.release_placed_resource(object.handle)
                 }
                 Kind::Resource => graphics.destroy_resource(object.handle),
                 Kind::ViewHeap => graphics.destroy_descriptor_heap(object.handle),
@@ -510,7 +520,12 @@ pub(super) fn release(
                 }
             }
             .map_err(|error| {
-                if std::env::var_os("XENORA_GRAPHICS_TRACE").is_some() {
+                if object.kind == Kind::Resource {
+                    eprintln!(
+                        "[graphics-release] object={cur:#x} handle={:?} refs={:?} error={error:?}",
+                        object.handle, graphics.resource_references(object.handle)
+                    );
+                } else if std::env::var_os("XENORA_GRAPHICS_TRACE").is_some() {
                     eprintln!(
                         "[graphics-release] handle={:?} error={error:?}",
                         object.handle

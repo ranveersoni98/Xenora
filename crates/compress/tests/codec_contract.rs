@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use xenora_compress::cab;
-use xenora_compress::crc32::cfdata_block_checksum;
+use xenora_compress::crc32::{cfdata_block_checksum, crc32, crc32_update};
 use xenora_compress::lzms;
 use xenora_compress::mszip;
 use xenora_compress::xpress;
 use xenora_compress::xpress_huff;
-use xenora_compress::{Algorithm, compress_buffer, decompress_buffer, decompress_raw};
+use xenora_compress::{
+    Algorithm, BUFFER_HEADER_SIZE, BUFFER_MAGIC, CompressError, compress_buffer, decompress_buffer,
+    decompress_raw,
+};
 
 fn deterministic_input(len: usize) -> Vec<u8> {
     let mut out = Vec::new();
@@ -34,6 +37,64 @@ fn buffer_mode_round_trips_every_advertised_algorithm() {
             "{algorithm:?}"
         );
     }
+}
+
+/// Build a buffer-mode header for a payload made of independently compressed
+/// chunks of at most `chunk_size` bytes each.
+fn buffer_header(algorithm: Algorithm, final_size: usize, chunk_size: usize) -> Vec<u8> {
+    let mut header = Vec::with_capacity(BUFFER_HEADER_SIZE);
+    header.extend_from_slice(&BUFFER_MAGIC);
+    header.extend_from_slice(&(BUFFER_HEADER_SIZE as u16).to_le_bytes());
+    header.push(0); // checksum patched below
+    header.push(algorithm.raw() as u8);
+    header.extend_from_slice(&(final_size as u32).to_le_bytes());
+    header.extend_from_slice(&0u32.to_le_bytes());
+    header.extend_from_slice(&(chunk_size as u32).to_le_bytes());
+    header.extend_from_slice(&0u32.to_le_bytes());
+    let mut crc = crc32(&header[..6]);
+    crc = crc32_update(crc, &header[7..]);
+    header[6] = (crc & 0xff) as u8;
+    header
+}
+
+#[test]
+fn buffer_mode_multi_chunk_lzms_matches_plaintext_and_truncates_the_same() {
+    let chunk_size = 512usize;
+    let input = deterministic_input(chunk_size * 4);
+    let mut encoded = buffer_header(Algorithm::Lzms, input.len(), chunk_size);
+    let mut blocks = Vec::new();
+    for part in input.chunks(chunk_size) {
+        let block = lzms::compress(part).unwrap();
+        encoded.extend_from_slice(&(block.len() as u32).to_le_bytes());
+        encoded.extend_from_slice(&block);
+        blocks.push(block);
+    }
+    assert_eq!(blocks.len(), 4, "payload must span several chunks");
+    assert!(
+        blocks.iter().any(|block| block.len() != chunk_size),
+        "at least one chunk must exercise the decoder, not the stored path"
+    );
+
+    // The multi-chunk container decodes to exactly the original bytes. The
+    // per-chunk reference is the algorithm's own one-shot decoder.
+    let expected: Vec<u8> = blocks
+        .iter()
+        .flat_map(|block| lzms::decompress(block, chunk_size).unwrap())
+        .collect();
+    assert_eq!(expected, input);
+    assert_eq!(
+        decompress_buffer(Algorithm::Lzms, &encoded, input.len()).unwrap(),
+        input
+    );
+
+    // Dropping the last byte leaves the final chunk's size field intact but
+    // its data short: the error must stay the Truncated mapping the old
+    // fresh-Vec path produced.
+    let truncated = &encoded[..encoded.len() - 1];
+    assert_eq!(
+        decompress_buffer(Algorithm::Lzms, truncated, input.len()),
+        Err(CompressError::Truncated)
+    );
 }
 
 #[test]

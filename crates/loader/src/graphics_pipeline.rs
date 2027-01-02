@@ -159,7 +159,8 @@ pub(crate) fn phoenix_v36_6_color_bpp(format: u32) -> Option<usize> {
     // public dxgiformat.h); both map to the single-channel R8 path.
     match format {
         10 => Some(8),
-        24 | 26 | 28 | 29 | 87 | 91 => Some(4),
+        24 | 26 | 28 | 29 | 34 | 87 | 91 => Some(4),
+        49 | 54 => Some(2),
         61 | 65 => Some(1),
         _ => None,
     }
@@ -174,6 +175,9 @@ fn phoenix_v36_6_color_format_widths() {
         (26, 4),
         (28, 4),
         (29, 4),
+        (34, 4),
+        (49, 2),
+        (54, 2),
         (61, 1),
         (65, 1),
         (87, 4),
@@ -293,7 +297,9 @@ pub(crate) fn attachment_blend(b: &PublicBlend, index: usize) -> Option<[u8; 8]>
     ])
 }
 // [enabled, read mask, write mask, fail, depth fail, pass, compare].
-// The observed front/back faces are identical; distinct faces fail closed.
+// Each operation and comparison stores front in the low half and a
+// differing back value in the high half. Shared Keep stays exactly 1,
+// so the draw write checks cover both faces.
 pub(crate) fn phoenix_v371_stencil_state(stream: &PipelineStream<'_>) -> Option<[u32; 7]> {
     use crate::pipeline_stream::SubobjectKind as K;
     let raw = match (stream.get(K::DepthStencil), stream.get(K::DepthStencil1)) {
@@ -308,28 +314,63 @@ pub(crate) fn phoenix_v371_stencil_state(stream: &PipelineStream<'_>) -> Option<
     if w(12) == 0 {
         return Some([0; 7]);
     }
-    if w(12) != 1
-        || stream.depth_stencil_format().ok()? != 20
-        || raw[18..20] != [0, 0]
-        || raw[20..36] != raw[36..52]
-        || (raw.len() == 56 && w(52) != 0)
-    {
+    // D3D12_DEPTH_STENCIL_DESC and DESC1 have two byte-sized masks at
+    // 16 and 17. Bytes 18..20 only align FrontFace to a DWORD boundary.
+    if w(12) != 1 || stream.depth_stencil_format().ok()? != 20 || (raw.len() == 56 && w(52) != 0) {
         return None;
     }
-    let face = [w(20), w(24), w(28), w(32)];
-    if !face.iter().all(|n| (1..=8).contains(n)) {
-        return None;
-    }
+    let pair = |offset| {
+        let front = w(offset);
+        let back = w(offset + 16);
+        if !(1..=8).contains(&front) || !(1..=8).contains(&back) {
+            return None;
+        }
+        Some(if front == back {
+            front
+        } else {
+            front | (back << 16)
+        })
+    };
     Some([
         1,
         u32::from(raw[16]),
         u32::from(raw[17]),
-        face[0],
-        face[1],
-        face[2],
-        face[3],
+        pair(20)?,
+        pair(24)?,
+        pair(28)?,
+        pair(32)?,
     ])
 }
+#[cfg(test)]
+#[test]
+fn stencil_masks_ignore_alignment_padding_in_both_descriptors() {
+    use crate::pipeline_stream::{PipelineStreamBuilder, SubobjectKind as K};
+    for (kind, len) in [(K::DepthStencil, 52), (K::DepthStencil1, 56)] {
+        for (write, pass, compare) in [(255u8, 3u8, 6u8), (0, 1, 3)] {
+            let mut raw = [0u8; 56];
+            raw[8] = 1;
+            raw[12] = 1;
+            raw[16..20].copy_from_slice(&[255, write, 0x37, 0xb5]);
+            for face in [20, 36] {
+                raw[face] = 1;
+                raw[face + 4] = 1;
+                raw[face + 8] = pass;
+                raw[face + 12] = compare;
+            }
+            let bytes = PipelineStreamBuilder::new()
+                .subobject(K::DepthStencilFormat, &20u32.to_le_bytes())
+                .subobject(kind, &raw[..len])
+                .build();
+            let stream = PipelineStream::parse(&bytes).unwrap();
+            assert_eq!(
+                phoenix_v371_stencil_state(&stream),
+                Some([1, 255, write.into(), 1, 1, pass.into(), compare.into()])
+            );
+            assert_eq!(phoenix_v368_depth_state(&stream), Some([8, 0]));
+        }
+    }
+}
+
 #[cfg(test)]
 #[test]
 fn phoenix_v37_1_stencil_parser() {
@@ -365,7 +406,24 @@ fn phoenix_v37_1_stencil_parser() {
     assert_eq!(phoenix_v368_depth_state(&p), Some([8, 0]));
     r[48] = 4;
     let b = build(&r);
-    assert!(phoenix_v371_stencil_state(&PipelineStream::parse(&b).unwrap()).is_none());
+    assert_eq!(
+        phoenix_v371_stencil_state(&PipelineStream::parse(&b).unwrap()),
+        Some([1, 255, 255, 1, 1, 7, 0x0004_0003])
+    );
+    r[44] = 8;
+    let b = build(&r);
+    assert_eq!(
+        phoenix_v371_stencil_state(&PipelineStream::parse(&b).unwrap()),
+        Some([1, 255, 255, 1, 1, 0x0008_0007, 0x0004_0003])
+    );
+    for offset in (20..52).step_by(4) {
+        for invalid in [0, 9] {
+            let mut bad = r;
+            bad[offset] = invalid;
+            let b = build(&bad);
+            assert!(phoenix_v371_stencil_state(&PipelineStream::parse(&b).unwrap()).is_none());
+        }
+    }
 }
 #[cfg(test)]
 #[test]
@@ -476,6 +534,14 @@ impl PipelineSpec {
             .depth_stencil_format()
             .map_err(|_| AbiError::Unsupported("depth stencil format"))?;
         if extended && phoenix_v371_stencil_state(stream).is_none() {
+            if std::env::var_os("XENORA_FAULT_TRACE").is_some_and(|v| v == "1") {
+                use crate::pipeline_stream::SubobjectKind as K;
+                eprintln!(
+                    "[stencil-reject] format={depth_format} depth_stencil={:02x?} depth_stencil1={:02x?}",
+                    stream.get(K::DepthStencil),
+                    stream.get(K::DepthStencil1)
+                );
+            }
             return Err(AbiError::Unsupported("V37.1 stencil state"));
         }
         if depth_format != 0

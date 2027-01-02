@@ -40,6 +40,8 @@ required-features = ["gpu-tests"]
 xenora-shader = { path = "../shader" }
 
 [target.'cfg(all(target_arch = "aarch64", target_os = "macos"))'.dependencies]
+xenora-shader = { path = "../shader" }
+dispatch2 = { version = "=0.3.1", default-features = false, features = ["alloc", "objc2", "block2"] }
 xenora-ref = { path = "../ref" }
 xenora-texture = { path = "../texture" }
 xenora-frame = { path = "../frame" }
@@ -59,6 +61,13 @@ objc2-quartz-core = { version = "=0.3.2", default-features = false, features = [
 objc2-metal = { version = "=0.3.2", default-features = false, features = [
     "std",
     "MTL4Compiler",
+    "MTL4ComputePipeline",
+    "MTL4FunctionDescriptor",
+    "MTL4LibraryFunctionDescriptor",
+    "MTL4PipelineState",
+    "MTL4PipelineDataSetSerializer",
+    "MTLAccelerationStructure",
+    "MTLAccelerationStructureCommandEncoder",
     "MTLAllocation",
     "MTLArgument",
     "MTLBinaryArchive",
@@ -75,7 +84,10 @@ objc2-metal = { version = "=0.3.2", default-features = false, features = [
     "MTLDevice",
     "MTLEvent",
     "MTLHeap",
+    "MTLIndirectCommandBuffer",
+    "MTLIndirectCommandEncoder",
     "MTLLibrary",
+    "dispatch2",
     "MTLPixelFormat",
     "MTLPipeline",
     "MTLRenderCommandEncoder",

@@ -55,6 +55,7 @@ impl Modules {
             .lock()
             .expect("dynamic module catalog")
             .notifying
+            != 0
     }
 
     /// Snapshot callbacks in completed initialization order. For attach,
@@ -73,8 +74,35 @@ impl Modules {
         &self,
         attach_cutoff: Option<u64>,
     ) -> Result<VecDeque<crate::module_runtime::InitializerCall>, ExitReason> {
+        self.begin_thread_notification_inner(attach_cutoff, false)
+    }
+
+    /// Start a notification even when another one is already in flight.
+    ///
+    /// This is the scheduler's bounded fallback for a stalled notifier.
+    /// Refusing the attach again after the owner's retry budget expires would
+    /// either fault the new thread or livelock the run (the owner may be
+    /// blocked on work only the new thread can run). Loader transitions stay
+    /// excluded because `notifying` remains non-zero until every overlapping
+    /// sequence ends. Module initialization and unload are still refused, so
+    /// only a catalog whose modules are all Ready may overlap.
+    // The scheduler's bounded fallback is the only intended caller; it is
+    // not wired here because `scheduler.rs` is owned by another change.
+    #[allow(dead_code)]
+    pub(crate) fn begin_thread_notification_overlapping(
+        &self,
+        attach_cutoff: Option<u64>,
+    ) -> Result<VecDeque<crate::module_runtime::InitializerCall>, ExitReason> {
+        self.begin_thread_notification_inner(attach_cutoff, true)
+    }
+
+    fn begin_thread_notification_inner(
+        &self,
+        attach_cutoff: Option<u64>,
+        allow_overlap: bool,
+    ) -> Result<VecDeque<crate::module_runtime::InitializerCall>, ExitReason> {
         let mut dynamic = self.dynamic.lock().expect("dynamic module catalog");
-        if dynamic.notifying
+        if (!allow_overlap && dynamic.notifying != 0)
             || dynamic
                 .modules
                 .iter()
@@ -116,7 +144,9 @@ impl Modules {
                 }
             }
         }
-        dynamic.notifying = !calls.is_empty();
+        if !calls.is_empty() {
+            dynamic.notifying += 1;
+        }
         if std::env::var_os("XENORA_TLS_ATTACH_TRACE").is_some() {
             eprintln!(
                 "[tls-attach] begin_thread_notification cutoff={attach_cutoff:?} calls={} epoch={}",
@@ -128,10 +158,11 @@ impl Modules {
     }
 
     pub(crate) fn end_thread_notification(&self) {
-        self.dynamic
-            .lock()
-            .expect("dynamic module catalog")
-            .notifying = false;
+        let mut dynamic = self.dynamic.lock().expect("dynamic module catalog");
+        // One end per started sequence. Defensive exits (detach with no
+        // continuation, a replaced continuation) may end without a begin;
+        // saturating keeps those from wrapping or clearing another owner.
+        dynamic.notifying = dynamic.notifying.saturating_sub(1);
     }
 
     /// Record completed initialization when the final attach callback of a module returns.
@@ -430,5 +461,113 @@ mod thread_notification_tests {
             vec![(BASE + 0x10, false, 3), (BASE + 0x20, false, 3)]
         );
         modules.end_thread_notification();
+    }
+
+    fn notification_module(base: u64) -> DynamicModuleRegistration {
+        DynamicModuleRegistration {
+            name: "overlap.dll".into(),
+            base,
+            size: 0x1000,
+            exports: None,
+            detach: Some(DetachInit {
+                tls_callbacks: vec![base + 0x10],
+                dll_main: base + 0x100,
+            }),
+            batch_members: Vec::new(),
+        }
+    }
+
+    /// The ordinary start stays strict: while one sequence is in flight a
+    /// second attach is refused, so the scheduler's existing fault contract
+    /// and its tests are unchanged.
+    #[test]
+    fn a_second_strict_attach_is_refused_while_one_is_in_flight() {
+        const BASE: u64 = 0x1_8000_0000;
+        let modules = Modules::default();
+        modules
+            .register_dynamic(notification_module(BASE))
+            .unwrap();
+        assert_eq!(
+            modules
+                .begin_thread_notification(Some(u64::MAX))
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(matches!(
+            modules.begin_thread_notification(Some(u64::MAX)),
+            Err(crate::cpu::ExitReason::ServiceAbiViolation)
+        ));
+        modules.end_thread_notification();
+        assert!(!modules.notifying());
+    }
+
+    /// The bounded fallback: after the scheduler's retry budget expires, a
+    /// second attach starts anyway instead of faulting. Two threads entering
+    /// attach concurrently both complete, and the catalog keeps loader
+    /// transitions excluded until the last one ends.
+    #[test]
+    fn two_threads_enter_attach_concurrently_and_both_complete() {
+        const BASE: u64 = 0x1_8000_0000;
+        let modules = std::sync::Arc::new(Modules::default());
+        modules
+            .register_dynamic(notification_module(BASE))
+            .unwrap();
+        // The first owner is already in flight (the serial fold deferred this
+        // attach thread until its bounded retry expired).
+        assert_eq!(
+            modules
+                .begin_thread_notification(Some(u64::MAX))
+                .unwrap()
+                .len(),
+            2
+        );
+        let started = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let held = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let worker = {
+            let modules = std::sync::Arc::clone(&modules);
+            let started = std::sync::Arc::clone(&started);
+            let held = std::sync::Arc::clone(&held);
+            std::thread::spawn(move || {
+                let calls = modules
+                    .begin_thread_notification_overlapping(Some(u64::MAX))
+                    .expect("an overlapping attach must not fault");
+                assert_eq!(calls.len(), 2);
+                started.wait();
+                held.wait();
+                modules.end_thread_notification();
+            })
+        };
+        started.wait();
+        assert!(modules.notifying());
+        modules.end_thread_notification();
+        assert!(
+            modules.notifying(),
+            "the overlapping sequence must keep loader transitions excluded"
+        );
+        held.wait();
+        worker.join().unwrap();
+        assert!(!modules.notifying());
+    }
+
+    /// Overlap never bypasses a module transition: a catalog with an
+    /// initializing or unloading module still refuses the start.
+    #[test]
+    fn an_overlapping_attach_is_refused_during_a_module_transition() {
+        const BASE: u64 = 0x1_8000_0000;
+        let modules = Modules::default();
+        modules
+            .register_dynamic(notification_module(BASE))
+            .unwrap();
+        {
+            let mut dynamic = modules.dynamic.lock().expect("dynamic module catalog");
+            let index = dynamic.by_base[&BASE];
+            dynamic.modules[index].phase = super::ModulePhase::Initializing;
+        }
+        assert!(matches!(
+            modules.begin_thread_notification_overlapping(Some(u64::MAX)),
+            Err(crate::cpu::ExitReason::ServiceAbiViolation)
+        ));
+        assert!(!modules.notifying());
     }
 }

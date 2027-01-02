@@ -342,16 +342,15 @@ fn emit_instruction(
         // PHOENIX_V70_READFIRSTLANE: V_READFIRSTLANE_B32 reads the value of
         // the lowest EXEC-active lane (FindFirst1fromLSB(exec), and lane 0
         // when EXEC is empty), not this thread's own lane or an
-        // unconditional slot 0. Register sources go through the lane
-        // scratch exchange: publish the active bits, find the lowest set
-        // lane, then publish and read the value at that lane of the full
-        // 64-lane wave (never a half-wave). Scalar/immediate sources are
-        // uniform by construction and are written directly.
+        // unconditional slot 0. EXEC is already uniform and clipped to
+        // the invocation count. Alternate two slots so the next publish
+        // cannot race a slow reader: every lane crosses the intervening
+        // publication barrier before the same slot can be written again.
         NativeReadFirstLane { dst, src } => match src {
             VectorSource::Register(r) => {
                 writeln!(
                     out,
-                    "scratch[lane]=active?1u:0u; threadgroup_barrier(mem_flags::mem_threadgroup); uint first=64u; for(uint i=0u;i<64u;i++) {{ if(scratch[i]!=0u) {{ first=i; break; }} }} threadgroup_barrier(mem_flags::mem_threadgroup); scratch[lane]=v[{r}]; scratch_valid[lane]=vvalid[{r}]?1u:0u; threadgroup_barrier(mem_flags::mem_threadgroup); first=(first==64u)?0u:first; if(scratch_valid[first]==0u) fault=true; uint value=scratch[first]; threadgroup_barrier(mem_flags::mem_threadgroup);"
+                    "uint first=s[126]!=0u?ctz(s[126]):(s[127]!=0u?32u+ctz(s[127]):0u); if(lane==first) first_lane[exchange]=uint2(v[{r}],uint(vvalid[{r}])); threadgroup_barrier(mem_flags::mem_threadgroup); uint2 pair=first_lane[exchange]; if(pair.y==0u) fault=true; uint value=pair.x; exchange^=1u;"
                 )
                 .unwrap();
                 emit_swrite(out, dst, "value")?;

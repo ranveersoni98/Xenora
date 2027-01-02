@@ -25,6 +25,8 @@ fn parse_watch_ranges(spec: &str) -> Option<Vec<std::ops::RangeInclusive<u64>>> 
         .collect()
 }
 
+static WATCH_STARTED: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
 fn watch_state() -> Option<&'static WatchState> {
     static WATCH: std::sync::OnceLock<Option<WatchState>> = std::sync::OnceLock::new();
     WATCH.get_or_init(|| {
@@ -247,9 +249,12 @@ impl WatchState {
             .take(32)
             .map(|b| format!("{b:02x}"))
             .collect::<String>();
+        let thread = std::thread::current();
+        let thread_name = thread.name().unwrap_or("?");
+        let elapsed_ms = WATCH_STARTED.get_or_init(std::time::Instant::now).elapsed().as_millis();
         let _ = writeln!(
             out,
-            "[watch-va] pc={pc:#x} kind={kind} size={} ea={ea:#x} bytes={hex} via={via}",
+            "[watch-va] ms={elapsed_ms} thread={thread_name} pc={pc:#x} kind={kind} size={} ea={ea:#x} bytes={hex} via={via}",
             bytes.len()
         );
         if left == 1 {
@@ -614,16 +619,13 @@ struct BlockContext {
     fast_guest_end2: u64,
     fast_host_base2: u64,
     fast_epoch: u64,
+    shared_page: crate::memory::SharedPageHint,
     /// A translated PAUSE or MWAITX, or a taken polling-loop backedge,
     /// ended this chain.
     wait_hint: u64,
-    /// Per-class fallback counts for this native call (see
-    /// [`fallback_class`]); only incremented when `fallback_hist_enabled`.
-    fallback_hist: [u32; FALLBACK_HISTOGRAM_CLASSES],
-    /// Whether the fallback histogram is collected for this call. Stamped
-    /// from the `XENORA_DBT_FALLBACK_HIST` latch at dispatch; when false the
-    /// histogram costs one predictable branch per helper instruction.
-    fallback_hist_enabled: bool,
+    /// Per-call counts by [`fallback_class`]. Leave the payload uninitialized
+    /// when `XENORA_DBT_FALLBACK_HIST` is off.
+    fallback_hist: Option<[u32; FALLBACK_HISTOGRAM_CLASSES]>,
     /// 1 when this native call runs for a shared slice (concurrent executor):
     /// translated-code helpers then serve guest accesses through
     /// [`SharedMemory`] (each region's own lock) instead of an unchecked
@@ -696,6 +698,37 @@ fn shared_backing_refused(error: &MemoryError) -> bool {
     )
 }
 
+/// Whether a shared-memory access error means the instruction must be
+/// retried under an exclusive window: writes touching non-dense backing and
+/// guard-page faults (which consume the guard marker) both mutate state the
+/// shared view does not own.
+fn shared_access_needs_exclusive(error: &MemoryError) -> bool {
+    matches!(
+        error,
+        MemoryError::PermissionViolation {
+            required: "dense-shared" | "guard",
+            ..
+        }
+    )
+}
+
+/// A zero- or one-element repeat always finishes in one scalar step on
+/// success. Keep resumed comparisons exclusive: a guard refusal would
+/// otherwise consume their saved flags before the dispatcher retries.
+fn shared_execution_exclusive_only(insn: &Insn, cpu: &CpuState) -> bool {
+    // Any LOCK-prefixed form that reaches the shared semantics is one not
+    // lowered natively; its read-modify-write pair must not run torn.
+    insn.lock
+        || matches!(insn.op, Op::Fxsave | Op::Fxrstor)
+        || (insn.rep
+            && matches!(
+                insn.op,
+                Op::Movs | Op::Stos | Op::Lods | Op::Scas | Op::Cmps
+            )
+            && (cpu.get(Register::Rcx) > 1
+                || (matches!(insn.op, Op::Scas | Op::Cmps) && cpu.repeat_flags.is_some())))
+}
+
 /// Report a failed helper write: a non-dense shared refusal stops the block
 /// for an exclusive retry (`BlockContext::pending_exclusive`); anything else
 /// is the guest fault it is.
@@ -734,6 +767,8 @@ fn note_store(ctx: *mut BlockContext, address: u64, size: u64) {
     unsafe {
         if address < (*ctx).code_end
             && address.saturating_add(size) > (*ctx).code_start
+            && (*ctx).code_page_runs != 0
+            && (*ctx).epoch != STOPPED_EPOCH
             && CodePages::touches(
                 std::slice::from_raw_parts((*ctx).code_pages, (*ctx).code_page_runs),
                 address,
@@ -1392,14 +1427,7 @@ fn move_rep_string(
     };
     let stored = cpu.gpr[Register::Rax as usize] & (u64::MAX >> (64 - 8 * u32::from(size)));
     let stored_bytes = stored.to_le_bytes();
-    // Only the `bytes` prefix of this buffer is ever used, and every byte of
-    // that prefix is written before it is read back for the guest write (the
-    // guest read fills it for MOVS, the lane fill for STOS). Leaving the rest
-    // uninitialised avoids zeroing all 512 bytes once per REP instruction,
-    // which was pure overhead for a short repeat (a 64-byte MOVSB paid 512
-    // bytes of zeroing; even a full MOVSQ chunk paid it on top of the copy).
-    let mut buffer =
-        [std::mem::MaybeUninit::<u8>::uninit(); REP_STRING_CHUNK_ELEMENTS as usize * 8];
+    let mut buffer = [0u8; REP_STRING_CHUNK_ELEMENTS as usize * 8];
     let mut retirement = RepRetirement {
         ctx,
         elements: 0,
@@ -1449,16 +1477,13 @@ fn move_rep_string(
             retirement.element(1);
             continue;
         }
-        // SAFETY: `bytes` never exceeds the buffer length, and both branches
-        // below write every one of those bytes before `guest_write_bytes`
-        // reads them.
-        let chunk = unsafe {
-            std::slice::from_raw_parts_mut(buffer.as_mut_ptr().cast::<u8>(), bytes)
-        };
+        let chunk = &mut buffer[..bytes];
         if insn.op == Op::Movs {
             memory
                 .guest_read_bytes(source_at, &mut chunk[..])
                 .map_err(ExitReason::MemoryFault)?;
+        } else if size == 1 {
+            chunk.fill(stored_bytes[0]);
         } else {
             for lane in chunk.chunks_mut(usize::from(size)) {
                 lane.copy_from_slice(&stored_bytes[..usize::from(size)]);
@@ -1495,8 +1520,8 @@ extern "C" fn execute_helper<const PRESERVE_EPOCH: bool>(
 ) {
     unsafe {
         (*ctx).helper_instructions += 1;
-        if (*ctx).fallback_hist_enabled {
-            (*ctx).fallback_hist[fallback_class(&*insn)] += 1;
+        if let Some(hist) = (*ctx).fallback_hist.as_mut() {
+            hist[fallback_class(&*insn)] += 1;
         }
         if !PRESERVE_EPOCH {
             // The shared semantics can store guest memory without passing
@@ -1517,13 +1542,40 @@ extern "C" fn execute_helper<const PRESERVE_EPOCH: bool>(
         // fallback scope keeps the PC watch at DBT block-entry granularity
         // for instructions run here (see `IN_DBT_FALLBACK`).
         if (*ctx).shared != 0 {
-            // A shared slice cannot take an exclusive window mid-block. Stop
-            // the block with a pending retry: the dispatcher re-executes this
-            // instruction under an exclusive window at the next block
-            // boundary (see `BlockContext::pending_exclusive`), where the
-            // quiescence gate can hold every other slice out of its blocks.
-            (*ctx).pending_exclusive = 1;
-            fault(ctx, ExitReason::GuestYield);
+            // Shared slices run fallback instructions in place through the
+            // per-region-locked shared memory view, so a fallback no longer
+            // serializes every direct/concurrent thread through a global
+            // exclusive window. Only forms that need the exclusive handle or
+            // the bulk repeat path stop the block with `pending_exclusive`,
+            // and the dispatcher retries them under an exclusive window.
+            if shared_execution_exclusive_only(&*insn, &*cpu) {
+                (*ctx).pending_exclusive = 1;
+                fault(ctx, ExitReason::GuestYield);
+                return;
+            }
+            let outcome = {
+                let _fallback = DbtFallbackScope::enter();
+                // The native block's shared permit pins the cached mappings
+                // until this helper returns, including on an exclusive retry.
+                let mut memory = crate::memory::SharedExecMemory::new(
+                    &*(*ctx).memory_ptr,
+                    &mut (*ctx).shared_page,
+                );
+                x86_exec::execute(&mut *cpu, &mut memory, &*insn)
+            };
+            match outcome {
+                Ok(None) => {
+                    if matches!((*insn).op, Op::Pause | Op::Mwaitx) {
+                        (*ctx).wait_hint = 1;
+                    }
+                }
+                Ok(Some(reason)) => record_exit(ctx, reason),
+                Err(ExitReason::MemoryFault(ref error)) if shared_access_needs_exclusive(error) => {
+                    (*ctx).pending_exclusive = 1;
+                    fault(ctx, ExitReason::GuestYield);
+                }
+                Err(reason) => fault(ctx, reason),
+            }
             return;
         }
         let guest_rip = (*cpu).rip;
@@ -1975,6 +2027,22 @@ fn fast_span_remember(
     guest_end: u64,
     tagged_host_base: u64,
 ) {
+    mirror_span(ctx, guest_base, guest_end, tagged_host_base);
+    FAST_SPAN_CACHE.with(|cache| unsafe {
+        (*cache.get())[fast_span_slot_index(address)] = FastSpanSlot {
+            guest_base,
+            guest_end,
+            host_base: tagged_host_base,
+            epoch: (*ctx).epoch,
+            ctx: ctx as u64,
+        };
+    });
+}
+
+// Shared image spans expire with the block permit. Only exclusive probes
+// populate the separate thread-local cache above.
+#[inline]
+fn mirror_span(ctx: *mut BlockContext, guest_base: u64, guest_end: u64, tagged_host_base: u64) {
     unsafe {
         let epoch = (*ctx).epoch;
         if (*ctx).fast_epoch == epoch {
@@ -1990,15 +2058,6 @@ fn fast_span_remember(
         (*ctx).fast_guest_end = guest_end;
         (*ctx).fast_host_base = tagged_host_base;
         (*ctx).fast_epoch = epoch;
-        FAST_SPAN_CACHE.with(|cache| unsafe {
-            (*cache.get())[fast_span_slot_index(address)] = FastSpanSlot {
-                guest_base,
-                guest_end,
-                host_base: tagged_host_base,
-                epoch,
-                ctx: ctx as u64,
-            }
-        });
     }
 }
 
@@ -2039,12 +2098,10 @@ extern "C" fn fast_load_probe(ctx: *mut BlockContext, address: u64, size: u64) -
         if !check_guest_address(ctx, address, size as u8) {
             return 0;
         }
-        // Concurrent executor: the inline proof is a bare host pointer kept
-        // for the epoch with no region lock held, so it must never be cached
-        // while two guest threads can execute. Serve this access through the
-        // shared handle (the region's own lock) and leave the mirror cold, so
-        // every emitted inline check misses and comes back here.
-        if crate::scheduler::guest_overlap_possible() || (*ctx).shared != 0 {
+        // Concurrent writes still require the region lock. Only immutable
+        // image reads may populate the block-local read mirror.
+        // A shared block already requires this path regardless of scheduler width.
+        if (*ctx).shared != 0 || crate::scheduler::guest_overlap_possible() {
             return shared_probe_load(ctx, address, size);
         }
         fast_span_cache_reset_if_fresh(ctx);
@@ -2127,14 +2184,34 @@ fn dense_write_span(
 }
 
 /// Checked scalar load through [`SharedMemory`] for the concurrent executor:
-/// the region's own lock protects the bytes, the span proof stays uncached,
+/// the region's own lock protects the bytes on a miss,
 /// and a fault is recorded exactly as the ordinary load helper records it.
 fn shared_probe_load(ctx: *mut BlockContext, address: u64, size: u64) -> u64 {
     let memory = unsafe { &*(*ctx).memory_ptr };
     let shared = SharedMemory::new(memory);
     let mut buf = [0u8; 8];
-    match shared.read_bytes(address, &mut buf[..size as usize]) {
-        Ok(()) => {
+    // SAFETY: after entering the block the dispatcher invalidates mappings
+    // from earlier windows. Linked blocks keep this permit uninterrupted.
+    // An exclusive slice can also reach this probe when overlap is
+    // possible. Its helpers can change mappings, so never cache there.
+    let hint = unsafe { ((*ctx).shared != 0).then(|| &mut (*ctx).shared_page) };
+    let dst = &mut buf[..size as usize];
+    if hint.as_ref().is_some_and(|hint| unsafe { hint.read(address, dst) }) {
+        return watch_inline_load(ctx, address, u64::from_le_bytes(buf), size);
+    }
+    match shared.read_with_page_hint::<true>(address, dst, hint) {
+        Ok(span) => {
+            // The shared block permit covers this call and every linked
+            // block using this context. Its mirrors start empty and expire
+            // before the permit drops. Never set the writable tag or put a
+            // shared pointer in the thread-local exclusive probe cache.
+            if let Some((host, base, end)) = span {
+                unsafe {
+                    if (*ctx).shared != 0 && (*ctx).epoch != STOPPED_EPOCH {
+                        mirror_span(ctx, base, end, host as u64);
+                    }
+                }
+            }
             let value = u64::from_le_bytes(buf);
             watch_inline_load(ctx, address, value, size)
         }
@@ -2151,7 +2228,16 @@ fn shared_probe_load(ctx: *mut BlockContext, address: u64, size: u64) -> u64 {
 fn shared_probe_store(ctx: *mut BlockContext, address: u64, value: u64, size: u64) {
     let memory = unsafe { &*(*ctx).memory_ptr };
     let shared = SharedMemory::new(memory);
-    match shared.write_bytes(address, &value.to_le_bytes()[..size as usize]) {
+    let data = value.to_le_bytes();
+    let src = &data[..size as usize];
+    // SAFETY: the dispatcher checks the mapping generation under the
+    // current permit. Exclusive slices cannot use the hint.
+    let result = if unsafe { (*ctx).shared != 0 } {
+        unsafe { shared.write_scalar_with_hint(&mut (*ctx).shared_page, address, src) }
+    } else {
+        shared.write_bytes(address, src)
+    };
+    match result {
         Ok(()) => {
             watch_inline_store(ctx, address, value, size);
             sample_guest_word_here(ctx);
@@ -2197,7 +2283,7 @@ extern "C" fn fast_store_probe(ctx: *mut BlockContext, address: u64, value: u64,
         note_store(ctx, address, size);
         // Concurrent executor: no inline proof may be cached (see
         // `fast_load_probe`); write through the shared handle instead.
-        if crate::scheduler::guest_overlap_possible() || (*ctx).shared != 0 {
+        if (*ctx).shared != 0 || crate::scheduler::guest_overlap_possible() {
             shared_probe_store(ctx, address, value, size);
             return;
         }
@@ -2310,9 +2396,9 @@ mod fast_load_probe_tests {
             fast_guest_end2: 0,
             fast_host_base2: 0,
             fast_epoch: 0,
+            shared_page: Default::default(),
             wait_hint: 0,
-            fallback_hist: [0; FALLBACK_HISTOGRAM_CLASSES],
-            fallback_hist_enabled: false,
+            fallback_hist: None,
             rep_retired: 0,
             budget: u64::MAX,
         }
@@ -2320,6 +2406,7 @@ mod fast_load_probe_tests {
 
     #[test]
     fn probe_fills_the_cache_and_returns_the_value() {
+        let _exclusive = crate::scheduler::ConcurrentOverride::set(false);
         let mut memory = GuestMemory::new();
         memory
             .map_region_with_data(
@@ -2414,6 +2501,7 @@ mod fast_load_probe_tests {
 
     #[test]
     fn store_probe_writes_marks_writable_and_caches_the_span() {
+        let _exclusive = crate::scheduler::ConcurrentOverride::set(false);
         let mut memory = GuestMemory::new();
         memory
             .map_region_with_data(0x2000, 16, MemoryPermissions::READ_WRITE, &[0u8; 16])
@@ -2446,6 +2534,7 @@ mod fast_load_probe_tests {
 
     #[test]
     fn alternating_spans_keep_independent_load_and_store_proofs() {
+        let _exclusive = crate::scheduler::ConcurrentOverride::set(false);
         let mut memory = GuestMemory::new();
         for base in [0x2000u64, 0x3000, 0x4000] {
             memory
@@ -2489,6 +2578,7 @@ mod fast_load_probe_tests {
 
     #[test]
     fn colliding_spans_evict_and_reprove_without_wrong_bytes() {
+        let _exclusive = crate::scheduler::ConcurrentOverride::set(false);
         let mut memory = GuestMemory::new();
         for base in [0x2000u64, 0xB000] {
             memory
@@ -2514,6 +2604,7 @@ mod fast_load_probe_tests {
 
     #[test]
     fn fresh_context_drops_the_previous_calls_entries() {
+        let _exclusive = crate::scheduler::ConcurrentOverride::set(false);
         let mut memory = GuestMemory::new();
         memory
             .map_region_with_data(0x2000, 16, MemoryPermissions::READ_WRITE, &[9u8; 16])
@@ -2797,6 +2888,54 @@ mod fast_load_probe_tests {
         let mut cpu = CpuState::new(0x1000, 0);
         cpu.gpr[reg as usize] = value;
         cpu
+    }
+
+    #[test]
+    fn shared_short_repeats_finish_without_retry() {
+        for opcode in [0xa4, 0xaa, 0xac, 0xae, 0xa6] {
+            let insn = decode_one(&[0xf3, opcode]);
+            for count in 0..=2 {
+                let mut memory = GuestMemory::new();
+                memory
+                    .map_region_with_data(0x2000, 2, MemoryPermissions::READ_WRITE, &[7, 0])
+                    .unwrap();
+                let mut ctx = ctx_for(&mut memory);
+                ctx.shared = 1;
+                let mut cpu = cpu_with(Register::Rcx, count);
+                cpu.set(Register::Rax, 7);
+                if count != 0 {
+                    cpu.set(Register::Rsi, 0x2000);
+                    cpu.set(Register::Rdi, 0x2001);
+                }
+                execute_helper::<false>(&mut ctx, &mut cpu, &insn);
+                assert_eq!(ctx.rep_retired, 0);
+                assert_eq!(ctx.pending_exclusive, u64::from(count > 1));
+                assert_eq!(cpu.rip, if count > 1 { 0x1000 } else { 0x1002 });
+                assert_eq!(cpu.get(Register::Rcx), if count > 1 { count } else { 0 });
+                let stored = count == 1 && matches!(opcode, 0xa4 | 0xaa);
+                assert_eq!(memory.read_u8(0x2001).unwrap(), if stored { 7 } else { 0 });
+            }
+        }
+    }
+
+    #[test]
+    fn shared_last_movs_fault_does_not_retire_or_advance() {
+        let mut memory = GuestMemory::new();
+        let mut ctx = ctx_for(&mut memory);
+        ctx.shared = 1;
+        let mut cpu = cpu_with(Register::Rcx, 1);
+        cpu.set(Register::Rsi, 0x2000);
+        execute_helper::<false>(&mut ctx, &mut cpu, &decode_one(&[0xf3, 0xa4]));
+        assert!(matches!(
+            ctx.exit_reason,
+            Some(ExitReason::MemoryFault(MemoryError::UnmappedAddress(0x2000)))
+        ));
+        assert_eq!(ctx.pending_exclusive, 0);
+        assert_eq!(ctx.faulted, 1);
+        assert_eq!(ctx.rep_retired, 0);
+        assert_eq!(cpu.rip, 0x1000);
+        assert_eq!(cpu.get(Register::Rcx), 1);
+        assert_eq!(cpu.get(Register::Rsi), 0x2000);
     }
 
     #[test]
@@ -3149,7 +3288,91 @@ mod fast_load_probe_tests {
         assert!(!disabled.contains("[guest-word]"), "{disabled}");
     }
 
-    /// In concurrent mode the probes cache no inline span proof: the mirror
+    #[test]
+    fn shared_scalar_probes_count_accesses_even_without_scheduler_overlap() {
+        let _exclusive = crate::scheduler::ConcurrentOverride::set(false);
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(0x2000, 16, MemoryPermissions::READ_WRITE, &[0xff; 16])
+            .unwrap();
+        let mut ctx = ctx_for(&mut memory);
+        ctx.shared = 1;
+        ctx.profile_helpers = true;
+        for size in [1, 2, 4, 8] {
+            fast_store_probe(&mut ctx, 0x2001, 0x42, size);
+            assert_eq!(fast_load_probe(&mut ctx, 0x2001, size), 0x42);
+            assert_eq!(fast_load_probe(&mut ctx, 0x2001 + size, 1), 0xff);
+        }
+        assert_eq!(ctx.guest_memory_calls, 12);
+        assert_eq!(ctx.fast_epoch, 0);
+        assert_eq!(ctx.faulted, 0);
+    }
+
+    #[test]
+    fn shared_page_probe_sees_snapshot_detach_and_checks_edges() {
+        let mut memory = GuestMemory::new();
+        memory.wave48_configure_gpu_va(4).unwrap();
+        let base = memory.wave49_commit_gpu_va(2 * 1024 * 1024).unwrap();
+        memory.write_u64(base, 1).unwrap();
+        memory.write_u64(base + 4092, 0x1122_3344_5566_7788).unwrap();
+        let snapshot = memory.clone();
+        let mut ctx = ctx_for(&mut memory);
+        ctx.shared = 1;
+        assert_eq!(fast_load_probe(&mut ctx, base, 8), 1);
+        // SAFETY: no mapping mutations during this simulated native call.
+        let shared = SharedMemory::new(unsafe { &*ctx.memory_ptr });
+        shared.write_bytes(base, &9u64.to_le_bytes()).unwrap();
+        assert_eq!(fast_load_probe(&mut ctx, base, 8), 9);
+        assert_eq!(snapshot.read_u64(base), Ok(1));
+        assert_eq!(fast_load_probe(&mut ctx, base + 4092, 8), 0x1122_3344_5566_7788);
+        assert_eq!(fast_load_probe(&mut ctx, base + 4096, 4), 0x1122_3344);
+        assert_eq!(fast_load_probe(&mut ctx, base + 8192, 8), 0);
+        assert_eq!(ctx.faulted, 0);
+    }
+
+    #[test]
+    fn shared_image_mirrors_keep_two_spans_only_in_the_live_epoch() {
+        let mut memory = GuestMemory::new();
+        for address in [0x2000, 0x4000, 0x6000] {
+            memory
+                .map_region_with_data(address, 16, MemoryPermissions::READ_EXECUTE, &[7; 16])
+                .unwrap();
+        }
+        let mut ctx = ctx_for(&mut memory);
+        ctx.shared = 1;
+        assert_eq!(fast_load_probe(&mut ctx, 0x2000, 1), 7);
+        assert_eq!(fast_load_probe(&mut ctx, 0x4000, 1), 7);
+        assert_eq!((ctx.fast_guest_base, ctx.fast_guest_base2), (0x4000, 0x2000));
+        assert_eq!(ctx.fast_guest_end2, 0x2010);
+        assert_eq!((ctx.fast_host_base | ctx.fast_host_base2) & FAST_WRITABLE_BIT, 0);
+        ctx.epoch += 1;
+        assert_eq!(fast_load_probe(&mut ctx, 0x6000, 1), 7);
+        assert_eq!((ctx.fast_guest_end2, ctx.fast_host_base2), (0, 0));
+    }
+
+    #[test]
+    fn shared_image_probe_only_mirrors_readable_immutable_bytes() {
+        let mut memory = GuestMemory::new();
+        memory.map_region_with_data(
+            0x2000, 16, MemoryPermissions::READ_EXECUTE, &[1, 2, 3, 4],
+        ).unwrap();
+        memory.map_region(0x2010, 16, MemoryPermissions::READ_WRITE).unwrap();
+        let mut ctx = ctx_for(&mut memory);
+        ctx.shared = 1;
+        assert_eq!(fast_load_probe(&mut ctx, 0x2000, 4), 0x04030201);
+        assert_eq!(ctx.fast_epoch, ctx.epoch);
+        assert_eq!((ctx.fast_guest_base, ctx.fast_guest_end), (0x2000, 0x2010));
+        assert_eq!(ctx.fast_host_base & FAST_WRITABLE_BIT, 0);
+        assert_eq!(fast_load_probe(&mut ctx, 0x2010, 4), 0);
+        assert_eq!(ctx.fast_guest_end, 0x2010);
+        let mut stopped = ctx_for(&mut memory);
+        stopped.shared = 1;
+        stopped.epoch = STOPPED_EPOCH;
+        assert_eq!(fast_load_probe(&mut stopped, 0x2000, 1), 1);
+        assert_eq!(stopped.fast_epoch, 0);
+    }
+
+    /// For writable memory the concurrent probes cache no inline span proof: the mirror
     /// stays cold (so every emitted inline check misses) while the access is
     /// still served correctly through the region-locked shared handle.
     #[test]
@@ -3175,6 +3398,7 @@ mod fast_load_probe_tests {
         }
         assert_eq!(memory.read_u32(0x2004).unwrap(), 0xaabb_ccdd);
         // The exclusive probe still caches, so the gate is what changed.
+        let _exclusive = crate::scheduler::ConcurrentOverride::set(false);
         assert_eq!(fast_load_probe(&mut ctx, 0x2000, 4), 0x4433_2211);
         assert_ne!(ctx.fast_epoch, 0);
     }

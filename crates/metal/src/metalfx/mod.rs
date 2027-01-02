@@ -164,10 +164,12 @@
 mod descriptors;
 mod lanczos;
 mod options;
+pub mod pacing;
 mod routing;
 mod spatial;
 #[cfg(test)]
 mod tests;
+pub mod thirds;
 
 pub use descriptors::*;
 pub use lanczos::*;

@@ -646,8 +646,6 @@ mod phoenix_cxxv_tests {
 //
 // The native console cache semantics remain unverified.
 
-const CLXXXV_RESERVATION_SIZE: u64 = 0x185c00000;
-
 fn phoenix_clxxxv_reserve(
     memory: &mut GuestMemory,
     address: u64,
@@ -655,11 +653,10 @@ fn phoenix_clxxxv_reserve(
     kind: u64,
     attributes: u64,
     protection: u32,
-    enabled: bool,
+    reservation_size: Option<u64>,
 ) -> Option<u64> {
-    if !enabled
-        || (address, size, kind, attributes, protection)
-            != (0, CLXXXV_RESERVATION_SIZE, 0x20402000, 0x23, 0x2004)
+    if size != reservation_size?
+        || (address, kind, attributes, protection) != (0, 0x20402000, 0x23, 0x2004)
     {
         return None;
     }
@@ -693,6 +690,9 @@ fn phoenix_clxxxv_reserve(
 mod phoenix_clxxxv_tests {
     use super::*;
 
+    const CLXXXV_RESERVATION_SIZE: u64 = crate::console_profile::SERIES_X_RESERVATION_SIZE;
+    const SERIES_S_RESERVATION_SIZE: u64 = crate::console_profile::SERIES_S_RESERVATION_SIZE;
+
     fn reserve(memory: &mut GuestMemory, enabled: bool) -> Option<u64> {
         phoenix_clxxxv_reserve(
             memory,
@@ -701,7 +701,7 @@ mod phoenix_clxxxv_tests {
             0x20402000,
             0x23,
             0x2004,
-            enabled,
+            enabled.then_some(CLXXXV_RESERVATION_SIZE),
         )
     }
 
@@ -729,11 +729,38 @@ mod phoenix_clxxxv_tests {
                     kind,
                     attr,
                     protect,
-                    true,
+                    Some(CLXXXV_RESERVATION_SIZE),
                 ),
                 None
             );
         }
+    }
+
+    #[test]
+    fn phoenix_clxxxv_series_s_page_count() {
+        let mut m = GuestMemory::new();
+        m.wave48_configure_gpu_va(4).unwrap();
+        let before = m.wave50_xmem_usage();
+        let reserve_pages = |m: &mut GuestMemory, pages: u64| {
+            phoenix_clxxxv_reserve(
+                m, 0, pages * 65536, 0x20402000, 0x23, 0x2004, Some(SERIES_S_RESERVATION_SIZE),
+            )
+        };
+        assert_eq!(reserve_pages(&mut m, 99776), None);
+        assert_eq!(
+            phoenix_clxxxv_reserve(
+                &mut m, 0, SERIES_S_RESERVATION_SIZE, 0x20402000, 0x23, 0x2004,
+                Some(CLXXXV_RESERVATION_SIZE),
+            ),
+            None
+        );
+        assert_eq!(reserve_pages(&mut m, 63631), None);
+        assert_eq!(reserve_pages(&mut m, 63633), None);
+        let base = reserve_pages(&mut m, 63632).unwrap();
+        assert_ne!(base, 0);
+        assert!(!m.can_read(base + 63632 * 65536 - 1, 1));
+        assert_eq!(m.wave50_xmem_usage(), before);
+        assert!(m.wave48_release_gpu_va(base));
     }
 
     #[test]

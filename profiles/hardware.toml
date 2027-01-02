@@ -1,0 +1,27 @@
+# Explicit launch policy. Limit speculative work on smaller memory budgets.
+# Generation and active cooling are recorded for reproducibility. Leave
+# overrides empty until paired captures justify a generation-specific change.
+# No table establishes runtime device support.
+# Matching tables overlay in order: generation, memory, cooling.
+[m1]
+[m2]
+[m3]
+[m4]
+[m5]
+
+[below_24]
+XENORA_PSO_PREWARM = false
+XENORA_METAL_MAX_CONCURRENT_COMPILE = false
+
+[from_24]
+XENORA_PSO_PREWARM = false
+
+[from_32]
+XENORA_PSO_PREWARM = true
+
+[from_36]
+XENORA_PSO_PREWARM = true
+
+[active]
+[fanless]
+XENORA_METAL_MAX_CONCURRENT_COMPILE = false

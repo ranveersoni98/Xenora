@@ -333,8 +333,12 @@ struct DynamicModules {
     /// Monotonic publication counter: suspended pre-existing threads never
     /// receive attach for later loads, even when a base is reused.
     ready_epoch: u64,
-    /// Held from callback selection until all thread callbacks complete.
-    notifying: bool,
+    /// Number of thread callback sequences in flight. Loader transitions stay
+    /// excluded while this is non-zero. Normally one: the scheduler refuses a
+    /// second notification and retries later. After its bounded retry expires
+    /// it starts an overlapping attach instead, so the count must be able to
+    /// represent more than one owner (each sequence ends exactly once).
+    notifying: usize,
     initialization_order: Vec<u64>,
     // Non-root members of batches with a circular component. Their only
     // reference belongs to the batch; individual reference changes are refused.

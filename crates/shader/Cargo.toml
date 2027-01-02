@@ -9,5 +9,11 @@ rust-version.workspace = true
 sha2 = "0.10"
 xenora-decoder = { path = "../decoder" }
 
+[target.'cfg(all(target_arch = "aarch64", target_os = "macos"))'.dependencies]
+# Use the ARMv8 SHA-2 instructions (Apple Silicon) instead of the portable
+# software compression function. Falls back to software when the CPU lacks
+# the feature.
+sha2 = { version = "0.10", features = ["asm-aarch64"] }
+
 [lints]
 workspace = true

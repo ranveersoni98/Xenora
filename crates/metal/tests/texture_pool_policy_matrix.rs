@@ -53,11 +53,7 @@ impl Rng {
     }
 
     fn range(&mut self, n: u64) -> u64 {
-        if n == 0 {
-            0
-        } else {
-            self.next_u64() % n
-        }
+        if n == 0 { 0 } else { self.next_u64() % n }
     }
 }
 
@@ -734,7 +730,11 @@ fn run(scenario: &Scenario, policy: Policy, capacity: usize) -> Metrics {
     metrics.served = requests.iter().filter(|request| request.served).count() as u64;
     metrics.waits = requests
         .iter()
-        .filter_map(|request| request.served_at.map(|at| at.saturating_sub(request.arrive)))
+        .filter_map(|request| {
+            request
+                .served_at
+                .map(|at| at.saturating_sub(request.arrive))
+        })
         .collect();
     metrics
 }
@@ -797,7 +797,8 @@ fn time_scenario(policy: Policy, capacity: usize, scenario: &Scenario) -> Timing
     }
 
     assert_eq!(
-        handouts_with_outstanding, 0,
+        handouts_with_outstanding,
+        0,
         "{} handed out a slot with an outstanding consumer",
         policy.name()
     );
@@ -821,7 +822,11 @@ fn wait_stats(waits: &[u64]) -> (u64, u64, u64) {
     }
     let mut sorted = waits.to_vec();
     sorted.sort_unstable();
-    (sorted[0], sorted[sorted.len() / 2], sorted[sorted.len() - 1])
+    (
+        sorted[0],
+        sorted[sorted.len() / 2],
+        sorted[sorted.len() - 1],
+    )
 }
 
 fn print_header() {
@@ -863,7 +868,9 @@ fn texture_pool_policy_matrix() {
             // Shape-level checks shared by all policies.
             let mut rng = Rng::new(pool_seed(scenario, capacity));
             let pool = scenario_pool(scenario.shape, capacity, &mut rng);
-            let any_eligible = pool.iter().any(|slot| slot.reusable() && slot.capacity >= 64);
+            let any_eligible = pool
+                .iter()
+                .any(|slot| slot.reusable() && slot.capacity >= 64);
 
             let first = Selector::new(Policy::FirstReusable).select(&pool, 64);
             let bitmask = Selector::new(Policy::ReusableBitmask).select(&pool, 64);
@@ -884,7 +891,10 @@ fn texture_pool_policy_matrix() {
             }
 
             let strict = Selector::new(Policy::RoundRobin).select(&pool, 64);
-            assert_eq!(strict.scanned, 1, "round-robin must scan exactly its cursor");
+            assert_eq!(
+                strict.scanned, 1,
+                "round-robin must scan exactly its cursor"
+            );
 
             match scenario.shape {
                 Shape::LastOnly => {

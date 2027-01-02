@@ -1,12 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Pure planning for `MTLIndirectCommandBuffer` (ICB) render batching.
+//! Indirect argument safety and `MTLIndirectCommandBuffer` (ICB) render planning.
 //!
-//! Xenora's draw submission path (`frame.rs::encode_pass` /
-//! `frame.rs::encode_draw`) sets every piece of state and issues every draw
-//! directly on one `MTLRenderCommandEncoder`. For long runs of draws that
-//! share a pipeline and buffer bindings, the CPU cost is dominated by those
-//! per-draw encoder calls. `MTLIndirectCommandBuffer` records such a run once
+//! The native frame encoder binds shared state once for qualifying runs of
+//! non-indexed draws without instance streams. It records each such run
 //! and replays it with one `executeCommandsInBuffer:withRange:` call:
 //!
 //! * <https://developer.apple.com/documentation/metal/mtlindirectcommandbuffer>
@@ -14,8 +11,8 @@
 //! * <https://developer.apple.com/documentation/metal/mtlindirectrendercommand>
 //! * <https://developer.apple.com/documentation/metal/mtlindirectcommandbufferexecutionrange>
 //!
-//! This module is intentionally **pure**: it contains no Metal objects and can
-//! be unit-tested without a GPU. It provides three pieces:
+//! [`safety`] handles GPU-generated arguments separately from the pure ICB
+//! planner. The planner provides three pieces:
 //!
 //! * [`IcbDescriptorBuilder`] / [`IcbDescriptorPlan`] mirror the fields of
 //!   `MTLIndirectCommandBufferDescriptor` (command types, inherited pipeline
@@ -26,12 +23,9 @@
 //!   batching: enough draws, one pipeline, and no CPU-side state change
 //!   between them.
 //!
-//! # What a real ICB encode still needs from the GPU path
+//! # Native encoding contract
 //!
-//! Nothing in this module touches Metal. Turning a [`IndirectBatch`] into
-//! actual GPU work would require:
-//!
-//! 1. **Crate features.** `crates/metal/Cargo.toml` does not enable
+//! 1. **Crate features.** `crates/metal/Cargo.toml` enables
 //!    `objc2-metal`'s indirect-command-buffer bindings. The header types are
 //!    `MTLIndirectCommandBufferDescriptor`, `MTLIndirectCommandBuffer` and
 //!    `MTLIndirectRenderCommand` in `MTLIndirectCommandBuffer.h` and
@@ -57,9 +51,13 @@
 //!    (attachments, load/store actions, viewport, scissor, depth/stencil when
 //!    not inherited). The ICB must be resident and its contents visible before
 //!    execution; CPU writes need the usual command-buffer ordering.
-//! 6. **Integration point.** `frame.rs::encode_pass` is where a qualifying
-//!    run would be recorded instead of calling `encode_draw` per draw. That
-//!    wiring is deliberately out of scope here: this module only plans.
+//! 6. **Integration point.** `frame.rs::encode_pass` checks all inherited
+//!    state, including constant contents and viewport, before replay.
+
+pub mod safety;
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+pub mod replay;
 
 /// Upper bound on commands in one planned ICB.
 ///
@@ -522,8 +520,7 @@ impl IndirectBatchConfig {
     /// Planner defaults: enabled, [`DEFAULT_INDIRECT_DRAW_THRESHOLD`] draws,
     /// [`MAX_INDIRECT_COMMANDS`] command capacity.
     ///
-    /// The integration site still has to opt in; this module is not wired to
-    /// the frame path yet.
+    /// The frame encoder uses the same threshold and capacity bounds.
     #[must_use]
     pub const fn planner_default() -> Self {
         Self {

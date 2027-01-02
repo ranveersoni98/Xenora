@@ -41,6 +41,16 @@ pub mod mps_bench;
 
 pub mod rasterization_rate;
 
+pub mod raytracing;
+
+pub mod alias_before;
+
+pub mod heap_prune;
+
+pub mod ranges;
+
+pub mod lazy_residency;
+
 pub use compute::{
     BlendDraw, BlendFactor, BlendOperation, BlendPass, BlendState, ColorWriteMask,
     ConstantBufferBinding, DepthCompare, DepthDraw, DepthFill, DepthOutput, DepthPass, DepthState,

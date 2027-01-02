@@ -2,7 +2,7 @@ impl GraphicsContext {
     /// Complete one executed (or cooperatively resumed) command list: publish
     /// its frame, update resource progress counters and retire its in-flight
     /// ownership. Shared by the synchronous executor and the V36 scheduler.
-    fn phoenix_v36_finish_list(
+    fn phoenix_v36_finish_list<const RETURN_FRAME: bool>(
         &mut self,
         queue: GraphicsHandle,
         list: GraphicsHandle,
@@ -10,35 +10,30 @@ impl GraphicsContext {
         backend_id: GraphicsBackendId,
         live_memory: bool,
         submission_started_ns: u64,
-    ) -> Result<ExecutionOutcome, GraphicsError> {
+    ) -> Result<Option<ExecutionOutcome>, GraphicsError> {
         // Each frame keeps the viewport of the draw that produced its pixels.
         let has_rendered_output = st.rendered_output.is_some();
-        let ((width, height), out) = st.rendered_output.take().unwrap_or_else(|| {
-            let total = st.viewport.0 * st.viewport.1;
-            (st.viewport, st.clear_color.repeat(total))
-        });
 
         // Store into last presentation only for offscreen/non-swapchain contexts;
         // swapchain contexts publish explicitly on SwapChain::Present/Present1.
         let publish_presentation = self.swapchains.is_empty()
             && (!live_memory || has_rendered_output)
             && (!st.phoenix_v18_attachment_work || has_rendered_output);
-        if publish_presentation {
-            // Refill the retained presentation buffer in place instead of
-            // cloning `out` (a fresh full-frame allocation: 33,177,600 bytes
-            // at 3840x2160, plus dropping the old buffer's allocation after
-            // assignment). Steady state this is one memcpy and no allocation;
-            // `out` still moves into the returned outcome below, so the one
-            // unavoidable copy into presentation storage remains. The copy
-            // runs under the lock (readers still only ever observe a complete
-            // old or new frame, exactly as the field-assignment version
-            // guaranteed); a poisoned lock leaves the presentation untouched
-            // exactly as before.
+        // Queue retirement alone needs no synthetic clear-color buffer.
+        let mut frame = st.rendered_output.take().or_else(|| {
+            (RETURN_FRAME || publish_presentation).then(|| {
+                (st.viewport, st.clear_color.repeat(st.viewport.0 * st.viewport.1))
+            })
+        });
+        if publish_presentation && let Some(((width, height), out)) = &mut frame {
             if let Ok(mut pres) = self.last_presentation.lock() {
-                pres.pixels.resize(out.len(), 0);
-                pres.pixels.copy_from_slice(&out);
-                pres.width = width;
-                pres.height = height;
+                if RETURN_FRAME {
+                    pres.pixels.clone_from(out);
+                } else {
+                    std::mem::swap(&mut pres.pixels, out);
+                }
+                pres.width = *width;
+                pres.height = *height;
                 pres.frame_index += 1;
                 pres.draw_count = st.draw_count;
                 pres.backend = Some(backend_id);
@@ -56,13 +51,19 @@ impl GraphicsContext {
         // A later bind can change the current target. Retire every output
         // against the handle it actually wrote, once per submitted list.
         let single_draws = st.draw_count.saturating_sub(st.multi_draw_count);
+        let mut single_target = None;
         if single_draws > 0
             && has_rendered_output
             && let Some(th) = st.target_handle
         {
-            *st.color_draws.entry(th).or_default() += single_draws;
+            // Only mixed lists need to merge overlapping target counts.
+            if st.color_draws.is_empty() {
+                single_target = Some((th, single_draws));
+            } else {
+                *st.color_draws.entry(th).or_default() += single_draws;
+            }
         }
-        for (handle, draws) in st.color_draws.drain() {
+        for (handle, draws) in st.color_draws.drain().chain(single_target) {
             let Some(res) = self.resources.get_mut(&handle) else {
                 continue;
             };
@@ -92,18 +93,116 @@ impl GraphicsContext {
         self.milestone_draws_total = self
             .milestone_draws_total
             .saturating_add(u64::try_from(st.draw_count).unwrap_or(u64::MAX));
-        Ok(ExecutionOutcome {
+        if !RETURN_FRAME {
+            return Ok(None);
+        }
+        let ((width, height), out) = frame.expect("synchronous submission retains its frame");
+        Ok(Some(ExecutionOutcome {
             backend: backend_id,
             pixels: out,
             width,
             height,
             draw_count: st.draw_count,
-        })
+        }))
     }
 }
 #[cfg(test)]
 mod fence_wait_tests {
     use super::*;
+
+    #[test]
+    fn batch_snapshot_rejects_in_flight_list_on_another_queue_before_work() {
+        let mut g = GraphicsContext::new();
+        let d = g.create_device().unwrap();
+        let q = g.create_command_queue(d, CommandListType::Direct).unwrap();
+        let other = g.create_command_queue(d, CommandListType::Direct).unwrap();
+        let a = g.create_command_allocator(d, CommandListType::Direct).unwrap();
+        let first = g.create_command_list(d, a, CommandListType::Direct).unwrap();
+        g.close_command_list(first).unwrap();
+        let busy = g.create_command_list(d, a, CommandListType::Direct).unwrap();
+        g.close_command_list(busy).unwrap();
+        g.queues.get_mut(&other).unwrap().in_flight.push(InFlightSubmission {
+            list: busy,
+            resources: Vec::new(),
+        });
+        assert!(matches!(
+            g.execute_command_lists(q, &[first, busy], &GuestMemory::new()),
+            Err(GraphicsError::SubmissionFailed)
+        ));
+        assert!(g.queues[&q].submitted_lists.is_empty());
+        assert_eq!(g.queues[&other].in_flight.len(), 1);
+    }
+
+    #[test]
+    fn retirement_counts_single_and_overlapping_targets_once_per_list() {
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        let queue = g.create_command_queue(device, CommandListType::Direct).unwrap();
+        let allocator = g.create_command_allocator(device, CommandListType::Direct).unwrap();
+        let list = g.create_command_list(device, allocator, CommandListType::Direct).unwrap();
+        g.close_command_list(list).unwrap();
+        let target = g.create_committed_resource(
+            device,
+            ResourceDesc {
+                dimension: ResourceDimension::Texture2D,
+                width: 1,
+                height: 1,
+                depth_or_array_size: 1,
+                mip_levels: 1,
+                format_rgba8: true,
+            },
+            ResourceStates::RENDER_TARGET,
+            None,
+        ).unwrap();
+        let mut st = PhoenixV36ExecState::new();
+        st.target_handle = Some(target);
+        st.draw_count = 3;
+        for multi in [0, 1] {
+            st.rendered_output = Some(((1, 1), vec![0; 4]));
+            st.multi_draw_count = multi;
+            if multi > 0 {
+                st.color_draws.insert(target, multi);
+            }
+            g.phoenix_v36_finish_list::<false>(
+                queue, list, &mut st, GraphicsBackendId::SoftwareReference, true, 1,
+            ).unwrap();
+            assert!(st.color_draws.is_empty());
+            if multi == 0 {
+                assert_eq!(st.color_draws.capacity(), 0);
+            }
+        }
+        assert_eq!(g.resources[&target].rendered_epoch, 2);
+        assert_eq!(g.resources[&target].draw_count_since_present, 6);
+    }
+
+    #[test]
+    fn batch_publishes_each_occurrence_and_single_list_still_returns_pixels() {
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        let queue = g
+            .create_command_queue(device, CommandListType::Direct)
+            .unwrap();
+        let allocator = g
+            .create_command_allocator(device, CommandListType::Direct)
+            .unwrap();
+        let list = g
+            .create_command_list(device, allocator, CommandListType::Direct)
+            .unwrap();
+        g.close_command_list(list).unwrap();
+        let memory = GuestMemory::new();
+        let before = g.last_presentation.lock().unwrap().frame_index;
+        g.execute_command_lists(queue, &[list, list], &memory)
+            .unwrap();
+        let batch_pixels = {
+            let presentation = g.last_presentation.lock().unwrap();
+            assert_eq!(presentation.frame_index, before + 2);
+            presentation.pixels.clone()
+        };
+        let single = g.execute_command_list(queue, list, &memory).unwrap();
+        assert_eq!(single.pixels, batch_pixels);
+        assert_eq!(g.last_presentation.lock().unwrap().frame_index, before + 3);
+        assert_eq!(g.queues[&queue].retired_submissions, 3);
+    }
 
     struct CrossQueueFenceFixture {
         g: GraphicsContext,

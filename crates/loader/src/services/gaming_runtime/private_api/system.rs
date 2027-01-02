@@ -76,11 +76,7 @@ fn analytics_info(
     // The form field (offset 80) is the console profile name; a PC build
     // would leave it empty, and a title reading it to pick a device flow
     // must not see an empty form on a console profile.
-    let console = if std::env::var_os("XENORA_CONSOLE").is_some_and(|v| v == "series-s") {
-        "Xbox Series S"
-    } else {
-        "Xbox Series X"
-    };
+    let console = crate::console_profile::ConsoleProfile::from_env().display_name();
     record[80..80 + console.len()].copy_from_slice(console.as_bytes());
     memory.write_bytes(out, &record).map_err(fault)?;
     Ok(out)

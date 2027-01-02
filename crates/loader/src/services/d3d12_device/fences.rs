@@ -384,6 +384,20 @@ fn park_null_event_fence_wait(
     }
 }
 
+fn fence_event_trace_sample() -> bool {
+    static ENABLED: std::sync::OnceLock<Option<std::sync::atomic::AtomicU64>> =
+        std::sync::OnceLock::new();
+    let counter = ENABLED.get_or_init(|| {
+        std::env::var_os("XENORA_FENCE_EVENT_TRACE")
+            .map(|_| std::sync::atomic::AtomicU64::new(0))
+    });
+    let Some(counter) = counter else {
+        return false;
+    };
+    let n = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    n <= 200 || n % 1000 == 0
+}
+
 fn fence_set_event(
     state: &ServicesState,
     objects: &Mutex<Objects>,
@@ -500,6 +514,14 @@ fn fence_set_event(
         let mut g = state.graphics.lock().unwrap();
         match g.set_fence_event_on_completion(obj.handle, a.rdx, a.r8) {
             Ok(immediate) => {
+                if fence_event_trace_sample() {
+                    let completed = g.fence_completed_value(obj.handle).ok();
+                    let next = g.poll_ready_fence_events().map(|v| v.len()).unwrap_or(0);
+                    eprintln!(
+                        "[fence-event-trace] register fence_guest={:#x} fence={:?} value={} event={:#x} immediate={immediate} completed={completed:?} poll_ready={next}",
+                        a.rcx, obj.handle, a.rdx, a.r8
+                    );
+                }
                 if immediate {
                     ready_events.push(a.r8);
                 }
@@ -508,10 +530,21 @@ fn fence_set_event(
                 }
                 0
             }
-            Err(err) => map_graphics_sync_error(err),
+            Err(err) => {
+                if fence_event_trace_sample() {
+                    eprintln!(
+                        "[fence-event-trace] register-error fence_guest={:#x} fence={:?} value={} event={:#x} err={err:?}",
+                        a.rcx, obj.handle, a.rdx, a.r8
+                    );
+                }
+                map_graphics_sync_error(err)
+            }
         }
     };
     for ev in ready_events {
+        if fence_event_trace_sample() {
+            eprintln!("[fence-event-trace] signal-ready event={ev:#x}");
+        }
         super::events::signal_event_handle(state, ev);
     }
     // Publish the scheduler fence-cell snapshot at this boundary too:
@@ -817,6 +850,7 @@ mod fence_wait_tests {
                 cxviii_queue_desc: None,
                 cxx_list_desc: None,
                 cxxviii_placed_desc: None,
+                generic_resource_budgeted: false,
                 clxxi_query_heap: None,
                 clxxix_signature: None,
                 clxxxvi_page_pools: ClxxxviPagePools::default(),

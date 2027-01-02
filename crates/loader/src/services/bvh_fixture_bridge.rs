@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Explicit fixture object ABI; no native Xbox object layout or GPU commands.
+//! Fixture ABI and opaque device-backed builders with guest prebuild queries.
+mod guest_prebuild;
 use crate::bvh_reference::{Bounds, Builder, Bvh, Primitive, prebuild};
 use crate::cpu::ExitReason;
 use crate::imports::{ImportRegistry, ServiceStatus, Win64Args};
@@ -145,7 +146,7 @@ impl State {
         Ok(())
     }
     fn reserve(&mut self, m: &mut GuestMemory, out: u64) -> R<u64> {
-        check(m, out, 8, "write")?;
+        self.w45_output(m, out, 8)?;
         if self.objects.len() + self.clxix_devices.len() >= MAX_OBJECTS {
             return Err(OOM);
         }
@@ -211,10 +212,7 @@ impl State {
         if cap < size as u64 {
             return Err(SMALL);
         }
-        check(m, a.r9, size, "write")?;
-        if !disjoint(a.rcx, 8, a.r9, size) {
-            return Err(INVALID);
-        }
+        self.w45_output(m, a.r9, size)?;
         let mut bytes = vec![0; n * ITEM_BYTES];
         if n != 0 {
             check(m, a.rdx, bytes.len(), "read")?;
@@ -226,16 +224,16 @@ impl State {
         Ok(0)
     }
 }
-fn sizes(m: &mut GuestMemory, n: u64, out: u64) -> R<u64> {
+fn sizes(state: &State, m: &mut GuestMemory, n: u64, out: u64) -> R<u64> {
     let p = prebuild(count(n)?).map_err(|_| INVALID)?;
-    check(m, out, 16, "write")?;
+    state.w45_output(m, out, 16)?;
     let mut bytes = [0; 16];
     bytes[..8].copy_from_slice(&(p.nodes as u64).to_le_bytes());
     bytes[8..].copy_from_slice(&(p.serialized_bytes as u64).to_le_bytes());
     m.write_bytes(out, &bytes).map_err(|_| INVALID)?;
     Ok(0)
 }
-fn copy_blob(m: &mut GuestMemory, src: u64, len: u64, dst: u64, cap: u64) -> R<u64> {
+fn copy_blob(state: &State, m: &mut GuestMemory, src: u64, len: u64, dst: u64, cap: u64) -> R<u64> {
     let len = usize::try_from(len).map_err(|_| INVALID)?;
     if !(16..=16 + MAX_ITEMS * ITEM_BYTES).contains(&len) {
         return Err(INVALID);
@@ -244,7 +242,7 @@ fn copy_blob(m: &mut GuestMemory, src: u64, len: u64, dst: u64, cap: u64) -> R<u
         return Err(SMALL);
     }
     check(m, src, len, "read")?;
-    check(m, dst, len, "write")?;
+    state.w45_output(m, dst, len)?;
     let mut b = vec![0; len];
     m.read_bytes(src, &mut b).map_err(|_| INVALID)?;
     let canonical = Bvh::rehydrate(&b).map_err(|_| INVALID)?.serialize();
@@ -296,7 +294,12 @@ impl State {
     }
     fn w45_output(&self, m: &GuestMemory, dst: u64, len: usize) -> R<()> {
         check(m, dst, len, "write")?;
-        if self.objects.keys().any(|&p| !disjoint(dst, len, p, 8)) {
+        if self
+            .objects
+            .keys()
+            .chain(self.clxix_devices.keys())
+            .any(|&p| !disjoint(dst, len, p, 8))
+        {
             return Err(INVALID);
         }
         Ok(())
@@ -380,9 +383,8 @@ impl State {
         }
         let n = count(u32::from_le_bytes(header[12..16].try_into().unwrap()) as u64)?;
         let len = prebuild(n).map_err(|_| INVALID)?.serialized_bytes;
-        self.w45_output(m, a.r8, len)?;
         // Copy is canonicalized by Wave 40, including format and bounds validation.
-        copy_blob(m, a.r9, len as u64, a.r8, len as u64)
+        copy_blob(self, m, a.r9, len as u64, a.r8, len as u64)
     }
     fn w45_prebuild(&self, m: &mut GuestMemory, a: &Win64Args) -> R<u64> {
         self.w45_builder(m, a.rcx)?;
@@ -391,11 +393,14 @@ impl State {
         }
         check(m, a.rdx, 8, "read")?;
         let n = m.read_u64(a.rdx).map_err(|_| INVALID)?;
-        self.w45_output(m, a.r9, 16)?;
-        sizes(m, n, a.r9)
+        sizes(self, m, n, a.r9)
     }
 }
-fn wave45_register(registry: &mut ImportRegistry, shared: &Arc<Mutex<State>>) {
+fn wave45_register(
+    registry: &mut ImportRegistry,
+    shared: &Arc<Mutex<State>>,
+    context: Option<&(Arc<ServicesState>, Arc<Mutex<Objects>>)>,
+) {
     for (op, name) in [
         (0, W45_BUILD),
         (1, W45_COPY),
@@ -403,11 +408,42 @@ fn wave45_register(registry: &mut ImportRegistry, shared: &Arc<Mutex<State>>) {
         (3, W45_REHYDRATE),
     ] {
         let shared = Arc::clone(shared);
+        let context = context.cloned();
         registry.register_with_status(DLL, name, ServiceStatus::Partial, move |a, _, m| {
             let s = shared.lock().map_err(|_| FAULT)?;
             let result = match op {
+                0 if s.clxix_devices.contains_key(&a.rcx) => {
+                    check(m, a.rcx, 8, "write").map_err(|_| FAULT)?;
+                    let (state, devices) = context.as_ref().ok_or(FAULT)?;
+                    let live = devices.lock().map_err(|_| FAULT)?;
+                    let device = live
+                        .0
+                        .get(&s.clxix_devices[&a.rcx].device)
+                        .filter(|o| o.kind == Kind::Device)
+                        .ok_or(FAULT)?;
+                    let list = live
+                        .0
+                        .get(&a.rdx)
+                        .filter(|o| o.kind == Kind::List)
+                        .ok_or(FAULT)?;
+                    // The decorated method takes UINT; only R8D carries the count.
+                    let count = u64::from(a.r8 as u32);
+                    state
+                        .graphics
+                        .lock()
+                        .map_err(|_| FAULT)?
+                        .record_ray_builds(device.handle, list.handle, m, count, a.r9)
+                        .map_err(|err| {
+                            eprintln!("BVH batch rejected: {err:?}");
+                            FAULT
+                        })?;
+                    Ok(0)
+                }
                 0 => s.w45_batch(m, a, false),
                 1 => s.w45_copy(m, a),
+                2 if s.clxix_devices.contains_key(&a.rcx) => {
+                    s.guest_prebuild(m, a, &context.as_ref().ok_or(FAULT)?.1)
+                }
                 2 => s.w45_prebuild(m, a),
                 _ => s.w45_batch(m, a, true),
             };
@@ -440,7 +476,7 @@ fn register_inner(
     context: Option<(Arc<ServicesState>, Arc<Mutex<Objects>>)>,
 ) {
     let shared = Arc::new(Mutex::new(State::default()));
-    wave45_register(registry, &shared);
+    wave45_register(registry, &shared, context.as_ref());
     for (op, name) in [(0, CTOR), (1, DTOR), (2, SET)] {
         let shared = Arc::clone(&shared);
         let context = context.clone();
@@ -498,9 +534,9 @@ fn register_inner(
             let r = match op {
                 0 => s.reserve(m, a.rcx),
                 1 => s.release(m, a.rcx),
-                2 => sizes(m, a.rcx, a.rdx),
+                2 => sizes(&s, m, a.rcx, a.rdx),
                 3 => s.build(m, a),
-                _ => copy_blob(m, a.rcx, a.rdx, a.r8, a.r9),
+                _ => copy_blob(&s, m, a.rcx, a.rdx, a.r8, a.r9),
             };
             Ok(r.unwrap_or_else(|e| e))
         });
@@ -543,6 +579,23 @@ mod tests {
         assert_eq!(devices.lock().unwrap().0[&dev].references, 2);
         assert!(s.clxix_construct(&m, &devices, p, dev, 0).is_err());
         assert!(s.owned(&m, p).is_err()); // Never admit native state as a CPU fixture.
+        assert_eq!(s.reserve(&mut m, p), Err(INVALID));
+        assert_eq!(sizes(&s, &mut m, 1, p - 15), Err(INVALID));
+        assert_eq!(s.w45_output(&m, p + 7, 16), Err(INVALID));
+        assert_eq!(s.w45_output(&m, p + 8, 16), Ok(()));
+        let mut query = Win64Args {
+            rcx: p,
+            rdx: 0x10200,
+            r8: W45_TAG,
+            r9: 0x10300,
+            rsp: 0,
+        };
+        m.write_bytes(query.r9, &[0xab; 24]).unwrap();
+        assert!(s.guest_prebuild(&mut m, &query, &devices).is_err());
+        assert_eq!(m.read_u64(query.r9).unwrap(), 0xabababababababab);
+        query.r8 = 0;
+        query.r9 = p;
+        assert_eq!(s.guest_prebuild(&mut m, &query, &devices), Err(INVALID));
         assert_eq!(s.clxix_destroy(&mut m, &devices, &state, p).unwrap(), 0);
         assert_eq!(devices.lock().unwrap().0[&dev].references, 1);
         assert_eq!(m.read_u64(p).unwrap(), 0x12345678);

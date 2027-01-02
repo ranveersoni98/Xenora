@@ -16,19 +16,19 @@ import UniformTypeIdentifiers
 struct LiveGuestDisplayView: View {
     static let windowID = "guest-presentation"
 
-    @State private var model = LiveGuestSessionModel()
-    @State private var executable: URL?
-    @State private var sessionCompanions: [AuthoredPESessionImage] = []
-    @State private var backend: AuthoredPESessionBackend = .metal
-    @State private var importing = false
-    @State private var phoenixFirstFrameStarted = false
-    @State private var rendererError: String?
+    @ViewState private var model = LiveGuestSessionModel()
+    @ViewState private var executable: URL?
+    @ViewState private var sessionCompanions: [AuthoredPESessionImage] = []
+    @ViewState private var backend: AuthoredPESessionBackend = .metal
+    @ViewState private var importing = false
+    @ViewState private var phoenixFirstFrameStarted = false
+    @ViewState private var rendererError: String?
     @Bindable var graphics: GraphicsSettingsStore
-    @State private var presentationReport: GuestPresentationReport?
-    @State private var telemetry = PerformanceTelemetryModel()
-    @State private var aspectMode = GuestAspectMode.preserve
-    @State private var showPerformanceOverlay = false
-    @State private var screenshotMessage: String?
+    @ViewState private var presentationReport: GuestPresentationReport?
+    @ViewState private var telemetry = PerformanceTelemetryModel()
+    @ViewState private var aspectMode = GuestAspectMode.preserve
+    @ViewState private var showPerformanceOverlay = false
+    @ViewState private var screenshotMessage: String?
     /// `nil` without a Metal device.
     let capabilities: GraphicsCapabilities?
 
@@ -131,13 +131,14 @@ struct LiveGuestDisplayView: View {
                     .disabled(telemetry.samples.isEmpty)
                 Toggle("Performance", isOn: $showPerformanceOverlay)
                     .toggleStyle(.checkbox)
-                Button("Full Screen") { NSApp.keyWindow?.toggleFullScreen(nil) }
-                    .keyboardShortcut("f", modifiers: [.command, .shift])
             }
-            Text(statusLine)
-                .font(.callout)
-                .foregroundStyle(statusColor)
-                .lineLimit(2)
+            HStack {
+                GuestDisplayMenu()
+                Text(statusLine)
+                    .font(.callout)
+                    .foregroundStyle(statusColor)
+                    .lineLimit(2)
+            }
             if let screenshotMessage {
                 Text(screenshotMessage)
                     .font(.caption)
@@ -315,7 +316,7 @@ struct LiveGuestDisplayView: View {
                         GridRow { Text("Frame hash").foregroundStyle(.secondary); Text(String(frame.digestHex.prefix(24)) + "…").monospaced() }
                     }
                     if let controller = model.controller {
-                        GridRow { Text("Controller").foregroundStyle(.secondary); Text(controller.name) }
+                        GridRow { Text("Controller").foregroundStyle(.secondary); Text("\(controller.name) · D-pad/left stick and A/B only") }
                     }
                 }
                 .font(.caption)

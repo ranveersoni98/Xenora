@@ -134,7 +134,19 @@ fn guest_drive_root_resolved(
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    // A process-wide override lets unrelated parallel tests persist their
+    // synthetic settings into another test's temporary directory.
+    static TEST_DRIVE_ROOT: std::cell::RefCell<Option<Option<std::ffi::OsString>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 fn guest_drive_root() -> Option<std::path::PathBuf> {
+    #[cfg(test)]
+    if let Some(value) = TEST_DRIVE_ROOT.with_borrow(Clone::clone) {
+        return guest_drive_root_resolved(value, std::env::var_os("HOME").as_deref());
+    }
     guest_drive_root_resolved(
         std::env::var_os(GUEST_DRIVE_ROOT_ENV),
         std::env::var_os("HOME").as_deref(),
@@ -671,6 +683,7 @@ include!("files_parts/phoenix_tail.rs");
 
 #[cfg(test)]
 mod guest_drive_persistence_tests {
+    use super::TEST_DRIVE_ROOT;
     use super::super::ObjectState;
     use super::super::crt_files::FileStreams;
     use super::{
@@ -710,43 +723,24 @@ mod guest_drive_persistence_tests {
         }
     }
 
-    /// Serialises the one test that sets `XENORA_GUEST_DRIVE_ROOT` for
-    /// the whole (parallel) test process; the variable is restored on
-    /// drop, including on a panic unwind.
+    /// Serialize the persistence scenarios while they use temporary roots.
     static ENV_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
 
-    struct GuestDriveEnvGuard(Option<std::ffi::OsString>);
+    struct GuestDriveEnvGuard(Option<Option<std::ffi::OsString>>);
 
     impl GuestDriveEnvGuard {
         fn set(root: &Path) -> Self {
-            let previous = std::env::var_os("XENORA_GUEST_DRIVE_ROOT");
-            // SAFETY: guarded by ENV_LOCK for the guard's lifetime; no
-            // other test in this module reads the variable concurrently.
-            unsafe {
-                std::env::set_var("XENORA_GUEST_DRIVE_ROOT", root);
-            }
-            Self(previous)
+            Self(TEST_DRIVE_ROOT.replace(Some(Some(root.as_os_str().to_owned()))))
         }
 
         fn unset() -> Self {
-            let previous = std::env::var_os("XENORA_GUEST_DRIVE_ROOT");
-            // SAFETY: same ENV_LOCK discipline as `set`.
-            unsafe {
-                std::env::remove_var("XENORA_GUEST_DRIVE_ROOT");
-            }
-            Self(previous)
+            Self(TEST_DRIVE_ROOT.replace(Some(None)))
         }
     }
 
     impl Drop for GuestDriveEnvGuard {
         fn drop(&mut self) {
-            // SAFETY: same ENV_LOCK discipline as `set`.
-            unsafe {
-                match &self.0 {
-                    Some(value) => std::env::set_var("XENORA_GUEST_DRIVE_ROOT", value),
-                    None => std::env::remove_var("XENORA_GUEST_DRIVE_ROOT"),
-                }
-            }
+            TEST_DRIVE_ROOT.set(self.0.take());
         }
     }
 
@@ -979,8 +973,7 @@ mod guest_drive_persistence_tests {
     /// The environment wiring of the resolver: with
     /// `XENORA_GUEST_DRIVE_ROOT` removed, `guest_drive_root` yields the
     /// Documents default for the process `HOME` (or nothing when
-    /// `HOME` is unusable). Serialized with the typed-services test
-    /// through `ENV_LOCK`, the only other mutator of the variable.
+    /// `HOME` is unusable). The override affects only this test thread.
     #[test]
     fn guest_drive_root_from_env_defaults_when_the_variable_is_unset() {
         let _lock = ENV_LOCK

@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use xenora_metal::{MetalPresenter, NativeCompute};
 
-const DEFAULT_WIDTH: usize = 320;
-const DEFAULT_HEIGHT: usize = 240;
+const DEFAULT_WIDTH: usize = xenora_metal::DEFAULT_PRESENT_WIDTH;
+const DEFAULT_HEIGHT: usize = xenora_metal::DEFAULT_PRESENT_HEIGHT;
 const DEFAULT_FRAMES: usize = 120;
 const MAX_DEMO_FRAMES: usize = 60 * 60;
 const FRAME_INTERVAL: Duration = Duration::from_millis(16);
@@ -27,7 +27,7 @@ pub fn command(args: Vec<String>) -> ExitCode {
         Err(message) => {
             eprintln!("{message}");
             eprintln!(
-                "usage: xenora present [--mode headless|window] [--resolution 1080p|1440p] [--width N] [--height N] [--fullscreen] [--frames N]"
+                "usage: xenora present [--mode headless|window] [--resolution 720p|1080p|1440p] [--width N] [--height N] [--fullscreen] [--frames N]"
             );
             return ExitCode::from(2);
         }
@@ -69,7 +69,7 @@ fn parse(args: Vec<String>) -> Result<Options, String> {
             "--resolution" => {
                 let raw = value(index, "--resolution")?;
                 let preset = xenora_metal::PresentationPreset::parse(raw)
-                    .ok_or_else(|| "--resolution needs 1080p or 1440p".to_string())?;
+                    .ok_or_else(|| "--resolution needs 720p, 1080p or 1440p".to_string())?;
                 let (w, h) = preset.extent();
                 options.width = w;
                 options.height = h;

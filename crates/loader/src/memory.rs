@@ -94,6 +94,7 @@ impl ChunkPlans {
 struct RegionWritePlan {
     needed_pages: u64,
     chunks: ChunkPlans,
+    physical_zero_fill: bool,
 }
 
 impl SparsePageStorage {
@@ -129,7 +130,7 @@ impl SparsePageStorage {
             let take = (SPARSE_PAGE_SIZE - within).min(dst.len());
             let (head, tail) = dst.split_at_mut(take);
             match self.pages.get(&page) {
-                Some(bytes) => head.copy_from_slice(&bytes[within..within + take]),
+                Some(bytes) => copy_page_bytes(head, &bytes[within..within + take]),
                 None => head.fill(0),
             }
             cursor += take as u64;
@@ -147,7 +148,7 @@ impl SparsePageStorage {
             let page = pos / SPARSE_PAGE_SIZE as u64;
             let within = (pos % SPARSE_PAGE_SIZE as u64) as usize;
             let take = (SPARSE_PAGE_SIZE - within).min(src.len() - done);
-            if !self.pages.contains_key(&page) && src[done..done + take].iter().any(|&b| b != 0) {
+            if !self.pages.contains_key(&page) && page_has_data(&src[done..done + take]) {
                 needed += 1;
             }
             done += take;
@@ -175,7 +176,7 @@ impl SparsePageStorage {
             let take = (SPARSE_PAGE_SIZE - within).min(src.len() - done);
             let chunk = &src[done..done + take];
             let present = self.pages.contains_key(&page);
-            let nonzero = chunk.iter().any(|&b| b != 0);
+            let nonzero = page_has_data(chunk);
             chunk_plans.push(WriteChunk { nonzero, present });
             if !present && nonzero {
                 let mut buf = Vec::new();
@@ -420,48 +421,42 @@ pub(crate) fn trace_large_guest_allocation(
 /// fastest of 0, 4 and 8 in `region_lookup_timing` on an Apple M1 Max (#102).
 const FRONT_SCAN: usize = 4;
 
-/// Slots in the last-resolved-region cache consulted by
-/// `search_ending_after` (see `memory_parts/access.rs`). Slot choice is by
-/// guest page, so the alternating code/stack/heap pages of an executing
-/// guest do not evict each other from a single entry; a collision only
-/// costs the binary search below, never correctness.
-const REGION_HIT_SLOTS: usize = 64;
-
-/// One cached candidate resolution: a region-table index plus the
-/// fingerprint `(base, end, regions_len)` it was resolved under. This is a
-/// candidate only — every hit is revalidated against the live table in
-/// `search_ending_after` (spans the address, is the first spanning region
-/// of the highest-base group at or below the address), so insertion,
-/// removal, splitting and in-place resizing anywhere in the included
-/// region/heap/virtual parts need no cache invalidation: a stale or torn
-/// candidate fails the fingerprint or the revalidation and falls back to
-/// the binary search. Atomics because lookups take `&self` (and
-/// `GuestMemory` is shared behind locks on parallel paths); relaxed loads
-/// suffice because the table recheck, not the cache, is the authority.
-/// Cloning a memory copies the address space, not the cache.
-struct RegionHitSlot {
-    index: AtomicUsize,
-    base: AtomicU64,
-    end: AtomicU64,
-    regions_len: AtomicUsize,
-}
-
-impl Default for RegionHitSlot {
-    fn default() -> Self {
-        Self {
-            index: AtomicUsize::new(usize::MAX),
-            base: AtomicU64::new(0),
-            end: AtomicU64::new(0),
-            regions_len: AtomicUsize::new(0),
-        }
+// Keep the common copies fixed-size while the page lock is held.
+#[inline]
+fn copy_page_bytes(dst: &mut [u8], src: &[u8]) {
+    match dst.len() {
+        1 => dst[..1].copy_from_slice(src),
+        2 => dst[..2].copy_from_slice(src),
+        4 => dst[..4].copy_from_slice(src),
+        8 => dst[..8].copy_from_slice(src),
+        16 => dst[..16].copy_from_slice(src),
+        32 => dst[..32].copy_from_slice(src),
+        _ => dst.copy_from_slice(src),
     }
 }
 
-struct RegionHits([RegionHitSlot; REGION_HIT_SLOTS]);
+/// Slots in the last-resolved-region cache consulted by
+/// `search_ending_after` (see `memory_parts/access.rs`). Slot choice is by
+/// guest page, so the alternating code/stack/heap pages of an executing
+/// guest do not evict each other from a single entry. A second bank
+/// indexes 64 KiB windows for sequential accesses across guest pages.
+const REGION_HIT_SLOTS: usize = 256;
+// Code verification often jumps between pages of one executable mapping.
+// Keep this hint separate from the data access hashes.
+const CODE_REGION_HINT: usize = 2 * REGION_HIT_SLOTS;
+
+/// Each slot is an index hint shared by concurrent readers. A relaxed load
+/// suffices because lookup checks the live region and its neighbours before
+/// accepting any index. Clones start with an empty cache.
+struct RegionHits(Box<[AtomicUsize]>);
 
 impl Default for RegionHits {
     fn default() -> Self {
-        Self(std::array::from_fn(|_| RegionHitSlot::default()))
+        Self(
+            std::iter::repeat_with(|| AtomicUsize::new(usize::MAX))
+                .take(CODE_REGION_HINT + 1)
+                .collect(),
+        )
     }
 }
 
@@ -500,6 +495,52 @@ enum AllocationKind {
 // The logical span participates in the existing overlap and permission checks;
 // absent backing pages read as zero. Clone owns independent page copies.
 const W49_PAGE: usize = 4096;
+
+/// Reduce one block without a separate comparison call or zero buffer.
+/// Every byte contributes, including alpha and unaligned edge lanes.
+#[inline]
+pub(crate) fn block_has_data(block: &[u8; 128]) -> bool {
+    block
+        .as_chunks::<16>()
+        .0
+        .iter()
+        .fold(0u128, |bits, lane| bits | u128::from_ne_bytes(*lane))
+        != 0
+}
+
+/// Compare long zero runs in bulk, retaining early exit for short writes
+/// and pages that start with data. Both sparse stores split at page edges.
+#[inline]
+pub(crate) fn page_has_data(bytes: &[u8]) -> bool {
+    let Some((prefix, rest)) = bytes.split_first_chunk::<32>() else {
+        return bytes.iter().any(|&b| b != 0);
+    };
+    if bytes[0] != 0 || *prefix != [0; 32] {
+        return true;
+    }
+    // Stop after the first nonzero group. A small zero store often
+    // leaves data near the start of an otherwise large physical page.
+    let (groups, tail) = rest.as_chunks::<128>();
+    let (words, tail) = tail.as_chunks::<8>();
+    groups.iter().any(block_has_data)
+        || words.iter().any(|word| *word != [0; 8])
+        || tail.iter().any(|&b| b != 0)
+}
+
+#[test]
+fn zero_scan_detects_every_byte_in_unaligned_blocks_and_tails() {
+    let mut bytes = [0u8; 4097];
+    for len in [0, 1, 31, 32, 33, 127, 128, 159, 160, 161, 295, 4096] {
+        let span = &mut bytes[1..1 + len];
+        assert!(!page_has_data(span));
+        for index in 0..len {
+            span[index] = 1 << (index % 8);
+            assert!(page_has_data(span), "len={len} index={index}");
+            span[index] = 0;
+        }
+    }
+}
+
 const W49_ALIGN: u64 = 2 * 1024 * 1024;
 const W49_MAX_COMMITTED: u64 = 16 * 1024 * 1024 * 1024;
 const W50_MIB: u64 = 1024 * 1024;
@@ -577,6 +618,14 @@ const PHOENIX_PHYSICAL_PAGE: usize = 65536;
 fn phoenix_physical_fill(view: &PhoenixPhysicalSlice, offset: usize, len: usize, byte: u8) {
     debug_assert!(offset + len <= PHOENIX_PHYSICAL_PAGE);
     let mut backing = view.store.lock().expect("physical backing");
+    if byte == 0 && len >= W49_PAGE * 2 {
+        let start = view.offset + offset as u64;
+        let first = start / W49_PAGE as u64;
+        let last = (start + len as u64 - 1) / W49_PAGE as u64;
+        if backing.pages.range(first..=last).next().is_none() {
+            return;
+        }
+    }
     let mut done = 0;
     while done < len {
         let pos = view.offset + (offset + done) as u64;
@@ -615,6 +664,9 @@ pub(crate) struct DenseRegion {
     /// explicit clones of the region deep-copy the bytes; the wrapper's
     /// keeper is the sole other holder of this `Arc`.
     bytes: Arc<std::sync::RwLock<Vec<u8>>>,
+    /// Lazily published only for non-writable code. Never cache a match:
+    /// every validation still compares the live instruction bytes.
+    code_base: std::sync::atomic::AtomicPtr<u8>,
     /// Cached `bytes` length, so a lookup reads it without taking the lock.
     /// Only [`Self::resize`] changes it, under exclusive `&mut self`, so it
     /// always equals the vector's length while any `&self` reader runs.
@@ -644,6 +696,7 @@ impl DenseRegion {
         Self {
             len: bytes.len(),
             bytes: Arc::new(std::sync::RwLock::new(bytes)),
+            code_base: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
             uma: Mutex::new(None),
         }
     }
@@ -657,6 +710,7 @@ impl DenseRegion {
     /// are copied into a fresh allocation first; the old allocation stays
     /// untouched for the wrapper and this region moves to the copy.
     fn exclusive_vec(&mut self) -> &mut Vec<u8> {
+        *self.code_base.get_mut() = std::ptr::null_mut();
         if Arc::strong_count(&self.bytes) > 1 {
             let copy = self.guard().clone();
             self.bytes = Arc::new(std::sync::RwLock::new(copy));
@@ -704,23 +758,75 @@ impl DenseRegion {
     /// concurrent shared reader and writer of the same region.
     pub(crate) fn with_exclusive<R>(&self, run: impl FnOnce(&mut Vec<u8>) -> R) -> R {
         let mut bytes = self.bytes.write().unwrap_or_else(|e| e.into_inner());
+        // The callback may replace the Vec even when its length is unchanged.
+        self.code_base.store(std::ptr::null_mut(), Ordering::Release);
         run(&mut bytes)
     }
 
     /// Shared read of `range` into `dst`, safe from several host threads.
     pub(crate) fn read(&self, range: std::ops::Range<usize>, dst: &mut [u8]) {
-        dst.copy_from_slice(&self.guard()[range]);
+        // Concurrent DBT probes supply a runtime width. Select a fixed-size
+        // copy before locking so scalar loads need no variable-size memcpy
+        // under the region lock. Keep the same range and length checks.
+        match dst.len() {
+            1 => dst[..1].copy_from_slice(&self.guard()[range]),
+            2 => dst[..2].copy_from_slice(&self.guard()[range]),
+            4 => dst[..4].copy_from_slice(&self.guard()[range]),
+            8 => dst[..8].copy_from_slice(&self.guard()[range]),
+            16 => dst[..16].copy_from_slice(&self.guard()[range]),
+            32 => dst[..32].copy_from_slice(&self.guard()[range]),
+            _ => dst.copy_from_slice(&self.guard()[range]),
+        }
     }
 
     /// Shared write of `src` into `range`, safe from several host threads
     /// (the per-region lock serializes conflicting accesses).
     pub(crate) fn write(&self, range: std::ops::Range<usize>, src: &[u8]) {
-        self.bytes.write().unwrap_or_else(|e| e.into_inner())[range].copy_from_slice(src);
+        // Keep runtime-width scalar stores off the general memcpy path,
+        // with the same range checks and one write lock per operation.
+        self.with_exclusive(|bytes| {
+            let dst = &mut bytes[range];
+            match src.len() {
+                1 => dst.copy_from_slice(&src[..1]),
+                2 => dst.copy_from_slice(&src[..2]),
+                4 => dst.copy_from_slice(&src[..4]),
+                8 => dst.copy_from_slice(&src[..8]),
+                16 => dst.copy_from_slice(&src[..16]),
+                32 => dst.copy_from_slice(&src[..32]),
+                _ => dst.copy_from_slice(src),
+            }
+        });
+    }
+
+    /// Fill `range` under the same per-region write lock, without a bounce
+    /// buffer. Used by shared guest fills of dense memory.
+    pub(crate) fn fill(&self, range: std::ops::Range<usize>, byte: u8) {
+        self.with_exclusive(|bytes| bytes[range].fill(byte));
     }
 
     /// Whether `range` equals `expected` (one shared read).
     pub(crate) fn equals(&self, range: std::ops::Range<usize>, expected: &[u8]) -> bool {
         self.guard()[range] == *expected
+    }
+
+    /// # Safety
+    /// The mapping must exclude all writers for the duration of this call,
+    /// as for instruction decoding from `span`. Shared writes and fills
+    /// never resize; all paths exposing the Vec itself clear `code_base`.
+    unsafe fn immutable_code_matches(&self, range: std::ops::Range<usize>, expected: &[u8]) -> bool {
+        let mut base = self.code_base.load(Ordering::Acquire);
+        if base.is_null() {
+            let bytes = self.guard();
+            if bytes.len() != self.len {
+                return bytes[range] == *expected;
+            }
+            base = bytes.as_ptr().cast_mut();
+            self.code_base.store(base, Ordering::Release);
+        }
+        // SAFETY: the pointer covers self.len initialized bytes, the caller
+        // excludes mutation, and the slice does not escape this comparison.
+        let bytes = unsafe { std::slice::from_raw_parts(base, self.len) };
+        bytes[range] == *expected
     }
 
     /// Host pointer and remaining length from `start`. Valid while the
@@ -814,12 +920,34 @@ impl DenseRegion {
     }
 }
 
+// Each snapshot owns its lock. Readers and writers of the same live
+// page synchronize here; snapshots share bytes only until the next write.
+struct ResidentPage(std::sync::RwLock<Arc<[u8; W49_PAGE]>>);
+
+impl Clone for ResidentPage {
+    fn clone(&self) -> Self {
+        Self(std::sync::RwLock::new(Arc::clone(&self.0.read().unwrap())))
+    }
+}
+
+impl ResidentPage {
+    fn zeroed() -> Self {
+        Self(std::sync::RwLock::new(Arc::new([0; W49_PAGE])))
+    }
+
+    fn exclusive(&mut self) -> &mut [u8; W49_PAGE] {
+        Arc::make_mut(self.0.get_mut().unwrap())
+    }
+}
+
 #[derive(Clone)]
 enum RegionData {
     Dense(DenseRegion),
     Wave49 {
         len: usize,
-        pages: std::collections::BTreeMap<usize, Box<[u8; W49_PAGE]>>,
+        // Snapshots own their page tables and resident charges. Only immutable
+        // payloads are shared; every in-place write detaches the touched page.
+        pages: BTreeMap<usize, ResidentPage>,
     },
     PhoenixPhysical {
         views: Vec<PhoenixPhysicalSlice>,
@@ -831,6 +959,31 @@ enum RegionData {
         backing: Arc<Mutex<SparsePageStorage>>,
         private_pages: Option<BTreeMap<u64, Box<[u8; SPARSE_PAGE_SIZE]>>>,
     },
+}
+
+#[test]
+fn physical_plan_tracks_zero_prefix_across_unaligned_views() {
+    let store = Arc::new(Mutex::new(SparsePageStorage::default()));
+    let region = RegionData::PhoenixPhysical {
+        views: (0..2)
+            .map(|i| PhoenixPhysicalSlice {
+                store: store.clone(),
+                offset: (i * PHOENIX_PHYSICAL_PAGE) as u64,
+            })
+            .collect(),
+    };
+    let mut src = vec![0; PHOENIX_PHYSICAL_PAGE + 1];
+    assert!(region.plan_write(1, &src).physical_zero_fill);
+    for index in [0, 4095, 4096, 65534, 65535, 65536] {
+        src[index] = 1;
+        let plan = region.plan_write(1, &src);
+        assert!(!plan.physical_zero_fill);
+        assert_eq!(plan.needed_pages, 1);
+        for page in 0..17 {
+            assert_eq!(plan.chunks.get(page).nonzero, page == (index + 1) / 4096);
+        }
+        src[index] = 0;
+    }
 }
 
 impl RegionData {
@@ -852,6 +1005,16 @@ impl RegionData {
         match self {
             Self::Dense(bytes) => bytes.read(offset..offset + dst.len(), dst),
             Self::Wave49 { pages, .. } => {
+                let within = offset % W49_PAGE;
+                if !dst.is_empty() && dst.len() <= W49_PAGE - within {
+                    if let Some(page) = pages.get(&(offset / W49_PAGE)) {
+                        let guard = page.0.read().unwrap();
+                        copy_page_bytes(dst, &guard[within..within + dst.len()]);
+                    } else {
+                        dst.fill(0);
+                    }
+                    return;
+                }
                 let mut done = 0;
                 while done < dst.len() {
                     let pos = offset + done;
@@ -859,7 +1022,7 @@ impl RegionData {
                     let take = (W49_PAGE - within).min(dst.len() - done);
                     let out = &mut dst[done..done + take];
                     if let Some(page) = pages.get(&(pos / W49_PAGE)) {
-                        out.copy_from_slice(&page[within..within + take]);
+                        out.copy_from_slice(&page.0.read().unwrap()[within..within + take]);
                     } else {
                         out.fill(0);
                     }
@@ -867,6 +1030,28 @@ impl RegionData {
                 }
             }
             Self::PhoenixPhysical { views } => {
+                // Skip both chunk walks when one view and one backing page
+                // cover the load. Aliases still take the same store lock.
+                let within = offset % PHOENIX_PHYSICAL_PAGE;
+                if !dst.is_empty() && dst.len() <= PHOENIX_PHYSICAL_PAGE - within {
+                    let view = &views[offset / PHOENIX_PHYSICAL_PAGE];
+                    let pos = view.offset + within as u64;
+                    let start = (pos % SPARSE_PAGE_SIZE as u64) as usize;
+                    let store = view.store.lock().expect("physical backing");
+                    if dst.len() <= SPARSE_PAGE_SIZE - start
+                        && dst.len() as u64 <= store.len.saturating_sub(pos)
+                    {
+                        match store.pages.get(&(pos / SPARSE_PAGE_SIZE as u64)) {
+                            Some(page) => copy_page_bytes(dst, &page[start..start + dst.len()]),
+                            None => dst.fill(0),
+                        }
+                    } else {
+                        let n = store.read_at(pos, dst);
+                        debug_assert_eq!(n, dst.len());
+                        dst[n..].fill(0);
+                    }
+                    return;
+                }
                 let mut done = 0;
                 while done < dst.len() {
                     let pos = offset + done;
@@ -938,7 +1123,7 @@ impl RegionData {
                     let pos = offset + done;
                     let take = (W49_PAGE - pos % W49_PAGE).min(src.len() - done);
                     let present = pages.contains_key(&(pos / W49_PAGE));
-                    let nonzero = src[done..done + take].iter().any(|&b| b != 0);
+                    let nonzero = page_has_data(&src[done..done + take]);
                     if nonzero && !present {
                         plan.needed_pages += 1;
                     }
@@ -947,6 +1132,17 @@ impl RegionData {
                 }
             }
             Self::PhoenixPhysical { views } => {
+                // Keep the proven zero prefix when a large write turns out
+                // to contain data. Source and backing pages may be unaligned.
+                let zero_prefix = if src.len() >= PHOENIX_PHYSICAL_PAGE {
+                    let Some(first) = src.chunks(W49_PAGE).position(page_has_data) else {
+                        plan.physical_zero_fill = true;
+                        return plan;
+                    };
+                    first * W49_PAGE
+                } else {
+                    0
+                };
                 let mut done = 0;
                 while done < src.len() {
                     let pos = offset + done;
@@ -961,7 +1157,9 @@ impl RegionData {
                         let take = (W49_PAGE - page_within).min(seg_take - seg_done);
                         let src_off = done + seg_done;
                         let present = backing.pages.contains_key(&(abs / W49_PAGE as u64));
-                        let nonzero = src[src_off..src_off + take].iter().any(|&b| b != 0);
+                        let end = src_off + take;
+                        let nonzero = end > zero_prefix
+                            && page_has_data(&src[src_off.max(zero_prefix)..end]);
                         if nonzero && !present {
                             plan.needed_pages += 1;
                         }
@@ -983,6 +1181,10 @@ impl RegionData {
     /// copy itself is unchanged.
     fn write_planned(&mut self, offset: usize, src: &[u8], plan: &RegionWritePlan) {
         debug_assert!(offset <= self.len() && src.len() <= self.len() - offset);
+        if plan.physical_zero_fill {
+            self.wave51_fill(offset, src.len(), 0);
+            return;
+        }
         match self {
             Self::Dense(bytes) => bytes.get_mut()[offset..offset + src.len()].copy_from_slice(src),
             Self::Wave49 { pages, .. } => {
@@ -999,15 +1201,15 @@ impl RegionData {
                     // Do not instantiate untouched all-zero pages. Full-page
                     // zeroing also releases already materialized backing.
                     if planned.nonzero {
-                        let page = pages.entry(key).or_insert_with(|| Box::new([0; W49_PAGE]));
-                        page[within..within + take].copy_from_slice(input);
+                        let page = pages.entry(key).or_insert_with(ResidentPage::zeroed);
+                        page.exclusive()[within..within + take].copy_from_slice(input);
                     } else if within == 0 && take == W49_PAGE {
                         if planned.present {
                             pages.remove(&key);
                         }
                     } else if planned.present {
                         if let Some(page) = pages.get_mut(&key) {
-                            page[within..within + take].fill(0);
+                            page.exclusive()[within..within + take].fill(0);
                         }
                     }
                     done += take;
@@ -1173,19 +1375,20 @@ impl RegionData {
                 // needs neither a temporary buffer nor new backing pages.
                 let first = offset / W49_PAGE;
                 let last = (end - 1) / W49_PAGE;
-                pages.retain(|&key, page| {
-                    if key < first || key > last {
-                        return true;
-                    }
+                // Small clears in a large heap must not walk unrelated pages
+                // while the executor holds exclusive memory access.
+                let removed = pages.extract_if(first..=last, |&key, page| {
                     let start = key * W49_PAGE;
                     let lo = offset.saturating_sub(start);
                     let hi = (end - start).min(W49_PAGE);
                     if lo == 0 && hi == W49_PAGE {
-                        return false;
+                        return true;
                     }
+                    let page = page.exclusive();
                     page[lo..hi].fill(0);
-                    page.iter().any(|&b| b != 0)
+                    !page_has_data(&page[..])
                 });
+                removed.for_each(drop);
             }
             Self::Wave49 { pages, .. } => {
                 let first = offset / W49_PAGE;
@@ -1194,8 +1397,8 @@ impl RegionData {
                     let start = key * W49_PAGE;
                     let lo = offset.saturating_sub(start);
                     let hi = (end - start).min(W49_PAGE);
-                    let page = pages.entry(key).or_insert_with(|| Box::new([0; W49_PAGE]));
-                    page[lo..hi].fill(byte);
+                    let page = pages.entry(key).or_insert_with(ResidentPage::zeroed);
+                    page.exclusive()[lo..hi].fill(byte);
                 }
             }
         }
@@ -1304,9 +1507,20 @@ struct RuntimeTlsSlot {
     storage: Option<u64>,
 }
 
+#[derive(Default)]
+struct GuestCounter(AtomicU64);
+
+// Cloning guest memory takes a snapshot, including the next timestamp.
+impl Clone for GuestCounter {
+    fn clone(&self) -> Self {
+        Self(self.0.load(Ordering::SeqCst).into())
+    }
+}
+
 /// Guest virtual memory address space.
 #[derive(Default, Clone)]
 pub struct GuestMemory {
+    pub(crate) parallel_writes: Option<Arc<crate::graphics::ParallelWriteTable>>,
     regions: Vec<MappedRegion>,
     region_hits: RegionHits,
     cxiv_physical_pages: std::collections::BTreeMap<u64, SparsePageStorage>,
@@ -1390,7 +1604,7 @@ pub struct GuestMemory {
     /// counter serves every guest thread of the process. It lives here, not in
     /// `CpuState`, because exception dispatch restores earlier register
     /// snapshots, which would move a per-register counter backward.
-    time_stamp_counter: u64,
+    time_stamp_counter: GuestCounter,
 }
 
 impl GuestMemory {
@@ -1403,20 +1617,19 @@ impl GuestMemory {
     /// created. Only those instructions and
     /// [`GuestMemory::advance_time_stamp_counter_to`] change it; no host timer is read.
     pub fn time_stamp_counter(&self) -> u64 {
-        self.time_stamp_counter
+        self.time_stamp_counter.0.load(Ordering::SeqCst)
     }
 
     /// Move the guest time-stamp counter forward to `value`. A value at or
     /// below the current one changes nothing, so this never moves it backward.
     pub fn advance_time_stamp_counter_to(&mut self, value: u64) {
-        self.time_stamp_counter = self.time_stamp_counter.max(value);
+        let counter = self.time_stamp_counter.0.get_mut();
+        *counter = (*counter).max(value);
     }
 
     /// The counter for one RDTSC/RDTSCP, which then advances it by one, modulo 2^64.
-    pub(crate) fn read_time_stamp_counter(&mut self) -> u64 {
-        let value = self.time_stamp_counter;
-        self.time_stamp_counter = value.wrapping_add(1);
-        value
+    pub(crate) fn read_time_stamp_counter(&self) -> u64 {
+        self.time_stamp_counter.0.fetch_add(1, Ordering::SeqCst)
     }
 
     /// Run one exclusive window over the dense region containing `address`,
@@ -1457,6 +1670,10 @@ include!("memory_parts/heap.rs");
 
 include!("memory_parts/access.rs");
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[path = "memory_parts/stitch.rs"]
+mod stitch;
+
 include!("memory_parts/virtual.rs");
 
 include!("memory_parts/tests.rs");
@@ -1466,6 +1683,18 @@ impl GuestMemory {
     /// reservation spans. Runtime module loading needs the true state of the
     /// address space, not the startup-only static list.
     pub(crate) fn occupied_intervals(&self) -> Vec<(u64, u64)> {
+        let mut union = Vec::with_capacity(
+            self.regions.len()
+                + self.module_reservations.len()
+                + self.wave48_sparse.len()
+                + self.virtual_reservations.len(),
+        );
+        self.visit_occupied_intervals(|start, end| union.push((start, end)));
+        union
+    }
+
+    /// Stream the same union to consumers that only need a single pass.
+    pub(crate) fn visit_occupied_intervals(&self, mut visit: impl FnMut(u64, u64)) {
         // Every source stream is already sorted by start address: regions
         // by base (the table invariant in `memory_parts/access.rs`),
         // module reservations sorted on insert, Wave48 holes kept sorted
@@ -1473,15 +1702,11 @@ impl GuestMemory {
         // inserted by base. Merging the four sorted streams therefore
         // yields the same start order as collecting and sorting, ends
         // need not be sorted, so no collect-and-sort pass is needed.
-        let total = self.regions.len()
-            + self.module_reservations.len()
-            + self.wave48_sparse.len()
-            + self.virtual_reservations.len();
         // Coalesce overlapping and adjacent intervals into their union.
         // Committed module headers and sections lie inside their retained
         // reservation span by design, and the layout planner requires a
         // non-overlapping view of unusable memory.
-        let mut union: Vec<(u64, u64)> = Vec::with_capacity(total);
+        let mut pending: Option<(u64, u64)> = None;
         let (mut region_index, mut module_index, mut wave48_index, mut virtual_index) =
             (0, 0, 0, 0);
         loop {
@@ -1525,14 +1750,20 @@ impl GuestMemory {
                 2 => wave48_index += 1,
                 _ => virtual_index += 1,
             }
-            match union.last_mut() {
+            match pending.as_mut() {
                 Some((_, last_end)) if start <= *last_end => {
                     *last_end = (*last_end).max(end);
                 }
-                _ => union.push((start, end)),
+                _ => {
+                    if let Some((lo, hi)) = pending.replace((start, end)) {
+                        visit(lo, hi);
+                    }
+                }
             }
         }
-        union
+        if let Some((lo, hi)) = pending {
+            visit(lo, hi);
+        }
     }
 }
 
@@ -1753,9 +1984,12 @@ mod phoenix_clxxvii_tests {
 // Flags remain distinct metadata. Native cache policy and GPU
 // coherency semantics have not yet been established.
 fn clxxxiv_physical_flags_supported(flags: u64, _extended: bool) -> bool {
-    // Both the plain and the TileHeap (0x380) flag shapes are admitted
-    // unconditionally, matching the reference model's always-on exports.
-    flags == 0x280 || flags == 0x380
+    // Observed shapes: plain (0x280), TileHeap (0x380) and 0x180, which the
+    // title requests during boot. The reference model ignores the flag word
+    // entirely, and Xenora only records it per page (no consumer branches on
+    // it), so admitting another observed shape cannot change mapping
+    // behaviour; a shape no reference ever used stays refused.
+    flags == 0x180 || flags == 0x280 || flags == 0x380
 }
 
 #[cfg(test)]
@@ -1772,7 +2006,12 @@ mod phoenix_clxxxiv_tests {
 
         assert!(clxxxiv_physical_flags_supported(0x380, false));
 
-        for flags in [0, 0x180, 0x381, 0x480, u64::MAX] {
+        // The boot's 0x180 request: the reference ignores the flag word and
+        // Xenora only records it, so the shape is admitted.
+        assert!(clxxxiv_physical_flags_supported(0x180, false));
+        assert!(clxxxiv_physical_flags_supported(0x180, true));
+
+        for flags in [0, 0x181, 0x381, 0x480, u64::MAX] {
             assert!(!clxxxiv_physical_flags_supported(flags, true));
         }
     }

@@ -158,11 +158,74 @@ impl NativeCompute {
         pass: &GraphicsPass<'_>,
     ) -> Result<GraphicsPassOutput, MetalError> {
         validate_graphics_pass(pass)?;
+        self.execute_graphics_pass(pass, None)
+    }
+
+    /// Draw a linked AIR program with the pass's position stream, stage
+    /// constants and optional depth writes. The source identifies the exact
+    /// reference program for comparisons; only the two binaries are loaded.
+    pub fn render_air_graphics_pass(
+        &self,
+        pass: &GraphicsPass<'_>,
+        program: &xenora_shader::air::graphics::Pipeline,
+    ) -> Result<GraphicsPassOutput, MetalError> {
+        validate_graphics_pass(pass)?;
+        if pass.entries
+            != [
+                xenora_shader::VERTEX_ENTRY_POINT,
+                xenora_shader::PIXEL_ENTRY_POINT,
+            ]
+            || pass.source != program.reference.msl.as_ref()
+            || program.color_mask() != (1 << pass.color_targets.len()) - 1
+            || (program.writes_depth() && pass.clear_depth.is_none())
+            || program.streams().iter().any(|stream| {
+                stream.slot != 0
+                    || stream.stride != 16
+                    || stream.step_rate != xenora_shader::InputRate::PerVertex
+            })
+        {
+            return Err(MetalError::new(
+                "graphics AIR pass",
+                "incompatible stages, targets or position stream",
+            ));
+        }
+        let (vs, ps) = program.stage_constants();
+        for (required, bound) in [(vs, pass.vertex_constants), (ps, pass.fragment_constants)] {
+            for buffer in required {
+                if !bound.iter().any(|b| {
+                    b.slot == usize::from(buffer.slot) && b.bytes.len() >= buffer.size as usize
+                }) {
+                    return Err(MetalError::new(
+                        "graphics AIR pass",
+                        format!("missing or short constant buffer {}", buffer.slot),
+                    ));
+                }
+            }
+        }
+        self.probe_graphics_air()?;
+        self.execute_graphics_pass(pass, Some(program))
+    }
+
+    fn execute_graphics_pass(
+        &self,
+        pass: &GraphicsPass<'_>,
+        air: Option<&xenora_shader::air::graphics::Pipeline>,
+    ) -> Result<GraphicsPassOutput, MetalError> {
         autoreleasepool(|_| {
-            let options = compile_options()?;
-            let library = self.compile_library(pass.source, &options)?;
-            let vertex = find_function(&library, pass.entries[0])?;
-            let fragment = find_function(&library, pass.entries[1])?;
+            let (vertex, fragment) = if let Some(pair) = air {
+                let [vs, ps] = pair.libraries();
+                (
+                    self.load_air_stage(vs, pass.entries[0])?,
+                    self.load_air_stage(ps, pass.entries[1])?,
+                )
+            } else {
+                let options = compile_options()?;
+                let library = self.compile_library(pass.source, &options)?;
+                (
+                    find_function(&library, pass.entries[0])?,
+                    find_function(&library, pass.entries[1])?,
+                )
+            };
             let pipeline = self.graphics_pipeline(pass, &vertex, &fragment)?;
             let color_textures = pass
                 .color_targets

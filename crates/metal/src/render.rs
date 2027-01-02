@@ -20,7 +20,15 @@ use objc2_metal::{
     MTLTextureDescriptor, MTLTextureUsage, MTLViewport,
 };
 
+use xenora_shader::air::graphics as air_graphics;
 use xenora_texture::{Bc1Subresource, Bc1Upload};
+
+enum RenderSource<'a> {
+    Msl(&'a str),
+    Air(&'a air_graphics::Pipeline),
+}
+
+include!("render_parts/direct_air.rs");
 
 use super::{
     ComputeInput, MetalError, NativeCompute, SingleflightSlot, check_command_status,
@@ -54,6 +62,7 @@ const MAX_CACHED_SIMPLE_PIPELINES: usize = 64;
 /// exact rather than silently under-covering.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum LibraryIdentity {
+    Air([u8; 32]),
     Hashed(crate::archive::LibraryCacheId),
     Text(String),
 }
@@ -542,7 +551,16 @@ impl NativeCompute {
         clear: [u8; 4],
     ) -> Result<(Vec<u8>, Option<f64>), MetalError> {
         self.render_rgba8_internal(
-            source, entries, vertices, colors, extent, clear, None, None, 1, None,
+            RenderSource::Msl(source),
+            entries,
+            vertices,
+            colors,
+            extent,
+            clear,
+            None,
+            None,
+            1,
+            None,
         )
         .map(|(mut pixels, gpu_time)| (pixels.remove(0), gpu_time))
     }
@@ -576,7 +594,7 @@ impl NativeCompute {
         )>,
     ) -> Result<Vec<u8>, MetalError> {
         self.render_rgba8_internal(
-            source,
+            RenderSource::Msl(source),
             entries,
             vertices,
             colors,
@@ -612,7 +630,7 @@ impl NativeCompute {
             ));
         }
         self.render_rgba8_internal(
-            source,
+            RenderSource::Msl(source),
             entries,
             vertices,
             colors,
@@ -651,7 +669,7 @@ impl NativeCompute {
         self.validate_bc_sampled_extent(level.width, level.height, "BC1")?;
         let bc1 = self.new_bc1_texture(&level)?;
         self.render_rgba8_internal(
-            source,
+            RenderSource::Msl(source),
             entries,
             vertices,
             colors,
@@ -686,7 +704,7 @@ impl NativeCompute {
         target_count: usize,
     ) -> Result<Vec<Vec<u8>>, MetalError> {
         self.render_rgba8_internal(
-            source,
+            RenderSource::Msl(source),
             entries,
             vertices,
             colors,
@@ -744,7 +762,7 @@ impl NativeCompute {
             vertex_count,
         };
         self.render_rgba8_internal(
-            source,
+            RenderSource::Msl(source),
             entries,
             &[[0.0; 4]; 3],
             &[[0.0; 4]; 3],
@@ -901,7 +919,7 @@ impl NativeCompute {
     #[allow(clippy::too_many_arguments)]
     fn render_rgba8_internal(
         &self,
-        source: &str,
+        source: RenderSource<'_>,
         entries: [&str; 2],
         vertices: &[[f32; 4]; 3],
         colors: &[[f32; 4]; 3],
@@ -925,7 +943,9 @@ impl NativeCompute {
                 "expected 1..=4 contiguous color targets",
             ));
         }
-        validate_source(source, &entries)?;
+        if let RenderSource::Msl(text) = &source {
+            validate_source(text, &entries)?;
+        }
         if geometry.is_none()
             && vertices
                 .iter()
@@ -940,17 +960,34 @@ impl NativeCompute {
         }
 
         autoreleasepool(|_| {
-            let options = compile_options()?;
-            // One pass over the source feeds both the library cache and the
-            // pipeline key: `compile_library_with_content` consumes one copy
-            // of the hasher state and the key keeps the other, so the SHA-256
-            // is never recomputed over the same MSL.
-            let content = crate::archive::msl_content_hasher(source);
-            let library_content = content.clone();
-            let library =
-                self.compile_library_with_content(source, &options, Some(library_content))?;
-            let vertex = find_function(&library, entries[0])?;
-            let fragment = find_function(&library, entries[1])?;
+            let (vertex, fragment, library_identity) = match source {
+                RenderSource::Msl(text) => {
+                    let options = compile_options()?;
+                    let content = crate::archive::msl_content_hasher(text);
+                    let library =
+                        self.compile_library_with_content(text, &options, Some(content.clone()))?;
+                    let identity = if crate::archive::library_options_cache_eligible(&options) {
+                        LibraryIdentity::Hashed(crate::archive::library_cache_id_from_hasher(
+                            content, &options,
+                        ))
+                    } else {
+                        LibraryIdentity::Text(text.to_owned())
+                    };
+                    (
+                        find_function(&library, entries[0])?,
+                        find_function(&library, entries[1])?,
+                        identity,
+                    )
+                }
+                RenderSource::Air(program) => {
+                    let [vs, ps] = program.libraries();
+                    (
+                        self.load_air_stage(vs, entries[0])?,
+                        self.load_air_stage(ps, entries[1])?,
+                        LibraryIdentity::Air(program.cache_key()),
+                    )
+                }
+            };
             let descriptor = MTLRenderPipelineDescriptor::new();
             descriptor.setVertexFunction(Some(&vertex));
             descriptor.setFragmentFunction(Some(&fragment));
@@ -963,13 +1000,6 @@ impl NativeCompute {
                 }
                 .setPixelFormat(PIXEL_FORMAT);
             }
-            let library_identity = if crate::archive::library_options_cache_eligible(&options) {
-                LibraryIdentity::Hashed(crate::archive::library_cache_id_from_hasher(
-                    content, &options,
-                ))
-            } else {
-                LibraryIdentity::Text(source.to_owned())
-            };
             let key = SimplePipelineKey::from_descriptor(
                 self.device.registryID(),
                 library_identity,

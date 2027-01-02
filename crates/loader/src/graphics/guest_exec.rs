@@ -152,8 +152,13 @@ impl GraphicsContext {
     /// opt-in off: the synchronous path can only fail an unmet wait, while
     /// the cooperative branch suspends and resumes it at service pumps.
     fn phoenix_v27_execute_guest_lists_with(&mut self,queue:GraphicsHandle,lists:&[GraphicsHandle],memory:&mut GuestMemory,v36_mixed_queue:bool)->Result<(),GraphicsError>{
-        let needs_coop=lists.iter().any(|&l|self.command_lists.get(&l).is_some_and(|cl|cl.commands.iter().any(|c|matches!(c,GraphicsCommand::PhoenixV30WaitValue{..}))));
-        if v36_mixed_queue || needs_coop {
+        // A wait forces cooperative execution only when it isn't already
+        // selected. The queue still validates and executes every command.
+        if v36_mixed_queue || lists.iter().any(|&list| {
+            self.command_lists.get(&list).is_some_and(|cl| {
+                cl.commands.iter().any(|cmd| matches!(cmd, GraphicsCommand::PhoenixV30WaitValue { .. }))
+            })
+        }) {
             self.phoenix_v33_pump(memory)?;
             if !lists.is_empty() && lists.iter().all(|&l|self.phoenix_v33_memory_only(l)) {
                 self.phoenix_v33_enqueue(queue,lists)?;

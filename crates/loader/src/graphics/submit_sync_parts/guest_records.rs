@@ -172,7 +172,7 @@ impl GraphicsContext {
             return None;
         }
         let format_code = ((tag_word >> 16) & 0xff).wrapping_sub(0x42);
-        if format_code > BUFFER_SRV_FORMAT_R8_UINT || word(6) != 0 || word(7) != 0 {
+        if word(6) != 0 || word(7) != 0 {
             return None;
         }
         let is_raw = format_code == BUFFER_SRV_FORMAT_RAW;
@@ -188,15 +188,15 @@ impl GraphicsContext {
         let element_bytes: u64 = match format_code {
             BUFFER_SRV_FORMAT_RAW | BUFFER_SRV_FORMAT_R32_UINT => 4,
             BUFFER_SRV_FORMAT_R16_UINT => 2,
-            _ => 1, // BUFFER_SRV_FORMAT_R8_UINT (range checked above)
+            BUFFER_SRV_FORMAT_R8_UINT => 1,
+            _ => typed_buffer_element_bytes(extended_buffer_format(format_code)?)?,
         };
         if u64::from(stride) != element_bytes || offset % element_bytes != 0 {
             return None;
         }
         // Landed encoder semantics: raw dword4 is a BYTE extent (the
         // descriptor stores 4-byte element counts), typed kinds carry
-        // an element count. Structured (code 4) is refused above — the
-        // encoder refuses it too (`format_code > R8` in handles.rs).
+        // an element count. Structured (code 4) is refused above.
         let (element_count, extent_bytes) = if is_raw {
             if word(4) % 4 != 0 {
                 return None;
@@ -231,12 +231,18 @@ impl GraphicsContext {
                 _offset: offset,
                 _element_count: element_count,
             },
+            BUFFER_SRV_FORMAT_R8_UINT => Descriptor::R8UintBufferSrv {
+                resource,
+                _offset: offset,
+                _element_count: element_count,
+            },
             BUFFER_SRV_FORMAT_R32_UINT => Descriptor::R32UintBufferSrv {
                 resource,
                 _offset: offset,
                 _element_count: element_count,
             },
-            _ => Descriptor::R8UintBufferSrv {
+            _ => Descriptor::TypedBufferSrv {
+                format: extended_buffer_format(format_code)?,
                 resource,
                 _offset: offset,
                 _element_count: element_count,
@@ -260,7 +266,7 @@ impl GraphicsContext {
         branch: &str,
         trace_record: bool,
     ) {
-        if trace_record && std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
+        if trace_record {
             static RECORD_FAIL_TRACE: std::sync::atomic::AtomicUsize =
                 std::sync::atomic::AtomicUsize::new(0);
             if RECORD_FAIL_TRACE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 32 {

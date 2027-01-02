@@ -103,9 +103,11 @@ fn allocate_deferred_pipeline(
 // was reached. The extraction is a pure function of (stage, container
 // bytes) -- it reads no guest memory, no live backend and no env opt-in
 // -- so a SHA-256 content key is sound, following the V44 plan-cache
-// precedent in `phoenix_v44_parts/plan_cache.rs`. Callers receive clones
-// and may truncate `program.code`, so a hit can never be poisoned by an
-// earlier caller's mutation. Only the extraction result is cached:
+// precedent in `phoenix_v44_parts/plan_cache.rs`. The cache holds
+// `Arc<[PhoenixV3Program]>`, so a hit is one refcount bump instead of a
+// deep clone of every program. Admission borrows the selected prefix
+// without truncating the cached program. Only
+// the extraction result is cached:
 // container admission (V36/V33B acceptance), `phoenix_v70_capture_slot86`
 // and native compilation still run per attempt, and failures of native
 // creation are never memoized (a backend installed later must be able to
@@ -122,7 +124,7 @@ struct Slot86NumericCache {
         Vec<u8>,
         (
             usize,
-            Result<Vec<crate::cci::PhoenixV3Program>, &'static str>,
+            Result<Arc<[crate::cci::PhoenixV3Program]>, &'static str>,
         ),
     >,
     /// Summed charged bytes of all entries (key + value, see
@@ -139,13 +141,15 @@ static SLOT86_NUMERIC_CACHE: Mutex<Slot86NumericCache> = Mutex::new(Slot86Numeri
 });
 
 fn slot86_numeric_cache_value_bytes(
-    value: &Result<Vec<crate::cci::PhoenixV3Program>, &'static str>,
+    value: &Result<Arc<[crate::cci::PhoenixV3Program]>, &'static str>,
 ) -> usize {
     match value {
         Err(_) => std::mem::size_of::<&'static str>(),
         Ok(programs) => {
-            let mut total = std::mem::size_of_val(programs.as_slice());
-            for program in programs {
+            // Charge the shared allocation's payload once per entry; the
+            // Arc control block is a fixed per-entry cost.
+            let mut total = std::mem::size_of::<Arc<[crate::cci::PhoenixV3Program]>>();
+            for program in programs.iter() {
                 total = total
                     .saturating_add(std::mem::size_of_val(program))
                     .saturating_add(program.code.len())
@@ -159,7 +163,7 @@ fn slot86_numeric_cache_value_bytes(
 
 fn slot86_numeric_cache_entry_bytes(
     key: &[u8],
-    value: &Result<Vec<crate::cci::PhoenixV3Program>, &'static str>,
+    value: &Result<Arc<[crate::cci::PhoenixV3Program]>, &'static str>,
 ) -> usize {
     key.len()
         .saturating_add(slot86_numeric_cache_value_bytes(value))
@@ -183,7 +187,7 @@ fn slot86_numeric_cache_key(stage: crate::cci::ShaderStage, blob: &[u8]) -> Vec<
 
 fn slot86_numeric_cache_get(
     key: &[u8],
-) -> Option<Result<Vec<crate::cci::PhoenixV3Program>, &'static str>> {
+) -> Option<Result<Arc<[crate::cci::PhoenixV3Program]>, &'static str>> {
     match SLOT86_NUMERIC_CACHE.lock() {
         Ok(mut cache) => cache.map.get(key).map(|(_, value)| value.clone()),
         Err(_) => None,
@@ -192,7 +196,7 @@ fn slot86_numeric_cache_get(
 
 fn slot86_numeric_cache_put(
     key: Vec<u8>,
-    value: Result<Vec<crate::cci::PhoenixV3Program>, &'static str>,
+    value: Result<Arc<[crate::cci::PhoenixV3Program]>, &'static str>,
 ) {
     let entry_bytes = slot86_numeric_cache_entry_bytes(&key, &value);
     // An entry that alone exceeds the budget is never cached (and must
@@ -224,7 +228,7 @@ fn slot86_numeric_cache_put(
 fn slot86_extract_numeric_cached(
     blob: &[u8],
     expected: crate::cci::ShaderStage,
-) -> Result<Vec<crate::cci::PhoenixV3Program>, &'static str> {
+) -> Result<Arc<[crate::cci::PhoenixV3Program]>, &'static str> {
     let key = slot86_stage_blob_digest(expected, blob);
     slot86_extract_numeric_cached_with_key(blob, expected, &key)
 }
@@ -236,53 +240,103 @@ fn slot86_extract_numeric_cached_with_key(
     blob: &[u8],
     expected: crate::cci::ShaderStage,
     key: &[u8],
-) -> Result<Vec<crate::cci::PhoenixV3Program>, &'static str> {
+) -> Result<Arc<[crate::cci::PhoenixV3Program]>, &'static str> {
     if let Some(cached) = slot86_numeric_cache_get(key) {
         return cached;
     }
-    let result = crate::cci::phoenix_v3_extract_numeric_programs(blob, expected);
+    let result: Result<Arc<[crate::cci::PhoenixV3Program]>, &'static str> =
+        crate::cci::phoenix_v3_extract_numeric_programs(blob, expected).map(Arc::from);
     slot86_numeric_cache_put(key.to_vec(), result.clone());
     result
 }
 
-// SLOT86_AUTHORED_PARSE_FAILURES: memoize `ConsoleShader::parse`
-// failures by content key. Guest containers here are numeric XDAT:
-// the authored (DXIL) parser fails per shader per creation -- tens
+// SLOT86_AUTHORED_PARSE_MEMO: memoize `ConsoleShader::parse`
+// outcomes by content key. Guest containers here are numeric XDAT:
+// the authored (DXIL) parser runs per shader per creation -- tens
 // of thousands of PSO creations over a few hundred distinct
 // containers -- before the numeric-cached fallback above ever
-// runs. A success cannot be cached: `ConsoleShader<'a>` borrows
-// the blob. A failure is content-determined, though:
-// `ConsoleShader::parse` (`cci.rs:710`) is a pure function of
+// runs. `ConsoleShader::parse` (`cci.rs:710`) is a pure function of
 // `(bytes, expected)` -- it calls only `DxbcContainer::parse`,
 // `DxilEnvelope::parse`, `XbchRecord::parse`, `parse_xr2s` and
 // `FssmMetadata::parse` on its inputs, and `cci.rs` contains no
 // `std::env`, filesystem, clock, randomness or static state -- so
-// identical `(stage, blob)` always yields the same `Err`, and
-// remembering the failure is semantically transparent (always-on,
-// no env gate). The key reuses `slot86_numeric_cache_key` (stage +
-// length + blob, digest via `graphics_cache_digest`): the same
-// content addressing as the numeric cache. On a memo hit the
-// caller feeds a synthesized `Err` into the exact branch a real
-// parse failure takes (numeric fallback, then the trace-only
-// diagnostics), so the only observable difference is the error
-// text in the trace-gated line that names the original parse
-// error. Bounded exactly like the numeric cache: an entry cap
-// plus a charged byte budget, evicting least-recently-used keys
-// until the new key fits; an evicted failure
-// is simply re-parsed on its next attempt, and a poisoned lock
-// degrades to a miss, as in `slot86_numeric_cache_get`.
-const SLOT86_AUTHORED_PARSE_FAIL_MAX: usize = 4096;
-const SLOT86_AUTHORED_PARSE_FAIL_BYTE_BUDGET: usize = crate::graphics::GRAPHICS_CACHE_LIMIT;
+// identical `(stage, blob)` always yields the same outcome, and
+// remembering it is semantically transparent (always-on, no env
+// gate). A success borrows the caller's blob (`ConsoleShader<'a>`),
+// so the memo stores an owned form (native code as `Cow::Owned`)
+// and a hit returns a clone of it, skipping the parse itself.
+// The key reuses `slot86_numeric_cache_key` (stage + length + blob,
+// digest via `graphics_cache_digest`): the same content addressing
+// as the numeric cache. On a failure hit the caller feeds a
+// synthesized `Err` into the exact branch a real parse failure takes
+// (numeric fallback, then the trace-only diagnostics), so the only
+// observable difference is the error text in the trace-gated line
+// that names the original parse error. Bounded exactly like the
+// numeric cache: an entry cap plus a charged byte budget, evicting
+// least-recently-used keys until the new entry fits; an evicted
+// outcome is simply recomputed on its next attempt, and a poisoned
+// lock degrades to a miss, as in `slot86_numeric_cache_get`.
+const SLOT86_AUTHORED_PARSE_MAX: usize = 4096;
+const SLOT86_AUTHORED_PARSE_BYTE_BUDGET: usize = crate::graphics::GRAPHICS_CACHE_LIMIT;
 
-struct Slot86AuthoredParseFailures {
-    set: crate::graphics::Lru<Vec<u8>, ()>,
-    /// Summed key bytes of all remembered failures (each key is a
-    /// digest, so this tracks `set.len()` times the digest size);
-    /// maintained on every insert/evict so the budget check is O(1).
+/// One remembered authored-parse outcome. A success owns its native
+/// code so it can outlive the blob it was parsed from.
+#[derive(Clone)]
+enum Slot86AuthoredParse {
+    Failed,
+    Parsed(Box<crate::cci::ConsoleShader<'static>>),
+}
+
+fn slot86_authored_parse_value_bytes(value: &Slot86AuthoredParse) -> usize {
+    match value {
+        Slot86AuthoredParse::Failed => 0,
+        Slot86AuthoredParse::Parsed(shader) => {
+            let mut total = std::mem::size_of_val(&**shader);
+            for program in &shader.native {
+                total = total.saturating_add(program.code.len());
+            }
+            total.saturating_add(
+                shader
+                    .entry_tags
+                    .len()
+                    .saturating_mul(std::mem::size_of::<[u8; 4]>()),
+            )
+        }
+    }
+}
+
+/// Owned form of a parsed shader: every borrowed native program is
+/// copied so the value can live in the process-wide memo.
+fn slot86_console_shader_into_owned(
+    shader: crate::cci::ConsoleShader<'_>,
+) -> crate::cci::ConsoleShader<'static> {
+    crate::cci::ConsoleShader {
+        stage: shader.stage,
+        shader_model: shader.shader_model,
+        dxil_version: shader.dxil_version,
+        metadata: shader.metadata,
+        native: shader
+            .native
+            .into_iter()
+            .map(|program| crate::cci::NativeProgram {
+                stage: program.stage,
+                code: std::borrow::Cow::Owned(program.code.into_owned()),
+            })
+            .collect(),
+        entry_tags: shader.entry_tags,
+    }
+}
+
+struct Slot86AuthoredParseMemo {
+    set: crate::graphics::Lru<Vec<u8>, Slot86AuthoredParse>,
+    /// Summed charged bytes (key plus value, see
+    /// `slot86_authored_parse_value_bytes`) of all remembered
+    /// outcomes; maintained on every insert/replace/evict so the
+    /// budget check is O(1).
     bytes: usize,
 }
 
-impl Slot86AuthoredParseFailures {
+impl Slot86AuthoredParseMemo {
     const fn new() -> Self {
         Self {
             set: crate::graphics::Lru::new(),
@@ -291,63 +345,114 @@ impl Slot86AuthoredParseFailures {
     }
 
     fn contains(&self, key: &[u8]) -> bool {
-        self.set.contains_key(&key.to_vec())
+        // `Lru::contains_key` borrows the key: the digest is already a
+        // slice, so a lookup needs no `to_vec` copy.
+        self.set.contains_key(key)
     }
 
-    fn insert(&mut self, key: Vec<u8>) {
-        self.insert_capped(
+    fn get(&self, key: &[u8]) -> Option<Slot86AuthoredParse> {
+        self.set.peek(key).cloned()
+    }
+
+    fn insert_failure(&mut self, key: Vec<u8>) {
+        self.insert_value_capped(
             key,
-            SLOT86_AUTHORED_PARSE_FAIL_MAX,
-            SLOT86_AUTHORED_PARSE_FAIL_BYTE_BUDGET,
+            Slot86AuthoredParse::Failed,
+            SLOT86_AUTHORED_PARSE_MAX,
+            SLOT86_AUTHORED_PARSE_BYTE_BUDGET,
         );
     }
 
+    fn insert_success(&mut self, key: Vec<u8>, shader: crate::cci::ConsoleShader<'static>) {
+        self.insert_value_capped(
+            key,
+            Slot86AuthoredParse::Parsed(Box::new(shader)),
+            SLOT86_AUTHORED_PARSE_MAX,
+            SLOT86_AUTHORED_PARSE_BYTE_BUDGET,
+        );
+    }
+
+    /// Failure-only insert with explicit bounds, used by the cap tests.
     fn insert_capped(&mut self, key: Vec<u8>, max_entries: usize, byte_budget: usize) {
-        let entry_bytes = key.len();
-        // A key that alone exceeds the budget is never remembered
+        self.insert_value_capped(key, Slot86AuthoredParse::Failed, max_entries, byte_budget);
+    }
+
+    fn insert_value_capped(
+        &mut self,
+        key: Vec<u8>,
+        value: Slot86AuthoredParse,
+        max_entries: usize,
+        byte_budget: usize,
+    ) {
+        let entry_bytes = key
+            .len()
+            .saturating_add(slot86_authored_parse_value_bytes(&value));
+        // An entry that alone exceeds the budget is never remembered
         // (and must not evict useful entries trying to fit), and a
         // zero entry cap remembers nothing; the caller still gets
-        // the freshly computed failure either way.
+        // the freshly computed outcome either way.
         if entry_bytes > byte_budget || max_entries == 0 {
             return;
         }
-        if self.set.remove(&key).is_some() {
-            self.bytes = self.bytes.saturating_sub(entry_bytes);
+        if let Some(old) = self.set.remove(&key) {
+            self.bytes = self.bytes.saturating_sub(
+                key.len()
+                    .saturating_add(slot86_authored_parse_value_bytes(&old)),
+            );
         }
         while self.set.len() >= max_entries || self.bytes.saturating_add(entry_bytes) > byte_budget
         {
-            let Some((evicted, ())) = self.set.pop_lru() else {
+            let Some((evicted, old)) = self.set.pop_lru() else {
                 break;
             };
-            self.bytes = self.bytes.saturating_sub(evicted.len());
+            self.bytes = self.bytes.saturating_sub(
+                evicted
+                    .len()
+                    .saturating_add(slot86_authored_parse_value_bytes(&old)),
+            );
         }
         self.bytes = self.bytes.saturating_add(entry_bytes);
-        self.set.insert(key, ());
+        self.set.insert(key, value);
     }
 }
 
-static SLOT86_AUTHORED_PARSE_FAILURES: Mutex<Slot86AuthoredParseFailures> =
-    Mutex::new(Slot86AuthoredParseFailures::new());
+static SLOT86_AUTHORED_PARSE_MEMO: Mutex<Slot86AuthoredParseMemo> =
+    Mutex::new(Slot86AuthoredParseMemo::new());
 
-fn slot86_authored_parse_failure_contains(key: &[u8]) -> bool {
-    match SLOT86_AUTHORED_PARSE_FAILURES.lock() {
-        Ok(failures) => failures.contains(key),
-        Err(_) => false,
+fn slot86_authored_parse_memo_get(key: &[u8]) -> Option<Slot86AuthoredParse> {
+    match SLOT86_AUTHORED_PARSE_MEMO.lock() {
+        Ok(memo) => memo.get(key),
+        Err(_) => None,
     }
+}
+
+/// Whether this exact `(stage, blob)` is remembered as a failed parse.
+fn slot86_authored_parse_failure_contains(key: &[u8]) -> bool {
+    matches!(
+        slot86_authored_parse_memo_get(key),
+        Some(Slot86AuthoredParse::Failed)
+    )
 }
 
 fn slot86_authored_parse_remember_failure(key: Vec<u8>) {
-    if let Ok(mut failures) = SLOT86_AUTHORED_PARSE_FAILURES.lock() {
-        failures.insert(key);
+    if let Ok(mut memo) = SLOT86_AUTHORED_PARSE_MEMO.lock() {
+        memo.insert_failure(key);
     }
 }
 
-/// Runs the authored parse unless this exact `(stage, blob)` is
-/// already remembered as a failure, in which case the parse is
-/// skipped and a synthesized `Err` is returned (see the cache
-/// comment above for why that is transparent). Only failures are
-/// remembered; a success is re-parsed per attempt because it
-/// borrows the caller's blob.
+fn slot86_authored_parse_remember_success(
+    key: Vec<u8>,
+    shader: crate::cci::ConsoleShader<'static>,
+) {
+    if let Ok(mut memo) = SLOT86_AUTHORED_PARSE_MEMO.lock() {
+        memo.insert_success(key, shader);
+    }
+}
+
+/// Runs the authored parse unless this exact `(stage, blob)` already
+/// has a remembered outcome: a failure returns a synthesized `Err`
+/// (see the cache comment above for why that is transparent) and a
+/// success returns the memoized owned clone instead of re-parsing.
 fn slot86_console_shader_parse_memoized<'a>(
     blob: &'a [u8],
     expected: crate::cci::ShaderStage,
@@ -372,14 +477,24 @@ fn slot86_console_shader_parse_memoized_with_key<'a>(
         crate::cci::ShaderStage,
     ) -> Result<crate::cci::ConsoleShader<'a>, crate::cci::CciError>,
 ) -> Result<crate::cci::ConsoleShader<'a>, crate::cci::CciError> {
-    if slot86_authored_parse_failure_contains(key) {
-        return Err(crate::cci::CciError::Unsupported(
-            "authored parse failed for identical (stage, blob); memoized failure",
-        ));
+    match slot86_authored_parse_memo_get(key) {
+        Some(Slot86AuthoredParse::Failed) => {
+            return Err(crate::cci::CciError::Unsupported(
+                "authored parse failed for identical (stage, blob); memoized failure",
+            ));
+        }
+        // The memo owns its bytes, so the `'static` shader coerces to
+        // the caller's blob lifetime.
+        Some(Slot86AuthoredParse::Parsed(shader)) => return Ok(*shader),
+        None => {}
     }
     let result = parse(blob, expected);
-    if result.is_err() {
-        slot86_authored_parse_remember_failure(key.to_vec());
+    match &result {
+        Ok(shader) => {
+            let owned = slot86_console_shader_into_owned(shader.clone());
+            slot86_authored_parse_remember_success(key.to_vec(), owned);
+        }
+        Err(_) => slot86_authored_parse_remember_failure(key.to_vec()),
     }
     result
 }
@@ -1097,6 +1212,23 @@ fn slot86_code_digest(code: &[u8]) -> Vec<u8> {
     crate::graphics::graphics_cache_digest(code)
 }
 
+// Consecutive state variants can share either linked stage. A weak hint
+// keeps no shader bytes alive and requires no cross-thread cache lock.
+thread_local! {
+    static SLOT86_LAST_SNAPSHOT: std::cell::RefCell<std::sync::Weak<Slot86DeferredRetrySnapshot>> =
+        const { std::cell::RefCell::new(std::sync::Weak::new()) };
+}
+
+fn slot86_matching_digests(vertex: &[u8], pixel: &[u8]) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+    let Some(last) = SLOT86_LAST_SNAPSHOT.with_borrow(std::sync::Weak::upgrade) else {
+        return (None, None);
+    };
+    (
+        (last.vertex_code.as_slice() == vertex).then(|| last.vertex_code_digest.clone()),
+        (last.pixel_code.as_slice() == pixel).then(|| last.pixel_code_digest.clone()),
+    )
+}
+
 fn slot86_pso_cache_u32(key: &mut Vec<u8>, value: u32) {
     key.extend_from_slice(&value.to_le_bytes());
 }
@@ -1274,6 +1406,27 @@ fn slot86_pso_cache_records_bytes(numeric: &[crate::cci::PhoenixV3Program]) -> V
         slot86_pso_cache_record(&mut key, &program.record);
     }
     key
+}
+
+/// Keep the single-program extraction alive even if another creation evicts it.
+/// The admitted length is local to this attempt, just like Vec::truncate.
+struct Slot86AdmittedProgram {
+    programs: Arc<[crate::cci::PhoenixV3Program]>,
+    len: usize,
+}
+
+impl Slot86AdmittedProgram {
+    fn code(&self) -> &[u8] {
+        let code = &self.programs[0].code;
+        &code[..self.len.min(code.len())]
+    }
+}
+
+fn slot86_record_only(program: &crate::cci::PhoenixV3Program) -> crate::cci::PhoenixV3Program {
+    crate::cci::PhoenixV3Program {
+        record: program.record.clone(),
+        code: Vec::new(),
+    }
 }
 
 /// Exact content key for the native creation selected below, or `None`
@@ -1972,8 +2125,8 @@ static SLOT86_PARKED_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 struct Slot86DeferredRetrySnapshot {
     device_ptr: u64,
     dev_handle: GraphicsHandle,
-    vertex_code: Vec<u8>,
-    pixel_code: Vec<u8>,
+    vertex_code: Arc<Vec<u8>>,
+    pixel_code: Arc<Vec<u8>>,
     spec: crate::graphics_pipeline::PipelineSpec,
     numeric: Vec<crate::cci::PhoenixV3Program>,
     v36_root: Option<GraphicsHandle>,
@@ -2410,7 +2563,7 @@ fn slot86_register_deferred_refused(objects: &Mutex<Objects>, pipeline: u64, rea
             return;
         };
         let key = slot86_deferred_retry_key(objects, pipeline);
-        if retries.contains_key(&key) || retries.len() < SLOT86_DEFERRED_RETRY_MAX {
+        if retries.len() < SLOT86_DEFERRED_RETRY_MAX || retries.contains_key(&key) {
             retries
                 .insert(
                     key,
@@ -2622,6 +2775,43 @@ struct Slot86SnapshotParts<'a> {
     pixel_code_digest: &'a [u8],
 }
 
+// Distinct pipeline states often retain the same linked stage. Index live
+// copies by the already computed code digest. Weak<Vec<_>> lets the byte
+// buffer go with the last snapshot, even if its slot is never reused.
+// Keep a small set per bucket so alternating stages with the same index
+// can both stay shared. The most recently used entry is checked first.
+type Slot86CodeBucket = [std::sync::Weak<Vec<u8>>; 4];
+
+fn slot86_shared_code(code: &[u8], digest: &[u8]) -> Arc<Vec<u8>> {
+    const SLOTS: usize = 4096;
+    static INDEX: [Mutex<Slot86CodeBucket>; SLOTS] =
+        [const { Mutex::new([const { std::sync::Weak::new() }; 4]) }; SLOTS];
+    let [a, b, ..] = digest else {
+        return Arc::new(code.to_vec());
+    };
+    let index = usize::from(u16::from_le_bytes([*a, *b])) % SLOTS;
+    let mut slot = INDEX[index].lock().unwrap_or_else(|e| e.into_inner());
+    slot86_reuse_bucket(&mut slot, code)
+}
+
+fn slot86_reuse_bucket(bucket: &mut Slot86CodeBucket, code: &[u8]) -> Arc<Vec<u8>> {
+    let mut replace = bucket.len() - 1;
+    for i in 0..bucket.len() {
+        match bucket[i].upgrade() {
+            Some(existing) if existing.as_slice() == code => {
+                bucket[..=i].rotate_right(1);
+                return existing;
+            }
+            None => replace = replace.min(i),
+            _ => {}
+        }
+    }
+    let owned = Arc::new(code.to_vec());
+    bucket[..=replace].rotate_right(1);
+    bucket[0] = Arc::downgrade(&owned);
+    owned
+}
+
 /// Materializes the owned snapshot from borrowed parts, computing the
 /// used digest and the (memoized) lasting class outside any lock.
 /// Returns the snapshot with both values; the caller decides whether
@@ -2644,8 +2834,8 @@ fn slot86_build_snapshot(
     let snapshot = Arc::new(Slot86DeferredRetrySnapshot {
         device_ptr: parts.device_ptr,
         dev_handle: parts.dev_handle,
-        vertex_code: parts.vertex_code.to_vec(),
-        pixel_code: parts.pixel_code.to_vec(),
+        vertex_code: slot86_shared_code(parts.vertex_code, parts.vertex_code_digest),
+        pixel_code: slot86_shared_code(parts.pixel_code, parts.pixel_code_digest),
         spec: parts.spec.clone(),
         // Snapshot retention: retry compile and used-identity read
         // only `record`; the extracted `code` bytes are a third live
@@ -2653,14 +2843,7 @@ fn slot86_build_snapshot(
         // the sharing map. Build each retained program with an empty
         // code vec instead of cloning the code and dropping it, so
         // the build copies the census record only.
-        numeric: parts
-            .numeric
-            .iter()
-            .map(|program| crate::cci::PhoenixV3Program {
-                record: program.record.clone(),
-                code: Vec::new(),
-            })
-            .collect(),
+        numeric: parts.numeric.iter().map(slot86_record_only).collect(),
         v36_root: parts.v36_root,
         depth_stencil: parts.depth_stencil,
         cache_key: parts.cache_key.cloned(),
@@ -2672,6 +2855,7 @@ fn slot86_build_snapshot(
         lasting_key: parts.pixel_digest.map(|digest| digest.to_vec()),
         screen: parts.screen,
     });
+    SLOT86_LAST_SNAPSHOT.set(Arc::downgrade(&snapshot));
     (snapshot, used_digest, lasting)
 }
 
@@ -2740,15 +2924,13 @@ fn slot86_register_deferred_retry(
                     // retry entries and in-flight prewarm jobs keep
                     // their own clones and compile unaffected.
                     const SLOT86_SHARING_MAX: usize = 8192;
-                    if !sharing.contains_key(cache_key) {
-                        while sharing.len() >= SLOT86_SHARING_MAX {
-                            sharing.pop_lru();
-                        }
-                    }
                     if let Some(existing) = sharing.get_mut(cache_key) {
                         existing.deferred = Some(pipeline);
                         Arc::clone(&existing.snapshot)
                     } else {
+                        while sharing.len() >= SLOT86_SHARING_MAX {
+                            sharing.pop_lru();
+                        }
                         let snapshot = Arc::clone(&built);
                         sharing.insert(
                             cache_key.clone(),
@@ -2788,7 +2970,7 @@ fn slot86_register_deferred_retry(
             return;
         };
         let key = slot86_deferred_retry_key(objects, pipeline);
-        if retries.contains_key(&key) || retries.len() < SLOT86_DEFERRED_RETRY_MAX {
+        if retries.len() < SLOT86_DEFERRED_RETRY_MAX || retries.contains_key(&key) {
             let value = shared.clone();
             let orphaned = retries
                 .insert(
@@ -2815,7 +2997,9 @@ fn slot86_register_deferred_retry(
     if let Some(handle) = recorded.1 {
         slot86_destroy_parked_handle(graphics, handle);
     }
-    if recorded.0 {
+    // Lazy and terminal registrations never enqueue here. Skip the
+    // used-pipeline list lock and first-use file load for those entries.
+    if recorded.0 && !terminal && !slot86_lazy_pso_compile() {
         // SLOT86_PREWARM_POOL: queue this snapshot for background
         // compilation now, at creation, instead of leaving the whole
         // compile to whichever bind first asks for the pipeline on the
@@ -2842,7 +3026,7 @@ fn slot86_register_deferred_retry(
         // its retry entry and is enqueued on the priority lane by its
         // first bind (`slot86_retry_deferred_on_bind`), exactly like a
         // shed enqueue.
-        if !terminal && (priority || !slot86_prewarm_used_only()) {
+        if priority || !slot86_prewarm_used_only() {
             slot86_prewarm_try_enqueue(objects, pipeline, shared, graphics, priority, false);
         }
     }
@@ -2882,9 +3066,13 @@ fn slot86_register_deferred_retry(
 // `XENORA_PSO_PREWARM=0` disables the list with the pool: nothing is
 // loaded, checked, recorded, or written.
 const SLOT86_USED_PIPELINES_MAX: usize = 8192;
+const SLOT86_FIRST_BINDS_MAX: usize = 128;
 const SLOT86_USED_PIPELINES_FILE: &str = "pso-used-pipelines.txt";
 
 struct Slot86UsedPipelines {
+    // Keep last run's startup order stable while recording this run.
+    previous_first: VecDeque<[u8; 32]>,
+    first: VecDeque<[u8; 32]>,
     /// Most-recent-first order; the persisted file order.
     order: VecDeque<[u8; 32]>,
     set: std::collections::BTreeSet<[u8; 32]>,
@@ -2899,6 +3087,8 @@ struct Slot86UsedPipelines {
 }
 
 static SLOT86_USED_PIPELINES: Mutex<Slot86UsedPipelines> = Mutex::new(Slot86UsedPipelines {
+    previous_first: VecDeque::new(),
+    first: VecDeque::new(),
     order: VecDeque::new(),
     set: std::collections::BTreeSet::new(),
     loaded: false,
@@ -2940,6 +3130,8 @@ fn slot86_used_parse_hex(line: &str) -> Option<[u8; 32]> {
 impl Slot86UsedPipelines {
     fn new() -> Self {
         Self {
+            previous_first: VecDeque::new(),
+            first: VecDeque::new(),
             order: VecDeque::new(),
             set: std::collections::BTreeSet::new(),
             loaded: false,
@@ -2953,9 +3145,13 @@ impl Slot86UsedPipelines {
     /// the least-recent entry past the cap when new). Returns whether
     /// the order changed, i.e. whether the file needs a rewrite.
     fn note(&mut self, digest: [u8; 32]) -> bool {
+        let early = self.first.len() < SLOT86_FIRST_BINDS_MAX && !self.first.contains(&digest);
+        if early {
+            self.first.push_back(digest);
+        }
         if self.set.contains(&digest) {
             if self.order.front() == Some(&digest) {
-                return false;
+                return early;
             }
             if let Some(at) = self.order.iter().position(|held| *held == digest) {
                 self.order.remove(at);
@@ -3001,7 +3197,12 @@ fn slot86_used_pipelines_path() -> Option<std::path::PathBuf> {
     }
 }
 
+#[cfg(test)]
 fn slot86_used_load(path: &std::path::Path) -> VecDeque<[u8; 32]> {
+    slot86_load_hints(path, &mut VecDeque::new())
+}
+
+fn slot86_load_hints(path: &std::path::Path, first: &mut VecDeque<[u8; 32]>) -> VecDeque<[u8; 32]> {
     use std::io::BufRead as _;
     let mut order = VecDeque::new();
     let Ok(file) = std::fs::File::open(path) else {
@@ -3010,11 +3211,18 @@ fn slot86_used_load(path: &std::path::Path) -> VecDeque<[u8; 32]> {
     let mut seen = std::collections::BTreeSet::new();
     // The file is most-recent-first and we only ever write the capped
     // list, so scanning is bounded well past the cap for stray lines.
-    for line in std::io::BufReader::new(file)
+    for line in std::io::BufReader::new(std::io::Read::take(file, 1 << 20))
         .lines()
         .take(SLOT86_USED_PIPELINES_MAX * 2)
     {
         let Ok(line) = line else { break };
+        if let Some(hex) = line.strip_prefix("# first ")
+            && first.len() < SLOT86_FIRST_BINDS_MAX
+            && let Some(digest) = slot86_used_parse_hex(hex)
+            && !first.contains(&digest)
+        {
+            first.push_back(digest);
+        }
         let Some(digest) = slot86_used_parse_hex(line.trim()) else {
             continue;
         };
@@ -3028,7 +3236,7 @@ fn slot86_used_load(path: &std::path::Path) -> VecDeque<[u8; 32]> {
     order
 }
 
-fn slot86_used_save(path: &std::path::Path, order: &VecDeque<[u8; 32]>) -> std::io::Result<()> {
+fn slot86_used_save(path: &std::path::Path, order: &VecDeque<[u8; 32]>, first: &VecDeque<[u8;32]>) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
@@ -3036,6 +3244,12 @@ fn slot86_used_save(path: &std::path::Path, order: &VecDeque<[u8; 32]>) -> std::
     }
     let mut text = String::with_capacity(order.len() * 65 + 128);
     text.push_str("# pso used pipelines v2: BLAKE3(used identity) hex, most-recent-first\n");
+    // Older readers skip comments. Publish both lists in one atomic rename.
+    for digest in first {
+        text.push_str("# first ");
+        text.push_str(&slot86_used_hex(digest));
+        text.push('\n');
+    }
     for digest in order {
         text.push_str(&slot86_used_hex(digest));
         text.push('\n');
@@ -3056,7 +3270,7 @@ fn slot86_used_ensure_loaded(used: &mut Slot86UsedPipelines) {
     let Some(path) = slot86_used_pipelines_path() else {
         return;
     };
-    for digest in slot86_used_load(&path) {
+    for digest in slot86_load_hints(&path, &mut used.previous_first) {
         if used.set.insert(digest) {
             used.order.push_back(digest);
         }
@@ -3115,21 +3329,20 @@ fn slot86_used_pipelines_contains_digest(digest: &[u8; 32]) -> bool {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     slot86_used_ensure_loaded(&mut used);
-    used.set.contains(digest)
+    used.set.contains(digest) || used.previous_first.contains(digest)
 }
 
 /// Position of `digest` in a most-recent-first used list: `0` is the most
 /// recently bound pipeline. Pure so the priority-lane ordering test can
 /// pin it against a synthetic list. `None` (absent) is the common case for
-/// pipelines this run has never bound and keeps the lane FIFO.
+/// pipelines this run has never bound.
 fn slot86_used_rank_in(order: &VecDeque<[u8; 32]>, digest: &[u8; 32]) -> Option<usize> {
     order.iter().position(|held| held == digest)
 }
 
 /// [`slot86_used_rank_in`] over the process-wide list, loading the
 /// persisted file on first use. A missing or unreadable file leaves the
-/// list empty, so every digest ranks `None` and the priority lane keeps
-/// its previous FIFO order.
+/// list empty. Startup binds precede the recency list.
 fn slot86_used_rank(digest: &[u8; 32]) -> Option<usize> {
     if !slot86_prewarm_enabled() {
         return None;
@@ -3138,7 +3351,15 @@ fn slot86_used_rank(digest: &[u8; 32]) -> Option<usize> {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     slot86_used_ensure_loaded(&mut used);
-    slot86_used_rank_in(&used.order, digest)
+    used.rank(digest)
+}
+
+impl Slot86UsedPipelines {
+    fn rank(&self, digest: &[u8; 32]) -> Option<usize> {
+        slot86_used_rank_in(&self.previous_first, digest).or_else(|| {
+            slot86_used_rank_in(&self.order, digest).map(|rank| self.previous_first.len() + rank)
+        })
+    }
 }
 
 /// Whether the throttled writer should flush at `now`: at least 64
@@ -3169,7 +3390,7 @@ fn slot86_flush_used_to(used: &mut Slot86UsedPipelines, path: &std::path::Path) 
     if used.unsaved == 0 {
         return false;
     }
-    if slot86_used_save(path, &used.order).is_ok() {
+    if slot86_used_save(path, &used.order, &used.first).is_ok() {
         used.unsaved = 0;
         used.last_save = Some(Instant::now());
         used.first_unsaved_at = None;
@@ -3324,7 +3545,7 @@ fn slot86_note_used_digest(digest: [u8; 32]) {
 // bind-requested enqueues shed, so deferred binds drop loudly and
 // retry at later binds instead of ever compiling on the guest thread.
 //
-// Priority lanes: the queue is three FIFO lanes popped in order
+// Priority lanes: the queue is three lanes popped in order
 // bind-waited, priority (used-hint), creation-only. Jobs for pipelines
 // already requested at bind (the waiting loop in `dxil.rs` re-enters
 // `slot86_retry_deferred_on_bind`, which promotes its still-queued job to
@@ -3427,10 +3648,9 @@ struct Slot86PrewarmJob {
     key: Slot86DeferredRetryKey,
     snapshot: Arc<Slot86DeferredRetrySnapshot>,
     graphics: Arc<Mutex<crate::graphics::GraphicsContext>>,
-    /// Index of the snapshot's used digest in the most-recent-first
-    /// persisted used list at enqueue time (`None` when absent, which
-    /// includes a missing/unreadable list file). Only the priority lane
-    /// orders by it; other lanes leave it `None` or ignore it.
+    /// Startup or recency rank at enqueue time (`None` when absent, which
+    /// includes a missing/unreadable list file). Orders priority work
+    /// and the speculative tail of the screen lane.
     used_rank: Option<usize>,
 }
 
@@ -3463,8 +3683,25 @@ impl Slot86PrewarmScratch {
     }
 }
 
+// Only speculative jobs use byte count as a compile-cost estimate. Keep
+// bind order and persisted use rank independent of shader size.
+fn slot86_push_largest_first<T>(queue: &mut VecDeque<T>, job: T, bytes: impl Fn(&T) -> usize) {
+    let size = bytes(&job);
+    let at = queue.partition_point(|queued| bytes(queued) >= size);
+    queue.insert(at, job);
+}
+
+#[test]
+fn speculative_prebuild_preserves_fifo_for_equal_sizes() {
+    let mut queue = VecDeque::new();
+    for job in [(3, 'a'), (1, 'b'), (3, 'c'), (5, 'd')] {
+        slot86_push_largest_first(&mut queue, job, |job| job.0);
+    }
+    assert_eq!(queue, [(5, 'd'), (3, 'a'), (3, 'c'), (1, 'b')]);
+}
+
 struct Slot86PrewarmInner {
-    /// Creation-only prewarm jobs, FIFO.
+    /// Creation-only prewarm jobs, largest combined shader size first.
     queue: VecDeque<Slot86PrewarmJob>,
     /// Bind-requested jobs: a bind is blocked on these right now (the
     /// waiting loop in `dxil.rs`), FIFO in bind order. Popped before
@@ -3473,12 +3710,11 @@ struct Slot86PrewarmInner {
     /// only be a speculative used-pipeline hint.
     bind_queue: VecDeque<Slot86PrewarmJob>,
     /// Used-pipeline hint and other bind-requested jobs, ordered by the
-    /// persisted used list's recency (most recently bound first; ties and
-    /// unranked jobs keep FIFO), popped after `bind_queue`.
+    /// persisted startup and recency ranks, then largest first.
     priority_queue: VecDeque<Slot86PrewarmJob>,
     /// Prefix of the screen queue promoted by live binds, in bind order.
     screen_requested: usize,
-    /// Screen-class jobs, FIFO within each priority class. Only the
+    /// Screen-class jobs, live binds first, then by used rank. Only the
     /// dedicated screen worker pops this lane (see
     /// `slot86_prewarm_pop_screen`); the UTILITY workers never do.
     screen_queue: VecDeque<Slot86PrewarmJob>,
@@ -3541,13 +3777,7 @@ fn slot86_prewarm_next_lane(
     }
 }
 
-/// Whether an already-queued priority job should be served after a newly
-/// enqueued job of `rank`. Lower rank is more recently used, so a ranked
-/// newcomer passes every queued job with a worse rank; an unranked queued
-/// job (no persisted hint) yields to any ranked job; equal ranks keep FIFO
-/// (the queued job stays ahead), and an unranked newcomer goes last. With
-/// no used list every rank is `None`, so nothing ever yields and the lane
-/// is exactly the previous FIFO.
+/// Lower startup/recency rank wins. Equal ranks defer to the size estimate.
 fn slot86_priority_yields(queued_rank: Option<usize>, rank: Option<usize>) -> bool {
     match (queued_rank, rank) {
         (Some(queued_rank), Some(rank)) => queued_rank > rank,
@@ -3556,17 +3786,22 @@ fn slot86_priority_yields(queued_rank: Option<usize>, rank: Option<usize>) -> bo
     }
 }
 
-/// Inserts `job` into the used-hint priority lane at its used-list recency
-/// position (see [`slot86_priority_yields`]) instead of the lane's tail.
+impl Slot86PrewarmJob {
+    fn weight(&self) -> usize {
+        self.snapshot.vertex_code.len().saturating_add(self.snapshot.pixel_code.len())
+    }
+
+    fn yields_to(&self, other: &Self) -> bool {
+        slot86_priority_yields(self.used_rank, other.used_rank)
+            || (self.used_rank == other.used_rank && self.weight() < other.weight())
+    }
+}
+
 fn slot86_priority_push(
     queue: &mut VecDeque<Slot86PrewarmJob>,
     job: Slot86PrewarmJob,
-    rank: Option<usize>,
 ) {
-    let at = queue
-        .iter()
-        .position(|queued| slot86_priority_yields(queued.used_rank, rank))
-        .unwrap_or(queue.len());
+    let at = queue.partition_point(|queued| !queued.yields_to(&job));
     queue.insert(at, job);
 }
 
@@ -3591,6 +3826,22 @@ fn slot86_prewarm_pop_front(inner: &mut Slot86PrewarmInner) -> Option<(Slot86Pre
     Some((job, prioritized))
 }
 
+fn slot86_push_screen(inner: &mut Slot86PrewarmInner, job: Slot86PrewarmJob, bind: bool) {
+    if bind {
+        inner.screen_queue.insert(inner.screen_requested, job);
+        inner.screen_requested += 1;
+    } else {
+        let at = inner
+            .screen_queue
+            .iter()
+            .enumerate()
+            .skip(inner.screen_requested)
+            .find(|(_, queued)| queued.yields_to(&job))
+            .map_or(inner.screen_queue.len(), |(at, _)| at);
+        inner.screen_queue.insert(at, job);
+    }
+}
+
 /// Pops the next screen-lane job (dedicated worker only).
 fn slot86_prewarm_pop_screen(inner: &mut Slot86PrewarmInner) -> Option<Slot86PrewarmJob> {
     let job = inner.screen_queue.pop_front()?;
@@ -3603,7 +3854,7 @@ fn slot86_promote_screen(inner: &mut Slot86PrewarmInner, key: &Slot86DeferredRet
         return false;
     };
     if at >= inner.screen_requested {
-        // Keep earlier binds ahead and preserve creation order in the remaining tail.
+        // Keep earlier binds ahead and preserve rank order in the remaining tail.
         if at != inner.screen_requested {
             let job = inner.screen_queue.remove(at).expect("position found above");
             inner.screen_queue.insert(inner.screen_requested, job);
@@ -3676,6 +3927,64 @@ fn slot86_prewarm_enabled() -> bool {
     *ENABLED.get_or_init(|| !std::env::var_os("XENORA_PSO_PREWARM").is_some_and(|v| v == "0"))
 }
 
+// Prime only the existing exact-content parser memos. Guest registration
+// still supplies both stages, state, and all pair-wise admission checks.
+fn slot86_prime_shader(blob: &[u8]) -> bool {
+    use crate::cci::ShaderStage::{Pixel, Vertex};
+    for stage in [Vertex, Pixel] {
+        if let Ok(shader) = crate::cci::ConsoleShader::parse(blob, stage) {
+            slot86_authored_parse_remember_success(
+                slot86_stage_blob_digest(stage, blob),
+                slot86_console_shader_into_owned(shader),
+            );
+            return true;
+        }
+        if let Ok(programs) = crate::cci::phoenix_v3_extract_numeric_programs(blob, stage)
+            && programs.len() == 1
+        {
+            let key = slot86_stage_blob_digest(stage, blob);
+            slot86_authored_parse_remember_failure(key.clone());
+            slot86_numeric_cache_put(key, Ok(Arc::from(programs)));
+            return true;
+        }
+    }
+    false
+}
+
+fn slot86_start_discovery() {
+    static STARTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    STARTED.get_or_init(|| {
+        if cfg!(test) || !slot86_prewarm_enabled() {
+            return;
+        }
+        let Some(path) = std::env::var_os("XENORA_SHADER_ARCHIVE").map(std::path::PathBuf::from) else {
+            return;
+        };
+        if !path.is_absolute() {
+            eprintln!("[SLOT86] XENORA_SHADER_ARCHIVE requires an absolute path");
+            return;
+        }
+        let spawned = std::thread::Builder::new().name("xenora-shader-discovery".into()).spawn(move || {
+            crate::tasks::apply_host_qos(crate::tasks::QOS_CLASS_UTILITY);
+            if !path.is_file() {
+                eprintln!("[SLOT86] shader archive must be a regular file");
+                return;
+            }
+            let result = std::fs::File::open(path).and_then(|file| {
+                let size = file.metadata()?.len();
+                discover_shader_containers(std::io::Read::take(file, size), slot86_prime_shader)
+            });
+            match result {
+                Ok(index) => eprintln!("[SLOT86] archive unique shader hints={}", index.len()),
+                Err(error) => eprintln!("[SLOT86] shader archive scan failed: {error}"),
+            }
+        });
+        if let Err(error) = spawned {
+            eprintln!("[SLOT86] shader discovery worker failed: {error}");
+        }
+    });
+}
+
 fn slot86_prewarm_ensure_pool() {
     SLOT86_PREWARM_STARTED.get_or_init(|| {
         for _ in 0..slot86_prewarm_worker_count() {
@@ -3746,9 +4055,8 @@ fn slot86_prewarm_try_enqueue(
     let priority = priority || snapshot.screen;
     // Recency of this pipeline in the persisted used list, resolved
     // before the pool lock so the used-list lock is never nested inside
-    // it. Only the priority lane orders by it; a missing list yields
-    // `None` and the lane stays FIFO.
-    let priority_rank = if priority && !screen_lane && !bind_waited {
+    // it. With no hints, speculative work runs largest first.
+    let priority_rank = if priority && !bind_waited {
         slot86_used_rank(&snapshot.used_digest)
     } else {
         None
@@ -3862,13 +4170,13 @@ fn slot86_prewarm_try_enqueue(
         used_rank: priority_rank,
     };
     if screen_lane {
-        inner.screen_queue.push_back(job);
+        slot86_push_screen(&mut inner, job, bind_waited);
     } else if bind_waited {
         inner.bind_queue.push_back(job);
     } else if priority {
-        slot86_priority_push(&mut inner.priority_queue, job, priority_rank);
+        slot86_priority_push(&mut inner.priority_queue, job);
     } else {
-        inner.queue.push_back(job);
+        slot86_push_largest_first(&mut inner.queue, job, Slot86PrewarmJob::weight);
     }
     drop(inner);
     if screen_lane {
@@ -5053,6 +5361,7 @@ fn slot86_create_pipeline_state(
         return slot86_early_memo_remember_deferred(&early_key, a.r9, m, result, None, None);
     }
 
+    slot86_start_discovery();
     let mut shaders = Vec::new();
     for (slot, expected) in [
         (
@@ -5108,19 +5417,24 @@ fn slot86_create_pipeline_state(
 
     let mut console = Vec::new();
     let mut rejected = false;
-    let mut numeric = Vec::new();
+    let mut admitted = Vec::new();
     // One `(stage, blob)` SHA-256 per stage container, computed here
     // and shared by the authored-parse memo, the numeric cache, and
     // (for the pixel stage) the lasting memo key -- replacing the two
     // copy-then-hash passes both caches used to pay per stage.
-    let mut shader_digests: Vec<Vec<u8>> = Vec::with_capacity(shaders.len());
+    let mut pixel_container_digest = None;
     for (expected, blob) in &shaders {
         let digest = slot86_stage_blob_digest(*expected, blob);
-        shader_digests.push(digest.clone());
+        // Numeric admission can continue directly to the next stage.
+        let digest = if matches!(expected, crate::cci::ShaderStage::Pixel) {
+            pixel_container_digest.insert(digest).as_slice()
+        } else {
+            digest.as_slice()
+        };
         match slot86_console_shader_parse_memoized_with_key(
             blob,
             *expected,
-            &digest,
+            digest,
             crate::cci::ConsoleShader::parse,
         ) {
             Ok(parsed) => {
@@ -5139,9 +5453,9 @@ fn slot86_create_pipeline_state(
             Err(error) => {
                 // PHOENIX_V42_SLOT86_RESOURCE: failure of the authored parser
                 // is not a container rejection if numeric ingestion succeeds.
-                match slot86_extract_numeric_cached_with_key(blob, *expected, &digest) {
-                    Ok(mut programs) if programs.len() == 1 => {
-                        let mut program = programs.pop().unwrap();
+                match slot86_extract_numeric_cached_with_key(blob, *expected, digest) {
+                    Ok(programs) if programs.len() == 1 => {
+                        let program = &programs[0];
                         // PHOENIX_V70_SLOT86_CAPTURE: record the numeric program
                         // exactly as the compiler will see it (pre-relocation,
                         // pre-fetch-link), deduplicated by content hash.
@@ -5167,7 +5481,8 @@ fn slot86_create_pipeline_state(
                                     program.record.resource_count
                                 );
                             }
-                            numeric.push(program);
+                            let len = program.code.len();
+                            admitted.push(Slot86AdmittedProgram { programs, len });
                             continue;
                         }
                         if program.record.roots.iter().all(|r| r.kind == 1)
@@ -5179,7 +5494,6 @@ fn slot86_create_pipeline_state(
                             ) {
                                 Ok(code) => {
                                     let len = code.len();
-                                    program.code.truncate(len);
                                     if trace {
                                         eprintln!(
                                             "[PHOENIX-V33B-PSO] stage={} wave32={} admitted bounded graphics code bytes={len}; pipeline not yet compiled",
@@ -5187,7 +5501,7 @@ fn slot86_create_pipeline_state(
                                             program.record.wave32
                                         );
                                     }
-                                    numeric.push(program);
+                                    admitted.push(Slot86AdmittedProgram { programs, len });
                                     continue;
                                 }
                                 Err(reason) => {
@@ -5255,9 +5569,9 @@ fn slot86_create_pipeline_state(
         return slot86_early_memo_remember_deferred(&early_key, a.r9, m, result, None, None);
     }
     // Authored and numeric inputs must not silently mix different ABIs.
-    let (vertex_code, pixel_code) = if numeric.len() == 2 && console.is_empty() {
-        (numeric[0].code.as_slice(), numeric[1].code.as_slice())
-    } else if console.len() == 2 && numeric.is_empty() {
+    let (vertex_code, pixel_code) = if admitted.len() == 2 && console.is_empty() {
+        (admitted[0].code(), admitted[1].code())
+    } else if console.len() == 2 && admitted.is_empty() {
         let (Some(v), Some(p)) = (
             console[0].code(crate::cci::ShaderStage::Vertex),
             console[1].code(crate::cci::ShaderStage::Pixel),
@@ -5453,6 +5767,14 @@ fn slot86_create_pipeline_state(
                 .root_signature_has_srv_and_sampler(root_handle);
         }
     }
+    let records = match admitted.as_slice() {
+        [vertex, pixel] => Some([
+            slot86_record_only(&vertex.programs[0]),
+            slot86_record_only(&pixel.programs[0]),
+        ]),
+        _ => None,
+    };
+    let numeric: &[_] = records.as_ref().map_or(&[], |pair| pair.as_slice());
     let v36_pair = numeric.len() == 2 && numeric.iter().all(|p| !p.record.wave32);
     let texture_bindings = if !v36_pair && root_has_srv_sampler && user_sgprs.unwrap_or(0) == 0 {
         vec![xenora_shader::TextureBinding {
@@ -5659,28 +5981,25 @@ fn slot86_create_pipeline_state(
         (Some(depth), Some(stencil)) => Some((depth, stencil)),
         _ => None,
     };
-    // One SHA-256 pass per derived code, shared by both content keys
+    // At most one SHA-256 pass per derived code, shared by both content keys
     // and the used identity (key version 2; see
     // `SLOT86_PSO_KEY_VERSION`), plus the pixel container's
     // ingestion-loop stage digest as the lasting memo key.
-    let vertex_code_digest = slot86_code_digest(vertex_code);
-    let pixel_code_digest = slot86_code_digest(pixel_code);
-    let pixel_digest: Option<&[u8]> = shaders
-        .iter()
-        .position(|(stage, _)| matches!(stage, crate::cci::ShaderStage::Pixel))
-        .and_then(|index| shader_digests.get(index))
-        .map(|digest| digest.as_slice());
+    let (vertex_hint, pixel_hint) = slot86_matching_digests(vertex_code, pixel_code);
+    let vertex_code_digest = vertex_hint.unwrap_or_else(|| slot86_code_digest(vertex_code));
+    let pixel_code_digest = pixel_hint.unwrap_or_else(|| slot86_code_digest(pixel_code));
+    let pixel_digest = pixel_container_digest.as_deref();
     // Encode the spec and census records once: the pipeline cache key
     // and the used-pipelines identity below both consume these exact
     // bytes, and each used to re-encode them independently.
     let spec_bytes = slot86_pso_cache_spec_bytes(&spec);
-    let records_bytes = slot86_pso_cache_records_bytes(&numeric);
+    let records_bytes = slot86_pso_cache_records_bytes(numeric);
     let pipeline_cache_key = slot86_pipeline_cache_key(
         std::ptr::addr_of!(*state) as usize,
         dev_handle,
         &vertex_code_digest,
         &pixel_code_digest,
-        &numeric,
+        numeric,
         &spec_bytes,
         &records_bytes,
         v36_root_signature,
@@ -5809,7 +6128,7 @@ fn slot86_create_pipeline_state(
                 vertex_code,
                 pixel_code,
                 spec: &spec,
-                numeric: &numeric,
+                numeric,
                 v36_root: v36_root_signature,
                 depth_stencil: pipeline_depth_stencil,
                 spec_bytes: &spec_bytes,
@@ -6035,7 +6354,7 @@ fn slot86_create_pipeline_state(
                 vertex_code,
                 pixel_code,
                 spec: &spec,
-                numeric: &numeric,
+                numeric,
                 v36_root: v36_root_signature,
                 depth_stencil: pipeline_depth_stencil,
                 spec_bytes: &spec_bytes,
@@ -6197,6 +6516,53 @@ mod pso_tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use xenora_shader::{Architecture, CompileError, GraphicsAbi};
 
+    #[test]
+    fn pso_shared_code_checks_collisions_and_releases_unused_bytes() {
+        let mut slot = Slot86CodeBucket::default();
+        let first = slot86_reuse_bucket(&mut slot, b"abc");
+        let same = slot86_reuse_bucket(&mut slot, b"abc");
+        assert!(Arc::ptr_eq(&first, &same));
+        let different = slot86_reuse_bucket(&mut slot, b"abd");
+        assert_eq!(different.as_slice(), b"abd");
+        assert_eq!(first.as_slice(), b"abc");
+        drop(different);
+        assert!(slot[0].upgrade().is_none());
+        assert_eq!(slot86_reuse_bucket(&mut slot, b"abcd").as_slice(), b"abcd");
+    }
+
+    #[test]
+    fn pso_shared_code_reuses_alternating_collisions_and_expired_slots() {
+        let mut bucket = Slot86CodeBucket::default();
+        let mut live = (0..4)
+            .map(|i| slot86_reuse_bucket(&mut bucket, &[i]))
+            .collect::<Vec<_>>();
+        for _ in 0..8 {
+            for code in &live {
+                assert!(Arc::ptr_eq(code, &slot86_reuse_bucket(&mut bucket, code)));
+            }
+        }
+        drop(live.remove(2));
+        live.push(slot86_reuse_bucket(&mut bucket, &[4]));
+        for code in &live {
+            assert!(Arc::ptr_eq(code, &slot86_reuse_bucket(&mut bucket, code)));
+        }
+    }
+
+    #[test]
+    fn pso_shared_code_eviction_preserves_live_owners() {
+        let mut bucket = Slot86CodeBucket::default();
+        let live = (0..4)
+            .map(|i| slot86_reuse_bucket(&mut bucket, &[i]))
+            .collect::<Vec<_>>();
+        let hot = slot86_reuse_bucket(&mut bucket, &[0]);
+        assert!(Arc::ptr_eq(&live[0], &hot));
+        let fifth = slot86_reuse_bucket(&mut bucket, &[4]);
+        assert_eq!(fifth.as_slice(), &[4]);
+        assert_eq!(live[1].as_slice(), &[1]);
+        assert_eq!(Arc::weak_count(&live[1]), 0);
+        assert!(Arc::ptr_eq(&hot, &slot86_reuse_bucket(&mut bucket, &[0])));
+    }
+
     const VERTEX_CODE: &[u8] = include_bytes!("../../../../../fixtures/rdna2/x9-varying-vs.bin");
     const PIXEL_CODE: &[u8] = include_bytes!("../../../../../fixtures/rdna2/x9-varying-ps.bin");
 
@@ -6305,17 +6671,44 @@ mod pso_tests {
             code: vec![1, 2, 3, 4],
         };
         let key = slot86_numeric_cache_key(crate::cci::ShaderStage::Vertex, b"pso-cache-test-blob");
-        slot86_numeric_cache_put(key.clone(), Ok(vec![program.clone()]));
-        let mut got = slot86_numeric_cache_get(&key)
+        slot86_numeric_cache_put(key.clone(), Ok(Arc::from(vec![program.clone()])));
+        let first = slot86_numeric_cache_get(&key)
             .expect("cache hit")
             .expect("cached Ok");
-        assert_eq!(got, vec![program]);
-        // Callers truncate the returned code (the V33B admission path); the
-        // cached entry must keep the full extraction.
-        got[0].code.truncate(2);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0], program);
+        // Two hits share one allocation: the cache hands out the Arc, not
+        // a deep copy of every program.
+        let second = slot86_numeric_cache_get(&key)
+            .expect("cache hit")
+            .expect("cached Ok");
+        assert!(Arc::ptr_eq(&first, &second), "hits must share the Arc");
+        let bounded = Slot86AdmittedProgram {
+            programs: Arc::clone(&first),
+            len: 2,
+        };
+        let full = Slot86AdmittedProgram {
+            programs: Arc::clone(&second),
+            len: 4,
+        };
+        assert_eq!(bounded.code(), &[1, 2]);
+        assert_eq!(full.code(), &[1, 2, 3, 4]);
+        assert_eq!(bounded.code().as_ptr(), full.code().as_ptr());
+        assert_eq!(
+            slot86_code_digest(bounded.code()),
+            slot86_code_digest(&[1, 2])
+        );
+        assert_eq!(
+            slot86_pso_cache_records_bytes(&[slot86_record_only(&first[0])]),
+            slot86_pso_cache_records_bytes(&first)
+        );
+        // A caller mutating a private clone cannot affect the cache.
+        let mut caller = first[0].clone();
+        caller.code.truncate(2);
         let again = slot86_numeric_cache_get(&key)
             .expect("cache hit")
             .expect("cached Ok");
+        assert!(Arc::ptr_eq(&first, &again));
         assert_eq!(again[0].code, vec![1, 2, 3, 4]);
 
         // The stage is part of the key: the same bytes as a pixel container
@@ -6450,6 +6843,21 @@ mod pso_tests {
             "the snapshot must not re-encode the spec or the records"
         );
         assert_eq!(built.used_digest, used_digest);
+        let mut changed = built.vertex_code.as_ref().clone();
+        changed[0] ^= 1;
+        assert_eq!(
+            slot86_matching_digests(&changed, &built.pixel_code),
+            (None, Some(pdig))
+        );
+        assert_eq!(
+            slot86_matching_digests(&built.vertex_code, &built.pixel_code),
+            (Some(vdig), Some(built.pixel_code_digest.clone()))
+        );
+        drop(built);
+        assert_eq!(
+            slot86_matching_digests(&snapshot.vertex_code, &snapshot.pixel_code),
+            (None, None)
+        );
     }
 
     #[test]
@@ -6759,7 +7167,7 @@ mod pso_tests {
             "sharing hit must reuse the shared snapshot Arc"
         );
         assert_eq!(after.vertex_code, original.vertex_code);
-        assert_ne!(after.vertex_code, poison_vs);
+        assert_ne!(after.vertex_code.as_slice(), poison_vs);
         assert_eq!(after.used_digest, original.used_digest);
         let _ = SLOT86_RETRY_SNAPSHOT_SHARING
             .lock()
@@ -6897,7 +7305,8 @@ mod pso_tests {
         );
         assert_eq!(attempts.get(), 3, "distinct stage must be attempted");
 
-        // Successes borrow the blob and are never memoized.
+        // Successes are memoized too: the borrowed result is stored in an
+        // owned form, so the repeat is served without re-parsing.
         let successes = Rc::new(Cell::new(0usize));
         let succeeding = |attempts: Rc<Cell<usize>>| {
             move |_blob: &[u8], stage: crate::cci::ShaderStage| {
@@ -6929,9 +7338,12 @@ mod pso_tests {
             )
             .is_ok()
         );
-        assert_eq!(successes.get(), 2, "success must be re-parsed per attempt");
-        assert!(!slot86_authored_parse_failure_contains(
-            &slot86_numeric_cache_key(crate::cci::ShaderStage::Vertex, blob_ok)
+        assert_eq!(successes.get(), 1, "success memo hit must skip the parse");
+        let ok_key = slot86_numeric_cache_key(crate::cci::ShaderStage::Vertex, blob_ok);
+        assert!(!slot86_authored_parse_failure_contains(&ok_key));
+        assert!(matches!(
+            slot86_authored_parse_memo_get(&ok_key),
+            Some(Slot86AuthoredParse::Parsed(_))
         ));
 
         // The real parser goes through the same wrapper: garbage
@@ -6965,7 +7377,7 @@ mod pso_tests {
 
         // Entry cap: inserting past the cap evicts the least recently
         // used key, mirroring `slot86_numeric_cache_put`.
-        let mut failures = Slot86AuthoredParseFailures::new();
+        let mut failures = Slot86AuthoredParseMemo::new();
         failures.insert_capped(key(0), 2, usize::MAX);
         failures.insert_capped(key(1), 2, usize::MAX);
         assert_eq!(failures.set.len(), 2);
@@ -6983,7 +7395,7 @@ mod pso_tests {
         assert_eq!(failures.bytes, 64);
 
         // Byte budget binds the same way.
-        let mut budgeted = Slot86AuthoredParseFailures::new();
+        let mut budgeted = Slot86AuthoredParseMemo::new();
         budgeted.insert_capped(key(3), usize::MAX, 40);
         budgeted.insert_capped(key(4), usize::MAX, 40);
         assert!(!budgeted.contains(&key(3)));
@@ -8542,6 +8954,24 @@ mod pso_tests {
         }
         assert_eq!(inner.screen_requested, 0);
 
+        for (ptr, rank, bind) in [
+            (108, None, false),
+            (109, Some(3), false),
+            (110, None, true),
+            (111, Some(0), false),
+            (112, Some(0), false),
+            (113, None, true),
+        ] {
+            let mut job = make_job(ptr);
+            job.used_rank = rank;
+            slot86_push_screen(&mut inner, job, bind);
+        }
+        assert!(slot86_promote_screen(&mut inner, &(0, 109)));
+        for ptr in [110, 113, 109, 111, 112, 108] {
+            assert_eq!(slot86_prewarm_pop_screen(&mut inner).unwrap().key, (0, ptr));
+        }
+        assert_eq!(inner.screen_requested, 0);
+
         // Bind-time promotion moves a still-queued job onto the
         // bind-waited lane, ahead of jobs queued before it.
         let mut inner = Slot86PrewarmInner {
@@ -8602,7 +9032,12 @@ mod pso_tests {
             std::env::temp_dir().join(format!("xenora-pso-used-{}-{unique}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(SLOT86_USED_PIPELINES_FILE);
-        slot86_used_save(&path, &used.order).unwrap();
+        slot86_used_save(&path, &used.order, &used.first).unwrap();
+        let mut loaded = Slot86UsedPipelines::new();
+        loaded.order = slot86_load_hints(&path, &mut loaded.previous_first);
+        assert_eq!(loaded.previous_first, [digest_a, digest_b]);
+        assert_eq!(loaded.rank(&digest_a), Some(0));
+        assert_eq!(loaded.rank(&digest_b), Some(1));
         assert_eq!(
             slot86_used_load(&path),
             used.order,

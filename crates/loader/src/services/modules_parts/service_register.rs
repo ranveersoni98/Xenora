@@ -18,7 +18,7 @@ pub(super) fn register(registry: &mut ImportRegistry, state: &Arc<ServicesState>
             if memory.module_has_runtime_tls(args.rcx) {
                 return notification_state.fail(cpu.gs_base, ERROR_INVALID_PARAMETER, 0);
             }
-            if dynamic.notifying || dynamic.modules[index].phase == ModulePhase::Unloading {
+            if dynamic.notifying != 0 || dynamic.modules[index].phase == ModulePhase::Unloading {
                 return notification_state.fail(cpu.gs_base, ERROR_NOT_SUPPORTED, 0);
             }
             dynamic.modules[index].thread_notifications_disabled = true;

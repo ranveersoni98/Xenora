@@ -302,6 +302,7 @@ fn rtv_method(
             let mut format = 0;
             let mut dimension = 0;
             let mut mapping = 0;
+            let mut buffer_flags = None;
             let mut fields = [0u32; 4];
             let slot = decode_view_heap_slot(&o, state, a.rcx, a.r9);
             let result = (|| -> Result<(), &'static str> {
@@ -346,6 +347,27 @@ fn rtv_method(
                         );
                     }
                     let parsed = read_srv_fields(m, a.r8, dimension, packed)?;
+                    buffer_flags = (dimension == 1).then_some(parsed[4]);
+                    if dimension == 2 && a.rdx != 0 && !packed && format == 41 {
+                        fields.copy_from_slice(&parsed[..4]);
+                        if mapping != 5768 || fields[0] != 0 || !matches!(fields[1], 1 | u32::MAX)
+                            || fields[2] != 0
+                        {
+                            return Err("unsupported R32F Texture1D SRV fields");
+                        }
+                        return placed_r32f_1d_view(&o, state, m, a, a.r9, false);
+                    }
+                    if dimension == 8 && a.rdx != 0 && !packed
+                        && (format == 10 || crate::graphics::tiled_view_block(format).is_some()) {
+                        fields.copy_from_slice(&parsed[..4]);
+                        let clamp = a.r8.checked_add(24).ok_or("volume SRV overflow")?;
+                        if mapping != 5768 || fields[0] != 0 || !matches!(fields[1], 1 | u32::MAX)
+                            || m.read_u32(clamp).map_err(|_| "unreadable volume LOD")? != 0
+                        {
+                            return Err("unsupported volume SRV fields");
+                        }
+                        return placed_volume_view(&o, state, m, a, a.r9, format, None);
+                    }
                     let view_dimension = if packed && dimension == 3 {
                         SrvDimension::Texture2D
                     } else {
@@ -577,14 +599,21 @@ fn rtv_method(
                         // buffer resource; range validated in graphics.
                         // fields[] follows the Xbox SRV layout (first u64,
                         // count, stride) as in the RawSrvX trace.
-                        // PHOENIX_V77_TYPED_BUFFER_SRV: R32_UINT typed view
-                        // (stride zero, element count nonzero) over a placed
-                        // buffer; run 59 witness over the 16-byte UAV buffer.
-                        if format == 42 && fields[3] == 0 && fields[2] != 0 {
+                        // R32_TYPELESS uses four-byte elements only with the RAW flag.
+                        let raw = format == 39;
+                        let element_bytes = if raw {
+                            Some(4)
+                        } else {
+                            crate::graphics::typed_buffer_element_bytes(format)
+                        };
+                        if let Some(stride) = element_bytes {
+                            if fields[3] != 0 || fields[2] == 0 || parsed[4] != u32::from(raw) || mapping != 5768 {
+                                return Err("invalid buffer SRV stride, count, flags or mapping");
+                            }
                             let first_elem = u64::from(fields[0]) | (u64::from(fields[1]) << 32);
                             let offset = first_elem
-                                .checked_mul(4)
-                                .ok_or("typed buffer SRV offset overflow")?;
+                                .checked_mul(stride)
+                                .ok_or("buffer SRV offset overflow")?;
                             let res = o.0.get(&a.rdx).ok_or("unknown SRV resource")?;
                             let info = res
                                 .resource
@@ -594,14 +623,22 @@ fn rtv_method(
                                 return Err("resource belongs to another device");
                             }
                             if info.dimension != ResourceDimension::Buffer {
-                                return Err("typed buffer SRV resource is not a buffer");
+                                return Err("buffer SRV resource is not a buffer");
+                            }
+                            if raw {
+                                return state.graphics.lock().map_err(|_| "graphics lock unavailable")?
+                                    .create_raw_buffer_shader_resource_view(
+                                        res.handle, offset, fields[2], CpuDescriptorHandle(a.r9),
+                                    )
+                                    .map_err(|_| "raw buffer SRV range or destination rejected");
                             }
                             state
                                 .graphics
                                 .lock()
                                 .unwrap()
-                                .create_r32_uint_buffer_shader_resource_view(
+                                .create_typed_buffer_shader_resource_view(
                                     res.handle,
+                                    format,
                                     offset,
                                     fields[2],
                                     CpuDescriptorHandle(a.r9),
@@ -717,6 +754,7 @@ fn rtv_method(
                                 | 63
                                 | 64
                                 | 65
+                                | 67
                                 | 71
                                 | 87
                                 | 91
@@ -767,9 +805,9 @@ fn rtv_method(
                         })
                 }
             })();
-            if trace {
+            if trace || result.is_err() {
                 eprintln!(
-                    "[CXXXII] CreateSrv resource={:#x} desc={:#x} format={} dimension={} mapping={:#x} fields={fields:?} dest={:#x} heap_slot={slot:?} result={:?}",
+                    "[CXXXII] CreateSrv resource={:#x} desc={:#x} format={} dimension={} mapping={:#x} fields={fields:?} buffer_flags={buffer_flags:#x?} dest={:#x} heap_slot={slot:?} result={:?}",
                     a.rdx,
                     a.r8,
                     format,
@@ -826,6 +864,13 @@ fn rtv_method(
                 }
                 fields = read_uav_fields(m, a.r9, dimension)
                     .map_err(|_| "unreadable UAV description union")?;
+                if dimension == 2 && a.rdx != 0 && !packed && format == 41 && fields[2] == 0 {
+                    return placed_r32f_1d_view(&o, state, m, a, dest, true);
+                }
+                if dimension == 8 && a.rdx != 0 && !packed
+                    && (matches!(format, 0 | 10) || crate::graphics::tiled_view_block(format).is_some()) {
+                    return placed_volume_view(&o, state, m, a, dest, format, Some(&fields));
+                }
                 if a.rdx == 0 {
                     // The zero-filled null policy mirrors the SRV experiment. A
                     // null resource never takes a resource-backed path, and the
@@ -971,17 +1016,19 @@ fn rtv_method(
                         if fields[4] == 0 {
                             return Err("buffer UAV requires a nonzero element count");
                         }
-                        // PHOENIX_V77_TYPED_BUFFER_UAV: R32_UINT typed view
-                        // (zeroDxbc stride word, 4-byte elements; run 60
-                        // witness over the 16-byte placed buffer).
-                        if format == 42 && fields[5] == 0 {
-                            UnorderedAccessViewDesc {
-                                element_count: fields[4],
-                                stride_bytes: 4,
+                        if format != 0 {
+                            if fields[5] != 0 {
+                                return Err("typed buffer UAV requires zero structure stride");
                             }
-                        } else if format != 0 {
-                            return Err("typed buffer UAVs are unsupported");
-                        } else if fields[5] == 0 {
+                            let first = u64::from(fields[2]) | (u64::from(fields[3]) << 32);
+                            return state.graphics.lock()
+                                .map_err(|_| "graphics lock unavailable")?
+                                .create_typed_buffer_uav(
+                                    res.handle, format, first, fields[4], CpuDescriptorHandle(dest),
+                                )
+                                .map_err(|_| "typed buffer UAV format, range or destination rejected");
+                        }
+                        if fields[5] == 0 {
                             return Err("buffer UAV requires a nonzero structure stride");
                         } else {
                             UnorderedAccessViewDesc {
@@ -1016,7 +1063,7 @@ fn rtv_method(
                     .map_err(|_| "UAV range or destination rejected")?;
                 Ok(())
             })();
-            if trace {
+            if trace || result.is_err() {
                 eprintln!(
                     "[CXL] CreateUav resource={:#x} counter={:#x} desc={:#x} dest={:#x} format={} dimension={} words={:?} slot={slot:?} result={:?}",
                     a.rdx,
@@ -1119,7 +1166,14 @@ fn rtv_method(
                     }
                     (
                         sr.slots[src_i..src_i + cnt].to_vec(),
-                        sr.dsv_views[src_i..src_i + cnt].to_vec(),
+                        if ty == 3 {
+                            sr.dsv_views
+                                .get(src_i..src_i + cnt)
+                                .ok_or(FAULT)?
+                                .to_vec()
+                        } else {
+                            Vec::new()
+                        },
                     )
                 };
                 let dh = o.0.get_mut(&dst_hp).ok_or(FAULT)?;
@@ -1131,11 +1185,17 @@ fn rtv_method(
                     || dst_i
                         .checked_add(cnt)
                         .is_none_or(|end| end > dr.slots.len())
+                    || (ty == 3 && dr.dsv_views.get(dst_i..dst_i + cnt).is_none())
                 {
                     return Err(FAULT);
                 }
                 dr.slots[dst_i..dst_i + cnt].copy_from_slice(&src_slice);
-                dr.dsv_views[dst_i..dst_i + cnt].copy_from_slice(&src_views);
+                if ty == 3 {
+                    dr.dsv_views
+                        .get_mut(dst_i..dst_i + cnt)
+                        .ok_or(FAULT)?
+                        .copy_from_slice(&src_views);
+                }
                 return Ok(0);
             }
             Err(FAULT)
@@ -1221,7 +1281,11 @@ fn rtv_method(
                         .ok_or(FAULT)?;
                     copied.push((
                         r.slots.get(*i).ok_or(FAULT)?.clone(),
-                        r.dsv_views.get(*i).copied().ok_or(FAULT)?,
+                        if ty == 3 {
+                            r.dsv_views.get(*i).copied().ok_or(FAULT)?
+                        } else {
+                            None
+                        },
                     ));
                 }
                 for (hp, i) in &dst_slots {
@@ -1234,14 +1298,16 @@ fn rtv_method(
                         .as_ref()
                         .filter(|r| r.heap_type == ty)
                         .ok_or(FAULT)?;
-                    if *i >= r.slots.len() {
+                    if *i >= r.slots.len() || (ty == 3 && r.dsv_views.get(*i).is_none()) {
                         return Err(FAULT);
                     }
                 }
                 for ((hp, i), (slot, view)) in dst_slots.into_iter().zip(copied) {
                     let dr = o.0.get_mut(&hp).ok_or(FAULT)?.rtv.as_mut().ok_or(FAULT)?;
                     dr.slots[i] = slot;
-                    dr.dsv_views[i] = view;
+                    if ty == 3 {
+                        *dr.dsv_views.get_mut(i).ok_or(FAULT)? = view;
+                    }
                 }
                 return Ok(0);
             }
@@ -1477,9 +1543,9 @@ fn rtv_method(
                 if !known_view_format(format) || dimension != 3 || flags & !3 != 0 || mip != 0 {
                     return Err(FAULT);
                 }
-                o.0.get_mut(&hp).unwrap().rtv.as_mut().unwrap().slots[i] =
-                    Some((0, GraphicsHandle::NULL));
-                o.0.get_mut(&hp).unwrap().rtv.as_mut().unwrap().dsv_views[i] = Some(DsvViewMeta {
+                let r = o.0.get_mut(&hp).ok_or(FAULT)?.rtv.as_mut().ok_or(FAULT)?;
+                r.slots[i] = Some((0, GraphicsHandle::NULL));
+                *r.dsv_views.get_mut(i).ok_or(FAULT)? = Some(DsvViewMeta {
                     format,
                     flags,
                     mip_slice: mip,
@@ -1546,8 +1612,9 @@ fn rtv_method(
                     .unwrap()
                     .phoenix_v368_validate_single_attachment(dev, h, true, 20)
                     .map_err(|_| FAULT)?;
-                o.0.get_mut(&hp).unwrap().rtv.as_mut().unwrap().slots[i] = Some((a.rdx, h));
-                o.0.get_mut(&hp).unwrap().rtv.as_mut().unwrap().dsv_views[i] = Some(meta);
+                let r = o.0.get_mut(&hp).ok_or(FAULT)?.rtv.as_mut().ok_or(FAULT)?;
+                r.slots[i] = Some((a.rdx, h));
+                *r.dsv_views.get_mut(i).ok_or(FAULT)? = Some(meta);
                 return Ok(0);
             }
             // V18: MSAA views retain the existing native placement identity.
@@ -1605,8 +1672,9 @@ fn rtv_method(
                     .unwrap()
                     .phoenix_v18_validate_attachment(device, handle, depth, format)
                     .map_err(|_| FAULT)?;
-                o.0.get_mut(&hp).unwrap().rtv.as_mut().unwrap().slots[i] = Some((a.rdx, handle));
-                o.0.get_mut(&hp).unwrap().rtv.as_mut().unwrap().dsv_views[i] = Some(meta);
+                let r = o.0.get_mut(&hp).ok_or(FAULT)?.rtv.as_mut().ok_or(FAULT)?;
+                r.slots[i] = Some((a.rdx, handle));
+                *r.dsv_views.get_mut(i).ok_or(FAULT)? = Some(meta);
                 eprintln!(
                     "[PHOENIX-V18-ATTACHMENT] kind=CreateDsv resource={:#x} samples={samples} dest={:#x} result=ok",
                     a.rdx, a.r9
@@ -1650,8 +1718,9 @@ fn rtv_method(
                 };
             }
             let handle = res.handle;
-            o.0.get_mut(&hp).unwrap().rtv.as_mut().unwrap().slots[i] = Some((a.rdx, handle));
-            o.0.get_mut(&hp).unwrap().rtv.as_mut().unwrap().dsv_views[i] = Some(meta);
+            let r = o.0.get_mut(&hp).ok_or(FAULT)?.rtv.as_mut().ok_or(FAULT)?;
+            r.slots[i] = Some((a.rdx, handle));
+            *r.dsv_views.get_mut(i).ok_or(FAULT)? = Some(meta);
             Ok(0)
         }
         "ListClearDsv" => {
@@ -1685,7 +1754,14 @@ fn rtv_method(
             // Read-only semantics are preserved per slot: clearing a plane
             // the view declared read-only is refused, never silently
             // performed as a writable clear.
-            let meta = heap.rtv.as_ref().unwrap().dsv_views[i];
+            let meta = heap
+                .rtv
+                .as_ref()
+                .unwrap()
+                .dsv_views
+                .get(i)
+                .copied()
+                .flatten();
             if let Some(meta) = meta {
                 if (clear_flags & 1 != 0 && meta.flags & 1 != 0)
                     || (clear_flags & 2 != 0 && meta.flags & 2 != 0)

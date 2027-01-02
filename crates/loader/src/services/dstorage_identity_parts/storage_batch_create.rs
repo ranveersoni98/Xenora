@@ -116,13 +116,48 @@
 
     // Reused BCPack landing scratch for destinations that are not one
     // dense region (sparse/mapped/split spans cannot be decoded into
-    // in place). Length/capacity only ever grow to the largest landing
-    // seen on this thread, so repeat landings neither allocate nor
-    // re-zero. `execute` runs on the drain thread; file workers decode
-    // through `decode_transfer_bytes` instead.
+    // in place). Within the idle bound, length/capacity only ever grow
+    // to the largest landing seen on this thread, so repeat landings
+    // neither allocate nor re-zero. Capacity beyond the idle bound is
+    // returned once a landing finishes, so a one-off large landing does
+    // not pin its buffer for the thread's lifetime. `execute` runs on
+    // the drain thread; file workers decode through
+    // `decode_transfer_bytes` instead.
     std::thread_local! {
         static DS_DECODE_SCRATCH: std::cell::RefCell<Vec<u8>> =
             const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// Idle capacity bound for `DS_DECODE_SCRATCH` (8 MiB): after a
+    /// landing, retained capacity above this is released. The length is
+    /// kept (truncated only to the bound) so repeat landings inside the
+    /// bound hit the `len >= output` path and never re-zero.
+    const DS_DECODE_SCRATCH_IDLE_BOUND: usize = 8 << 20;
+
+    /// Runs `decode` over a zeroed scratch of `output` bytes, reusing
+    /// this thread's landing buffer. After the landing finishes,
+    /// capacity above `DS_DECODE_SCRATCH_IDLE_BOUND` is shrunk; at or
+    /// below the bound the buffer is left untouched.
+    fn with_decode_scratch<R>(
+        output: usize,
+        decode: impl FnOnce(&mut [u8]) -> Result<R, u64>,
+    ) -> Result<R, u64> {
+        DS_DECODE_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            if scratch.capacity() < output {
+                let missing = output - scratch.capacity();
+                scratch.try_reserve_exact(missing).map_err(|_| E_OUTOFMEMORY)?;
+            }
+            if scratch.len() < output {
+                scratch.resize(output, 0);
+            }
+            let result = decode(&mut scratch[..output]);
+            if scratch.capacity() > DS_DECODE_SCRATCH_IDLE_BOUND {
+                scratch.truncate(DS_DECODE_SCRATCH_IDLE_BOUND);
+                scratch.shrink_to(DS_DECODE_SCRATCH_IDLE_BOUND);
+            }
+            result
+        })
     }
 
     impl Transfer {
@@ -224,18 +259,10 @@
                 return decode_bcp(self.bcpack, stage_src, dst).map_err(|_| DS_INVALID_DATA);
                 }
             }
-            DS_DECODE_SCRATCH.with(|cell| {
-                let mut scratch = cell.borrow_mut();
-                if scratch.capacity() < self.output {
-                    let missing = self.output - scratch.capacity();
-                    scratch.try_reserve_exact(missing).map_err(|_| E_OUTOFMEMORY)?;
-                }
-                if scratch.len() < self.output {
-                    scratch.resize(self.output, 0);
-                }
-                decode_bcp(self.bcpack, stage_src, &mut scratch[..self.output])
+            with_decode_scratch(self.output, |scratch| {
+                decode_bcp(self.bcpack, stage_src, scratch)
                     .map_err(|_| DS_INVALID_DATA)?;
-                self.land(m, &scratch[..self.output])
+                self.land(m, scratch)
             })
         }
 
@@ -999,6 +1026,14 @@
                 .or_insert(HeldPages { since: now });
         }
 
+        fn has_held_page(&self, queue: u64) -> bool {
+            self.queues.get(&queue).is_some_and(|lane| {
+                lane.commands.iter().any(|command| {
+                    matches!(command, Command::Copy(t) if t.is_held_page())
+                })
+            })
+        }
+
         /// Number of held page reads currently queued on `queue`,
         /// counted structurally from the queued commands.
         pub(super) fn held_page_count(&self, queue: u64) -> usize {
@@ -1029,7 +1064,7 @@
             if now.checked_duration_since(held.since).unwrap_or_default() < hold {
                 return false;
             }
-            self.held_page_count(queue) > 0
+            self.has_held_page(queue)
         }
 
         /// Queues whose held batch clock has expired by `now`:
@@ -1068,7 +1103,7 @@
             expiries.sort_unstable();
             expiries
                 .into_iter()
-                .find(|(_, queue)| self.held_page_count(*queue) > 0)
+                .find(|(_, queue)| self.has_held_page(*queue))
                 .map(|(expiry, _)| expiry)
         }
 
@@ -1080,7 +1115,7 @@
         /// them, the structural count stays nonzero, and the clock
         /// (correctly) survives with them.
         pub(super) fn forget_held_page_if_none_queued(&mut self, queue: u64) {
-            if self.held_page_count(queue) == 0 {
+            if !self.has_held_page(queue) {
                 self.held_pages.remove(&queue);
             }
         }
@@ -1267,7 +1302,7 @@
         /// for their release, or a deferred drain awaiting retry. A Submit
         /// with neither has no use for a fresh capture.
         pub(super) fn needs_watchdog_capture(&self, queue: u64) -> bool {
-            self.held_page_count(queue) > 0 || self.deferred_lanes.contains_key(&queue)
+            self.has_held_page(queue) || self.deferred_lanes.contains_key(&queue)
         }
 
         /// Forget a lane's deferred flag (queue removed, cancelled
@@ -1711,5 +1746,66 @@
             assert_eq!(state.staging_staged(), 0);
             assert_eq!(state.lane_staged(1), 0);
             state.forget_staging_lane(1);
+        }
+
+        fn scratch_capacity() -> usize {
+            DS_DECODE_SCRATCH.with(|cell| cell.borrow().capacity())
+        }
+
+        fn scratch_len() -> usize {
+            DS_DECODE_SCRATCH.with(|cell| cell.borrow().len())
+        }
+
+        fn scratch_byte(index: usize) -> u8 {
+            DS_DECODE_SCRATCH.with(|cell| cell.borrow()[index])
+        }
+
+        #[test]
+        fn decode_scratch_is_capped_after_a_large_landing_and_does_not_regrow() {
+            let bound = DS_DECODE_SCRATCH_IDLE_BOUND;
+            assert_eq!(bound, 8 << 20);
+            // Start from an empty buffer regardless of harness reuse.
+            DS_DECODE_SCRATCH.with(|cell| {
+                let mut scratch = cell.borrow_mut();
+                scratch.clear();
+                scratch.shrink_to_fit();
+            });
+            // One large landing (twice the bound) grows the scratch and
+            // leaves a sentinel just inside the bound.
+            let large = bound * 2;
+            with_decode_scratch(large, |scratch| {
+                assert_eq!(scratch.len(), large);
+                scratch[0] = 0x11;
+                scratch[bound - 1] = 0xAB;
+                Ok(())
+            })
+            .expect("large landing decodes");
+            // The landing finished: capacity above the bound is returned.
+            let retained = scratch_capacity();
+            assert!(
+                retained <= bound,
+                "retained capacity {retained} exceeds the {bound}-byte idle bound"
+            );
+            assert_eq!(scratch_byte(bound - 1), 0xAB, "shrink preserves contents");
+            // Many small landings reuse the buffer: no regrowth and no
+            // re-zeroing of the retained region beyond the requested
+            // output slice.
+            for round in 0..64 {
+                with_decode_scratch(4096, |scratch| {
+                    assert_eq!(scratch.len(), 4096);
+                    scratch[0] = round as u8;
+                    Ok(())
+                })
+                .expect("small landing decodes");
+                let capacity = scratch_capacity();
+                assert_eq!(capacity, retained, "small landing {round} regrew the scratch");
+                assert!(capacity <= bound);
+                assert_eq!(
+                    scratch_byte(bound - 1),
+                    0xAB,
+                    "small landing {round} re-zeroed past its slice"
+                );
+            }
+            assert_eq!(scratch_len(), bound);
         }
     }

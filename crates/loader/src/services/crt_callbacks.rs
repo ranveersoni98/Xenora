@@ -21,8 +21,10 @@ const CRT_RUNTIME_API: &str = "api-ms-win-crt-runtime-l1-1-0.dll";
 /// The legacy CRT, served with the ucrtbase implementations as the
 /// compatibility mapping documented in `xenora-import-gen`'s `apiset.rs`.
 const MSVCRT: &str = "msvcrt.dll";
-/// Largest array, in bytes, that sorting may permute.
-const SORT_BUDGET: u64 = 1_048_576;
+/// Bound the two permutation buffers separately from comparator work and
+/// the two index arrays. Wide records need more bytes, not more callbacks.
+const SORT_BUDGET: u64 = 64 * 1024 * 1024;
+const MAX_SORT_RECORDS: u64 = 1_048_576;
 /// Largest initializer table, in entries.
 const MAX_INITIALIZERS: u64 = 65_536;
 
@@ -88,30 +90,33 @@ impl Sort {
         )
     }
 
-    fn permute(&self, memory: &mut GuestMemory) -> Result<(), ExitReason> {
-        let width = self.width as usize;
-        let len = self.indices.len() * width;
+    fn permute(
+        memory: &mut GuestMemory,
+        base: u64,
+        width: usize,
+        indices: &[u32],
+    ) -> Result<(), ExitReason> {
+        let len = indices.len() * width;
         // The comparator has finished and may have changed the mapping.
         // Preserve the original read/write path if either check fails.
-        if self
-            .indices
-            .iter()
-            .copied()
-            .eq(0..self.indices.len() as u32)
-            && memory.can_read(self.base, len)
-            && memory.can_write(self.base, len)
+        if indices.iter().copied().eq(0..indices.len() as u32)
+            && memory.can_read(base, len)
+            && memory.can_write(base, len)
         {
             return Ok(());
         }
 
-        let mut original = vec![0; len];
-        memory.read_bytes(self.base, &mut original).map_err(fault)?;
-        let mut ordered = Vec::with_capacity(original.len());
-        for &index in &self.indices {
+        let mut original = Vec::new();
+        original.try_reserve_exact(len).map_err(|_| fault(MemoryError::AllocationFailed))?;
+        original.resize(len, 0);
+        memory.read_bytes(base, &mut original).map_err(fault)?;
+        let mut ordered = Vec::new();
+        ordered.try_reserve_exact(len).map_err(|_| fault(MemoryError::AllocationFailed))?;
+        for &index in indices {
             let start = index as usize * width;
             ordered.extend_from_slice(&original[start..start + width]);
         }
-        memory.write_bytes(self.base, &ordered).map_err(fault)
+        memory.write_bytes(base, &ordered).map_err(fault)
     }
 
     /// Finish pairs with an exhausted run, then prepare the next comparison.
@@ -128,7 +133,7 @@ impl Sort {
                 std::mem::swap(&mut self.indices, &mut self.merged);
                 self.run_len *= 2;
                 if self.run_len >= count {
-                    self.permute(memory)?;
+                    Self::permute(memory, self.base, self.width as usize, &self.indices)?;
                     return Ok(CallbackStep::Return(0));
                 }
                 self.merged.clear();
@@ -144,6 +149,10 @@ impl Sort {
 }
 
 impl CallbackTask for Sort {
+    fn register_only(&self) -> bool {
+        true
+    }
+
     fn resume(
         &mut self,
         result: u64,
@@ -162,6 +171,29 @@ impl CallbackTask for Sort {
     }
 }
 
+/// A single comparison determines the permutation without either merge buffer.
+struct SortPair {
+    base: u64,
+    width: usize,
+}
+
+impl CallbackTask for SortPair {
+    fn register_only(&self) -> bool {
+        true
+    }
+
+    fn resume(
+        &mut self,
+        result: u64,
+        _: u64,
+        memory: &mut GuestMemory,
+    ) -> Result<CallbackStep, ExitReason> {
+        let indices = if ordering(result) > 0 { [1, 0] } else { [0, 1] };
+        Sort::permute(memory, self.base, self.width, &indices)?;
+        Ok(CallbackStep::Return(0))
+    }
+}
+
 fn start_sort(
     memory: &mut GuestMemory,
     base: u64,
@@ -177,18 +209,31 @@ fn start_sort(
     }
     let Some(bytes) = count
         .checked_mul(width)
-        .filter(|&bytes| bytes <= SORT_BUDGET)
+        .filter(|&bytes| count <= MAX_SORT_RECORDS && bytes <= SORT_BUDGET)
     else {
         return unsupported();
     };
     base.checked_add(bytes)
         .ok_or(fault(MemoryError::Overflow))?;
     memory.check_write(base, bytes as usize).map_err(fault)?;
+    if count == 2 {
+        let CallbackStep::Call { entry, args } = compare.call(base, base + width) else {
+            unreachable!("a comparator always produces a call");
+        };
+        return Ok(CallbackStart::Call {
+            task: Box::new(SortPair {
+                base,
+                width: width as usize,
+            }),
+            entry,
+            args,
+        });
+    }
     let sort = Sort {
         base,
         width,
         compare,
-        // The byte budget and positive width also bound the index count.
+        // MAX_SORT_RECORDS bounds both index arrays and fits u32.
         indices: (0..count as u32).collect(),
         merged: Vec::with_capacity(count as usize),
         run_len: 1,
@@ -228,6 +273,10 @@ impl Search {
 }
 
 impl CallbackTask for Search {
+    fn register_only(&self) -> bool {
+        true
+    }
+
     fn resume(
         &mut self,
         result: u64,
@@ -959,6 +1008,87 @@ mod tests {
         context: None,
     };
     const RECORDS: [u8; 8] = [7, 0, 0x12, 0x34, 7, 0, 0x56, 0x78];
+
+    #[test]
+    fn secure_comparators_keep_context_in_registers_across_probes() {
+        let mut memory = GuestMemory::new();
+        memory.map_region_with_data(BASE, 8, MemoryPermissions::READ_WRITE, &RECORDS).unwrap();
+        let compare = Comparator { context: Some(99), ..COMPARE };
+        for (start, first, next) in [
+            (start_sort(&mut memory, BASE, 4, 2, compare), [BASE, BASE + 2], [BASE + 4, BASE + 6]),
+            (start_search(42, BASE, 4, 2, compare), [42, BASE + 4], [42, BASE + 2]),
+        ] {
+            let CallbackStart::Call { mut task, args, .. } = start.unwrap() else {
+                panic!("expected comparator");
+            };
+            assert!(task.register_only());
+            assert!(task.stack_arguments().is_empty());
+            assert_eq!(args, [99, first[0], first[1], 0]);
+            let CallbackStep::Call { entry, args } = task.resume(u64::MAX, 0, &mut memory).unwrap() else {
+                panic!("expected another comparison");
+            };
+            assert_eq!(entry, COMPARE.entry);
+            assert_eq!(args, [99, next[0], next[1], 0]);
+            assert!(task.stack_arguments().is_empty());
+        }
+    }
+
+    #[test]
+    fn qsort_wide_records_permute_after_guest_comparisons() {
+        let mut memory = GuestMemory::new();
+        let width = 564;
+        let count = 2341;
+        let mut records = vec![0u8; width * count];
+        records[0] = 1;
+        records[width - 1] = 91;
+        memory.map_region_with_data(BASE, records.len(), MemoryPermissions::READ_WRITE, &records).unwrap();
+        let CallbackStart::Call { mut task, mut args, .. } =
+            start_sort(&mut memory, BASE, count as u64, width as u64, COMPARE).unwrap()
+        else { panic!("expected guest comparator") };
+        loop {
+            let diff = i32::from(memory.read_u8(args[0]).unwrap())
+                - i32::from(memory.read_u8(args[1]).unwrap());
+            match task.resume(diff as u64, 0, &mut memory).unwrap() {
+                CallbackStep::Call { args: next, .. } => args = next,
+                CallbackStep::Return(0) => break,
+                _ => panic!("unexpected comparator continuation"),
+            }
+        }
+        let mut actual = vec![0; records.len()];
+        memory.read_bytes(BASE, &mut actual).unwrap();
+        records.rotate_left(width);
+        assert_eq!(actual, records);
+        assert!(start_sort(&mut memory, BASE, MAX_SORT_RECORDS + 1, 1, COMPARE).is_err());
+        assert!(start_sort(&mut memory, BASE, 2, u64::MAX, COMPARE).is_err());
+    }
+
+    #[test]
+    fn qsort_pair_permutates_post_comparison_bytes_once() {
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(BASE, 8, MemoryPermissions::READ_WRITE, &RECORDS)
+            .unwrap();
+        let compare = Comparator {
+            context: Some(99),
+            ..COMPARE
+        };
+        let CallbackStart::Call { mut task, entry, args } =
+            start_sort(&mut memory, BASE, 2, 4, compare).unwrap()
+        else {
+            panic!("expected guest comparator");
+        };
+        assert!(task.register_only());
+        assert_eq!(entry, COMPARE.entry);
+        assert_eq!(args, [99, BASE, BASE + 4, 0]);
+        memory.write_bytes(BASE, &[8, 7, 6, 5, 4, 3, 2, 1]).unwrap();
+        assert!(matches!(
+            task.resume(0xffff_ffff_0000_0001, 0, &mut memory),
+            Ok(CallbackStep::Return(0))
+        ));
+        let mut actual = [0; 8];
+        memory.read_bytes(BASE, &mut actual).unwrap();
+        assert_eq!(actual, [4, 3, 2, 1, 8, 7, 6, 5]);
+    }
 
     #[test]
     fn qsort_identity_keeps_equal_records_in_original_order() {

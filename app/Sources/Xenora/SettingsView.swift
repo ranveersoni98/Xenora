@@ -47,7 +47,7 @@ enum XenoraSettingsSection: String, CaseIterable, Identifiable, Hashable {
 /// are grouped forms.
 struct XenoraSettingsView: View {
     let app: AppModel
-    @State private var selection: XenoraSettingsSection?
+    @ViewState private var selection: XenoraSettingsSection?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     init(app: AppModel, initialSection: XenoraSettingsSection = .general) {

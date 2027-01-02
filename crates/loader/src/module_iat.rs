@@ -14,8 +14,10 @@
 //!
 //! Validation of counts, reservation indexes and metadata, image metadata,
 //! graph agreement, binding-plan agreement and overlapping logical
-//! reservations is complete before memory is mutated. Per-slot image-backing
-//! validation and memory writes then run in deterministic binding-plan order.
+//! reservations is complete before memory is mutated. One image-backing
+//! interval table per image is then reused for every slot of that image, and
+//! per-slot validation and memory writes run in deterministic binding-plan
+//! order.
 //! Successful resolved slots are written as little-endian guest u64 values
 //! with [`GuestMemory::write_u64_bypass`]. This is loader-phase mutation: the
 //! full eight-byte mapping is still checked, but final section write
@@ -48,7 +50,7 @@ use crate::module_graph::{
 };
 use crate::module_layout::{AddressInterval, IMAGE_BASE_ALIGNMENT};
 use crate::module_memory::{ExplicitModuleImage, ModuleReservation};
-use crate::pe::{ParsedPe, PeError};
+use crate::pe::{MappedImageBacking, ParsedPe, PeError};
 
 const IMAGE_FILE_RELOCS_STRIPPED: u16 = 0x0001;
 
@@ -684,11 +686,21 @@ fn validate_binding_plan(
     })
 }
 
+/// Build one image-backing interval table per input image. `write_slots` calls
+/// this once and reuses each table for every slot of that image, instead of
+/// rebuilding a sorted section-interval vector for every slot lookup.
+fn image_backings(images: &[ExplicitModuleImage<'_>]) -> Vec<MappedImageBacking> {
+    images
+        .iter()
+        .map(|image| MappedImageBacking::new(image.pe))
+        .collect()
+}
+
 fn validate_slot_location(
     slot: &IatSlotPlan,
     binding: &ResolvedBinding,
     reservation: &ModuleReservation,
-    image: &ExplicitModuleImage<'_>,
+    backing: &MappedImageBacking,
 ) -> Result<(), ModuleIatError> {
     let image_interval = AddressInterval::new(reservation.base, reservation.end);
     let Some(slot_end) = binding.slot_address.checked_add(IAT_SLOT_BYTES) else {
@@ -707,10 +719,7 @@ fn validate_slot_location(
             image: image_interval,
         });
     }
-    if !image
-        .pe
-        .mapped_rva_range_is_backed(slot.slot_rva, IAT_SLOT_BYTES)
-    {
+    if !backing.covers(slot.slot_rva, IAT_SLOT_BYTES) {
         return Err(ModuleIatError::SlotImageBackingMissing {
             consumer: slot.consumer.clone(),
             slot_rva: slot.slot_rva,
@@ -746,6 +755,7 @@ fn write_slots(
             slots: Vec::new(),
         })
         .collect();
+    let backings = image_backings(module_images);
 
     for slot in plan.slots() {
         if fresh.is_some_and(|fresh| !fresh.contains(&slot.consumer.index)) {
@@ -756,8 +766,12 @@ fn write_slots(
                 // The exact-plan check makes the consumer index valid, and the
                 // exact-one reservation check makes its image index valid.
                 let reservation = reservations[slot.consumer.index];
-                let image = &module_images[reservation.image_index];
-                validate_slot_location(slot, binding, &reservation, image)?;
+                validate_slot_location(
+                    slot,
+                    binding,
+                    &reservation,
+                    &backings[reservation.image_index],
+                )?;
                 memory
                     .write_u64_bypass(binding.slot_address, binding.target_address)
                     .map_err(|source| ModuleIatError::WriteFailed {
@@ -779,4 +793,126 @@ fn write_slots(
         images: image_reports,
         inspection_errors: plan.inspection_errors().to_vec(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FIXTURE: &[u8] = include_bytes!("../../../fixtures/pe/runtime-services.exe");
+    // Mirrors the private PE header page constant.
+    const HEADER_PAGE: u64 = 0x1000;
+
+    /// The pre-change per-slot lookup: rebuild the sorted section-interval
+    /// vector for every call and scan it linearly.
+    fn per_slot_covers(pe: &ParsedPe, rva: u32, len: u64) -> bool {
+        let mut intervals = Vec::with_capacity(pe.sections.len() + 1);
+        let headers_end = u64::from(pe.size_of_headers).next_multiple_of(HEADER_PAGE);
+        if headers_end != 0 {
+            intervals.push((0, headers_end));
+        }
+        for section in &pe.sections {
+            let size = u64::from(section.virtual_size.max(section.raw_data_size));
+            if size != 0 {
+                let start = u64::from(section.virtual_address);
+                intervals.push((start, start + size));
+            }
+        }
+        intervals.sort_unstable();
+
+        let start = u64::from(rva);
+        let Some(end) = start.checked_add(len) else {
+            return false;
+        };
+        if start == end {
+            return true;
+        }
+        let mut covered = start;
+        for &(interval_start, interval_end) in &intervals {
+            if interval_end <= covered {
+                continue;
+            }
+            if interval_start > covered {
+                return false;
+            }
+            if interval_end >= end {
+                return true;
+            }
+            covered = interval_end;
+        }
+        false
+    }
+
+    #[test]
+    fn one_backing_per_image_matches_per_slot_lookup() {
+        let pe = ParsedPe::parse(FIXTURE).unwrap();
+        let images = [
+            ExplicitModuleImage {
+                pe: &pe,
+                bytes: FIXTURE,
+            },
+            ExplicitModuleImage {
+                pe: &pe,
+                bytes: FIXTURE,
+            },
+        ];
+        let backings = image_backings(&images);
+        assert_eq!(backings.len(), images.len(), "one table per image");
+
+        let mut probes: Vec<(u32, u64)> = vec![
+            (0, 0),
+            (0, 1),
+            (0, u64::from(pe.size_of_headers)),
+            (0, u64::from(pe.size_of_headers) + 1),
+            (u32::MAX, 0),
+            (u32::MAX, 1),
+            (u32::MAX, u64::MAX),
+        ];
+        for section in &pe.sections {
+            let start = section.virtual_address;
+            let size = u64::from(section.virtual_size.max(section.raw_data_size));
+            probes.extend([
+                (start, 0),
+                (start, 1),
+                (start, size),
+                (start, size + 1),
+                (start.saturating_sub(1), 2),
+                (start.saturating_add(1), size.saturating_sub(1)),
+            ]);
+        }
+        for pair in pe.sections.windows(2) {
+            let first = &pair[0];
+            let second = &pair[1];
+            let first_end = first.virtual_address + first.virtual_size.max(first.raw_data_size);
+            probes.push((first_end.saturating_sub(1), 2));
+            probes.push((second.virtual_address.saturating_sub(1), 2));
+            probes.push((
+                first.virtual_address,
+                u64::from(second.virtual_address.saturating_sub(first.virtual_address)),
+            ));
+        }
+        let last = pe.sections.last().unwrap();
+        let last_end = last.virtual_address + last.virtual_size.max(last.raw_data_size);
+        probes.push((last_end, 1));
+        probes.push((last_end.saturating_sub(1), 2));
+
+        // The fixture has several sections separated by gaps. A slot inside a
+        // section is backed, and one at the first section's end is not.
+        assert!(backings[0].covers(pe.sections[0].virtual_address, IAT_SLOT_BYTES));
+        let first_end = pe.sections[0].virtual_address
+            + pe.sections[0]
+                .virtual_size
+                .max(pe.sections[0].raw_data_size);
+        assert!(!backings[0].covers(first_end, IAT_SLOT_BYTES));
+
+        for (image_index, image) in images.iter().enumerate() {
+            for &(rva, len) in &probes {
+                assert_eq!(
+                    backings[image_index].covers(rva, len),
+                    per_slot_covers(image.pe, rva, len),
+                    "image {image_index}: rva {rva:#x}, len {len}"
+                );
+            }
+        }
+    }
 }

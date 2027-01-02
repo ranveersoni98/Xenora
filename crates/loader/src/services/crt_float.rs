@@ -22,7 +22,7 @@ use super::crt::{EINVAL, UCRT, set_errno};
 use super::crt_files::ERANGE;
 use crate::cpu::ExitReason;
 use crate::imports::{ImportRegistry, ServiceStatus};
-use crate::memory::{GuestMemory, MemoryError};
+use crate::memory::{GuestMemory, MemoryError, SharedMemory};
 use crate::runtime::{Float64, Return};
 
 const CONVERT_API: &str = "api-ms-win-crt-convert-l1-1-0.dll";
@@ -396,13 +396,16 @@ fn convert(parsed: &Parsed<'_>) -> (u64, bool) {
 
 /// Copy a NUL-terminated narrow string, requiring the terminator inside the
 /// documented input bound. The terminator itself is not part of the copy.
-fn read_input(memory: &GuestMemory, address: u64) -> Result<Vec<u8>, ExitReason> {
+fn read_input(
+    read: impl Fn(u64) -> Result<u8, MemoryError>,
+    address: u64,
+) -> Result<Vec<u8>, ExitReason> {
     let mut bytes = Vec::new();
     for offset in 0..=MAX_INPUT {
         let at = address
             .checked_add(offset)
             .ok_or(ExitReason::MemoryFault(MemoryError::Overflow))?;
-        match memory.read_u8(at).map_err(ExitReason::MemoryFault)? {
+        match read(at).map_err(ExitReason::MemoryFault)? {
             0 => return Ok(bytes),
             byte if offset < MAX_INPUT => bytes.push(byte),
             _ => return Err(ExitReason::IllegalInstruction(0xFE)),
@@ -411,41 +414,69 @@ fn read_input(memory: &GuestMemory, address: u64) -> Result<Vec<u8>, ExitReason>
     unreachable!("the inclusive bound either finds the terminator or refuses the input")
 }
 
-fn strtod_bits(
-    memory: &mut GuestMemory,
-    teb: u64,
+struct Conversion {
+    bits: u64,
+    stop: u64,
+    errno: Option<u32>,
+}
+
+fn prepare_strtod(
+    read: impl Fn(u64) -> Result<u8, MemoryError>,
+    source: u64,
+) -> Result<Conversion, ExitReason> {
+    if source == 0 {
+        return Ok(Conversion {
+            bits: 0,
+            stop: 0,
+            errno: Some(EINVAL),
+        });
+    }
+    let bytes = read_input(read, source)?;
+    let Some(parsed) = scan(&bytes) else {
+        return Ok(Conversion {
+            bits: 0,
+            stop: source,
+            errno: None,
+        });
+    };
+    let stop = source
+        .checked_add(parsed.end as u64)
+        .ok_or(ExitReason::MemoryFault(MemoryError::Overflow))?;
+    let (bits, range) = convert(&parsed);
+    Ok(Conversion {
+        bits,
+        stop,
+        errno: range.then_some(ERANGE),
+    })
+}
+
+fn shared_strtod(
+    memory: &SharedMemory<'_>,
     source: u64,
     end_pointer: u64,
 ) -> Result<u64, ExitReason> {
-    if source == 0 {
-        if end_pointer != 0 {
-            memory
-                .write_u64(end_pointer, source)
-                .map_err(ExitReason::MemoryFault)?;
-        }
-        set_errno(memory, teb, EINVAL)?;
-        return Ok(0);
+    let result = prepare_strtod(
+        |at| {
+            let mut byte = [0];
+            memory.read_bytes(at, &mut byte)?;
+            Ok(byte[0])
+        },
+        source,
+    )?;
+    // The per-thread errno slot can require a new mapping. Request dispatch's
+    // exclusive retry before touching endptr, which may alias the input.
+    if result.errno.is_some() {
+        return Err(ExitReason::MemoryFault(MemoryError::PermissionViolation {
+            address: source,
+            required: "dense-shared",
+        }));
     }
-
-    let bytes = read_input(memory, source)?;
-    let parsed = scan(&bytes);
     if end_pointer != 0 {
-        let consumed = parsed.as_ref().map_or(0, |parsed| parsed.end) as u64;
-        let stop = source
-            .checked_add(consumed)
-            .ok_or(ExitReason::MemoryFault(MemoryError::Overflow))?;
         memory
-            .write_u64(end_pointer, stop)
+            .write_u64(end_pointer, result.stop)
             .map_err(ExitReason::MemoryFault)?;
     }
-    let Some(parsed) = parsed else {
-        return Ok(0);
-    };
-    let (bits, range) = convert(&parsed);
-    if range {
-        set_errno(memory, teb, ERANGE)?;
-    }
-    Ok(bits)
+    Ok(result.bits)
 }
 
 fn private_wcstod_bits(
@@ -512,10 +543,22 @@ pub(super) fn register(registry: &mut ImportRegistry) {
         "strtod",
         ServiceStatus::Partial,
         |args, cpu, memory| {
-            let bits = strtod_bits(memory, cpu.gs_base, args.rcx, args.rdx)?;
-            Ok(Float64(bits).place(cpu))
+            let result = prepare_strtod(|at| memory.read_u8(at), args.rcx)?;
+            if args.rdx != 0 {
+                memory
+                    .write_u64(args.rdx, result.stop)
+                    .map_err(ExitReason::MemoryFault)?;
+            }
+            if let Some(error) = result.errno {
+                set_errno(memory, cpu.gs_base, error)?;
+            }
+            Ok(Float64(result.bits).place(cpu))
         },
     );
+    registry.set_shared_handler(UCRT, "strtod", |args, cpu, memory| {
+        let bits = shared_strtod(memory, args.rcx, args.rdx)?;
+        Ok(Float64(bits).place(cpu))
+    });
     registry.alias(CONVERT_API, UCRT, "strtod");
 }
 

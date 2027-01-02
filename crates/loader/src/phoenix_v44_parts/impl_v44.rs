@@ -1019,6 +1019,17 @@ impl GraphicsContext {
             &p_immediate_samplers,
         )
         .map_err(|e| phoenix_v61_context("PS texture plan", ps, layout, e))?;
+        if !pairs.is_empty() && texture_abi.is_empty() {
+            eprintln!(
+                "[PHOENIX-TEXTURE-PLAN-EMPTY] pairs={} census_used={} dynamic_srvs={} loads={} origins={} immediate_samplers={} root={root:?}",
+                pairs.len(),
+                ps_texture_record.used.len(),
+                pdynamic_srvs.len(),
+                ploads.len(),
+                ps_texture_origins.len(),
+                p_immediate_samplers.len(),
+            );
+        }
         p.descriptor_origin_slots.extend(texture_origin_slots);
         for &(r, s) in &pairs {
             for (base, len) in [(u16::from(r), 8u16), (u16::from(s), 4u16)] {
@@ -1144,7 +1155,7 @@ impl GraphicsContext {
         }
         if formats
             .iter()
-            .any(|&fmt| !matches!(fmt, 28 | 87 | 10 | 24 | 29 | 61 | 65 | 91))
+            .any(|&fmt| !matches!(fmt, 28 | 87 | 10 | 24 | 29 | 34 | 49 | 54 | 61 | 65 | 91))
         {
             if std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
                 eprintln!(
@@ -1454,6 +1465,12 @@ impl GraphicsContext {
                     *_offset,
                     u64::from(*_element_count).checked_mul(4)?,
                 ),
+                Descriptor::TypedBufferSrv { resource, format, _offset, _element_count } => (
+                    *resource,
+                    *_offset,
+                    u64::from(*_element_count)
+                        .checked_mul(crate::graphics::typed_buffer_element_bytes(*format)?)?,
+                ),
                 Descriptor::R16UintBufferSrv {
                     resource,
                     _offset,
@@ -1517,6 +1534,26 @@ impl GraphicsContext {
                     let slice = words
                         .get(first as usize..end as usize)
                         .ok_or(GraphicsError::InvalidDescriptor)?;
+                    // Diagnostic: a draw whose shader output is all zero can
+                    // be explained by an all-zero constant slice. Name the
+                    // first dwords so a black draw is attributable to the
+                    // constants rather than to the shader. Trace-gated,
+                    // throttled, read-only.
+                    if std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
+                        static CONST_DATA: std::sync::atomic::AtomicUsize =
+                            std::sync::atomic::AtomicUsize::new(0);
+                        if CONST_DATA.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
+                            let head: Vec<u32> = slice.iter().take(8).copied().collect();
+                            eprintln!(
+                                "[PHOENIX-V44-CONST-DATA] vis={} parameter={} first={} words={} nonzero={} head={head:08x?}",
+                                b.visibility,
+                                parameter,
+                                first,
+                                slice.len(),
+                                slice.iter().filter(|w| **w != 0).count(),
+                            );
+                        }
+                    }
                     let mut bytes = Vec::with_capacity(slice.len() * 4);
                     for w in slice {
                         bytes.extend_from_slice(&w.to_le_bytes());
@@ -1888,6 +1925,33 @@ impl GraphicsContext {
                     return Err(GraphicsError::InvalidDescriptor);
                 }
             };
+            // Diagnostic: attribute a uniformly-black V44 draw to the bytes
+            // actually handed to Metal for each bound stream. Covers root
+            // constants, direct CBVs and table CBVs alike; trace-gated,
+            // read-only and capped.
+            if std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
+                static BIND_DATA: std::sync::atomic::AtomicUsize =
+                    std::sync::atomic::AtomicUsize::new(0);
+                if BIND_DATA.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 32 {
+                    let nonzero = bytes
+                        .chunks_exact(4)
+                        .filter(|w| w.iter().any(|byte| *byte != 0))
+                        .count();
+                    let head: Vec<u32> = bytes
+                        .chunks_exact(4)
+                        .take(8)
+                        .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
+                        .collect();
+                    eprintln!(
+                        "[PHOENIX-V44-BIND-DATA] slot={} vis={} bytes={} source={:?} nonzero={} head={head:08x?}",
+                        b.metal,
+                        b.visibility,
+                        b.bytes,
+                        b.source,
+                        nonzero
+                    );
+                }
+            }
             streams.push(AbiBufferStream {
                 slot: b.metal,
                 bytes,
@@ -2309,18 +2373,19 @@ impl GraphicsContext {
         if seq > 6 && seq % 120 != 0 {
             return;
         }
-        let mut hash = 0xcbf29ce484222325u64;
         let mut varied = false;
         let mut nonzero = 0usize;
-        if let Some(first) = pixels.get(..4) {
-            for p in pixels.chunks_exact(4) {
-                varied |= p != first;
-                nonzero += usize::from(p.iter().any(|&b| b != 0));
+        let hash = crate::graphics::zero_frame_hash(pixels).unwrap_or_else(|| {
+            if let Some(first) = pixels.get(..4) {
+                for p in pixels.chunks_exact(4) {
+                    varied |= p != first;
+                    nonzero += usize::from(p.iter().any(|&b| b != 0));
+                }
             }
-        }
-        for &b in pixels {
-            hash = (hash ^ u64::from(b)).wrapping_mul(0x100000001b3);
-        }
+            pixels.iter().fold(0xcbf29ce484222325u64, |h, &b| {
+                (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
+            })
+        });
         eprintln!(
             "[PHOENIX-V44-DRAW-CONTENT] seq={seq} color={color} vertices={vertices} hash={hash:016x} varied={varied} nonzero_texels={nonzero} first_texel={:?} bytes={}",
             pixels.get(..4),
@@ -2487,9 +2552,9 @@ impl GraphicsContext {
         {
             return Err(GraphicsError::ResourceLifetimeViolation);
         }
-        // Gather into the exact-sized staging buffer. The non-indexed list
-        // path streams the id range directly instead of materialising an
-        // `ids` Vec (same reads, same order, same checked end); the indexed
+        // Gather into the exact-sized staging buffer. Packed non-indexed
+        // lists can copy a contiguous host shadow in one pass. Guest
+        // reads retain their original boundaries and order. The indexed
         // path still resolves every index before copying any vertex, so its
         // error order is unchanged. Strip draws (either path) resolve
         // every raw id, expand it with `expand_strip_vertex_ids`, then
@@ -2595,15 +2660,29 @@ impl GraphicsContext {
                 .checked_mul(stride)
                 .filter(|n| *n <= 64 * 1024 * 1024)
                 .ok_or(GraphicsError::InvalidDescriptor)?;
-            let mut vertices = vec![0; n];
-            for (i, dest) in (first..end).zip(vertices.chunks_exact_mut(stride)) {
-                let off = (i as usize)
-                    .checked_mul(st.vertex_stride)
+            if vr.guest_backing_addr.is_none() && st.vertex_stride == stride {
+                // Without backing, read_resource requires actual shadow
+                // bytes even when shadow_len advertises a larger capacity.
+                let start = (first as usize)
+                    .checked_mul(stride)
                     .and_then(|n| n.checked_add(st.vertex_offset))
                     .ok_or(GraphicsError::IndexOutOfRange)?;
-                Self::read_resource(vr, memory, off, dest)?;
+                vr.data
+                    .get(start..)
+                    .and_then(|bytes| bytes.get(..n))
+                    .ok_or(GraphicsError::IndexOutOfRange)?
+                    .to_vec()
+            } else {
+                let mut vertices = vec![0; n];
+                for (i, dest) in (first..end).zip(vertices.chunks_exact_mut(stride)) {
+                    let off = (i as usize)
+                        .checked_mul(st.vertex_stride)
+                        .and_then(|n| n.checked_add(st.vertex_offset))
+                        .ok_or(GraphicsError::IndexOutOfRange)?;
+                    Self::read_resource(vr, memory, off, dest)?;
+                }
+                vertices
             }
-            vertices
         };
         // Rectangle lists: complete each three-vertex rectangle to two
         // triangles in the staged (input-space) bytes. The hardware
@@ -3040,7 +3119,7 @@ impl GraphicsContext {
                 );
             }
         } else if plan.color != 28 {
-            // Raw-format targets (10/24/29/61/91): byte-exact writeback
+            // Raw-format targets: byte-exact writeback
             // without the RGBA8 presentable commit. The target must
             // carry the plan's DXGI format (loud reject otherwise).
             let pixels = {
@@ -3775,6 +3854,40 @@ mod color28_msaa_target_tests {
             written,
             seen_initial,
         }
+    }
+
+    #[test]
+    fn packed_list_shadow_stages_exact_offset_and_first_vertex() {
+        let mut h = harness(true);
+        let vb = h.st.vertex_resource.unwrap();
+        let r = h.g.resources.get_mut(&vb).unwrap();
+        r.desc.width = 68;
+        r.shadow_len = 68;
+        r.data = (0..68).collect();
+        h.st.vertex_offset = 4;
+        h.g.set_phoenix_v44_attachment_backend(
+            |_, _, _, _, _, _| Err(GraphicsError::Unsupported("unused in test")),
+            |draw| {
+                assert_eq!(draw.vertex_buffers[0].bytes, (20..68).collect::<Vec<u8>>());
+                Ok(vec![vec![3; 16]])
+            },
+        );
+        h.g.phoenix_v44_draw_explicit(&mut h.st, &h.entry, &mut h.memory, h.device, 3, 1, None)
+            .unwrap();
+    }
+
+    #[test]
+    fn packed_list_shadow_rejects_missing_last_byte_before_render() {
+        let mut h = harness(true);
+        let vb = h.st.vertex_resource.unwrap();
+        let r = h.g.resources.get_mut(&vb).unwrap();
+        r.shadow_len = 48;
+        r.data.truncate(47);
+        assert!(matches!(
+            h.g.phoenix_v44_draw_explicit(&mut h.st, &h.entry, &mut h.memory, h.device, 3, 0, None),
+            Err(GraphicsError::IndexOutOfRange)
+        ));
+        assert!(h.seen_initial.lock().unwrap().is_none());
     }
 
     #[test]

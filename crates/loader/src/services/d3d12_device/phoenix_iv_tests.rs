@@ -788,7 +788,7 @@ mod phoenix_iv_tests {
     }
 
     #[test]
-    fn phoenix_copy_descriptors_rtv_preserves_slot_identity() {
+    fn phoenix_copy_descriptors_view_heap_preserves_slot_identity() {
         let state = Arc::new(ServicesState::new(Arc::new(super::super::MockClock::new(
             0,
         ))));
@@ -803,9 +803,9 @@ mod phoenix_iv_tests {
         create_xbox_device_object(&state, &objects, &mut memory, &DEVICE, 0x10100).unwrap();
         let device = memory.read_u64(0x10100).unwrap();
         memory.write_bytes(0x10040, &RTV_HEAP).unwrap();
-        // Two 4-slot RTV heaps via standard 16-byte descriptor.
+        // Two 4-slot DSV heaps via standard 16-byte descriptor.
         let mut heap_desc = [0u8; 16];
-        heap_desc[0..4].copy_from_slice(&2u32.to_le_bytes());
+        heap_desc[0..4].copy_from_slice(&3u32.to_le_bytes());
         heap_desc[4..8].copy_from_slice(&4u32.to_le_bytes());
         heap_desc[12..16].copy_from_slice(&1u32.to_le_bytes());
         memory.write_bytes(0x10200, &heap_desc).unwrap();
@@ -866,7 +866,7 @@ mod phoenix_iv_tests {
         memory.write_u64(0x8000 + 40, 1).unwrap();
         memory.write_u64(0x8000 + 48, 0x10440).unwrap();
         memory.write_u64(0x8000 + 56, 0x10460).unwrap();
-        memory.write_u64(0x8000 + 64, 2).unwrap();
+        memory.write_u64(0x8000 + 64, 3).unwrap();
         let args = Win64Args {
             rcx: device,
             rdx: 1,
@@ -888,8 +888,8 @@ mod phoenix_iv_tests {
             assert_eq!(dst.slots[0], None);
             assert_eq!(dst.slots[3], None);
         }
-        // Kind separation: ty=3 (DSV) against RTV heaps faults, writes nothing.
-        memory.write_u64(0x8000 + 64, 3).unwrap();
+        // Kind separation: ty=2 (RTV) against DSV heaps faults, writes nothing.
+        memory.write_u64(0x8000 + 64, 2).unwrap();
         assert!(rtv_method("CopyDescriptors", &state, &objects, &args, &mut memory).is_err());
         {
             let o = objects.lock().unwrap();
@@ -899,7 +899,7 @@ mod phoenix_iv_tests {
         }
         // Overlapping same-heap copy observes the pre-copy snapshot:
         // src[0..2] -> dst[1..3] yields [A, A, B, None], not a smeared [A, A, A, None].
-        memory.write_u64(0x8000 + 64, 2).unwrap();
+        memory.write_u64(0x8000 + 64, 3).unwrap();
         memory.write_u64(0x10400, src_base + 32).unwrap();
         memory.write_u64(0x10440, src_base).unwrap();
         assert_eq!(
@@ -2757,6 +2757,216 @@ mod phoenix_iv_tests {
     }
 
     #[test]
+    fn placed_volume_checks_full_span_and_releases_the_borrow() {
+        let state = Arc::new(ServicesState::new(Arc::new(super::super::MockClock::new(0))));
+        let mut r = ImportRegistry::new();
+        let objects = register_objects(&mut r, &state);
+        let mut m = GuestMemory::new();
+        m.map_region(0x8000, 4096, MemoryPermissions::READ_WRITE).unwrap();
+        m.wave48_configure_gpu_va(4).unwrap();
+        let base = m.wave49_commit_gpu_va(2 * 1024 * 1024).unwrap();
+        m.write_u64(base, 123).unwrap();
+        assert_eq!(create_xbox_device_object(&state, &objects, &mut m, &DEVICE, 0x8100).unwrap(), 0);
+        let mut raw = [0; 64];
+        for (offset, value) in [(0, 4u32), (16, 33), (24, 33), (28, 0x10021),
+            (32, 10), (36, 1), (44, 0x105), (48, 0x300004)] {
+            raw[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        m.write_bytes(0x8200, &raw).unwrap();
+        m.write_bytes(0x8080, &RESOURCE).unwrap();
+        m.write_u64(0x8028, 0).unwrap();
+        m.write_u64(0x8030, 0x8080).unwrap();
+        m.write_u64(0x8038, 0x8108).unwrap();
+        let device = m.read_u64(0x8100).unwrap();
+        m.map_region(0x20000, 4096, MemoryPermissions::READ_WRITE).unwrap();
+        m.write_u32(0x8304, 64).unwrap();
+        m.write_u32(0x8308, 1).unwrap();
+        m.write_u64(0x8310, 0x20000).unwrap();
+        m.write_u64(0x8318, 2048).unwrap();
+        m.write_bytes(0x8340, &RTV_HEAP).unwrap();
+        let heap = Win64Args { rcx: device, rdx: 0x8300, r8: 0x8340, r9: 0x8360, rsp: 0x8000 };
+        new_rtv_heap_inner(&state, &objects, &[0; 11], &heap, &mut m, HeapLayout::Extended32).unwrap();
+        let place = |m: &mut GuestMemory, address, layout| {
+            let a = Win64Args { rcx: device, rdx: address, r8: 0x8200, r9: layout, rsp: 0x8000 };
+            cxxviii_create_placed_resource_x(&state, &objects, &a, m, true).unwrap()
+        };
+        assert_eq!(place(&mut m, base + 1, 3), INVALID);
+        assert_eq!(place(&mut m, base + 2 * 1024 * 1024 - 4096, 3), INVALID);
+        assert_eq!(place(&mut m, base, 6), UNSUPPORTED);
+        assert_eq!(m.read_u64(0x8108), Ok(0));
+        for _ in 0..2 {
+            assert_eq!(place(&mut m, base, 3), 0);
+            let ptr = m.read_u64(0x8108).unwrap();
+            assert_ne!(ptr, 0);
+            {
+                let o = objects.lock().unwrap();
+                let obj = &o.0[&ptr];
+                assert_eq!(obj.cxxviii_placed_desc, Some(raw));
+                let info = obj.resource.as_ref().unwrap();
+                assert_eq!(info.bytes, 512000);
+                assert_eq!(info.dimension, ResourceDimension::Texture3D);
+                assert_eq!(info.upload, None);
+            }
+            assert_eq!(place(&mut m, base + 4096, 3), INVALID);
+            assert_eq!(m.read_u64(0x8108), Ok(0));
+            m.write_u32(0x8400, 10).unwrap();
+            m.write_u32(0x8404, 8).unwrap();
+            m.write_u32(0x8408, 5768).unwrap();
+            m.write_u32(0x8410, 0).unwrap();
+            m.write_u32(0x8414, 1).unwrap();
+            let srv = Win64Args { rcx: device, rdx: ptr, r8: 0x8400, r9: 0x20000, rsp: 0x8000 };
+            assert_eq!(rtv_method("CreateSrv", &state, &objects, &srv, &mut m), Ok(0));
+            m.write_u32(0x8414, 2).unwrap();
+            assert!(rtv_method("CreateSrv", &state, &objects, &srv, &mut m).is_err());
+            m.write_u32(0x8408, 0).unwrap();
+            m.write_u32(0x8410, 33).unwrap();
+            m.write_u64(0x8028, 0x20020).unwrap();
+            let uav = Win64Args { rcx: device, rdx: ptr, r8: 0, r9: 0x8400, rsp: 0x8000 };
+            assert_eq!(rtv_method("CreateUav", &state, &objects, &uav, &mut m), Ok(0));
+            m.write_u32(0x8410, 34).unwrap();
+            assert!(rtv_method("CreateUav", &state, &objects, &uav, &mut m).is_err());
+            m.write_u64(0x8028, 0).unwrap();
+            assert_eq!(call(&r, PRIVATE, "Release", &mut m, [ptr, 0, 0, 0]), 0);
+            assert_eq!(m.read_u64(base), Ok(123));
+        }
+        for (format, alignment, width, height, depth, bytes) in [
+            (42u32, 4096, 8, 8, 40, 20480),
+            (57, 4096, 8, 8, 40, 12288),
+            (62, 4096, 8, 8, 40, 12288),
+            (26, 0, 32, 16, 64, 131072),
+            (28, 0, 32, 16, 64, 131072),
+        ] {
+            let mut volume = raw;
+            for (offset, value) in [(8, alignment), (16, width), (24, height),
+                (28, 0x10000 | depth), (32, format)] {
+                volume[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+            }
+            assert_eq!(phoenix_v11_shape(volume[..56].try_into().unwrap()), Some((bytes as u64, 4096)));
+            m.write_bytes(0x8200, &volume).unwrap();
+            assert_eq!(place(&mut m, base, 3), 0);
+            let ptr = m.read_u64(0x8108).unwrap();
+            assert_eq!(objects.lock().unwrap().0[&ptr].resource.as_ref().unwrap().bytes, bytes);
+            m.write_u64(0x8310, 0x20800).unwrap();
+            let volume_heap = Win64Args { r9: 0x8370, ..heap };
+            new_rtv_heap_inner(&state, &objects, &[0; 11], &volume_heap, &mut m, HeapLayout::Extended32).unwrap();
+            m.write_u32(0x8400, format).unwrap();
+            m.write_u32(0x8408, 5768).unwrap();
+            m.write_u32(0x8410, 0).unwrap();
+            m.write_u32(0x8414, 1).unwrap();
+            let srv = Win64Args { rcx: device, rdx: ptr, r8: 0x8400, r9: 0x20820, rsp: 0x8000 };
+            assert_eq!(rtv_method("CreateSrv", &state, &objects, &srv, &mut m), Ok(0));
+            m.write_u32(0x8408, 0).unwrap();
+            m.write_u32(0x8410, depth).unwrap();
+            m.write_u64(0x8028, 0x20800).unwrap();
+            let uav = Win64Args { rcx: device, rdx: ptr, r8: 0, r9: 0x8400, rsp: 0x8000 };
+            assert_eq!(rtv_method("CreateUav", &state, &objects, &uav, &mut m), Ok(0));
+            m.write_u32(0x8410, depth + 1).unwrap();
+            assert!(rtv_method("CreateUav", &state, &objects, &uav, &mut m).is_err());
+            m.write_u64(0x8028, 0).unwrap();
+            let volume_heap_ptr = m.read_u64(0x8370).unwrap();
+            let order = if format == 57 {
+                [volume_heap_ptr, ptr]
+            } else {
+                [ptr, volume_heap_ptr]
+            };
+            for object in order {
+                assert_eq!(call(&r, PRIVATE, "Release", &mut m, [object, 0, 0, 0]), 0);
+            }
+            assert_eq!(m.read_u64(base), Ok(123));
+        }
+        m.write_u64(0x8310, 0x20000).unwrap();
+        m.write_u32(0x8400, 10).unwrap();
+        for (offset, value) in [(16, 64u32), (24, 64), (28, 0x10040)] {
+            raw[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        m.write_bytes(0x8200, &raw).unwrap();
+        assert_eq!(place(&mut m, base + 4096, 3), INVALID);
+        assert_eq!(place(&mut m, base, 3), 0);
+        let ptr = m.read_u64(0x8108).unwrap();
+        assert_eq!(objects.lock().unwrap().0[&ptr].resource.as_ref().unwrap().bytes, 2_097_152);
+        let uav = Win64Args { rcx: device, rdx: ptr, r8: 0, r9: 0x8400, rsp: 0x8000 };
+        m.write_u64(0x8028, 0x20020).unwrap();
+        m.write_u32(0x8410, 64).unwrap();
+        assert_eq!(rtv_method("CreateUav", &state, &objects, &uav, &mut m), Ok(0));
+        m.write_u32(0x8410, 65).unwrap();
+        assert!(rtv_method("CreateUav", &state, &objects, &uav, &mut m).is_err());
+        m.write_u64(0x8028, 0).unwrap();
+        assert_eq!(call(&r, PRIVATE, "Release", &mut m, [ptr, 0, 0, 0]), 0);
+        for (offset, value) in [(16, 30u32), (24, 17), (28, 0x10020), (32, 34)] {
+            raw[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        m.write_bytes(0x8200, &raw).unwrap();
+        let tail = base + 2 * 1024 * 1024 - 131072;
+        assert_eq!(place(&mut m, tail + 4096, 3), INVALID);
+        assert_eq!(place(&mut m, tail, 3), 0);
+        let ptr = m.read_u64(0x8108).unwrap();
+        {
+            let o = objects.lock().unwrap();
+            let info = o.0[&ptr].resource.as_ref().unwrap();
+            assert_eq!((info.format, info.bytes), (34, 131072));
+        }
+        assert_eq!(place(&mut m, tail - 4096, 3), INVALID);
+        assert_eq!(m.read_u64(0x8108), Ok(0));
+        let srv = Win64Args { rcx: device, rdx: ptr, r8: 0x8400, r9: 0x20000, rsp: 0x8000 };
+        m.write_u32(0x8408, 5768).unwrap();
+        m.write_u32(0x8410, 0).unwrap();
+        m.write_u32(0x8414, 1).unwrap();
+        assert!(rtv_method("CreateSrv", &state, &objects, &srv, &mut m).is_err());
+        m.write_u32(0x8400, 34).unwrap();
+        assert_eq!(rtv_method("CreateSrv", &state, &objects, &srv, &mut m), Ok(0));
+        let uav = Win64Args { rcx: device, rdx: ptr, r8: 0, r9: 0x8400, rsp: 0x8000 };
+        m.write_u64(0x8028, 0x20020).unwrap();
+        m.write_u32(0x8408, 0).unwrap();
+        m.write_u32(0x840c, 31).unwrap();
+        m.write_u32(0x8410, 2).unwrap();
+        assert!(rtv_method("CreateUav", &state, &objects, &uav, &mut m).is_err());
+        m.write_u32(0x8410, 1).unwrap();
+        assert_eq!(rtv_method("CreateUav", &state, &objects, &uav, &mut m), Ok(0));
+        // Both views reference the same resource through one live heap.
+        let handle = objects.lock().unwrap().0[&ptr].handle;
+        assert_eq!(state.graphics.lock().unwrap().resource_references(handle).descriptors, 1);
+        let heap_ptr = m.read_u64(0x8360).unwrap();
+        assert_eq!(call(&r, PRIVATE, "Release", &mut m, [heap_ptr, 0, 0, 0]), 0);
+        assert_eq!(state.graphics.lock().unwrap().resource_references(handle).descriptors, 0);
+        assert_eq!(call(&r, PRIVATE, "Release", &mut m, [ptr, 0, 0, 0]), 0);
+        for (offset, value) in [(0, 2u32), (16, 4096), (24, 1), (28, 0x10001),
+            (32, 41), (44, 0x100)] {
+            raw[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        m.write_bytes(0x8200, &raw).unwrap();
+        // The preceding UAV destination occupies the placement clear-value slot.
+        assert_eq!(place(&mut m, base, 3), UNSUPPORTED);
+        m.write_u64(0x8028, 0).unwrap();
+        assert_eq!(place(&mut m, base + 4096, 3), INVALID);
+        assert_eq!(place(&mut m, base, 3), 0);
+        let ptr = m.read_u64(0x8108).unwrap();
+        {
+            let o = objects.lock().unwrap();
+            let info = o.0[&ptr].resource.as_ref().unwrap();
+            assert_eq!(info.dimension, ResourceDimension::Texture1D);
+        assert_eq!((info.format, info.bytes), (41, 65536));
+        }
+        assert_eq!(place(&mut m, base, 3), INVALID);
+        new_rtv_heap_inner(&state, &objects, &[0; 11], &heap, &mut m, HeapLayout::Extended32).unwrap();
+        let heap_ptr = m.read_u64(0x8360).unwrap();
+        m.write_u32(0x8400, 41).unwrap();
+        m.write_u32(0x8404, 2).unwrap();
+        m.write_u32(0x8408, 5768).unwrap();
+        m.write_u32(0x8410, 0).unwrap();
+        m.write_u32(0x8414, 2).unwrap();
+        let srv = Win64Args { rcx: device, rdx: ptr, r8: 0x8400, r9: 0x20000, rsp: 0x8000 };
+        assert!(rtv_method("CreateSrv", &state, &objects, &srv, &mut m).is_err());
+        m.write_u32(0x8414, 1).unwrap();
+        assert_eq!(rtv_method("CreateSrv", &state, &objects, &srv, &mut m), Ok(0));
+        m.write_u64(0x8028, 0x20020).unwrap();
+        m.write_u32(0x8408, 0).unwrap();
+        let uav = Win64Args { rcx: device, rdx: ptr, r8: 0, r9: 0x8400, rsp: 0x8000 };
+        assert_eq!(rtv_method("CreateUav", &state, &objects, &uav, &mut m), Ok(0));
+        assert_eq!(call(&r, PRIVATE, "Release", &mut m, [heap_ptr, 0, 0, 0]), 0);
+        assert_eq!(call(&r, PRIVATE, "Release", &mut m, [ptr, 0, 0, 0]), 0);
+    }
+
+    #[test]
     fn phoenix_cxxviii_placed_buffer_lifecycle() {
         let state = Arc::new(ServicesState::new(Arc::new(super::super::MockClock::new(
             0,
@@ -2845,6 +3055,107 @@ mod phoenix_iv_tests {
             cxxviii_create_placed_resource_x(&state, &objects, &a, &mut m, true).unwrap(),
             INVALID
         );
+        let tail = base + 3 * 65536 - 16;
+        m.write_u32(0x10200 + 48, 4).unwrap();
+        let align16 = std::env::var_os("XENORA_EXPERIMENTAL_UAV_ALIGN16")
+            .is_some_and(|v| v == "1");
+        for (address, width) in [(tail - 8, 16), (tail - 32, 32), (tail - 40, 48)] {
+            a.rdx = address;
+            m.write_u64(0x10200 + 16, width).unwrap();
+            if align16 && address == tail - 32 {
+                assert_eq!(
+                    cxxviii_create_placed_resource_x(&state, &objects, &a, &mut m, true),
+                    Ok(0)
+                );
+                let ptr = m.read_u64(0x10108).unwrap();
+                assert_ne!(ptr, 0);
+                assert_eq!(call(&r, PRIVATE, "Release", &mut m, [ptr, 0, 0, 0]), 0);
+                a.rdx += 8;
+            }
+            assert_eq!(
+                cxxviii_create_placed_resource_x(&state, &objects, &a, &mut m, true),
+                Ok(UNSUPPORTED)
+            );
+            assert_eq!(m.read_u64(0x10108), Ok(0));
+        }
+        a.rdx = tail;
+        m.write_u64(0x10200 + 16, 16).unwrap();
+        assert_eq!(
+            cxxviii_create_placed_resource_x(&state, &objects, &a, &mut m, true),
+            Ok(0)
+        );
+        let small = m.read_u64(0x10108).unwrap();
+        assert_ne!(small, 0);
+        assert_eq!(call(&r, PRIVATE, "ResourceGpuVa", &mut m, [small, 0, 0, 0]), tail);
+        assert_eq!(call(&r, PRIVATE, "Release", &mut m, [small, 0, 0, 0]), 0);
+        a.rdx = tail - 32;
+        m.write_u64(0x10200 + 16, 48).unwrap();
+        assert_eq!(
+            cxxviii_create_placed_resource_x(&state, &objects, &a, &mut m, true),
+            Ok(0)
+        );
+        let triple = m.read_u64(0x10108).unwrap();
+        assert_ne!(triple, 0);
+        assert_eq!(call(&r, PRIVATE, "ResourceGpuVa", &mut m, [triple, 0, 0, 0]), tail - 32);
+        assert_eq!(call(&r, PRIVATE, "Release", &mut m, [triple, 0, 0, 0]), 0);
+        for (flags, offset, width, skew) in [
+            (0, 0xa970, 32, 8),
+            (0, 0x8ae0, 48, 8),
+            (0, 0x8ae0, 544, 8),
+            (0, 0x8000, 4100, 16),
+            (0, 0x8020, 24576, 8),
+            (4, 0xa970, 4, 4),
+            (4, 0xa970, 8, 8),
+            (4, 0xa970, 12, 4),
+            (4, 0x8ae0, 3072, 16),
+            (4, 0x8ae0, 96, 16),
+            (4, 0xfc60, 32, 16),
+            (4, 3 * 65536 - 32, 32, -16i64),
+            (4, 0xef60, 1024, 16),
+            (0x20004, 0xfbf0, 128, 8),
+            (0x20004, 0xfbd0, 256, 8),
+            (0x20004, 0xfbd0, 1920, 8),
+            (0x20004, 0x1c20, 80, 8),
+            (0x20004, 0xffd0, 20, 8),
+            (0x20004, 0xffe0, 32, 8),
+            (0x20004, 0xfe60, 52, 16),
+        ] {
+            m.write_u32(0x10200 + 48, flags).unwrap();
+            m.write_u64(0x10200 + 16, width).unwrap();
+            a.rdx = (base + offset).checked_add_signed(skew).unwrap();
+            if align16 && skew.abs() == 16 && matches!(flags, 4 | 0x20004) {
+                assert_eq!(
+                    cxxviii_create_placed_resource_x(&state, &objects, &a, &mut m, true),
+                    Ok(0)
+                );
+                let ptr = m.read_u64(0x10108).unwrap();
+                assert_ne!(ptr, 0);
+                assert_eq!(call(&r, PRIVATE, "ResourceGpuVa", &mut m, [ptr, 0, 0, 0]), a.rdx);
+                assert_eq!(call(&r, PRIVATE, "Release", &mut m, [ptr, 0, 0, 0]), 0);
+                a.rdx += 8;
+            }
+            assert_eq!(
+                cxxviii_create_placed_resource_x(&state, &objects, &a, &mut m, true),
+                Ok(UNSUPPORTED)
+            );
+            assert_eq!(m.read_u64(0x10108), Ok(0));
+            a.rdx = base + offset;
+            assert_eq!(
+                cxxviii_create_placed_resource_x(&state, &objects, &a, &mut m, true),
+                Ok(0)
+            );
+            let ptr = m.read_u64(0x10108).unwrap();
+            assert_ne!(ptr, 0);
+            assert_eq!(call(&r, PRIVATE, "ResourceGpuVa", &mut m, [ptr, 0, 0, 0]), a.rdx);
+            assert_eq!(call(&r, PRIVATE, "Release", &mut m, [ptr, 0, 0, 0]), 0);
+        }
+        a.rdx = base + 0x8ae0;
+        m.write_u32(0x10200 + 48, 4).unwrap();
+        m.write_u64(0x10200 + 16, 0x177000).unwrap();
+        // Alignment is accepted, but the full span exceeds this allocation.
+        assert_eq!(cxxviii_create_placed_resource_x(&state, &objects, &a, &mut m, true), Ok(INVALID));
+        assert_eq!(m.read_u64(0x10108), Ok(0));
+        m.write_bytes(0x10200, &raw).unwrap();
         a.rdx = base;
         // CXXIX: verify a nonzero substantive field still rejects before
         // resource creation, then admit unspecified ABI padding.
@@ -2895,6 +3206,29 @@ mod phoenix_iv_tests {
         let mut got = [0u8; 56];
         m.read_bytes(0x10300, &mut got).unwrap();
         assert_eq!(&got[..], &raw[..56]);
+        m.map_region(0x20000, 4096, MemoryPermissions::READ_WRITE).unwrap();
+        m.write_u32(0x10404, 64).unwrap();
+        m.write_u32(0x10408, 1).unwrap();
+        m.write_u64(0x10410, 0x20000).unwrap();
+        m.write_u64(0x10418, 2048).unwrap();
+        m.write_bytes(0x10440, &RTV_HEAP).unwrap();
+        let heap = Win64Args { rcx: d, rdx: 0x10400, r8: 0x10440, r9: 0x10460, rsp: 0x8000 };
+        new_rtv_heap_inner(&state, &objects, &[0; 11], &heap, &mut m, HeapLayout::Extended32).unwrap();
+        let srv = Win64Args { rcx: d, rdx: res, r8: 0x10500, r9: 0x20000, rsp: 0x8000 };
+        for (first, count, flags, valid) in [
+            (0, 49152, 1, true), (4, 49148, 1, true), (4, 49149, 1, false),
+            (1, 1, 1, false), (u64::MAX, 1, 1, false), (0, 1, 0, false), (0, 1, 3, false),
+        ] {
+            m.write_u32(0x10500, 39).unwrap();
+            m.write_u32(0x10504, 1).unwrap();
+            m.write_u32(0x10508, 5768).unwrap();
+            m.write_u64(0x10510, first).unwrap();
+            m.write_u32(0x10518, count).unwrap();
+            m.write_u32(0x10520, flags).unwrap();
+            assert_eq!(rtv_method("CreateSrv", &state, &objects, &srv, &mut m).is_ok(), valid);
+        }
+        let heap_ptr = m.read_u64(0x10460).unwrap();
+        assert_eq!(call(&r, PRIVATE, "Release", &mut m, [heap_ptr, 0, 0, 0]), 0);
         assert_eq!(
             cxxviii_create_placed_resource_x(&state, &objects, &a, &mut m, true).unwrap(),
             INVALID
@@ -4323,6 +4657,133 @@ mod phoenix_iv_tests {
     }
 
     #[test]
+    fn phoenix_readback_observed_xbox_uma_pool_and_display_budget_isolation() {
+        let (objects, _, r, mut m) = setup_with_state();
+        assert_eq!(
+            call(
+                &r,
+                DLL,
+                "D3D12CreateDevice",
+                &mut m,
+                [0, 0xb000, 0x10000, 0x10100]
+            ),
+            0
+        );
+        let device = m.read_u64(0x10100).unwrap();
+
+        // Observed Xbox READBACK creation: abstract READBACK (3),
+        // CPU-page UNKNOWN (0), UMA pool L0 (1), node masks 1/1.
+        m.write_bytes(0x10400, &[0; 20]).unwrap();
+        m.write_u32(0x10400, 3).unwrap();
+        m.write_u32(0x10408, 1).unwrap();
+        m.write_u32(0x1040c, 1).unwrap();
+        m.write_u32(0x10410, 1).unwrap();
+
+        let mut desc = [0u8; 56];
+        desc[0..4].copy_from_slice(&1u32.to_le_bytes());
+        desc[16..24].copy_from_slice(&19680u64.to_le_bytes());
+        desc[24..28].copy_from_slice(&1u32.to_le_bytes());
+        desc[28..30].copy_from_slice(&1u16.to_le_bytes());
+        desc[30..32].copy_from_slice(&1u16.to_le_bytes());
+        desc[36..40].copy_from_slice(&1u32.to_le_bytes());
+        desc[44..48].copy_from_slice(&1u32.to_le_bytes());
+        m.write_bytes(0x10300, &desc).unwrap();
+
+        m.write_u64(0x8028, 0x400).unwrap();
+        m.write_u64(0x8030, 0).unwrap();
+        m.write_u64(0x8038, 0x100e0).unwrap();
+        m.write_u64(0x8040, 0x10108).unwrap();
+
+        assert_eq!(
+            call(
+                &r,
+                PRIVATE,
+                "CreateCommittedResource",
+                &mut m,
+                [device, 0x10400, 0, 0x10300]
+            ),
+            0
+        );
+        let first = m.read_u64(0x10108).unwrap();
+        assert_ne!(first, 0);
+
+        // A large display surface has its own CXLIX budget and must not
+        // count against the generic committed-resource budget.
+        let display = {
+            let mut o = objects.lock().unwrap();
+            allocate(
+                &mut m,
+                &mut o,
+                Kind::Resource,
+                GraphicsHandle::NULL,
+                Some(device),
+                &[],
+            )
+            .unwrap()
+            .unwrap()
+        };
+        {
+            let mut o = objects.lock().unwrap();
+            let obj = o.0.get_mut(&display).unwrap();
+            obj.resource = Some(ResourceInfo {
+                bytes: MAX_TOTAL_RESOURCE_BYTES + 1,
+                upload: None,
+                dimension: ResourceDimension::Texture2D,
+                width: 3840,
+                height: 2160,
+                mip_levels: 1,
+                format: 28,
+                initial_state: 8,
+                flags: 0x00c0_0005,
+                device_ptr: device,
+                maps: 0,
+            });
+            assert!(!obj.generic_resource_budgeted);
+        }
+        m.write_u64(0x10108, 0).unwrap();
+        assert_eq!(
+            call(
+                &r,
+                PRIVATE,
+                "CreateCommittedResource",
+                &mut m,
+                [device, 0x10400, 0, 0x10300]
+            ),
+            0
+        );
+        let second = m.read_u64(0x10108).unwrap();
+        assert_ne!(second, 0);
+
+        // Malformed/unobserved combinations stay refused.
+        m.write_u32(0x10408, 2).unwrap();
+        m.write_u64(0x10108, 0).unwrap();
+        assert_eq!(
+            call(
+                &r,
+                PRIVATE,
+                "CreateCommittedResource",
+                &mut m,
+                [device, 0x10400, 0, 0x10300]
+            ),
+            UNSUPPORTED
+        );
+        assert_eq!(m.read_u64(0x10108).unwrap(), 0);
+        m.write_u32(0x10408, 1).unwrap();
+        m.write_u32(0x10404, 3).unwrap();
+        assert_eq!(
+            call(
+                &r,
+                PRIVATE,
+                "CreateCommittedResource",
+                &mut m,
+                [device, 0x10400, 0, 0x10300]
+            ),
+            UNSUPPORTED
+        );
+        assert_eq!(m.read_u64(0x10108).unwrap(), 0);
+    }
+
+    #[test]
     fn phoenix_batch1_queue_wait_signal_and_event_completion() {
         let (objects, state, r, mut m) = setup_with_state();
         assert_eq!(
@@ -4828,6 +5289,26 @@ mod phoenix_iv_tests {
         assert_eq!(err, Ok(0x8000_4005));
         assert_eq!(call(&r, PRIVATE, "ListReset", &mut m, [l1, alloc, 0, 0]), 0);
         assert_eq!(call(&r, PRIVATE, "ListClose", &mut m, [l1, 0, 0, 0]), 0);
+        // A submission counter can equal an unrelated auto-reset event.
+        // Submit the empty list and verify the waiter still times out.
+        use super::super::events;
+        let event = events::create_event_typed(&state, 0, 0, 0, 0, 0).unwrap();
+        assert_ne!(event, 0);
+        let args = Win64Args {
+            rcx: q,
+            rdx: 1,
+            r8: 0x10800,
+            r9: event,
+            rsp: 0x8000,
+        };
+        assert_eq!(
+            phoenix_v36_3_execute_x(&state, &objects, &args, &mut m, 3, true),
+            Ok(0)
+        );
+        assert_eq!(
+            events::wait_for_single(&state, &mut m, 0, event, 0, 0, false),
+            Ok(events::WAIT_TIMEOUT as u32)
+        );
         for ptr in [l2, l1, heap, tex, alloc, q, d] {
             assert_eq!(call(&r, PRIVATE, "Release", &mut m, [ptr, 0, 0, 0]), 0);
         }

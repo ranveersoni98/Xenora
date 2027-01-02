@@ -15,7 +15,105 @@ fn dxgi_bytes_per_texel(fmt: u32) -> u64 {
     }
 }
 
+// AMD AddrLib Gfx10Lib::Block4K_Log2_3d indexed by log2(bytes per texel).
+// Allocation metadata only: this does not define intra-block addressing.
+fn tiled_volume_allocation(raw: &[u8; 56]) -> Option<(u64, u64)> {
+    let [bw, bh, bd] = match read32(raw, 32) {
+        10 => [8, 8, 8],
+        fmt => crate::graphics::tiled_view_block(fmt)?,
+    };
+    if read32(raw, 0) != 4
+        || !matches!(read64(raw, 8), 0 | 4096)
+        || read16(raw, 30) != 1
+        || read64(raw, 36) != 1
+        || read32(raw, 44) != 0x105
+        || !matches!(read32(raw, 48), 0x300000 | 0x300004)
+    {
+        return None;
+    }
+    let mut bytes = 4096u64;
+    for (extent, block) in [
+        (read64(raw, 16), bw),
+        (u64::from(read32(raw, 24)), bh),
+        (u64::from(read16(raw, 28)), bd),
+    ] {
+        if !(1..=2048).contains(&extent) {
+            return None;
+        }
+        bytes = bytes.checked_mul(extent.div_ceil(block))?;
+    }
+    Some((bytes, 4096))
+}
+
+#[test]
+fn r32_uint_volume_allocation_pads_five_depth_blocks() {
+    let mut raw = [0; 56];
+    for (offset, value) in [
+        (0, 4u32), (16, 8), (24, 8), (28, 0x10028), (32, 42),
+        (36, 1), (44, 0x105), (48, 0x300004),
+    ] {
+        raw[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    for alignment in [0u64, 4096] {
+        raw[8..16].copy_from_slice(&alignment.to_le_bytes());
+        assert_eq!(phoenix_v11_shape(&raw), Some((20480, 4096)));
+        assert_eq!(resource_desc_size(&raw), 20480);
+    }
+    for (format, bytes) in [(62, 12288), (57, 12288)] {
+        raw[32] = format;
+        assert_eq!(phoenix_v11_shape(&raw), Some((bytes, 4096)));
+        raw[16] = 9;
+        assert_eq!(resource_desc_size(&raw), if format == 62 { 12288 } else { 24576 });
+        raw[16] = 8;
+    }
+    raw[32] = 42;
+    raw[30] = 2;
+    assert_eq!(phoenix_v11_shape(&raw), None);
+}
+
+#[test]
+fn rg16f_volume_allocation_rounds_height_to_sixteen() {
+    let mut raw = [0; 56];
+    for (offset, value) in [
+        (0, 4u32), (16, 30), (24, 17), (28, 0x10020), (32, 34),
+        (36, 1), (44, 0x105), (48, 0x300004),
+    ] {
+        raw[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    assert_eq!(phoenix_v11_shape(&raw), Some((131072, 4096)));
+    assert_eq!(resource_desc_size(&raw), 131072);
+    raw[24] = 16;
+    assert_eq!(phoenix_v11_shape(&raw), Some((65536, 4096)));
+    raw[36] = 2;
+    assert_eq!(phoenix_v11_shape(&raw), None);
+}
+
+#[test]
+fn rgba16f_volume_rounds_each_axis_to_a_whole_block() {
+    let mut raw = [0; 56];
+    for (offset, value) in [
+        (0, 4u32), (16, 33), (24, 33), (28, 0x10021), (32, 10),
+        (36, 1), (44, 0x105), (48, 0x300004),
+    ] {
+        raw[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    assert_eq!(phoenix_v11_shape(&raw), Some((512000, 4096)));
+    assert_eq!(resource_desc_size(&raw), 512000);
+    raw[16] = 8;
+    raw[24] = 9;
+    raw[28] = 1;
+    assert_eq!(phoenix_v11_shape(&raw), Some((8192, 4096)));
+    for (offset, value) in [(16, 0), (28, 0), (30, 2), (36, 2), (40, 1), (48, 8)] {
+        let mut bad = raw;
+        bad[offset] = value;
+        assert_eq!(phoenix_v11_shape(&bad), None);
+    }
+}
+
 fn resource_desc_size(raw: &[u8; 56]) -> u64 {
+    if let Some((bytes, _)) = tiled_volume_allocation(raw) {
+        return bytes;
+    }
     if super::xg_linear_computer::experimental_xg_enabled() {
         if let Some((size, alignment)) =
             super::xg_linear_computer::phoenix_v4_surface_allocation(raw)
@@ -233,10 +331,77 @@ fn device_get_resource_allocation_info(
     Ok(out)
 }
 
+// PHOENIX_V90_MSAA_CONSOLE_LAYOUT: console footprint for 2D single-mip
+// multisampled textures in layout word 0, matching the native reference.
+// Resource flags pick the console swizzle: depth uses SW_64KB_Z_X and render
+// targets SW_64KB_R_X (64 KiB blocks); other 2D targets use SW_4KB_S (4 KiB
+// blocks). A thin MSAA block spans `1 << w` by `1 << (elements_log2 - w)`
+// elements, where `elements_log2 = block_log2 - element_log2 - samples_log2`
+// and `w = (elements_log2 + wide) / 2`. Dimensions pad to whole blocks and
+// the footprint rounds to the layout alignment. A stencil plane follows the
+// depth plane at the next block boundary. Both console profiles share this
+// geometry: their pipe configuration changes XOR addressing only. Formats
+// without a power-of-two element size or block-compressed formats return
+// None and keep the existing conservative model below.
+fn phoenix_msaa_console_shape(raw: &[u8; 56]) -> Option<(u64, u64)> {
+    let flags = read32(raw, 48);
+    let block_log2: u32 = if flags & 3 != 0 { 16 } else { 12 };
+    let block_bytes = 1u64 << block_log2;
+    let align = read64(raw, 8);
+    let width = read64(raw, 16);
+    let height = u64::from(read32(raw, 24));
+    let slices = u64::from(read16(raw, 28));
+    let fmt = read32(raw, 32);
+    let samples = u64::from(read32(raw, 36));
+
+    // Reference console format table: (bytes per element, stencil plane).
+    let (bytes, stencil) = match fmt {
+        1..=4 => (16u64, false),
+        9..=18 => (8, false),
+        19..=22 | 44..=47 => (4, true),
+        23..=43 | 67 | 87..=93 | 116 | 117 => (4, false),
+        48..=59 | 85 | 86 | 115 => (2, false),
+        118..=120 => (2, true),
+        60..=65 => (1, false),
+        _ => return None,
+    };
+    let samples_log2 = samples.trailing_zeros();
+    let plane_bytes = |element_bytes: u64| -> Option<u64> {
+        let element_log2 = element_bytes.trailing_zeros();
+        let elements_log2 = block_log2.checked_sub(element_log2 + samples_log2)?;
+        let wide = samples_log2 & 1 == 0 || block_log2 & 1 != 0;
+        let bw_log2 = (elements_log2 + u32::from(wide)) / 2;
+        let block_w = 1u64 << bw_log2;
+        let block_h = 1u64 << (elements_log2 - bw_log2);
+        let pitch = width.checked_next_multiple_of(block_w)?;
+        let rows = height.checked_next_multiple_of(block_h)?;
+        pitch
+            .checked_mul(rows)?
+            .checked_mul(element_bytes)?
+            .checked_mul(samples)?
+            .checked_mul(slices)
+    };
+    let mut size = plane_bytes(bytes)?;
+    if stencil {
+        let stencil_size = plane_bytes(1)?;
+        size = size
+            .checked_next_multiple_of(block_bytes)?
+            .checked_add(stencil_size)?;
+    }
+    let alignment = align.max(block_bytes);
+    if !alignment.is_power_of_two() {
+        return None;
+    }
+    Some((size.checked_next_multiple_of(alignment)?, alignment))
+}
+
 // PHOENIX_FIRST_LIGHT_V11: the console extended allocation query. The result
 // is allocation metadata, NOT an allocation, resource, GPU binding or PSO.
 // 72-byte DESC1 records, 24-byte {offset, alignment, size} records.
 fn phoenix_v11_shape(raw: &[u8; 56]) -> Option<(u64, u64)> {
+    if let Some(shape) = tiled_volume_allocation(raw) {
+        return Some(shape);
+    }
     let dim = read32(raw, 0);
     let align = read64(raw, 8);
     let w = read64(raw, 16);
@@ -271,7 +436,15 @@ fn phoenix_v11_shape(raw: &[u8; 56]) -> Option<(u64, u64)> {
     if samples > 1 && (dim != 3 || mips != 1 || layout != 0) {
         return None;
     }
+    if samples > 1
+        && let Some(shape) = phoenix_msaa_console_shape(raw)
+    {
+        return Some(shape);
+    }
     if samples == 1 && super::xg_linear_computer::experimental_xg_enabled() {
+        if let Some(shape) = super::xg_linear_computer::linear_attachment_allocation(raw) {
+            return Some(shape);
+        }
         if let Some((bytes, a)) = super::xg_linear_computer::phoenix_v4_surface_allocation(raw) {
             return Some((bytes, a));
         }
@@ -294,7 +467,7 @@ fn phoenix_v11_shape(raw: &[u8; 56]) -> Option<(u64, u64)> {
         5..=8 => (1, 1, 12),
         9..=22 => (1, 1, 8),
         23..=32 | 39..=47 | 67 | 87..=93 => (1, 1, 4),
-        33..=38 => (1, 1, 8),
+        33..=38 => (1, 1, 4), // R16G16: two 16-bit channels
         48..=59 | 85 | 86 | 115 => (1, 1, 2),
         60..=65 => (1, 1, 1),
         70..=72 | 79..=81 => (4, 4, 8),
@@ -373,7 +546,7 @@ fn phoenix_v70_sw256bd_shape(raw: &[u8; 56]) -> Option<(u64, u64)> {
         5..=8 => 12,
         9..=22 => 8,
         23..=32 | 39..=47 | 67 | 87..=93 => 4,
-        33..=38 => 8,
+        33..=38 => 4,
         48..=59 | 85 | 86 | 115 => 2,
         60..=65 => 1,
         _ => return None,
@@ -529,6 +702,11 @@ fn phoenix_v70_sw256bd_allocation_bounded() {
     // R32_UINT 1280x720: 8x8-element tiles, 160x90 tiles of 256 B, padded to 64 KiB.
     let expect = (160u64 * 90 * 256).div_ceil(65536) * 65536;
     assert_eq!(phoenix_v11_shape(&d), Some((expect, 65536)));
+    for format in 33u32..=38 {
+        let mut rg16 = d;
+        rg16[32..36].copy_from_slice(&format.to_le_bytes());
+        assert_eq!(phoenix_v11_shape(&rg16), Some((expect, 65536)));
+    }
     for (offset, value) in [(36, 2u32), (30, 99), (44, 0x103), (32, 73), (0, 2)] {
         let mut bad = d;
         if offset == 30 {
@@ -631,6 +809,68 @@ fn phoenix_v36_7_observed_a8_allocation() {
     d[16..20].copy_from_slice(&256u32.to_le_bytes());
     d[24..28].copy_from_slice(&128u32.to_le_bytes());
     assert_eq!(phoenix_v367_a8_allocation(&d, true), Some((65536, 65536)));
+}
+
+#[test]
+fn phoenix_msaa_console_shape_matches_reference_and_preflight() {
+    use crate::memory::MemoryPermissions;
+
+    fn desc(fmt: u32, flags: u32) -> [u8; 56] {
+        let mut d = [0u8; 56];
+        for (o, v) in [(0, 3u32), (16, 1), (24, 1)] {
+            d[o..o + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        d[28..30].copy_from_slice(&1u16.to_le_bytes());
+        d[30..32].copy_from_slice(&1u16.to_le_bytes());
+        d[32..36].copy_from_slice(&fmt.to_le_bytes());
+        d[36..40].copy_from_slice(&4u32.to_le_bytes());
+        d[48..52].copy_from_slice(&flags.to_le_bytes());
+        d
+    }
+
+    // Both console profiles (Series S and Series X) use the same console
+    // block geometry and alignment; the pipe configuration selects XOR
+    // addressing only. The observed 1x1 4x MSAA RGBA8 render target uses
+    // SW_64KB_R_X: one 64x64-element MSAA block (64 KiB), 64 KiB aligned.
+    let rt = desc(28, 1);
+    assert_eq!(phoenix_v11_shape(&rt), Some((65536, 65536)));
+    // The observed 1x1 4x MSAA depth+stencil target uses SW_64KB_Z_X: a
+    // 64 KiB depth plane plus a 32 KiB stencil plane from offset 64 KiB,
+    // rounded up to the 64 KiB alignment.
+    let ds = desc(19, 2);
+    assert_eq!(phoenix_v11_shape(&ds), Some((131072, 65536)));
+
+    // The guest-chosen base is 64 KiB aligned but not 4 MiB aligned; it must
+    // be accepted at the console alignment and refused at a real misalignment.
+    let mut m = GuestMemory::new();
+    m.map_region(0x1830000000, 0x1000, MemoryPermissions::READ_WRITE)
+        .unwrap();
+    let mut clear = [0u8; 20];
+    clear[..4].copy_from_slice(&28u32.to_le_bytes());
+    m.write_bytes(0x1830000100, &clear).unwrap();
+    let mut raw = [0u8; 64];
+    raw[..56].copy_from_slice(&rt);
+    assert_eq!(
+        phoenix_v13_msaa_placed_preflight(&raw, 0x1830000100, 0x1857200000, 6, &m),
+        Ok((65536, 65536, 28, 28, false))
+    );
+    assert_eq!(
+        phoenix_v13_msaa_placed_preflight(&raw, 0x1830000100, 0x1857200008, 6, &m),
+        Err("MSAA placement alignment")
+    );
+
+    clear[..4].copy_from_slice(&20u32.to_le_bytes());
+    clear[4..8].copy_from_slice(&1.0f32.to_bits().to_le_bytes());
+    m.write_bytes(0x1830000100, &clear).unwrap();
+    raw[..56].copy_from_slice(&ds);
+    assert_eq!(
+        phoenix_v13_msaa_placed_preflight(&raw, 0x1830000100, 0x1857200000, 6, &m),
+        Ok((131072, 65536, 19, 20, false))
+    );
+    assert_eq!(
+        phoenix_v13_msaa_placed_preflight(&raw, 0x1830000100, 0x1857208000, 6, &m),
+        Err("MSAA placement alignment")
+    );
 }
 
 #[test]

@@ -15,13 +15,14 @@ use objc2::runtime::{NSObjectProtocol, ProtocolObject};
 use objc2::sel;
 use objc2_foundation::NSString;
 use objc2_metal::{
-    MTL4Compiler, MTL4CompilerDescriptor, MTLBarrierScope, MTLBuffer, MTLCommandBuffer,
-    MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue, MTLCompileOptions,
-    MTLComputeCommandEncoder, MTLComputePipelineState, MTLCreateSystemDefaultDevice, MTLDevice,
-    MTLDispatchType, MTLFunction, MTLGPUFamily, MTLLibrary, MTLMathFloatingPointFunctions,
-    MTLMathMode, MTLOrigin, MTLPixelFormat, MTLRegion, MTLResidencySet, MTLResourceOptions,
-    MTLSamplerState, MTLShaderValidation, MTLSharedEvent, MTLSize, MTLStorageMode, MTLTexture,
-    MTLTextureDescriptor, MTLTextureUsage,
+    MTL4Compiler, MTL4CompilerDescriptor, MTL4PipelineDataSetSerializer,
+    MTL4PipelineDataSetSerializerConfiguration, MTL4PipelineDataSetSerializerDescriptor,
+    MTLBarrierScope, MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder,
+    MTLCommandQueue, MTLCompileOptions, MTLComputeCommandEncoder, MTLComputePipelineState,
+    MTLCreateSystemDefaultDevice, MTLDevice, MTLDispatchType, MTLFunction, MTLGPUFamily,
+    MTLLibrary, MTLMathFloatingPointFunctions, MTLMathMode, MTLOrigin, MTLPixelFormat, MTLRegion,
+    MTLResidencySet, MTLResourceOptions, MTLSamplerState, MTLShaderValidation, MTLSharedEvent,
+    MTLSize, MTLStorageMode, MTLTexture, MTLTextureDescriptor, MTLTextureUsage,
 };
 use xenora_texture::{
     AddressMode, Bc1Upload, BcAlphaFormat, BcAlphaUpload, BcChannelFormat, BcChannelUpload,
@@ -62,7 +63,18 @@ const MAX_SOURCE_BYTES: usize = 64 * 1024;
 const MAX_IN_FLIGHT: usize = 16;
 /// Upper bound on dispatches packed into one command buffer.
 const MAX_BATCH_COMMANDS: usize = 8;
-const MAX_CACHED_PIPELINES: usize = 16;
+/// Upper bound on cached compute pipelines.
+///
+/// Sized for a frame's pipeline set, not a handful of kernels: a title
+/// frame can touch well over a hundred distinct compute pipelines (culling,
+/// skinning, particles, post-processing and their variants), and every
+/// distinct pipeline beyond this bound is evicted and rebuilt on the next
+/// frame. The previous bound of 16 was smaller than a single frame's set,
+/// so it thrashed. 256 matches the render-side pipeline bound in
+/// `frame.rs`; each entry retains one `MTLComputePipelineState` plus its
+/// key text, and key text stays bounded by the per-entry 64 KiB source
+/// validation and the insert-time budget check.
+const MAX_CACHED_PIPELINES: usize = 256;
 /// Upper bound on memoized compiled libraries. Insertion stops at this bound
 /// (no eviction): later distinct sources compile uncached instead of
 /// displacing entries already held for this device.
@@ -82,6 +94,11 @@ struct CachedPipeline {
     source: Box<str>,
     entry: Box<str>,
     shader_validation: bool,
+    /// Maximum threadgroup width for this pipeline, captured once when the
+    /// pipeline is built. The device and pipeline limits cannot change for
+    /// an immutable pipeline object, so a dispatch reuses this instead of
+    /// querying the device and pipeline again.
+    group_width_limit: usize,
     pipeline: ComputePipeline,
 }
 
@@ -433,13 +450,16 @@ struct DrawnManifest {
 
 /// A native Metal device and its command queue for the fixture ABI.
 pub struct NativeCompute {
+    graphics_air_verified: std::sync::OnceLock<Result<(), MetalError>>,
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     submissions: Mutex<SubmissionTable>,
     // Idle shared buffers are recycled only after their command reaches a terminal state.
     buffer_pool: Mutex<BufferPool>,
-    // Least recently used first. In-flight submissions retain their own reference.
-    compute_pipelines: Mutex<VecDeque<CachedPipeline>>,
+    // Least recently used first, bounded by MAX_CACHED_PIPELINES. Lookups
+    // compare a stored content id before the full MSL text (see
+    // `ContentIdLru`). In-flight submissions retain their own reference.
+    compute_pipelines: Mutex<ContentIdLru<CachedPipeline>>,
     // Prepared native render pipelines keyed by shader + attachment + blend + sample state.
     render_pipelines: Mutex<HashMap<render::PreparedPipelineKey, Arc<PreparedRenderPipeline>>>,
     // Prepared-pipeline cache counters (see `prepared_pipeline_cache_stats`
@@ -471,14 +491,14 @@ pub struct NativeCompute {
     // registry locks are held only to register/join and to remove the entry,
     // never across compilation or while waiting.
     library_in_flight: Mutex<HashMap<LibraryCacheKey, Arc<SingleflightSlot<CachedLibrary>>>>,
-    compute_pipeline_in_flight:
-        Mutex<HashMap<ComputePipelineKey, Arc<SingleflightSlot<(ComputePipeline, f64, f64)>>>>,
+    compute_pipeline_in_flight: Mutex<
+        HashMap<ComputePipelineKey, Arc<SingleflightSlot<(ComputePipeline, usize, f64, f64)>>>,
+    >,
     render_pipeline_in_flight: Mutex<
         HashMap<render::PreparedPipelineKey, Arc<SingleflightSlot<Arc<PreparedRenderPipeline>>>>,
     >,
-    // Optional persistent MTLBinaryArchive caches (shards) synchronized after
-    // compute_pipelines. Pipeline builds search every attached archive and
-    // harvest into one FNV-selected shard; see `archive` module.
+    // Compute builds snapshot one selected shard, search outside the list
+    // lock and recheck its identity before harvest and autosave.
     binary_archives: Mutex<Vec<crate::archive::PipelineBinaryArchive>>,
     // Save path per attached shard (attach order), set only by
     // `attach_binary_archives_from_paths` and empty otherwise. Parallel to
@@ -869,9 +889,10 @@ impl NativeCompute {
             Ok(Self {
                 device,
                 queue,
+                graphics_air_verified: std::sync::OnceLock::new(),
                 submissions: Mutex::default(),
                 buffer_pool: Mutex::default(),
-                compute_pipelines: Mutex::default(),
+                compute_pipelines: Mutex::new(ContentIdLru::new(MAX_CACHED_PIPELINES)),
                 render_pipelines: Mutex::default(),
                 prepared_cache_hits: AtomicUsize::new(0),
                 prepared_cache_misses: AtomicUsize::new(0),
@@ -898,6 +919,66 @@ impl NativeCompute {
         })
     }
 
+    /// Compile one trusted MSL compute entry and export its Metal 4 pipeline
+    /// script. This explicit capture leaves the dispatch archive untouched.
+    ///
+    /// # Errors
+    /// Requires macOS 26 and a Metal 4 device. Compilation or serialization
+    /// failures are returned to the caller.
+    pub fn capture_compute_pipeline_script(
+        &self,
+        source: &str,
+        entry: &str,
+    ) -> Result<Vec<u8>, MetalError> {
+        autoreleasepool(|_| {
+            let compiler = self
+                .new_metal4_compiler_with_serializer(Some(
+                    MTL4PipelineDataSetSerializerConfiguration::CaptureDescriptors,
+                ))
+                .ok_or_else(|| {
+                    MetalError::new("pipeline capture", "Metal 4 compiler unavailable")
+                })?;
+            let serializer = compiler
+                .pipelineDataSetSerializer()
+                .ok_or_else(|| MetalError::new("pipeline capture", "compiler has no serializer"))?;
+            let options = compile_options()?;
+            let library = self
+                .device
+                .newLibraryWithSource_options_error(&NSString::from_str(source), Some(&options))
+                .map_err(|e| {
+                    MetalError::new(
+                        "pipeline capture library",
+                        e.localizedDescription().to_string(),
+                    )
+                })?;
+            let function = objc2_metal::MTL4LibraryFunctionDescriptor::new();
+            function.setLibrary(Some(&library));
+            function.setName(Some(&NSString::from_str(entry)));
+            let descriptor = objc2_metal::MTL4ComputePipelineDescriptor::new();
+            descriptor.setComputeFunctionDescriptor(Some(&function));
+            let _pipeline = compiler
+                .newComputePipelineStateWithDescriptor_compilerTaskOptions_error(&descriptor, None)
+                .map_err(|e| {
+                    MetalError::new(
+                        "pipeline capture compilation",
+                        e.localizedDescription().to_string(),
+                    )
+                })?;
+            let script = serializer
+                .serializeAsPipelinesScriptWithError()
+                .map_err(|e| {
+                    MetalError::new("pipeline script", e.localizedDescription().to_string())
+                })?;
+            if script.length() == 0 {
+                return Err(MetalError::new(
+                    "pipeline script",
+                    "empty serializer output",
+                ));
+            }
+            Ok(script.to_vec())
+        })
+    }
+
     /// Creates an `MTL4Compiler` for this device when the runtime supports it.
     ///
     /// Returns `None` below macOS 26, when the device does not respond to
@@ -908,8 +989,24 @@ impl NativeCompute {
     // used by MTL4 spike step
     #[allow(dead_code)]
     pub(crate) fn new_metal4_compiler(&self) -> Option<Retained<ProtocolObject<dyn MTL4Compiler>>> {
+        self.new_metal4_compiler_with_serializer(None)
+    }
+
+    /// Creates an `MTL4Compiler` for this device with an optional
+    /// `MTL4PipelineDataSetSerializer` attached (macOS 26+).
+    pub(crate) fn new_metal4_compiler_with_serializer(
+        &self,
+        serializer_config: Option<MTL4PipelineDataSetSerializerConfiguration>,
+    ) -> Option<Retained<ProtocolObject<dyn MTL4Compiler>>> {
         let (major_version, ..) = crate::metalfx::macos_version();
-        if major_version < 26 {
+        if major_version < 26 || !self.device.supportsFamily(MTLGPUFamily::Metal4) {
+            return None;
+        }
+        if serializer_config.is_some()
+            && !self
+                .device
+                .respondsToSelector(sel!(newPipelineDataSetSerializerWithDescriptor:))
+        {
             return None;
         }
         if !self
@@ -921,6 +1018,14 @@ impl NativeCompute {
         autoreleasepool(|_| {
             let descriptor = MTL4CompilerDescriptor::new();
             descriptor.setLabel(Some(&NSString::from_str("xenora.mtl4.compiler")));
+            if let Some(config) = serializer_config {
+                let serializer_desc = MTL4PipelineDataSetSerializerDescriptor::new();
+                serializer_desc.setConfiguration(config);
+                let serializer: Retained<ProtocolObject<dyn MTL4PipelineDataSetSerializer>> = self
+                    .device
+                    .newPipelineDataSetSerializerWithDescriptor(&serializer_desc);
+                descriptor.setPipelineDataSetSerializer(Some(&serializer));
+            }
             let compiler = match self.device.newCompilerWithDescriptor_error(&descriptor) {
                 Ok(compiler) => compiler,
                 Err(error) => {
@@ -1095,9 +1200,8 @@ impl NativeCompute {
         }
         autoreleasepool(|_| {
             let start = Instant::now();
-            let (pipeline, library_seconds, pipeline_seconds) =
-                self.prepare_compute_pipeline(source, entry)?;
-            let limit = self.pipeline_group_width_limit(&pipeline);
+            let (pipeline, limit, library_seconds, pipeline_seconds) =
+                self.prepare_compute_pipeline_with_limit(source, entry)?;
             let width = MAX_THREADS_PER_GROUP.min(word_count).min(limit);
             if width == 0 || word_count.div_ceil(width) > MAX_GROUPS {
                 return Err(MetalError::new(

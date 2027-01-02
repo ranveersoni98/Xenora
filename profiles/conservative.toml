@@ -1,0 +1,4 @@
+# Optional profile; explicit settings can still override these choices.
+XENORA_METAL_MAX_CONCURRENT_COMPILE = false
+XENORA_PSO_PREWARM = false
+XENORA_METALFX_PREWARM = false

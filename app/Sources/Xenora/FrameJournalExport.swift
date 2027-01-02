@@ -39,9 +39,9 @@ struct FrameJournalDocument: FileDocument {
 @MainActor
 struct FrameJournalExportView: View {
     let model: FrameLoopModel
-    @State private var exportingJournal = false
-    @State private var exportDocument: FrameJournalDocument?
-    @State private var exportError: String?
+    @ViewState private var exportingJournal = false
+    @ViewState private var exportDocument: FrameJournalDocument?
+    @ViewState private var exportError: String?
 
     var body: some View {
         VStack(alignment: .leading) {

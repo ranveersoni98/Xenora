@@ -107,7 +107,7 @@ enum FramePacket {
         sequence: u64,
     },
     Texture {
-        texture: xenora_metal::presentation::TextureFrameSource,
+        texture: xenora_metal::presentation::TextureFrame,
         width: usize,
         height: usize,
         sequence: u64,
@@ -1839,12 +1839,15 @@ objc2::define_class!(
                                 )
                                 .map_err(|e| e.to_string()),
                             FramePacket::Texture { texture, .. } => presenter
-                                .present_texture_with_drawable(
-                                    drawable.as_ref(),
-                                    &texture.0,
-                                    UpscaleFilter::Bilinear,
-                                    ivars.aspect_fit,
-                                )
+                                .acquire_frame_with_drawable(drawable.as_ref())
+                                .and_then(|mut frame| {
+                                    frame.encode_texture_frame(
+                                        texture,
+                                        UpscaleFilter::Bilinear,
+                                        ivars.aspect_fit,
+                                    )?;
+                                    frame.finish()
+                                })
                                 .map_err(|e| e.to_string()),
                         },
                         Err(_) => {
@@ -2380,6 +2383,38 @@ fn begin_app_nap_activity() -> Option<AppNapActivity> {
     Some(AppNapActivity { info, token })
 }
 
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[derive(Clone, Copy)]
+enum WorkerState {
+    Running,
+    Succeeded,
+    Failed,
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+impl WorkerState {
+    fn should_stop(self, drained_any: bool) -> bool {
+        match self {
+            Self::Running => false,
+            Self::Succeeded => !drained_any,
+            // A queued packet may never get another display-link tick.
+            // Teardown accounts for it after invalidating the link.
+            Self::Failed => true,
+        }
+    }
+}
+
+#[cfg(all(test, target_arch = "aarch64", target_os = "macos"))]
+#[test]
+fn only_failed_workers_stop_with_frames_pending() {
+    assert!(WorkerState::Failed.should_stop(true));
+    assert!(WorkerState::Failed.should_stop(false));
+    assert!(!WorkerState::Succeeded.should_stop(true));
+    assert!(WorkerState::Succeeded.should_stop(false));
+    assert!(!WorkerState::Running.should_stop(true));
+    assert!(!WorkerState::Running.should_stop(false));
+}
+
 /// Run the window loop with the original pixel-only worker contract.
 ///
 /// The worker receives only the RGBA8 pixel observer, exactly as
@@ -2728,7 +2763,7 @@ where
             }),
             Condvar::new(),
         ));
-        let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
+        let (done_tx, done_rx) = mpsc::sync_channel(1);
         let window_closed = Arc::new(AtomicBool::new(false));
         let worker_closed = Arc::clone(&window_closed);
         let guest_mailbox = Arc::clone(&mailbox);
@@ -2819,14 +2854,13 @@ where
                 }
                 // Shared with the pixel observer so a pixel and a
                 // texture packet racing for the depth-2 queue still
-                // queue in call order; the retained-texture clone and
-                // the replaced packet's release happen outside the
-                // mailbox lock (see the pixel observer).
+                // queue in call order. Move all retained planes together
+                // and release the replaced packet outside the mailbox lock.
                 let _submit_guard = texture_submit_lock
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 let packet = FramePacket::Texture {
-                    texture: texture.clone(),
+                    texture,
                     width,
                     height,
                     sequence,
@@ -2879,7 +2913,11 @@ where
             .spawn(move || {
                 apply_guest_worker_qos();
                 let outcome = worker_fn(observer, texture_observer, worker_stop);
-                let _ = done_tx.send(());
+                let _ = done_tx.send(if outcome.is_err() {
+                    WorkerState::Failed
+                } else {
+                    WorkerState::Succeeded
+                });
                 outcome
             })?;
 
@@ -2889,7 +2927,7 @@ where
         let mut occluded_dropped_count = 0u64;
         let mut first_seq: Option<u64> = None;
         let mut last_source_extent = (0usize, 0usize);
-        let mut worker_finished = false;
+        let mut worker_state = WorkerState::Running;
         // Key codes pressed while the warmup hold is active (or still
         // down from it after release). Their repeats are not recorded
         // and their key-up does not touch the shared state; removal
@@ -3231,8 +3269,9 @@ where
             // non-blocking. The display-link delegate owns the drain.
             // Avoid contending with the producer for a queue observation
             // only legacy uses.
-            let poll_events =
-                !display_link_enabled && (worker_finished || mailbox_has_packet(&lock_mailbox()));
+            let poll_events = !display_link_enabled
+                && (!matches!(worker_state, WorkerState::Running)
+                    || mailbox_has_packet(&lock_mailbox()));
             let first_event = if poll_events {
                 app.nextEventMatchingMask_untilDate_inMode_dequeue(
                     NSEventMask::Any,
@@ -3495,6 +3534,11 @@ where
                         .borrow_mut()
                         .resize(observed_backing.0, observed_backing.1)
                         .map_err(|e| e.to_string())?;
+                    #[cfg(feature = "diagnostics")]
+                    eprintln!(
+                        "[window] startup={target_w}x{target_h} drawable={}x{} scale={scale}",
+                        observed_backing.0, observed_backing.1
+                    );
                 }
                 last_observed_backing = observed_backing;
             }
@@ -3595,8 +3639,8 @@ where
                                         )
                                         .map_err(|e| e.to_string()),
                                     FramePacket::Texture { texture, .. } => frame
-                                        .encode_present_texture(
-                                            &texture.0,
+                                        .encode_texture_frame(
+                                            texture,
                                             UpscaleFilter::Bilinear,
                                             aspect_fit,
                                         )
@@ -3703,16 +3747,15 @@ where
                 }
             }
 
-            if !worker_finished {
-                match done_rx.try_recv() {
-                    Ok(()) | Err(TryRecvError::Disconnected) => {
-                        worker_finished = true;
-                    }
-                    Err(TryRecvError::Empty) => {}
-                }
+            if matches!(worker_state, WorkerState::Running) {
+                worker_state = match done_rx.try_recv() {
+                    Ok(state) => state,
+                    Err(TryRecvError::Disconnected) => WorkerState::Failed,
+                    Err(TryRecvError::Empty) => WorkerState::Running,
+                };
             }
 
-            if worker_finished && !drained_any {
+            if worker_state.should_stop(drained_any) {
                 break;
             }
             // No sleep here: the next iteration's deadline-anchored wait
@@ -3779,7 +3822,10 @@ where
             log_fps_bucket(&bucket, fps_mode, true);
         }
 
-        presenter.borrow().flush().map_err(|e| e.to_string())?;
+        let flush_result = presenter.borrow().flush().map_err(|e| e.to_string());
+        if let Err(error) = &flush_result {
+            eprintln!("[present] final flush failed: {error}");
+        }
         let stats = presenter.borrow().stats();
         // No explicit App Nap end here: `app_nap_activity`'s Drop
         // releases it when this scope exits, after teardown below.
@@ -3843,7 +3889,7 @@ where
         );
 
         match join_result {
-            Ok(Ok(code)) => Ok(code),
+            Ok(Ok(code)) => flush_result.map(|_| code).map_err(Into::into),
             Ok(Err(err)) => Err(err.into()),
             Err(_) => Err("guest worker thread panicked".into()),
         }

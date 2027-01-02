@@ -1,3 +1,80 @@
+/// The caller has validated the destination and clamped the range to EOF.
+/// Keep host reads and scratch space bounded for the full u32 request range.
+fn read_stream_chunks(
+    memory: &mut GuestMemory,
+    file: &std::fs::File,
+    buffer: u64,
+    position: u64,
+    transferred: usize,
+) -> std::io::Result<CxiiiGuestRead> {
+    let mut scratch = Vec::new();
+    for done in (0..transferred).step_by(MAX_TRANSFER) {
+        #[cfg(target_os = "macos")]
+        if let Some((start, length)) = stream_advice(done, transferred)
+            && let Ok(ra_offset) = i64::try_from(position + start as u64)
+        {
+            use std::os::fd::AsRawFd;
+            let advice = libc::radvisory {
+                ra_offset,
+                ra_count: length as i32,
+            };
+            // SAFETY: the borrowed descriptor and Darwin's input structure
+            // live through fcntl. Unsupported filesystems may reject this
+            // hint; only the exact preads below determine guest results.
+            unsafe {
+                libc::fcntl(file.as_raw_fd(), libc::F_RDADVISE, &advice);
+            }
+        }
+        let len = (transferred - done).min(MAX_TRANSFER);
+        let dst = buffer + done as u64;
+        let offset = position + done as u64;
+        if cxiii_read_into_guest(memory, dst, len, Some(file), None, offset)?
+            == CxiiiGuestRead::NotDense
+        {
+            stage_stream_chunk(memory, file, dst, offset, len, &mut scratch)?;
+        }
+    }
+    Ok(CxiiiGuestRead::Landed)
+}
+
+// Keep the common 4 KiB staging buffer off the dense read's stack frame.
+// Once a large chunk has allocated scratch, reuse it even for a small tail.
+#[inline(never)]
+fn stage_stream_chunk(
+    memory: &mut GuestMemory,
+    file: &std::fs::File,
+    dst: u64,
+    offset: u64,
+    len: usize,
+    scratch: &mut Vec<u8>,
+) -> std::io::Result<()> {
+    let mut page;
+    let output = if len <= 4096 && scratch.capacity() == 0 {
+        page = [0; 4096];
+        &mut page[..len]
+    } else {
+        scratch.resize(len, 0);
+        scratch.as_mut_slice()
+    };
+    cxiii_read_exact_inner(Some(file), None, offset, output)?;
+    memory
+        .write_bytes(dst, output)
+        .map_err(|_| std::io::Error::other("failed to write validated guest stream destination"))
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn stream_advice_stays_inside_request_and_covers_tail_once() {
+    let chunk = MAX_TRANSFER;
+    assert_eq!(stream_advice(0, chunk), None);
+    let total = 5 * chunk + 7;
+    let ranges: Vec<_> = (0..total)
+        .step_by(chunk)
+        .filter_map(|done| stream_advice(done, total))
+        .collect();
+    assert_eq!(ranges, [(chunk, 4 * chunk), (5 * chunk, 7)]);
+}
+
 /// Transfers file or pipe bytes, including the supported immediate IOCP form.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn read_write_file_typed(
@@ -12,11 +89,18 @@ pub(super) fn read_write_file_typed(
     writing: bool,
 ) -> Result<u64, ExitReason> {
     let count = count as usize;
-    if count > MAX_TRANSFER {
+    // Large reads are limited to admitted, read-only host files.
+    if count > MAX_TRANSFER && writing {
         return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
     }
     let pipe_end = {
         let objects = state.objects.lock().expect("guest object state");
+        if count > MAX_TRANSFER
+            && !matches!(objects.handles.get(&handle), Some(GuestObject::File(file))
+                if objects.cxiii_streams.contains_key(&file.path) && file.completion.is_none())
+        {
+            return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
+        }
         match objects.handles.get(&handle) {
             Some(GuestObject::Pipe {
                 state: pipe_state,
@@ -102,11 +186,8 @@ pub(super) fn read_write_file_typed(
             .map_err(ExitReason::MemoryFault)?;
         return Ok(1);
     }
-    let now = {
-        let objects = state.objects.lock().expect("guest object state");
-        objects.stamp_now()
-    };
     let mut objects = state.objects.lock().expect("guest object state");
+    let now = if writing { objects.stamp_now() } else { 0 };
     let super::ObjectState {
         handles,
         files,
@@ -218,24 +299,32 @@ pub(super) fn read_write_file_typed(
             return state.fail(teb, 38, 0); // ERROR_HANDLE_EOF
         }
         if transferred != 0 {
-            if buffer == 0 || memory.check_write(buffer, transferred).is_err() {
+            let landed = if let Some(file) = stream.filter(|_| transferred <= MAX_TRANSFER) {
+                let Some(result) =
+                    try_guest_read(memory, buffer, transferred, Some(file), None, position)
+                else {
+                    return state.fail(teb, ERROR_NOACCESS, 0);
+                };
+                result
+            } else if buffer == 0 || memory.check_write(buffer, transferred).is_err() {
                 return state.fail(teb, ERROR_NOACCESS, 0);
-            }
-            let landed = if let Some(file) = stream {
-                cxiii_read_into_guest(&memory, buffer, transferred, Some(file), None, position)
+            } else if let Some(file) = stream {
+                read_stream_chunks(memory, file, buffer, position, transferred)
             } else {
                 let data = data.lock().expect("synthetic file");
                 cxiii_read_into_guest(&memory, buffer, transferred, None, Some(&data), position)
             };
-            let read_error = match landed {
-                Ok(CxiiiGuestRead::Landed) => None,
-                Ok(CxiiiGuestRead::NotDense) => {
+            let read_error = match (landed, stream) {
+                (Ok(CxiiiGuestRead::Landed), _) => None,
+                (Ok(CxiiiGuestRead::NotDense), Some(file)) => {
+                    stage_stream_chunk(memory, file, buffer, position, transferred, &mut Vec::new())
+                        .err()
+                }
+                (Ok(CxiiiGuestRead::NotDense), None) => {
                     let mut output = vec![0; transferred];
-                    let read = if let Some(file) = stream {
-                        cxiii_read_exact_inner(Some(file), None, position, &mut output)
-                    } else {
+                    let read = {
                         let data = data.lock().expect("synthetic file");
-                        cxiii_read_exact(stream, &data, position, &mut output)
+                        cxiii_read_exact(None, &data, position, &mut output)
                     };
                     if let Err(error) = read {
                         Some(error)
@@ -246,7 +335,7 @@ pub(super) fn read_write_file_typed(
                         None
                     }
                 }
-                Err(error) => Some(error),
+                (Err(error), _) => Some(error),
             };
             if let Some(error) = read_error {
                 eprintln!(
@@ -287,10 +376,14 @@ pub(super) fn read_write_file_typed(
             file.position.store(next, Ordering::Relaxed);
         }
         if std::env::var_os("XENORA_CXI_IO_TRACE").is_some() {
-            eprintln!(
-                "[phoenix-cxi] ReadFile handle={handle:#x} path={:?} offset={position:#x} requested={count} transferred={transferred} next={next:#x}",
+            // Thousands of small archive reads can run under the object lock.
+            // Give unbuffered stderr one complete line per read, including
+            // the newline, instead of writing each formatted field separately.
+            let line = format!(
+                "[phoenix-cxi] ReadFile handle={handle:#x} path={:?} offset={position:#x} requested={count} transferred={transferred} next={next:#x} event={event:#x} overlapped={overlapped:#x} teb={teb:#x}\n",
                 file.path
             );
+            eprint!("{line}");
         }
         trace_bink_file_io(
             &file.path,
@@ -427,7 +520,15 @@ pub(super) fn read_write_file_typed(
             .unwrap_or(usize::MAX)
             .min(count);
         if transferred != 0 {
-            let landed = if let Some(file) = stream {
+            let landed = if transferred > MAX_TRANSFER {
+                let Some(file) = stream else {
+                    return state.fail(teb, ERROR_NOT_SUPPORTED, 0);
+                };
+                if buffer == 0 || memory.check_write(buffer, transferred).is_err() {
+                    return state.fail(teb, ERROR_NOACCESS, 0);
+                }
+                read_stream_chunks(memory, file, buffer, position, transferred)
+            } else if let Some(file) = stream {
                 cxiii_read_into_guest(&memory, buffer, transferred, Some(file), None, position)
             } else {
                 let file_data = data.lock().expect("synthetic file");
@@ -520,4 +621,17 @@ pub(super) fn read_write_file_typed(
         persist_guest_file_from_env_traced(&objects, &persisted_path);
     }
     Ok(1)
+}
+
+/// Advise only bytes already requested and validated. Keep at most four
+/// chunks ahead of the current read, including the short final chunk.
+#[cfg(target_os = "macos")]
+fn stream_advice(done: usize, transferred: usize) -> Option<(usize, usize)> {
+    const WINDOW: usize = 4 * MAX_TRANSFER;
+    if !done.is_multiple_of(WINDOW) {
+        return None;
+    }
+    let start = done.checked_add(MAX_TRANSFER)?;
+    let length = transferred.checked_sub(start)?.min(WINDOW);
+    (length != 0).then_some((start, length))
 }

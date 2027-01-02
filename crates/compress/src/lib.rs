@@ -194,16 +194,46 @@ pub fn decompress_buffer(algorithm: Algorithm, input: &[u8], max_output: usize) 
             break;
         }
         let target = remaining.min(chunk_size);
-        let decoded = match algorithm {
-            Algorithm::Mszip => mszip::decompress(data, target, &out)?,
-            Algorithm::Xpress => xpress::decompress(data, target)?,
-            Algorithm::XpressHuff => xpress_huff::decompress(data, target)?,
-            Algorithm::Lzms => lzms::decompress(data, target)?,
-        };
-        if decoded.len() != target {
-            return Err(CompressError::Corrupt);
+        match algorithm {
+            Algorithm::Mszip => {
+                let decoded = mszip::decompress(data, target, &out)?;
+                if decoded.len() != target {
+                    return Err(CompressError::Corrupt);
+                }
+                out.extend_from_slice(&decoded);
+            }
+            Algorithm::Xpress => {
+                let decoded = xpress::decompress(data, target)?;
+                if decoded.len() != target {
+                    return Err(CompressError::Corrupt);
+                }
+                out.extend_from_slice(&decoded);
+            }
+            Algorithm::XpressHuff => {
+                let decoded = xpress_huff::decompress(data, target)?;
+                if decoded.len() != target {
+                    return Err(CompressError::Corrupt);
+                }
+                out.extend_from_slice(&decoded);
+            }
+            Algorithm::Lzms => {
+                // The bounded LZMS decoder writes into a caller slice, so the
+                // chunk is decoded directly into the reserved region of `out`
+                // instead of a fresh Vec that is then copied. Exact-size input
+                // is the documented stored representation (as in
+                // `lzms::decompress`). A failed decode rolls the region back.
+                if data.len() == target {
+                    out.extend_from_slice(data);
+                    continue;
+                }
+                let start = out.len();
+                out.resize(start + target, 0);
+                if lzms::decompress_lzms(data, &mut out[start..]).is_err() {
+                    out.truncate(start);
+                    return Err(CompressError::Corrupt);
+                }
+            }
         }
-        out.extend_from_slice(&decoded);
     }
     if out.len() != final_size {
         return Err(CompressError::Corrupt);

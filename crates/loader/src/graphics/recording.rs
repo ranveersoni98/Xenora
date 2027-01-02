@@ -210,6 +210,186 @@ pub fn depth_bounds_allows_fragment(min_depth: f32, max_depth: f32, depth: f32) 
         && depth <= max_depth
 }
 
+fn reserved_texture_payload(width: u32, height: u32, levels: u16, format: u32) -> Option<u64> {
+    if !(1..=16384).contains(&width) || !(1..=16384).contains(&height)
+        || levels == 0 || u32::from(levels) > width.max(height).ilog2() + 1
+    {
+        return None;
+    }
+    let mut bytes = 0u64;
+    for level in 0..levels {
+        let (w, h) = TextureFormat::level_extent(width, height, u32::from(level));
+        let blocks = u64::from(w.div_ceil(4)) * u64::from(h.div_ceil(4));
+        bytes += match format {
+            71 | 72 | 80 | 81 => blocks * 8,
+            74 | 75 | 77 | 78 | 83 | 84 | 95 | 96 | 98 | 99 => blocks * 16,
+            // Metadata only: preserve the original DXGI code, including
+            // BGRA/BGRX channel order and sRGB transfer characteristics.
+            6..=8 => u64::from(w) * u64::from(h) * 12,
+            67 | 87..=89 | 91 | 93 => u64::from(w) * u64::from(h) * 4,
+            85 | 86 | 115 => u64::from(w) * u64::from(h) * 2,
+            21 | 22 => return None,
+            _ => TextureFormat::from_dxgi(format)?.level_size(w, h) as u64,
+        };
+    }
+    Some(bytes)
+}
+
+#[test]
+fn block_texture_payload_rounds_each_mip_and_rejects_typeless() {
+    assert_eq!(reserved_texture_payload(256, 256, 1, 98), Some(65536));
+    assert_eq!(reserved_texture_payload(5, 3, 3, 71), Some(32));
+    assert_eq!(reserved_texture_payload(5, 3, 4, 71), None);
+    assert_eq!(reserved_texture_payload(256, 256, 1, 97), None);
+    assert_eq!(reserved_texture_payload(0, 1, 1, 98), None);
+    assert_eq!(reserved_texture_payload(64, 256, 1, 29), Some(65536));
+    assert_eq!(reserved_texture_payload(64, 256, 2, 29), Some(81920));
+    assert_eq!(reserved_texture_payload(64, 256, 1, 21), None);
+    assert_eq!(reserved_texture_payload(256, 16, 1, 87), Some(16384));
+    assert_eq!(reserved_texture_payload(256, 16, 1, 91), Some(16384));
+    assert_eq!(reserved_texture_payload(256, 16, 1, 90), None);
+    assert_eq!(reserved_texture_payload(5, 3, 1, 85), Some(30));
+    assert_eq!(reserved_texture_payload(5, 3, 1, 6), Some(180));
+}
+
+// Volume depth shrinks with each mip, unlike the layer count of a 2D array.
+fn reserved_volume_payload(width: u32, height: u32, depth: u16, levels: u16, format: u32) -> Option<u64> {
+    if matches!(format, 70..=84 | 94..=99) {
+        return None;
+    }
+    volume_mip_bytes(width, height, depth, levels, format)
+}
+
+fn compressed_volume_payload(width: u32, height: u32, depth: u16, levels: u16, format: u32) -> Option<u64> {
+    if !matches!(format, 70..=84 | 94..=99) || width % 4 != 0 || height % 4 != 0 {
+        return None;
+    }
+    volume_mip_bytes(width, height, depth, levels, format)
+}
+
+// BC blocks span 4x4 texels in one slice. Keep depth in slices, including
+// the mip tail where each slice occupies at least one complete block.
+fn volume_mip_bytes(width: u32, height: u32, depth: u16, levels: u16, format: u32) -> Option<u64> {
+    let depth = u32::from(depth);
+    if ![width, height, depth].iter().all(|n| (1..=2048).contains(n))
+        || levels == 0 || u32::from(levels) > width.max(height).max(depth).ilog2() + 1
+    {
+        return None;
+    }
+    let mut bytes = 0u64;
+    for level in 0..levels {
+        let w = (width >> level).max(1);
+        let h = (height >> level).max(1);
+        let d = u64::from((depth >> level).max(1));
+        bytes += reserved_texture_payload(w, h, 1, format)? * d;
+    }
+    Some(bytes)
+}
+
+#[test]
+fn compressed_volume_large_chains_and_non_cubic_extents() {
+    for (side, levels, bytes) in [
+        (256, 9, 19_174_000u64),
+        (512, 10, 153_391_728),
+        (1024, 11, 1_227_133_552),
+        (2048, 12, 9_817_068_144),
+    ] {
+        for format in [74, 75, 77, 78, 83, 84, 95, 96, 98, 99] {
+            assert_eq!(compressed_volume_payload(side, side, side as u16, levels, format), Some(bytes));
+        }
+        for format in [71, 72, 80, 81] {
+            assert_eq!(compressed_volume_payload(side, side, side as u16, levels, format), Some(bytes / 2));
+        }
+    }
+    assert_eq!(compressed_volume_payload(256, 64, 16, 1, 83), Some(262_144));
+    assert_eq!(compressed_volume_payload(4096, 64, 16, 1, 83), None);
+}
+
+#[test]
+fn compressed_volume_mip_bytes_keep_depth_in_slices() {
+    assert_eq!(compressed_volume_payload(128, 128, 128, 8, 83), Some(2_396_784));
+    assert_eq!(compressed_volume_payload(127, 128, 128, 8, 83), None);
+    assert_eq!(volume_mip_bytes(4, 4, 4, 3, 71), Some(56));
+    assert_eq!(volume_mip_bytes(128, 128, 128, 9, 83), None);
+    assert_eq!(volume_mip_bytes(128, 128, 128, 8, 82), None);
+}
+
+#[test]
+fn reserved_volume_payload_reduces_depth_and_bounds_levels() {
+    assert_eq!(reserved_volume_payload(17, 17, 17, 1, 10), Some(39304));
+    assert_eq!(reserved_volume_payload(4, 2, 8, 4, 28), Some(300));
+    assert_eq!(reserved_volume_payload(4, 2, 8, 5, 28), None);
+    assert_eq!(reserved_volume_payload(4, 2, 8, 1, 98), None);
+    assert_eq!(reserved_volume_payload(4, 2, 0, 1, 28), None);
+}
+
+fn reserved_texture_slices(
+    dimension: u32, layers: u16, width: u32, height: u32, first: u32, count: u32,
+) -> Option<u32> {
+    if !(1..=2048).contains(&layers) || count == 0 {
+        return None;
+    }
+    let slices = match dimension {
+        4 if layers == 1 && first == 0 && count == 1 => 1,
+        5 => count,
+        9 if width == height && first == 0 && count == 1 => 6,
+        10 if width == height && first % 6 == 0 => count.checked_mul(6)?,
+        _ => return None,
+    };
+    (first.checked_add(slices)? <= u32::from(layers)).then_some(slices)
+}
+
+#[test]
+fn reserved_texture_array_bounds_and_cube_units() {
+    assert_eq!(reserved_texture_slices(5, 53, 32, 32, 0, 53), Some(53));
+    assert_eq!(reserved_texture_payload(32, 32, 4, 98), Some(1360));
+    assert_eq!(reserved_texture_slices(5, 53, 32, 32, 1, 53), None);
+    assert_eq!(reserved_texture_slices(5, 53, 32, 32, 0, 0), None);
+    assert_eq!(reserved_texture_slices(10, 18, 32, 32, 6, 2), Some(12));
+    assert_eq!(reserved_texture_slices(10, 12, 32, 32, 6, 2), None);
+    assert_eq!(reserved_texture_slices(10, 12, 32, 32, 0, u32::MAX), None);
+    assert_eq!(reserved_texture_slices(9, 6, 32, 16, 0, 1), None);
+}
+
+impl GraphicsContext {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_reserved_texture(
+        &mut self, device: GraphicsHandle, memory: &GuestMemory, address: u64,
+        format: u32, width: u32, height: u32, levels: u16, first: u32, count: u32,
+        dimension: u32, layers: u16, first_slice: u32, view_count: u32,
+        dest: CpuDescriptorHandle,
+    ) -> Result<(), GraphicsError> {
+        let (slice_count, bytes) = if dimension == 8 {
+            if first_slice != 0 || view_count != 1 || first >= u32::from(levels) {
+                return Err(GraphicsError::InvalidDescriptor);
+            }
+            let size = if matches!(format, 70..=84 | 94..=99) {
+                compressed_volume_payload(width, height, layers, levels, format)
+            } else {
+                reserved_volume_payload(width, height, layers, levels, format)
+            }.ok_or(GraphicsError::InvalidDescriptor)?;
+            ((u32::from(layers) >> first).max(1), size)
+        } else {
+            let slices = reserved_texture_slices(dimension, layers, width, height, first_slice, view_count)
+                .ok_or(GraphicsError::InvalidDescriptor)?;
+            let size = reserved_texture_payload(width, height, levels, format)
+                .and_then(|size| size.checked_mul(u64::from(layers)))
+                .ok_or(GraphicsError::InvalidDescriptor)?;
+            (slices, size)
+        };
+        if !self.devices.contains_key(&device) || address == 0 || address % 4096 != 0
+            || count == 0 || first.checked_add(count).is_none_or(|end| end > u32::from(levels))
+            || !memory.uncommitted_gpu_span(address, bytes)
+        {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        self.write_descriptor(dest, DescriptorHeapType::CbvSrvUav,
+            Descriptor::ReservedTexture { address, format, width, height, levels, first, count,
+                dimension, layers, first_slice, slice_count },
+            Some(device))
+    }
+}
+
 impl GraphicsContext {
     /// Record resource barrier in command list.
     pub fn cmd_resource_barrier(
@@ -927,6 +1107,13 @@ impl GraphicsContext {
                 base_vertex_location,
                 start_instance_location,
             });
+        static FIRST_RECORDED: std::sync::Once = std::sync::Once::new();
+        FIRST_RECORDED.call_once(|| {
+            let command = cmd_list.commands.len() - 1;
+            eprintln!(
+                "[PHOENIX-INDEXED] recorded list={list:?} command={command} indices={index_count_per_instance} instances={instance_count} first={start_index_location} base={base_vertex_location} first_instance={start_instance_location}"
+            );
+        });
         Ok(())
     }
 
@@ -1920,6 +2107,7 @@ impl GraphicsContext {
                 | Descriptor::RawBufferSrv { .. }
                 | Descriptor::R16UintBufferSrv { .. }
                 | Descriptor::R32UintBufferSrv { .. }
+                | Descriptor::TypedBufferSrv { .. }
                 | Descriptor::R8UintBufferSrv { .. }
         ) {
             self.seed_descriptor_guest_record(dest);
@@ -1988,6 +2176,18 @@ impl GraphicsContext {
                 return Err(GraphicsError::Unsupported(
                     "SRV mip range outside the resource",
                 ));
+            }
+            let placed_format = u32::from_le_bytes(entry.desc.clear[..4].try_into().unwrap());
+            if placed_format == 67 || desc.format == 67 {
+                if placed_format != desc.format || entry.desc.depth || entry.desc.mip_levels != 1 {
+                    return Err(GraphicsError::InvalidDescriptor);
+                }
+                return self.write_descriptor(
+                    dest,
+                    DescriptorHeapType::CbvSrvUav,
+                    Descriptor::SharedExponentSrv { resource },
+                    Some(entry.device),
+                );
             }
             let format = TextureFormat::from_dxgi(desc.format)
                 .ok_or(GraphicsError::Unsupported("SRV format"))?;
@@ -3001,6 +3201,7 @@ impl GraphicsContext {
         bytes: u64,
         width: u32,
         height: u32,
+        depth: u16,
         format: u32,
         dimension: u32,
         dest: CpuDescriptorHandle,
@@ -3013,9 +3214,18 @@ impl GraphicsContext {
         // bytes from the surface allocation, base at the Alloc2X-promised
         // 0x100 alignment) uses the same descriptor kind; backing existence
         // below still gates admission. The original 1x1 cases still pass.
+        let volume = dimension == 4 && format == 10
+            && (1..=2048).contains(&width) && (1..=2048).contains(&height)
+            && (1..=2048).contains(&depth)
+            && bytes == u64::from(width) * u64::from(height) * u64::from(depth) * 8;
+        let menu_surface = dimension == 3 && depth == 1 && matches!(format, 2 | 56)
+            && u64::from(width)
+                .checked_mul(u64::from(height))
+                .and_then(|pixels| pixels.checked_mul(if format == 2 { 16 } else { 2 }))
+                .is_some_and(|required| required <= bytes);
         if !matches!(dimension, 3 | 4)
-            || !(matches!(format, 29 | 30 | 41 | 42 | 43 | 87 | 91)
-                || (dimension == 4 && format == 28))
+            || !(menu_surface || matches!(format, 29 | 30 | 41 | 42 | 43 | 87 | 91)
+                || (dimension == 4 && format == 28) || volume)
             || address == 0
             || address % 0x100 != 0
             || bytes == 0
@@ -3028,12 +3238,17 @@ impl GraphicsContext {
         {
             return Err(GraphicsError::InvalidDescriptor);
         }
-        if !memory.cxxviii_is_physical_span(address, bytes)
-            && memory.clxxvii_sparse_backing(address, bytes).is_none()
-        {
-            return Err(GraphicsError::InvalidDescriptor);
+        if volume && memory.uncommitted_gpu_span(address, bytes) {
+            eprintln!("[volume-srv] reserved metadata only {address:#x}+{bytes:#x}");
+        } else {
+            if !memory.cxxviii_is_physical_span(address, bytes)
+                && memory.clxxvii_sparse_backing(address, bytes).is_none()
+                && !(volume && memory.volume_allocation(address, bytes as usize))
+            {
+                return Err(GraphicsError::InvalidDescriptor);
+            }
+            memory.validate_access(address, bytes as usize, "read")?;
         }
-        memory.validate_access(address, bytes as usize, "read")?;
         self.write_descriptor(
             dest,
             DescriptorHeapType::CbvSrvUav,
@@ -3044,14 +3259,106 @@ impl GraphicsContext {
                 _bytes: bytes,
                 _width: width,
                 _height: height,
+                _depth: depth,
             },
             Some(device),
         )
     }
 
-    pub(crate) fn clxxvii_create_sparse_r16_srv(
+    pub(crate) fn record_r32f_1d_view(
         &mut self,
         device: GraphicsHandle,
+        resource: GraphicsHandle,
+        writable: bool,
+        dest: CpuDescriptorHandle,
+    ) -> Result<(), GraphicsError> {
+        let r = self.resources.get(&resource).ok_or(GraphicsError::InvalidDescriptor)?;
+        if r.device != device || r.dxgi_format != 41 || r.desc.dimension != ResourceDimension::Texture1D
+            || r.desc.width != 4096 || r.desc.mip_levels != 1 || r.guest_backing_addr.is_none()
+            || r.shadow_len != 65536
+        {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        self.write_descriptor(
+            dest,
+            DescriptorHeapType::CbvSrvUav,
+            Descriptor::R32Float1DView { resource, _writable: writable },
+            Some(device),
+        )
+    }
+
+    pub(crate) fn record_tiled_volume_view(
+        &mut self,
+        device: GraphicsHandle,
+        resource: GraphicsHandle,
+        slices: Option<(u16, u16)>,
+        dest: CpuDescriptorHandle,
+    ) -> Result<(), GraphicsError> {
+        let r = self.resources.get(&resource).ok_or(GraphicsError::InvalidDescriptor)?;
+        if r.device != device || tiled_view_block(r.dxgi_format).is_none()
+            || r.desc.dimension != ResourceDimension::Texture3D
+            || r.desc.mip_levels != 1 || r.guest_backing_addr.is_none()
+            || slices.is_some_and(|(first, count)| {
+                count == 0 || first.checked_add(count).is_none_or(|end| end > r.desc.depth_or_array_size)
+            })
+        {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        self.write_descriptor(
+            dest,
+            DescriptorHeapType::CbvSrvUav,
+            Descriptor::TiledVolumeView { resource, _uav_slices: slices },
+            Some(device),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_lut_uav(
+        &mut self,
+        device: GraphicsHandle,
+        memory: &GuestMemory,
+        address: u64,
+        edge: u16,
+        first: u16,
+        count: u16,
+        dest: CpuDescriptorHandle,
+    ) -> Result<(), GraphicsError> {
+        let bytes = u64::from(edge).pow(3) * 8;
+        if !self.devices.contains_key(&device) {
+            return Err(GraphicsError::InvalidDeviceHandle);
+        }
+        if !matches!(edge, 33 | 64) || address == 0 || address % 4096 != 0 || address.checked_add(bytes).is_none()
+            || first >= edge || count == 0 || count > edge - first
+        {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        if !memory.uncommitted_gpu_span(address, bytes) {
+            if !memory.cxxviii_is_physical_span(address, bytes)
+                && memory.clxxvii_sparse_backing(address, bytes).is_none()
+                && !memory.volume_allocation(address, bytes as usize)
+            {
+                return Err(GraphicsError::InvalidDescriptor);
+            }
+            memory.validate_access(address, bytes as usize, "read")?;
+            memory.validate_access(address, bytes as usize, "write")?;
+        }
+        self.write_descriptor(
+            dest,
+            DescriptorHeapType::CbvSrvUav,
+            Descriptor::Rgba16FloatVolumeUav {
+                _edge: edge,
+                _address: address,
+                _first_w: first,
+                _w_size: count,
+            },
+            Some(device),
+        )
+    }
+
+    pub(crate) fn create_sparse_typed_srv(
+        &mut self,
+        device: GraphicsHandle,
+        format: u32,
         allocation_base: u64,
         allocation_size: u64,
         address: u64,
@@ -3062,12 +3369,15 @@ impl GraphicsContext {
             return Err(GraphicsError::InvalidDeviceHandle);
         }
 
-        if element_count == 0 || allocation_size == 0 || address % 2 != 0 {
+        let stride = typed_buffer_element_bytes(format).ok_or(GraphicsError::InvalidDescriptor)?;
+        // RGB32 is three four-byte components. A 16-byte base need not be
+        // divisible by 12; the first-element offset must still be a full stride.
+        if element_count == 0 || allocation_size == 0 || address % stride.min(4) != 0 {
             return Err(GraphicsError::InvalidDescriptor);
         }
 
         let bytes = u64::from(element_count)
-            .checked_mul(2)
+            .checked_mul(stride)
             .ok_or(GraphicsError::InvalidDescriptor)?;
 
         let end = address
@@ -3085,7 +3395,8 @@ impl GraphicsContext {
         self.write_descriptor(
             dest,
             DescriptorHeapType::CbvSrvUav,
-            Descriptor::SparseR16UintSrv {
+            Descriptor::SparseTypedSrv {
+                _format: format,
                 _allocation_base: allocation_base,
                 _allocation_size: allocation_size,
                 _address: address,
@@ -3095,69 +3406,48 @@ impl GraphicsContext {
         )
     }
 
-    pub(crate) fn create_r16_uint_buffer_shader_resource_view(
+    pub(crate) fn create_typed_buffer_uav(
         &mut self,
         resource: GraphicsHandle,
-        offset: u64,
-        element_count: u32,
+        format: u32,
+        first: u64,
+        count: u32,
         dest: CpuDescriptorHandle,
     ) -> Result<(), GraphicsError> {
-        let res = self
-            .resources
-            .get(&resource)
-            .ok_or(GraphicsError::InvalidResourceHandle)?;
-
-        if res.desc.dimension != ResourceDimension::Buffer || element_count == 0 || offset % 2 != 0
+        let res = self.resources.get(&resource).ok_or(GraphicsError::InvalidResourceHandle)?;
+        let stride = typed_buffer_element_bytes(format).ok_or(GraphicsError::InvalidDescriptor)?;
+        if res.desc.dimension != ResourceDimension::Buffer || count == 0
+            || first.checked_add(u64::from(count)).is_none_or(|end| end > res.desc.width / stride)
         {
             return Err(GraphicsError::InvalidDescriptor);
         }
-
-        let bytes = u64::from(element_count)
-            .checked_mul(2)
-            .ok_or(GraphicsError::InvalidDescriptor)?;
-
-        let end = offset
-            .checked_add(bytes)
-            .ok_or(GraphicsError::InvalidDescriptor)?;
-
-        if end > res.desc.width {
-            return Err(GraphicsError::InvalidDescriptor);
-        }
-
-        let device = res.device;
-
         self.write_descriptor(
             dest,
             DescriptorHeapType::CbvSrvUav,
-            Descriptor::R16UintBufferSrv {
-                resource,
-                _offset: offset,
-                _element_count: element_count,
-            },
-            Some(device),
+            Descriptor::TypedBufferUav { resource, format, offset: first * stride, count },
+            Some(res.device),
         )
     }
 
-    pub(crate) fn create_r32_uint_buffer_shader_resource_view(
+    pub(crate) fn create_typed_buffer_shader_resource_view(
         &mut self,
         resource: GraphicsHandle,
+        format: u32,
         offset: u64,
         element_count: u32,
         dest: CpuDescriptorHandle,
     ) -> Result<(), GraphicsError> {
-        // PHOENIX_V77_R32UINT_BUFFER_SRV: mirror of the R16_UINT typed
-        // buffer view at 4 bytes per element (run 59 witness: guest's
-        // 16-byte placed UAV buffer viewed as R32_UINT[4]).
+        let stride = typed_buffer_element_bytes(format).ok_or(GraphicsError::InvalidDescriptor)?;
         let res = self
             .resources
             .get(&resource)
             .ok_or(GraphicsError::InvalidResourceHandle)?;
-        if res.desc.dimension != ResourceDimension::Buffer || element_count == 0 || offset % 4 != 0
+        if res.desc.dimension != ResourceDimension::Buffer || element_count == 0 || offset % stride != 0
         {
             return Err(GraphicsError::InvalidDescriptor);
         }
         let bytes = u64::from(element_count)
-            .checked_mul(4)
+            .checked_mul(stride)
             .ok_or(GraphicsError::InvalidDescriptor)?;
         let end = offset
             .checked_add(bytes)
@@ -3169,82 +3459,19 @@ impl GraphicsContext {
         self.write_descriptor(
             dest,
             DescriptorHeapType::CbvSrvUav,
-            Descriptor::R32UintBufferSrv {
-                resource,
-                _offset: offset,
-                _element_count: element_count,
-            },
-            Some(device),
-        )
-    }
-
-    pub(crate) fn create_r8_uint_buffer_shader_resource_view(
-        &mut self,
-        resource: GraphicsHandle,
-        offset: u64,
-        element_count: u32,
-        dest: CpuDescriptorHandle,
-    ) -> Result<(), GraphicsError> {
-        let res = self
-            .resources
-            .get(&resource)
-            .ok_or(GraphicsError::InvalidResourceHandle)?;
-        if res.desc.dimension != ResourceDimension::Buffer || element_count == 0 {
-            return Err(GraphicsError::InvalidDescriptor);
-        }
-        let bytes = u64::from(element_count);
-        let end = offset
-            .checked_add(bytes)
-            .ok_or(GraphicsError::InvalidDescriptor)?;
-        if end > res.desc.width {
-            return Err(GraphicsError::InvalidDescriptor);
-        }
-        let device = res.device;
-        self.write_descriptor(
-            dest,
-            DescriptorHeapType::CbvSrvUav,
-            Descriptor::R8UintBufferSrv {
-                resource,
-                _offset: offset,
-                _element_count: element_count,
-            },
-            Some(device),
-        )
-    }
-
-    pub(crate) fn clxxvii_create_sparse_r8_srv(
-        &mut self,
-        device: GraphicsHandle,
-        allocation_base: u64,
-        allocation_size: u64,
-        address: u64,
-        element_count: u32,
-        dest: CpuDescriptorHandle,
-    ) -> Result<(), GraphicsError> {
-        if !self.devices.contains_key(&device) {
-            return Err(GraphicsError::InvalidDeviceHandle);
-        }
-        if element_count == 0 || allocation_size == 0 {
-            return Err(GraphicsError::InvalidDescriptor);
-        }
-        let bytes = u64::from(element_count);
-        let end = address
-            .checked_add(bytes)
-            .ok_or(GraphicsError::InvalidDescriptor)?;
-        let allocation_end = allocation_base
-            .checked_add(allocation_size)
-            .ok_or(GraphicsError::InvalidDescriptor)?;
-        if address < allocation_base || end > allocation_end {
-            return Err(GraphicsError::InvalidDescriptor);
-        }
-        self.write_descriptor(
-            dest,
-            DescriptorHeapType::CbvSrvUav,
-            Descriptor::SparseR8UintSrv {
-                _allocation_base: allocation_base,
-                _allocation_size: allocation_size,
-                _address: address,
-                _element_count: element_count,
+            match format {
+                42 => Descriptor::R32UintBufferSrv {
+                    resource, _offset: offset, _element_count: element_count,
+                },
+                57 => Descriptor::R16UintBufferSrv {
+                    resource, _offset: offset, _element_count: element_count,
+                },
+                62 => Descriptor::R8UintBufferSrv {
+                    resource, _offset: offset, _element_count: element_count,
+                },
+                _ => Descriptor::TypedBufferSrv {
+                    resource, format, _offset: offset, _element_count: element_count,
+                },
             },
             Some(device),
         )
@@ -3700,6 +3927,7 @@ impl GraphicsContext {
         // up live heap ranges. Destroying the maximal range lets the next
         // heap reuse it (see `DescriptorHeap::range_base`).
         if let Some(destroyed) = self.descriptor_heaps.remove(&heap.id) {
+            DESCRIPTOR_SLOT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             // Purge this heap's mirror records from the reverse index so
             // a plain-store copy of a destroyed heap's record cannot
             // resolve through a dead (heap, slot) candidate. Other slots

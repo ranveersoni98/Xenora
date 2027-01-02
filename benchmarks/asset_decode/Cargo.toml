@@ -1,0 +1,15 @@
+[workspace]
+
+[package]
+name = "asset-decode"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[features]
+mimalloc = ["dep:mimalloc"]
+
+[dependencies]
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+lz4_flex = { version = "1", default-features = false, features = ["std"] }
+mimalloc = { version = "0.1", optional = true }

@@ -2,8 +2,8 @@
 
 //! Hash-gated engagement detection for the account-picker callback.
 //!
-//! The start screen is interactive once the account-picker callback is
-//! registered for the UI event in the event hub's listener list. Xenora's
+//! Registration in the event hub's listener list does not establish that
+//! a frame reached the window or the callback ran. Xenora's
 //! scheduler already walks that list for a diagnostic; this module is the
 //! reusable, testable form, with the part the diagnostic lacks: the walk is
 //! gated by the title build's hash, so per-build offsets are only used on
@@ -94,12 +94,25 @@ impl EngagementLayout {
 
 /// The layouts Xenora knows. An unknown build has no entry and is never
 /// walked.
-pub const KNOWN_LAYOUTS: &[EngagementLayout] = &[EngagementLayout {
+pub const KNOWN_LAYOUTS: &[EngagementLayout] = &[
+    SERIES_LAYOUT,
+    // The alternate executable references the same hub and event at
+    // RVA 0x2355d72 and materializes the callback at RVA 0x2355fe3.
+    // Restrict the inferred listener layout to the exact observed file.
+    EngagementLayout {
+        build: BuildId {
+            prefix: "3b883e745b6af347fe61f164fab4c47022e450a647863838c27c68bde8d7864b",
+        },
+        ..SERIES_LAYOUT
+    },
+];
+
+const SERIES_LAYOUT: EngagementLayout = EngagementLayout {
     build: SERIES_X_1_0_2_1,
     hub_rva: 0x7f00518,
     callback_rva: 0x2355ef0,
     event: 0xe,
-}];
+};
 
 /// Absolute engagement addresses for one run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -142,6 +155,29 @@ pub fn detect(words: &impl GuestWords, image_base: u64, build_hash_hex: &str) ->
         .unwrap_or(false)
 }
 
+/// Per-run observation history, independent of the live controller gate.
+pub(crate) struct RegistrationWatch {
+    target: EngagementTarget,
+    seen: bool,
+}
+
+impl RegistrationWatch {
+    pub(crate) fn new(base: u64, hash: &str) -> Option<Self> {
+        Some(Self {
+            target: target_for_build(base, hash)?,
+            seen: false,
+        })
+    }
+
+    /// Return current registration and whether this is its first observation.
+    pub(crate) fn sample(&mut self, words: &impl GuestWords) -> (bool, bool) {
+        let registered = walk(words, self.target) == Some(true);
+        let first = registered && !self.seen;
+        self.seen |= registered;
+        (registered, first)
+    }
+}
+
 /// The guest reads the walk needs, so it can be driven by synthetic memory
 /// in tests as well as by [`GuestMemory`].
 pub trait GuestWords {
@@ -171,7 +207,7 @@ fn walk(words: &impl GuestWords, target: EngagementTarget) -> Option<bool> {
         return None;
     }
     let buckets = words.read_u64(field(hub, 0x20)?)?;
-    let count = u32::try_from(words.read_u64(field(hub, 0x28)?)?).ok()?;
+    let count = words.read_u32(field(hub, 0x28)?)?;
     if buckets == 0 || count == 0 {
         return None;
     }
@@ -283,6 +319,22 @@ mod tests {
     }
 
     #[test]
+    fn registration_reports_once_even_after_a_missing_sample() {
+        assert!(RegistrationWatch::new(DEFAULT_IMAGE_BASE, "unknown").is_none());
+        let mut watch =
+            RegistrationWatch::new(DEFAULT_IMAGE_BASE, SERIES_X_1_0_2_1.prefix).unwrap();
+        let missing = Fake::default();
+        let mut present = Fake::default();
+        let t = target();
+        build_hub(&mut present, t, t.event, &[t.callback]);
+        assert_eq!(watch.sample(&missing), (false, false));
+        assert_eq!(watch.sample(&present), (true, true));
+        assert_eq!(watch.sample(&present), (true, false));
+        assert_eq!(watch.sample(&missing), (false, false));
+        assert_eq!(watch.sample(&present), (true, false));
+    }
+
+    #[test]
     fn build_hash_is_lowercase_blake3_hex() {
         let hash = build_hash_hex(b"abc");
         assert_eq!(
@@ -315,6 +367,20 @@ mod tests {
     }
 
     #[test]
+    fn alternate_build_requires_full_hash_and_relocates() {
+        let hash = "3b883e745b6af347fe61f164fab4c47022e450a647863838c27c68bde8d7864b";
+        assert_eq!(target_for_build(0x150000000, &hash[..16]), None);
+        assert_eq!(
+            target_for_build(0x150000000, hash),
+            Some(EngagementTarget {
+                hub: 0x157f00518,
+                callback: 0x152355ef0,
+                event: 14,
+            })
+        );
+    }
+
+    #[test]
     fn target_resolves_against_the_image_base() {
         let target = target();
         assert_eq!(target.hub, DEFAULT_IMAGE_BASE + 0x7f00518);
@@ -339,6 +405,15 @@ mod tests {
         assert!(detect(&fake, DEFAULT_IMAGE_BASE, "b99f876b74d4a77f"));
         // ...and never walked for an unknown one.
         assert!(!detect(&fake, DEFAULT_IMAGE_BASE, "0000000000000000"));
+    }
+
+    #[test]
+    fn bucket_count_excludes_the_adjacent_word() {
+        let mut fake = Fake::default();
+        let target = target();
+        build_hub(&mut fake, target, target.event, &[target.callback]);
+        fake.u32(target.hub + 0x100 + 0x2c, 1);
+        assert_eq!(walk(&fake, target), Some(true));
     }
 
     #[test]

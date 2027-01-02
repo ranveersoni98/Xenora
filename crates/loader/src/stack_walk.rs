@@ -305,6 +305,31 @@ fn print_chain(tag: &str, frames: &[WalkFrame], image: Option<(u64, u64)>, limit
     }
 }
 
+/// Dump one live guest context's unwound chain (direct-mode diagnostic,
+/// opt-in via `XENORA_DIRECT_STACK_DUMP=1`). The cooperative scheduler's
+/// `watch` only sees contexts in the thread table; direct workers own their
+/// `CpuState` locally, so the direct loop hands its main context here.
+pub(crate) fn dump_context(memory: &GuestMemory, cpu: &CpuState, tag: &str) {
+    let image = memory
+        .main_image
+        .map(|main| (main.base, u64::from(main.size)));
+    let frames = walk_frames(memory, cpu, 64);
+    let mut regs = String::new();
+    for (index, name) in REGISTER_NAMES.iter().enumerate() {
+        use std::fmt::Write as _;
+        let _ = write!(regs, " {name}={:#x}", cpu.gpr[index]);
+    }
+    eprintln!(
+        "[stack-walk] {tag} rip={:#x} {} rsp={:#x} frames={} regs{regs} gs={:#x}",
+        cpu.rip,
+        rva_text(cpu.rip, image),
+        cpu.get(Register::Rsp),
+        frames.len(),
+        cpu.gs_base
+    );
+    print_chain(&format!("{tag} "), &frames, image, 64);
+}
+
 /// Sample every parked thread once per scheduler snapshot. `main_id` is the
 /// main guest thread, `now_ms` a monotonic millisecond clock and `image` the
 /// main image `(base, size)` used only for RVA formatting.

@@ -111,6 +111,10 @@ struct ControllerSnapshot: Equatable {
 }
 
 enum XInputButtonBits {
+    static func backButton(options: Bool, dualSenseClick: Bool) -> UInt16 {
+        options || dualSenseClick ? back : 0
+    }
+
     static let dpadUp = UInt16(XENORA_XINPUT_GAMEPAD_DPAD_UP)
     static let dpadDown = UInt16(XENORA_XINPUT_GAMEPAD_DPAD_DOWN)
     static let dpadLeft = UInt16(XENORA_XINPUT_GAMEPAD_DPAD_LEFT)
@@ -205,13 +209,15 @@ private func detectController(_ controller: GCController) -> DetectedController?
     let captured = controller.capture()
     let snapshot: ControllerSnapshot
     if let pad = captured.extendedGamepad {
+        // Some snapshots expose only the generic extended profile.
+        let dualSense = (pad as? GCDualSenseGamepad) ?? (controller.extendedGamepad as? GCDualSenseGamepad)
         var buttons = directionalButtons(pad.dpad)
         if pad.buttonA.isPressed { buttons |= UInt32(XENORA_INPUT_ACTION_A) }
         if pad.buttonB.isPressed { buttons |= UInt32(XENORA_INPUT_ACTION_B) }
         snapshot = ControllerSnapshot(
             buttons: buttons, x: pad.leftThumbstick.xAxis.value, y: pad.leftThumbstick.yAxis.value,
             leftTrigger: pad.leftTrigger.value, rightTrigger: pad.rightTrigger.value,
-            xinput: extendedXInputSnapshot(pad)
+            xinput: extendedXInputSnapshot(pad, dualSenseClick: dualSense?.touchpadButton.isPressed == true)
         )
     } else if let pad = captured.microGamepad {
         var buttons = directionalButtons(pad.dpad)
@@ -235,10 +241,13 @@ private func detectController(_ controller: GCController) -> DetectedController?
 }
 
 @MainActor
-private func extendedXInputSnapshot(_ pad: GCExtendedGamepad) -> XInputSnapshotValues {
+private func extendedXInputSnapshot(_ pad: GCExtendedGamepad, dualSenseClick: Bool) -> XInputSnapshotValues {
     var buttons = xinputDirectionalButtons(pad.dpad)
     if pad.buttonMenu.isPressed { buttons |= XInputButtonBits.start }
-    if pad.buttonOptions?.isPressed == true { buttons |= XInputButtonBits.back }
+    buttons |= XInputButtonBits.backButton(
+        options: pad.buttonOptions?.isPressed == true,
+        dualSenseClick: dualSenseClick
+    )
     if pad.leftThumbstickButton?.isPressed == true { buttons |= XInputButtonBits.leftThumb }
     if pad.rightThumbstickButton?.isPressed == true { buttons |= XInputButtonBits.rightThumb }
     if pad.leftShoulder.isPressed { buttons |= XInputButtonBits.leftShoulder }

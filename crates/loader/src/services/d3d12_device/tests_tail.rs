@@ -501,3 +501,193 @@ mod phoenix_allocation_info_tests {
     }
 }
 
+#[cfg(test)]
+mod dsv_metadata_storage_tests {
+    use super::*;
+    use crate::memory::MemoryPermissions;
+
+    fn setup() -> (Arc<ServicesState>, Arc<Mutex<Objects>>, GuestMemory, u64) {
+        let state = Arc::new(ServicesState::new(Arc::new(super::super::MockClock::new(
+            0,
+        ))));
+        let mut registry = ImportRegistry::new();
+        let objects = register_objects(&mut registry, &state);
+        let mut memory = GuestMemory::new();
+        for base in [0x8000u64, 0x10000, 0x20000] {
+            memory
+                .map_region(base, 4096, MemoryPermissions::READ_WRITE)
+                .unwrap();
+        }
+        memory.write_bytes(0x10040, &RTV_HEAP).unwrap();
+        create_xbox_device_object(&state, &objects, &mut memory, &DEVICE, 0x10100).unwrap();
+        let device = memory.read_u64(0x10100).unwrap();
+        (state, objects, memory, device)
+    }
+
+    fn create_heap(
+        state: &ServicesState,
+        objects: &Mutex<Objects>,
+        memory: &mut GuestMemory,
+        device: u64,
+        heap_type: u32,
+        count: u32,
+    ) -> u64 {
+        let mut desc = [0u8; 16];
+        desc[0..4].copy_from_slice(&heap_type.to_le_bytes());
+        desc[4..8].copy_from_slice(&count.to_le_bytes());
+        desc[12..16].copy_from_slice(&1u32.to_le_bytes());
+        memory.write_bytes(0x10200, &desc).unwrap();
+        let args = Win64Args {
+            rcx: device,
+            rdx: 0x10200,
+            r8: 0x10040,
+            r9: 0x10108,
+            rsp: 0x8000,
+        };
+        new_rtv_heap_inner(
+            state,
+            objects,
+            &[0; 11],
+            &args,
+            memory,
+            HeapLayout::Standard16,
+        )
+        .unwrap();
+        memory.read_u64(0x10108).unwrap()
+    }
+
+    fn heap_base(objects: &Mutex<Objects>, heap: u64) -> u64 {
+        objects
+            .lock()
+            .unwrap()
+            .0
+            .get(&heap)
+            .unwrap()
+            .rtv
+            .as_ref()
+            .unwrap()
+            .base
+    }
+
+    /// The metadata vector is heap-kind-specific: a large RTV heap stores
+    /// none, while DSV heaps still record CreateDsv metadata and copy it
+    /// through CopyDescriptorsSimple. An RTV copy indexes only `slots`.
+    #[test]
+    fn dsv_metadata_is_only_stored_for_dsv_heaps() {
+        let (state, objects, mut memory, device) = setup();
+
+        // 200k RTV slots must not allocate a parallel DSV metadata array.
+        let big_rtv = create_heap(&state, &objects, &mut memory, device, 2, 200_000);
+        {
+            let o = objects.lock().unwrap();
+            let r = o.0.get(&big_rtv).unwrap().rtv.as_ref().unwrap();
+            assert_eq!(r.heap_type, 2);
+            assert_eq!(r.slots.len(), 200_000);
+            assert!(r.dsv_views.is_empty());
+        }
+
+        // DSV heaps keep per-slot metadata, and CreateDsv records it.
+        let dsv_src = create_heap(&state, &objects, &mut memory, device, 3, 4);
+        let dsv_dst = create_heap(&state, &objects, &mut memory, device, 3, 4);
+        let (src_base, dst_base) = (heap_base(&objects, dsv_src), heap_base(&objects, dsv_dst));
+        let mut view = [0u8; 16];
+        view[0..4].copy_from_slice(&40u32.to_le_bytes()); // D32_FLOAT
+        view[4..8].copy_from_slice(&3u32.to_le_bytes()); // Texture2D
+        view[8..12].copy_from_slice(&2u32.to_le_bytes()); // READ_ONLY_STENCIL
+        memory.write_bytes(0x10300, &view).unwrap();
+        let create = Win64Args {
+            rcx: device,
+            rdx: 0,
+            r8: 0x10300,
+            r9: src_base,
+            rsp: 0x8000,
+        };
+        assert_eq!(
+            rtv_method("CreateDsv", &state, &objects, &create, &mut memory).unwrap(),
+            0
+        );
+        let expected = DsvViewMeta {
+            format: 40,
+            flags: 2,
+            mip_slice: 0,
+        };
+        {
+            let o = objects.lock().unwrap();
+            let r = o.0.get(&dsv_src).unwrap().rtv.as_ref().unwrap();
+            assert_eq!(r.slots[0], Some((0, GraphicsHandle::NULL)));
+            assert_eq!(r.dsv_views[0], Some(expected));
+        }
+
+        // CopyDescriptorsSimple ty=3 carries the metadata with the slot.
+        memory.write_u64(0x8000 + 40, 3).unwrap();
+        let copy = Win64Args {
+            rcx: device,
+            rdx: 1,
+            r8: dst_base + RTV_INCREMENT,
+            r9: src_base,
+            rsp: 0x8000,
+        };
+        assert_eq!(
+            rtv_method(
+                "CopyDescriptorsSimple",
+                &state,
+                &objects,
+                &copy,
+                &mut memory
+            )
+            .unwrap(),
+            0
+        );
+        {
+            let o = objects.lock().unwrap();
+            let src = o.0.get(&dsv_src).unwrap().rtv.as_ref().unwrap();
+            let dst = o.0.get(&dsv_dst).unwrap().rtv.as_ref().unwrap();
+            assert_eq!(dst.slots[1], src.slots[0]);
+            assert_eq!(dst.dsv_views[1], Some(expected));
+        }
+
+        // The same copy on RTV heaps runs with an empty metadata vector.
+        let rtv_src = create_heap(&state, &objects, &mut memory, device, 2, 4);
+        let rtv_dst = create_heap(&state, &objects, &mut memory, device, 2, 4);
+        let (src_base, dst_base) = (heap_base(&objects, rtv_src), heap_base(&objects, rtv_dst));
+        let handle = GraphicsHandle::from_u64(0x2_0000_0009);
+        objects
+            .lock()
+            .unwrap()
+            .0
+            .get_mut(&rtv_src)
+            .unwrap()
+            .rtv
+            .as_mut()
+            .unwrap()
+            .slots[0] = Some((0xCAFE, handle));
+        memory.write_u64(0x8000 + 40, 2).unwrap();
+        let copy = Win64Args {
+            rcx: device,
+            rdx: 1,
+            r8: dst_base,
+            r9: src_base,
+            rsp: 0x8000,
+        };
+        assert_eq!(
+            rtv_method(
+                "CopyDescriptorsSimple",
+                &state,
+                &objects,
+                &copy,
+                &mut memory
+            )
+            .unwrap(),
+            0
+        );
+        {
+            let o = objects.lock().unwrap();
+            let src = o.0.get(&rtv_src).unwrap().rtv.as_ref().unwrap();
+            let dst = o.0.get(&rtv_dst).unwrap().rtv.as_ref().unwrap();
+            assert_eq!(dst.slots[0], Some((0xCAFE, handle)));
+            assert!(src.dsv_views.is_empty());
+            assert!(dst.dsv_views.is_empty());
+        }
+    }
+}
+

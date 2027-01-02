@@ -7611,6 +7611,14 @@ service msvcrt.dll _umask(mask: u64) -> u64
 # functions are exact here as well; the host forms can differ from the
 # Universal CRT's by one unit in the last place, as the module documents.
 
+service ucrtbase.dll _isnan(x: f64) -> u64
+    handler isnan
+    status implemented
+    alias api-ms-win-crt-math-l1-1-0.dll
+    fails never: classifies the binary64 bit pattern
+    ref Microsoft CRT math.h _isnan
+    test guest_crt_float_classify::isnan_classifies_xmm_low_double
+
 service ucrtbase.dll _fdsign(x: f32) -> u64
     handler fdsign
     status implemented

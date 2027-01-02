@@ -1,3 +1,247 @@
+// A single-level RGBA16F volume has eight logical bytes per texel.
+// This validates metadata only; the console's tiled footprint is unknown.
+fn volume_payload(raw: &[u8; 56]) -> Option<u64> {
+    let width = read64(raw, 16);
+    let height = u64::from(read32(raw, 24));
+    let depth = u64::from(read16(raw, 28));
+    if read32(raw, 0) != 4
+        || read64(raw, 8) != 0
+        || ![width, height, depth].iter().all(|v| (1..=2048).contains(v))
+        || read16(raw, 30) != 1
+        || read32(raw, 32) != 10
+        || read32(raw, 36) != 1
+        || read32(raw, 40) != 0
+        || read32(raw, 44) != 0x105
+        || !(read32(raw, 48) == 0x300000
+            || (read32(raw, 48) == 0x300004
+                && matches!([width, height, depth], [33, 33, 33] | [64, 64, 64])))
+    {
+        return None;
+    }
+    Some(width * height * depth * 8)
+}
+
+fn volume_srv_payload(raw: &[u8; 56], view: &[u8; 48]) -> Option<u64> {
+    if read32(view, 0) != 10
+        || read32(view, 4) != 8
+        || read32(view, 8) != 5768
+        || read32(view, 16) != 0
+        || read32(view, 20) != 1
+        || view[24..40] != [0; 16]
+        || read64(view, 40) == 0
+        || read64(view, 40) % 4096 != 0
+    {
+        return None;
+    }
+    volume_payload(raw)
+}
+
+// Placed UAVs have no component mapping. The union starts at byte 8;
+// the extended GPU address follows at byte 40, as for placed SRVs.
+fn volume_uav_range(raw: &[u8; 56], view: &[u8; 48]) -> Option<(u16, u16)> {
+    volume_payload(raw)?;
+    if read32(raw, 48) != 0x300004
+        || !matches!(read32(view, 0), 0 | 10)
+        || read32(view, 4) != 8
+        || read32(view, 8) != 0
+        || view[20..40] != [0; 20]
+        || read64(view, 40) == 0
+        || read64(view, 40) % 4096 != 0
+    {
+        return None;
+    }
+    let first = read32(view, 12);
+    let remaining = u32::from(read16(raw, 28)).checked_sub(first)?;
+    let count = match read32(view, 16) {
+        u32::MAX => remaining,
+        n => n,
+    };
+    (count != 0 && count <= remaining).then_some((first as u16, count as u16))
+}
+
+fn placed_r32f_1d_view(
+    o: &Objects,
+    state: &ServicesState,
+    m: &GuestMemory,
+    a: &Win64Args,
+    dest: u64,
+    writable: bool,
+) -> Result<(), &'static str> {
+    let device = o.0.get(&a.rcx).filter(|d| d.kind == Kind::Device).ok_or("invalid device")?;
+    let obj = o.0.get(&a.rdx).filter(|r| r.kind == Kind::Resource).ok_or("invalid texture")?;
+    let info = obj.resource.as_ref().ok_or("missing texture metadata")?;
+    if obj.cxxviii_placed_desc.is_none() || info.device_ptr != a.rcx || info.format != 41
+        || info.dimension != ResourceDimension::Texture1D || info.bytes != 65536
+        || info.flags != 0x300004
+    {
+        return Err("inconsistent R32F texture");
+    }
+    let mut g = state.graphics.lock().map_err(|_| "graphics lock unavailable")?;
+    let base = g.effective_guest_backing_addr(obj.handle).ok_or("missing texture backing")?;
+    if (!m.cxxviii_is_physical_span(base, 65536) && m.clxxvii_sparse_backing(base, 65536).is_none())
+        || !m.can_read(base, info.bytes) || (writable && !m.can_write(base, info.bytes))
+    {
+        return Err("invalid R32F texture backing");
+    }
+    g.record_r32f_1d_view(device.handle, obj.handle, writable, CpuDescriptorHandle(dest))
+        .map_err(|_| "R32F Texture1D view rejected")
+}
+
+// Object-backed views carry no trailing GPU address. Resolve the address
+// from the live placement, retaining the full padded footprint check.
+fn placed_volume_view(
+    o: &Objects,
+    state: &ServicesState,
+    m: &GuestMemory,
+    a: &Win64Args,
+    dest: u64,
+    format: u32,
+    uav: Option<&[u32; 9]>,
+) -> Result<(), &'static str> {
+    let device = o.0.get(&a.rcx).filter(|d| d.kind == Kind::Device).ok_or("invalid device")?;
+    let obj = o.0.get(&a.rdx).filter(|r| r.kind == Kind::Resource).ok_or("invalid volume")?;
+    let info = obj.resource.as_ref().ok_or("missing volume metadata")?;
+    let placed = obj.cxxviii_placed_desc.as_ref().ok_or("missing volume placement")?;
+    let raw: &[u8; 56] = placed[..56].try_into().unwrap();
+    let (size, _) = tiled_volume_allocation(raw).ok_or("invalid volume allocation")?;
+    if info.device_ptr != a.rcx || info.dimension != ResourceDimension::Texture3D
+        || info.bytes as u64 != size || info.flags != 0x300004 || info.format != read32(raw, 32)
+        || (format != info.format && !(uav.is_some() && format == 0))
+    {
+        return Err("foreign or inconsistent volume");
+    }
+    let mut g = state.graphics.lock().map_err(|_| "graphics lock unavailable")?;
+    let base = g.effective_guest_backing_addr(obj.handle).ok_or("missing volume address")?;
+    if !m.cxxviii_is_physical_span(base, size) && m.clxxvii_sparse_backing(base, size).is_none() {
+        return Err("volume no longer backed");
+    }
+    let dest = CpuDescriptorHandle(dest);
+    if crate::graphics::tiled_view_block(info.format).is_some() {
+        m.validate_access(base, size as usize, "read").map_err(|_| "unreadable tiled volume")?;
+        let slices = if let Some(words) = uav {
+            if words[2] != 0 || !m.can_write(base, size as usize) {
+                return Err("invalid tiled volume UAV");
+            }
+            let first = u16::try_from(words[3]).map_err(|_| "invalid first slice")?;
+            let remaining = read16(raw, 28).checked_sub(first).ok_or("invalid first slice")?;
+            let count = if words[4] == u32::MAX { remaining } else {
+                u16::try_from(words[4]).map_err(|_| "invalid slice count")?
+            };
+            Some((first, count))
+        } else {
+            None
+        };
+        return g.record_tiled_volume_view(device.handle, obj.handle, slices, dest)
+            .map_err(|_| "tiled volume view rejected");
+    }
+    let payload = volume_payload(raw).ok_or("invalid volume payload")?;
+    if let Some(words) = uav {
+        let mut view = [0u8; 48];
+        for (word, dst) in words[..5].iter().zip(view.chunks_exact_mut(4)) {
+            dst.copy_from_slice(&word.to_le_bytes());
+        }
+        view[40..].copy_from_slice(&base.to_le_bytes());
+        let (first, count) = volume_uav_range(raw, &view).ok_or("invalid volume slice range")?;
+        g.record_lut_uav(device.handle, m, base, read16(raw, 28), first, count, dest)
+            .map_err(|_| "volume UAV rejected")
+    } else {
+        g.phoenix_v9_create_typed_texture_srv(
+            device.handle, m, base, payload, info.width as u32, info.height,
+            read16(raw, 28), info.format, 4, dest,
+        ).map_err(|_| "volume SRV rejected")
+    }
+}
+
+fn create_raw_volume_uav(
+    state: &ServicesState,
+    objects: &Mutex<Objects>,
+    a: &Win64Args,
+    m: &GuestMemory,
+) -> Result<u64, ExitReason> {
+    if !super::xg_linear_computer::experimental_xg_enabled() || a.rdx == 0 || a.r8 == 0 {
+        return Err(FAULT);
+    }
+    let mut raw = [0; 56];
+    let mut view = [0; 48];
+    m.read_bytes(a.rdx, &mut raw[..52]).map_err(ExitReason::MemoryFault)?;
+    m.read_bytes(a.r8, &mut view).map_err(ExitReason::MemoryFault)?;
+    let (first, count) = volume_uav_range(&raw, &view).ok_or_else(|| {
+        eprintln!("[placed-uav] unsupported resource or view: resource_dim={} format={} view_dim={}",
+            read32(&raw, 0), read32(&raw, 32), read32(&view, 4));
+        FAULT
+    })?;
+    let o = objects.lock().map_err(|_| FAULT)?;
+    let device = o.0.get(&a.rcx).filter(|x| x.kind == Kind::Device).ok_or(FAULT)?.handle;
+    decode_uav_destination(&o, state, a.rcx, a.r9).map_err(|_| FAULT)?;
+    state.graphics.lock().map_err(|_| FAULT)?.record_lut_uav(
+        device, m, read64(&view, 40), read16(&raw, 28), first, count, CpuDescriptorHandle(a.r9),
+    ).map_err(|error| {
+        eprintln!("[placed-uav] rejected volume: {error:?}");
+        FAULT
+    })?;
+    Ok(0)
+}
+
+#[test]
+fn volume_lut_views_bound_w_slices_and_require_uav_flags() {
+    let mut raw = [0; 56];
+    for (offset, value) in [(0, 4u32), (16, 33), (24, 33), (28, 0x10021),
+        (32, 10), (36, 1), (44, 0x105), (48, 0x300004)] {
+        raw[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    let mut view = [0; 48];
+    for (offset, value) in [(0, 10u32), (4, 8), (8, 5768), (20, 1), (40, 4096)] {
+        view[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    assert_eq!(volume_srv_payload(&raw, &view), Some(287496));
+    assert_eq!(volume_uav_range(&raw, &view), None);
+    view[8..24].fill(0);
+    view[16] = 33;
+    assert_eq!(volume_uav_range(&raw, &view), Some((0, 33)));
+    view[12] = 1;
+    assert_eq!(volume_uav_range(&raw, &view), None);
+    view[16..20].fill(255);
+    assert_eq!(volume_uav_range(&raw, &view), Some((1, 32)));
+    view[12] = 33;
+    assert_eq!(volume_uav_range(&raw, &view), None);
+    view[12] = 0;
+    raw[48] = 0;
+    assert_eq!(volume_uav_range(&raw, &view), None);
+}
+
+#[test]
+fn volume_srv_counts_all_slices_and_rejects_extra_mips() {
+    let mut raw = [0; 56];
+    let mut view = [0; 48];
+    for (offset, value) in [(0, 4u32), (16, 17), (24, 17), (28, 0x10011),
+        (32, 10), (36, 1), (44, 0x105), (48, 0x300000)] {
+        raw[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    for (offset, value) in [(0, 10u32), (4, 8), (8, 5768), (20, 1), (40, 4096)] {
+        view[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    assert_eq!(volume_srv_payload(&raw, &view), Some(39304));
+    view[20] = 2;
+    assert_eq!(volume_srv_payload(&raw, &view), None);
+    view[20] = 1;
+    raw[28] = 0;
+    assert_eq!(volume_srv_payload(&raw, &view), None);
+}
+
+fn structured_srv_extension_supported(extension: u32) -> bool {
+    matches!(extension, 0 | 1 | 0x18 | 0x800100)
+}
+
+#[test]
+fn structured_srv_extension_admits_observed_words_only() {
+    for word in [0, 1, 0x18, 0x800100] {
+        assert!(structured_srv_extension_supported(word));
+    }
+    for word in [2, 3, 0x17, 0x19, 0x800101, u32::MAX] {
+        assert!(!structured_srv_extension_supported(word));
+    }
+}
+
 /// Bound-check a descriptor window `[offset, offset + need)` against a heap
 /// span of `capacity` bytes. On overread (including address wraparound) log
 /// the requested and remaining bytes and return `true`; callers map that to
@@ -74,10 +318,8 @@ struct VertexBufferCache {
 #[derive(Clone, Copy)]
 struct ViewHeapSlotCache {
     device: u64,
-    cpu_addr: u64,
     heap_ptr: u64,
     heap_handle: GraphicsHandle,
-    index: u32,
 }
 
 std::thread_local! {
@@ -198,16 +440,13 @@ fn resolve_vertex_buffer_view_cache_store(entry: VertexBufferCache) {
 fn decode_view_heap_slot_cache_probe(
     o: &Objects,
     device: u64,
-    cpu_addr: u64,
     handle: GraphicsHandle,
     index: u32,
 ) -> Option<(GraphicsHandle, u32)> {
     let entry = VIEW_HEAP_SLOT_CACHE.with(|cache| cache.get())?;
-    if entry.device != device
-        || entry.cpu_addr != cpu_addr
-        || entry.heap_handle != handle
-        || entry.index != index
-    {
+    // Only the heap owner is cached. The caller supplies a freshly decoded
+    // and bounds-checked slot, which can differ on every descriptor write.
+    if entry.device != device || entry.heap_handle != handle {
         return None;
     }
     let obj = o.0.get(&entry.heap_ptr)?;
@@ -337,6 +576,7 @@ enum TextureSrvRoute {
 
 fn texture_srv_route(format: u32, volume: bool) -> Option<TextureSrvRoute> {
     match format {
+        2 | 56 if !volume => TextureFormat::from_dxgi(format).map(TextureSrvRoute::TypedMetadata),
         28 if volume => Some(TextureSrvRoute::TypedMetadata(TextureFormat::Rgba8Unorm)),
         61 => Some(TextureSrvRoute::Executable(TextureFormat::R8Unorm)),
         65 => Some(TextureSrvRoute::Executable(TextureFormat::A8Unorm)),
@@ -436,6 +676,9 @@ fn clxxv_parse_r16_srv(raw: &[u8; 48]) -> Option<(u64, u64, u32)> {
 
 fn clxxv_parse_typed_srv(raw: &[u8; 48], expected_format: u32, element_bytes: u64) -> Option<(u64, u64, u32)> {
     let format = read32(raw, 0);
+    if crate::graphics::typed_buffer_element_bytes(format)? != element_bytes {
+        return None;
+    }
     let dimension = read32(raw, 4);
     let mapping = read32(raw, 8);
     let first = read64(raw, 16);
@@ -450,7 +693,8 @@ fn clxxv_parse_typed_srv(raw: &[u8; 48], expected_format: u32, element_bytes: u6
         || mapping != 5768
         || stride != 0
         || flags != 0
-        || extension != 0
+        // The observed R32_UINT view carries 0x18 in the opaque extension word.
+        || (extension != 0 && !(format == 42 && extension == 0x18))
         || count == 0
         || base == 0
         || base % 16 != 0
@@ -463,6 +707,47 @@ fn clxxv_parse_typed_srv(raw: &[u8; 48], expected_format: u32, element_bytes: u6
     base.checked_add(offset.checked_add(bytes)?)?;
 
     Some((base, offset, count))
+}
+
+#[test]
+fn address_typed_buffers_cover_component_families() {
+    let mut view = [0u8; 48];
+    view[4] = 1;
+    view[8..12].copy_from_slice(&5768u32.to_le_bytes());
+    view[16] = 2;
+    view[24] = 3;
+    view[40..48].copy_from_slice(&0x1000u64.to_le_bytes());
+    for (format, stride) in [
+        (2u32, 16u64), (6, 12), (10, 8), (16, 8), (24, 4), (28, 4),
+        (34, 4), (41, 4), (49, 2), (54, 2), (56, 2), (61, 1), (64, 1),
+    ] {
+        view[..4].copy_from_slice(&format.to_le_bytes());
+        assert_eq!(
+            clxxv_parse_typed_srv(&view, format, stride),
+            Some((0x1000, 2 * stride, 3))
+        );
+        assert!(clxxv_parse_typed_srv(&view, format, stride * 2).is_none());
+    }
+    for format in [0u32, 29, 39, 40, 65, 71, 91] {
+        view[..4].copy_from_slice(&format.to_le_bytes());
+        assert!(clxxv_parse_typed_srv(&view, format, 4).is_none());
+    }
+}
+
+#[test]
+fn typed_r32_srv_checks_extension_and_byte_range() {
+    let mut view = [0u8; 48];
+    for (offset, value) in [(0, 42u32), (4, 1), (8, 5768), (24, 1), (36, 0x18), (40, 4096)] {
+        view[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    assert_eq!(clxxv_parse_typed_srv(&view, 42, 4), Some((4096, 0, 1)));
+    view[16] = 3;
+    assert_eq!(clxxv_parse_typed_srv(&view, 42, 4), Some((4096, 12, 1)));
+    view[36] = 0x19;
+    assert!(clxxv_parse_typed_srv(&view, 42, 4).is_none());
+    view[36] = 0;
+    view[16..24].fill(0xff);
+    assert!(clxxv_parse_typed_srv(&view, 42, 4).is_none());
 }
 
 // Phoenix CLXXVI: resolve a described buffer subrange
@@ -495,6 +780,174 @@ fn clxxvi_buffer_relative_offset(
     relative.checked_add(element_offset)
 }
 
+fn reserved_color_pair(resource: u32, view: u32) -> bool {
+    // Exact matches still require a known payload size at installation.
+    resource == view || block_view_compatible(resource, view) || matches!(
+        (resource, view),
+        (1, 2..=4) | (5, 6..=8) | (9, 10..=14) | (15, 16..=18)
+        | (23, 24 | 25) | (27, 28..=32) | (33, 34..=38) | (39, 41..=43)
+        | (48, 49..=52) | (53, 54 | 56..=59) | (60, 61..=64)
+        | (90, 87 | 91) | (92, 88 | 93)
+    )
+}
+
+#[test]
+fn reserved_color_pair_preserves_channel_and_depth_boundaries() {
+    for pair in [(27, 29), (39, 41), (53, 56), (90, 87), (9, 10), (60, 61)] {
+        assert!(reserved_color_pair(pair.0, pair.1));
+    }
+    for pair in [(27, 87), (90, 28), (39, 40), (53, 55), (28, 29), (60, 65)] {
+        assert!(!reserved_color_pair(pair.0, pair.1));
+    }
+}
+
+/// Only a typeless BC resource may select between its two typed variants.
+fn block_view_compatible(resource: u32, view: u32) -> bool {
+    let family = match view {
+        71 | 72 => 70,
+        74 | 75 => 73,
+        77 | 78 => 76,
+        80 | 81 => 79,
+        83 | 84 => 82,
+        95 | 96 => 94,
+        98 | 99 => 97,
+        _ => return false,
+    };
+    resource == view || resource == family
+}
+
+#[test]
+fn block_view_rejects_cross_family_and_typeless_views() {
+    for family in [70, 73, 76, 79, 82, 94, 97] {
+        assert!(block_view_compatible(family, family + 1));
+        assert!(block_view_compatible(family, family + 2));
+        assert!(block_view_compatible(family + 1, family + 1));
+        assert!(!block_view_compatible(family, family));
+        assert!(!block_view_compatible(family + 1, family + 2));
+    }
+    assert!(!block_view_compatible(94, 98));
+}
+
+/// Resolve defaults in the local copy only. Buffer, multisample and
+/// acceleration-structure unions use these words for different purposes.
+fn resolve_texture_defaults(resource: &[u8; 52], view: &mut [u8; 48]) -> Result<(), &'static str> {
+    let dimension = read32(view, 4);
+    if !matches!((read32(resource, 0), dimension), (2, 2 | 3) | (3, 4 | 5 | 9 | 10) | (4, 8)) {
+        return Ok(());
+    }
+    if read32(view, 0) == 0 {
+        view[..4].copy_from_slice(&resource[32..36]);
+    }
+    if read32(view, 20) == u32::MAX {
+        let remaining = u32::from(read16(resource, 30))
+            .checked_sub(read32(view, 16))
+            .filter(|&count| count > 0)
+            .ok_or("empty or undeclared texture mip range")?;
+        view[20..24].copy_from_slice(&remaining.to_le_bytes());
+    }
+    if matches!(dimension, 3 | 5 | 10) && read32(view, 28) == u32::MAX {
+        let slices = u32::from(read16(resource, 28))
+            .checked_sub(read32(view, 24))
+            .filter(|&count| count > 0)
+            .ok_or("empty texture array range")?;
+        let count = if dimension == 10 {
+            if slices % 6 != 0 {
+                return Err("incomplete cube array");
+            }
+            slices / 6
+        } else {
+            slices
+        };
+        view[28..32].copy_from_slice(&count.to_le_bytes());
+    }
+    Ok(())
+}
+
+#[test]
+fn raw_srv_remaining_array_slices_and_cube_faces() {
+    let mut resource = [0; 52];
+    resource[0] = 3;
+    resource[28] = 12;
+    let mut view = [0; 48];
+    view[4] = 5;
+    view[24] = 6;
+    view[28..32].fill(255);
+    resolve_texture_defaults(&resource, &mut view).unwrap();
+    assert_eq!(read32(&view, 28), 6);
+    view[4] = 10;
+    view[28..32].fill(255);
+    resolve_texture_defaults(&resource, &mut view).unwrap();
+    assert_eq!(read32(&view, 28), 1);
+    for first in [1, 12, 13] {
+        view[24] = first;
+        view[28..32].fill(255);
+        assert!(resolve_texture_defaults(&resource, &mut view).is_err());
+    }
+}
+
+#[test]
+fn raw_srv_texture_defaults_preserve_buffer_union_and_explicit_formats() {
+    let mut resource = [0; 52];
+    resource[0] = 3;
+    resource[30] = 7;
+    resource[32] = 41;
+    let mut view = [0; 48];
+    view[4] = 4;
+    view[16] = 2;
+    view[20..24].fill(255);
+    resolve_texture_defaults(&resource, &mut view).unwrap();
+    assert_eq!(read32(&view, 0), 41);
+    assert_eq!(read32(&view, 20), 5);
+    view[0] = 42;
+    resolve_texture_defaults(&resource, &mut view).unwrap();
+    assert_eq!(read32(&view, 0), 42);
+    view[16] = 7;
+    view[20..24].fill(255);
+    assert!(resolve_texture_defaults(&resource, &mut view).is_err());
+    resource[0] = 1;
+    view[4] = 1;
+    view[0] = 0;
+    let original = view;
+    resolve_texture_defaults(&resource, &mut view).unwrap();
+    assert_eq!(view, original);
+}
+
+// Walk independent B-tree leaves from both ends so the CPU can overlap
+// node loads. Only use for order-independent searches: first-match texture
+// resolution and diagnostics still require ascending COM address order.
+fn raw_srv_resources(objects: &Objects) -> impl Iterator<Item = (&Object, &ResourceInfo)> {
+    let mut entries = objects.0.values();
+    std::iter::from_fn(move || {
+        if entries.len() & 1 == 0 {
+            entries.next()
+        } else {
+            entries.next_back()
+        }
+    })
+    .filter_map(|obj| Some((obj, obj.resource.as_ref()?)))
+}
+
+fn raw_srv_upload_overlaps(lo: u64, bytes: usize, base: u64, end: u64) -> bool {
+    lo.checked_add(bytes as u64)
+        .is_none_or(|hi| base < hi && lo < end)
+}
+
+fn raw_srv_structured_conflict(objects: &Objects, device: u64, base: u64, end: u64) -> bool {
+    raw_srv_resources(objects).any(|(_, info)| {
+        info.upload.is_some_and(|lo| {
+            let Some(hi) = lo.checked_add(info.bytes as u64) else {
+                return true;
+            };
+            base < hi
+                && lo < end
+                && !(info.device_ptr == device
+                    && info.dimension == ResourceDimension::Buffer
+                    && lo <= base
+                    && end <= hi)
+        })
+    })
+}
+
 fn cxliii_create_raw_srv_x(
     state: &ServicesState,
     objects: &Mutex<Objects>,
@@ -521,11 +974,13 @@ fn cxliii_create_raw_srv_x(
 
         m.read_bytes(a.r8, &mut view_desc)
             .map_err(|_| "unreadable extended SRV description")?;
+        resolve_texture_defaults(&resource_desc, &mut view_desc)?;
+        let experimental = super::xg_linear_computer::experimental_xg_enabled();
 
         // V22: distinct 1D sRGB SRV. No implicit 2D or UNORM conversion.
         let mut srgb_raw = [0u8; 56];
         srgb_raw[..52].copy_from_slice(&resource_desc);
-        if super::xg_linear_computer::experimental_xg_enabled()
+        if experimental
             && super::xg_linear_computer::phoenix_v22_1d_mode(&srgb_raw).is_some()
         {
             if read32(&view_desc, 0) != 29
@@ -568,7 +1023,7 @@ fn cxliii_create_raw_srv_x(
         // from ordinary array views. Reject partial/multi-mip unions here.
         let mut array_raw = [0u8; 56];
         array_raw[..52].copy_from_slice(&resource_desc);
-        if super::xg_linear_computer::experimental_xg_enabled()
+        if experimental
             && super::xg_linear_computer::phoenix_v21_array_mode(&array_raw).is_some()
         {
             let layers = u32::from(read16(&array_raw, 28));
@@ -626,7 +1081,7 @@ fn cxliii_create_raw_srv_x(
         // layout. This is descriptor admission, not a working cube sampler.
         let mut cube_raw = [0u8; 56];
         cube_raw[..52].copy_from_slice(&resource_desc);
-        if super::xg_linear_computer::experimental_xg_enabled()
+        if experimental
             && super::xg_linear_computer::phoenix_v19_cube_mode(&cube_raw).is_some()
         {
             if read16(&cube_raw, 28) == 12 {
@@ -753,7 +1208,7 @@ fn cxliii_create_raw_srv_x(
         // #23). That is a null descriptor: install an unbound Texture2D SRV
         // (reads return zero on the executing path's null handling) instead
         // of rejecting the whole call. Bounded to the observed shape.
-        if super::xg_linear_computer::experimental_xg_enabled()
+        if experimental
             && read32(&resource_desc, 0) == 3
             && read32(&resource_desc, 32) == 67
             && read32(&resource_desc, 36) == 1
@@ -885,12 +1340,61 @@ fn cxliii_create_raw_srv_x(
             // borrowed resource is bound to that base and live-read at
             // draw. The typed-format sub-path, which records a descriptor
             // over the span but binds no sampled backing, stays gated.
-            let experimental = super::xg_linear_computer::experimental_xg_enabled();
-
             let mut raw = [0u8; 56];
             raw[..52].copy_from_slice(&resource_desc);
 
+            let format = read32(&view_desc, 0);
+            let resource_format = read32(&raw, 32);
+            let dimension = read32(&view_desc, 4);
+            if experimental
+                && matches!((read32(&raw, 0), dimension), (3, 4 | 5 | 9 | 10) | (4, 8))
+                && reserved_color_pair(resource_format, format)
+                && read64(&raw, 8) == 0
+                && read64(&raw, 36) == 1 && read32(&raw, 44) == 0x105
+                && read32(&raw, 48) == 0x300000
+                && read32(&view_desc, 8) == 5768
+                && view_desc[32..40] == [0; 8]
+                && m.uncommitted_gpu_span(read64(&view_desc, 40), 1)
+            {
+                let (first_slice, view_count) = match dimension {
+                    5 | 10 => (read32(&view_desc, 24), read32(&view_desc, 28)),
+                    _ if view_desc[24..32] == [0; 8] => (0, 1),
+                    _ => return Err("unsupported reserved texture plane or LOD"),
+                };
+                let o = objects.lock().unwrap();
+                let device = o.0.get(&a.rcx).filter(|x| x.kind == Kind::Device)
+                    .ok_or("invalid reserved texture device")?.handle;
+                decode_view_heap_slot(&o, state, a.rcx, a.r9)
+                    .ok_or("invalid reserved texture destination")?;
+                state.graphics.lock().unwrap().record_reserved_texture(
+                    device, m, read64(&view_desc, 40), format,
+                    u32::try_from(read64(&raw, 16)).map_err(|_| "texture width overflow")?,
+                    read32(&raw, 24), read16(&raw, 30), read32(&view_desc, 16),
+                    read32(&view_desc, 20), dimension, read16(&raw, 28), first_slice, view_count,
+                    CpuDescriptorHandle(a.r9),
+                ).map_err(|_| "reserved texture range or destination rejected")?;
+                return Ok(());
+            }
+            if experimental && let Some(bytes) = volume_srv_payload(&raw, &view_desc) {
+                let o = objects.lock().unwrap();
+                let device = o.0.get(&a.rcx).filter(|x| x.kind == Kind::Device)
+                    .ok_or("invalid volume SRV device")?.handle;
+                decode_view_heap_slot(&o, state, a.rcx, a.r9)
+                    .ok_or("invalid volume SRV destination")?;
+                state.graphics.lock().unwrap().phoenix_v9_create_typed_texture_srv(
+                    device, m, read64(&view_desc, 40), bytes, read64(&raw, 16) as u32,
+                    read32(&raw, 24), read16(&raw, 28), 10, 4, CpuDescriptorHandle(a.r9),
+                ).map_err(|error| {
+                    eprintln!("[volume-srv] dest={:#x} error={error:?}", a.r9);
+                    "volume SRV backing or destination rejected"
+                })?;
+                eprintln!("[volume-srv] recorded base={:#x} bytes={bytes} sampling=unsupported", read64(&view_desc, 40));
+                return Ok(());
+            }
+
+            let single_level_metadata = matches!(resource_format, 2 | 56) && read32(&raw, 0) == 3;
             let mode = super::xg_linear_computer::phoenix_v4_surface_mode(&raw)
+                .or_else(|| (single_level_metadata && read32(&raw, 44) == 0x102).then_some(0x102))
                 .ok_or("unsupported address texture resource")?;
 
             // PHOENIX_GRAPHICS_BATCH_V7: UINT view identity is not normalized sampling.
@@ -918,7 +1422,8 @@ fn cxliii_create_raw_srv_x(
             // view carries MipLevels=7 at +20, not 1. Both are the measured
             // shape; the previous 0x105/MipLevels==1 gate rejected the only
             // placed texture this guest registers, faulting its worker.
-            if !matches!(mode, 0x100 | 0x105)
+            if (!single_level_metadata && !matches!(mode, 0x100 | 0x105))
+                || (single_level_metadata && read32(&view_desc, 20) != 1)
                 || read32(&view_desc, 0) != read32(&raw, 32)
                 || read32(&view_desc, 4) != if volume { 8 } else { 4 }
                 || read32(&view_desc, 8) != 5768
@@ -934,8 +1439,11 @@ fn cxliii_create_raw_srv_x(
 
             let mut base = read64(&view_desc, 40);
 
-            let (bytes, alignment) = super::xg_linear_computer::phoenix_v4_surface_allocation(&raw)
-                .ok_or("invalid address texture allocation")?;
+            let (bytes, alignment) = if single_level_metadata {
+                super::xg_linear_computer::typed_2d_metadata_allocation(&raw)
+            } else {
+                super::xg_linear_computer::phoenix_v4_surface_allocation(&raw)
+            }.ok_or("invalid address texture allocation")?;
 
             // PHOENIX_V79_SLOT70_LINEAR0X100_SRVBASE: placed linear views
             // carry base=0; the guest VA is the placement registry entry
@@ -1024,6 +1532,7 @@ fn cxliii_create_raw_srv_x(
                         bytes,
                         width,
                         height,
+                        read16(&raw, 28),
                         guest_format,
                         read32(&raw, 0),
                         CpuDescriptorHandle(a.r9),
@@ -1139,12 +1648,13 @@ fn cxliii_create_raw_srv_x(
                 .checked_add(bytes)
                 .ok_or("texture raw SRV range overflow")?;
             let o = objects.lock().unwrap();
-            if !o.0.get(&a.rcx).is_some_and(|x| x.kind == Kind::Device) {
+            let device = o.0.get(&a.rcx).filter(|x| x.kind == Kind::Device);
+            if device.is_none() {
                 return Err("texture raw SRV invalid device");
             }
             let slot =
                 decode_view_heap_slot(&o, state, a.rcx, a.r9).ok_or("texture raw SRV destination")?;
-            let dev_graphics = o.0.get(&a.rcx).map(|x| x.handle);
+            let dev_graphics = device.map(|x| x.handle);
             let found = o.0.values().find_map(|obj| {
                 let info = obj.resource.as_ref()?;
                 let lo = info.upload?;
@@ -1157,29 +1667,13 @@ fn cxliii_create_raw_srv_x(
                 let rel_end = rel.checked_add(end)?;
                 (rel_end <= info.bytes as u64).then_some((obj.handle, rel))
             });
-            let mut near: Vec<(u64, u64, u64)> = Vec::new();
             let found = match found {
                 Some(f) => Some(f),
                 None => {
                     // Placed MSAA textures carry upload=None in
                     // ResourceInfo; resolve via graphics registry.
-                    let dev_handle = o
-                        .0
-                        .get(&a.rcx)
-                        .filter(|x| x.kind == Kind::Device)
-                        .map(|x| x.handle);
-                    near = o
-                        .0
-                        .values()
-                        .filter_map(|obj| {
-                            let info = obj.resource.as_ref()?;
-                            let lo = info.upload?;
-                            Some((lo.abs_diff(base), lo, info.bytes as u64))
-                        })
-                        .collect();
-                    near.sort();
                     drop(o);
-                    dev_handle.and_then(|dev| {
+                    dev_graphics.and_then(|dev| {
                         state
                             .graphics
                             .lock()
@@ -1239,9 +1733,17 @@ fn cxliii_create_raw_srv_x(
                         return Ok(());
                     }
                 }
+                // Only rejected views need the nearest-upload diagnostic.
+                // The registry lock was released before the graphics lookup.
+                let mut near: Vec<_> = objects.lock().unwrap().0.values().filter_map(|obj| {
+                    let info = obj.resource.as_ref()?;
+                    let lo = info.upload?;
+                    Some((lo.abs_diff(base), lo, info.bytes as u64))
+                }).collect();
+                near.sort_unstable();
+                near.truncate(6);
                 eprintln!(
-                    "[CXLIII-TEXRAW-REJECT] no placed texture contains base={base:#x} end=+{end:#x} tex={tex_width}x{tex_height} fmt={tex_format} live_span={live_span} nearest_uploads={:?}",
-                    near.iter().take(6).collect::<Vec<_>>()
+                    "[CXLIII-TEXRAW-REJECT] no placed texture contains base={base:#x} end=+{end:#x} tex={tex_width}x{tex_height} fmt={tex_format} live_span={live_span} nearest_uploads={near:?}"
                 );
                 return Err("texture raw SRV backing not found");
             };
@@ -1295,14 +1797,12 @@ fn cxliii_create_raw_srv_x(
             let count = read32(&view_desc, 24);
             let stride = read32(&view_desc, 28);
             let base = read64(&view_desc, 40);
-            // PHOENIX_V70_V23_EXT: rerun #31 carries extension word 0x800100
-            // (count=6/stride=32 shape); record it in the descriptor rather
-            // than rejecting or silently dropping it. Semantics beyond the
-            // recorded byte range remain unmodeled.
+            // Preserve the observed extension words as opaque metadata.
+            // They do not establish shader execution semantics.
             let extension = read32(&view_desc, 36);
             if read32(&view_desc, 8) != 5768
                 || read32(&view_desc, 32) != 0
-                || !matches!(extension, 0 | 0x800100)
+                || !structured_srv_extension_supported(extension)
                 || read32(&resource_desc, 48) != 0
             {
                 return Err("V23 structured SRV flags/mapping");
@@ -1322,21 +1822,7 @@ fn cxliii_create_raw_srv_x(
                 decode_view_heap_slot(&o, state, a.rcx, a.r9).ok_or("V23 invalid destination")?;
             // A borrowed view may refer to a containing same-device buffer,
             // but cannot overlap a texture, foreign resource or partial buffer.
-            if o.0.values().any(|obj| {
-                obj.resource.as_ref().is_some_and(|info| {
-                    info.upload.is_some_and(|lo| {
-                        let Some(hi) = lo.checked_add(info.bytes as u64) else {
-                            return true;
-                        };
-                        base < hi
-                            && lo < end
-                            && !(info.device_ptr == a.rcx
-                                && info.dimension == ResourceDimension::Buffer
-                                && lo <= base
-                                && end <= hi)
-                    })
-                })
-            }) {
+            if raw_srv_structured_conflict(&o, a.rcx, base, end) {
                 return Err("V23 structured buffer conflicts with live resource");
             }
             state
@@ -1355,20 +1841,22 @@ fn cxliii_create_raw_srv_x(
                     CpuDescriptorHandle(a.r9),
                 )
                 .map_err(|_| "V23 structured view backing or destination rejected")?;
-            eprintln!(
-                "[PHOENIX-V23-STRUCTURED-SRV] base={base:#x} address={address:#x} bytes={bytes} stride={stride} count={count} extension={extension:#x} slot={slot:?} guest_execution=unsupported"
-            );
+            if trace {
+                eprintln!(
+                    "[PHOENIX-V23-STRUCTURED-SRV] base={base:#x} address={address:#x} bytes={bytes} stride={stride} count={count} extension={extension:#x} slot={slot:?} guest_execution=unsupported"
+                );
+            }
             return Ok(());
         }
 
         let view_format = read32(&view_desc, 0);
-        let typed = matches!(view_format, 57 | 62)
-            && std::env::var_os("XENORA_CLXXV_TYPED_SRV").is_some_and(|v| v == "1");
-        let is_r8 = typed && view_format == 62;
-
+        let typed_stride = crate::graphics::typed_buffer_element_bytes(view_format)
+            .filter(|_| std::env::var_os("XENORA_CLXXV_TYPED_SRV").is_some_and(|v| v == "1"));
+        let typed = typed_stride.is_some();
+        // The raw parser below accepts only R32_TYPELESS with the RAW flag.
+        let element_bytes = typed_stride.unwrap_or(4);
         let (base, offset, count) = if typed {
-            let elem = if is_r8 { 1 } else { 2 };
-            clxxv_parse_typed_srv(&view_desc, view_format, elem)
+            clxxv_parse_typed_srv(&view_desc, view_format, element_bytes)
                 .ok_or("unsupported typed SRV layout")?
         } else {
             match cxliii_parse_raw_srv(&view_desc) {
@@ -1392,8 +1880,6 @@ fn cxliii_create_raw_srv_x(
             }
         };
 
-        let element_bytes = if is_r8 { 1 } else if typed { 2 } else { 4 };
-
         let bytes = u64::from(count)
             .checked_mul(element_bytes)
             .ok_or("view size overflow")?;
@@ -1406,7 +1892,8 @@ fn cxliii_create_raw_srv_x(
 
         let o = objects.lock().unwrap();
 
-        if !o.0.get(&a.rcx).is_some_and(|x| x.kind == Kind::Device) {
+        let device = o.0.get(&a.rcx).filter(|x| x.kind == Kind::Device);
+        if device.is_none() {
             return Err("invalid device");
         }
 
@@ -1416,15 +1903,26 @@ fn cxliii_create_raw_srv_x(
         // Resolve only an existing, matching placed buffer.
         // Never manufacture a resource for an unknown GPU address.
 
-        let mut candidates = o.0.values().filter_map(|obj| {
-            let info = obj.resource.as_ref()?;
-            let parent_base = info.upload?;
+        // A sparse fallback needs proof that no upload overlaps, including
+        // uploads on other devices. Gather it during the candidate search.
+        let described_end = base.checked_add(width);
+        let mut overlaps_resource = false;
+        let mut candidate = None;
+        for (obj, info) in raw_srv_resources(&o) {
+            let Some(parent_base) = info.upload else { continue };
+            // A containing buffer must also overlap the described span.
+            // Overflow still blocks sparse fallback, even on another device.
+            let Some(end) = described_end else { continue };
+            if !raw_srv_upload_overlaps(parent_base, info.bytes, base, end) {
+                continue;
+            }
+            overlaps_resource = true;
 
             if obj.cxxviii_placed_desc.is_none()
                 || info.device_ptr != a.rcx
                 || info.dimension != ResourceDimension::Buffer
             {
-                return None;
+                continue;
             }
 
             // PHOENIX_V83: a buffer view whose `extension` word is nonzero
@@ -1440,12 +1938,15 @@ fn cxliii_create_raw_srv_x(
             // window has to lie inside the placed buffer's capacity, which is
             // a real bound and not an assumption about the extension word.
             let capacity = info.width.min(info.bytes as u64);
-            let relative =
-                clxxvi_buffer_relative_offset(parent_base, capacity, base, width, offset, bytes)?;
-            Some((obj.handle, relative))
-        });
-
-        let candidate = candidates.next();
+            if let Some(relative) =
+                clxxvi_buffer_relative_offset(parent_base, capacity, base, width, offset, bytes)
+            {
+                if candidate.is_some() {
+                    return Err("ambiguous placed buffer");
+                }
+                candidate = Some((obj.handle, relative));
+            }
+        }
 
         // Address-backed raw views with extension zero use the same bounded
         // non-owning allocation provenance as the existing R16 path.
@@ -1453,19 +1954,10 @@ fn cxliii_create_raw_srv_x(
             && candidate.is_none()
             && std::env::var_os("XENORA_CLXXVII_ADDRESS_SRV").is_some_and(|v| v == "1")
         {
-            let described_end = base.checked_add(width).ok_or("described buffer overflow")?;
+            described_end.ok_or("described buffer overflow")?;
 
             // Do not reinterpret another live resource as an
             // independent sparse-memory descriptor.
-            let overlaps_resource = o.0.values().any(|obj| {
-                obj.resource.as_ref().is_some_and(|info| {
-                    info.upload.is_some_and(|lo| {
-                        lo.checked_add(info.bytes as u64)
-                            .is_none_or(|hi| base < hi && lo < described_end)
-                    })
-                })
-            });
-
             if overlaps_resource {
                 return Err("sparse view overlaps existing resource");
             }
@@ -1478,35 +1970,21 @@ fn cxliii_create_raw_srv_x(
                 .checked_add(offset)
                 .ok_or("typed view address overflow")?;
 
-            let device_handle =
-                o.0.get(&a.rcx)
-                    .filter(|obj| obj.kind == Kind::Device)
-                    .ok_or("invalid sparse view device")?
-                    .handle;
+            let device_handle = device.ok_or("invalid sparse view device")?.handle;
 
             let mut graphics = state.graphics.lock().unwrap();
-            if typed && !is_r8 {
+            if typed {
                 graphics
-                    .clxxvii_create_sparse_r16_srv(
+                    .create_sparse_typed_srv(
                         device_handle,
+                        view_format,
                         allocation_base,
                         allocation_size,
                         address,
                         count,
                         CpuDescriptorHandle(a.r9),
                     )
-                    .map_err(|_| "sparse R16_UINT descriptor rejected")?;
-            } else if is_r8 {
-                graphics
-                    .clxxvii_create_sparse_r8_srv(
-                        device_handle,
-                        allocation_base,
-                        allocation_size,
-                        address,
-                        count,
-                        CpuDescriptorHandle(a.r9),
-                    )
-                    .map_err(|_| "sparse R8_UINT descriptor rejected")?;
+                    .map_err(|_| "sparse typed buffer descriptor rejected")?;
             } else {
                 graphics
                     .phoenix_v3_create_sparse_raw_srv(
@@ -1527,7 +2005,7 @@ fn cxliii_create_raw_srv_x(
 
             if trace && typed {
                 eprintln!(
-                    "[CLXXVII] SparseR16UintSrv allocation={allocation_base:#x} allocation_size={allocation_size:#x} address={address:#x} count={count} bytes={bytes} slot={slot:?} execution=unsupported"
+                    "[CLXXVII] SparseTypedSrv format={view_format} allocation={allocation_base:#x} allocation_size={allocation_size:#x} address={address:#x} count={count} bytes={bytes} slot={slot:?} execution=unsupported"
                 );
             }
 
@@ -1578,9 +2056,6 @@ fn cxliii_create_raw_srv_x(
                 "no matching live placed buffer"
             })?;
 
-        if candidates.next().is_some() {
-            return Err("ambiguous placed buffer");
-        }
 
         if trace && typed {
             eprintln!(
@@ -1593,31 +2068,25 @@ fn cxliii_create_raw_srv_x(
             );
         }
 
-        if !m.cxxviii_is_physical_span(base, width) {
+        if !m.cxxviii_is_physical_span(base, width)
+            && m.clxxvii_sparse_backing(base, width).is_none()
+        {
             return Err("placed buffer backing is no longer valid");
         }
 
         {
             let mut graphics = state.graphics.lock().unwrap();
 
-            if typed && !is_r8 {
+            if typed {
                 graphics
-                    .create_r16_uint_buffer_shader_resource_view(
+                    .create_typed_buffer_shader_resource_view(
                         handle,
+                        view_format,
                         resource_offset,
                         count,
                         CpuDescriptorHandle(a.r9),
                     )
                     .map_err(|_| "typed SRV installation rejected")?;
-            } else if is_r8 {
-                graphics
-                    .create_r8_uint_buffer_shader_resource_view(
-                        handle,
-                        resource_offset,
-                        count,
-                        CpuDescriptorHandle(a.r9),
-                    )
-                    .map_err(|_| "typed R8 SRV installation rejected")?;
             } else {
                 graphics
                     .create_raw_buffer_shader_resource_view(
@@ -1632,7 +2101,7 @@ fn cxliii_create_raw_srv_x(
 
         if trace && typed {
             eprintln!(
-                "[CLXXV] R16_UINT SRV installed base={base:#x} offset={offset} count={count} bytes={bytes} execution=unsupported"
+                "[CLXXV] typed SRV format={view_format} installed base={base:#x} offset={offset} count={count} bytes={bytes} execution=unsupported"
             );
         }
 
@@ -1916,7 +2385,7 @@ fn decode_view_heap_slot(
     }
     // The graphics decode and descriptor-window check above re-run on
     // every call; the cache only replaces the linear ViewHeap scan.
-    if let Some(hit) = decode_view_heap_slot_cache_probe(o, device, cpu_addr, handle, index) {
+    if let Some(hit) = decode_view_heap_slot_cache_probe(o, device, handle, index) {
         return Some(hit);
     }
     let heap_ptr = o.0.iter().find_map(|(&ptr, obj)| {
@@ -1925,10 +2394,8 @@ fn decode_view_heap_slot(
     })?;
     decode_view_heap_slot_cache_store(ViewHeapSlotCache {
         device,
-        cpu_addr,
         heap_ptr,
         heap_handle: handle,
-        index,
     });
     Some((handle, index))
 }
@@ -2311,12 +2778,74 @@ mod view_resolve_cache_tests {
         }
     }
 
+    #[test]
+    fn raw_srv_upload_overlaps_excludes_touching_edges_and_blocks_overflow() {
+        assert!(!raw_srv_upload_overlaps(64, 64, 128, 160));
+        assert!(!raw_srv_upload_overlaps(160, 64, 128, 160));
+        assert!(raw_srv_upload_overlaps(65, 64, 128, 160));
+        assert!(raw_srv_upload_overlaps(159, 64, 128, 160));
+        assert!(raw_srv_upload_overlaps(u64::MAX, 64, 128, 160));
+    }
+
+    #[test]
+    fn raw_srv_resources_visit_each_live_resource_once() {
+        let mut memory = GuestMemory::new();
+        let mut objects = Objects::default();
+        let mut expected = Vec::new();
+        for id in 1..=32 {
+            let handle = GraphicsHandle::from_u64(0x1_0000 + id);
+            let ptr = add_object(&mut memory, &mut objects, Kind::Resource, handle, None);
+            if id % 3 != 0 {
+                objects.0.get_mut(&ptr).unwrap().resource = Some(buffer_info(1, None, 64));
+                expected.push(handle.id);
+            }
+            let mut ids: Vec<_> = raw_srv_resources(&objects)
+                .map(|(obj, _)| obj.handle.id)
+                .collect();
+            ids.sort_unstable();
+            assert_eq!(ids, expected);
+        }
+    }
+
+    #[test]
+    fn raw_srv_structured_conflict_tracks_live_overlaps() {
+        let mut memory = GuestMemory::new();
+        let mut objects = Objects::default();
+        let mut insert = |objects: &mut Objects, id, device, base| {
+            let handle = GraphicsHandle::from_u64(id);
+            let ptr = add_object(&mut memory, objects, Kind::Resource, handle, None);
+            objects.0.get_mut(&ptr).unwrap().resource = Some(buffer_info(device, Some(base), 64));
+            ptr
+        };
+        insert(&mut objects, 0x1_0001, 1, 100);
+        let conflicts = |o: &Objects| raw_srv_structured_conflict(o, 1, 110, 150);
+        assert!(!conflicts(&objects));
+        let other = insert(&mut objects, 0x1_0002, 2, 100);
+        assert!(conflicts(&objects));
+        objects.0.remove(&other);
+        assert!(!conflicts(&objects));
+        let partial = insert(&mut objects, 0x1_0003, 1, 149);
+        assert!(conflicts(&objects));
+        let info = objects
+            .0
+            .get_mut(&partial)
+            .unwrap()
+            .resource
+            .as_mut()
+            .unwrap();
+        info.upload = Some(150);
+        assert!(!conflicts(&objects));
+        insert(&mut objects, 0x1_0004, 1, u64::MAX);
+        assert!(conflicts(&objects));
+    }
+
     fn rtv_info(base: u64, slots: usize) -> RtvInfo {
         RtvInfo {
             heap_type: 2,
             base,
             slots: vec![None; slots],
-            dsv_views: vec![None; slots],
+            // RTV heaps carry no DSV metadata.
+            dsv_views: Vec::new(),
         }
     }
 
@@ -2555,6 +3084,18 @@ mod view_resolve_cache_tests {
             decode_view_heap_slot(&objects.lock().unwrap(), &state, device, cpu_addr).unwrap();
         assert_eq!(first.1, 2);
         assert_eq!(
+            decode_view_heap_slot_cache_probe(&objects.lock().unwrap(), device, first.0, 3),
+            Some((first.0, 3))
+        );
+        assert_eq!(
+            decode_view_heap_slot(&objects.lock().unwrap(), &state, device, cpu_addr + 32),
+            Some((first.0, 3))
+        );
+        assert_eq!(
+            decode_view_heap_slot(&objects.lock().unwrap(), &state, device, 0x22000 + 64 * 32),
+            None
+        );
+        assert_eq!(
             decode_view_heap_slot(&objects.lock().unwrap(), &state, device, cpu_addr),
             Some(first)
         );
@@ -2594,6 +3135,18 @@ mod view_resolve_cache_tests {
 #[cfg(test)]
 mod typed_srv_format_tests {
     use super::*;
+
+    #[test]
+    fn address_2d_metadata_keeps_channel_identity() {
+        for (dxgi, typed, bytes) in [
+            (56, TextureFormat::R16Unorm, 30),
+            (2, TextureFormat::Rgba32Float, 240),
+        ] {
+            assert_eq!(texture_srv_route(dxgi, false), Some(TextureSrvRoute::TypedMetadata(typed)));
+            assert_eq!(texture_srv_route(dxgi, true), None);
+            assert_eq!(typed_mip_span(typed, 3, 5, 0, 1), Some((0, bytes)));
+        }
+    }
 
     /// Every format the sweep observed on the V9 branch: the five the
     /// TextureFormat table names keep typed metadata, and the two

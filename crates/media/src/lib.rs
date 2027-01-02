@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Deterministic host audio/video timestamp synchronization.
+//! Host audio/video timestamp synchronization and raw Opus packet decoding.
 //!
 //! This original middleware core uses an audio sample clock as the master
 //! clock and makes bounded hold/present/drop decisions for timestamped video
-//! frames. It is not a Media Foundation ABI, decoder or renderer integration.
+//! frames. Packet decoding is independent of the clock and guest services.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
+
+pub mod opus;
 
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};

@@ -6,7 +6,7 @@ impl Modules {
     /// service trampolines, implicit loading, or registry discovery.
     pub(super) fn pin_com_server_export(&self, memory: &GuestMemory, name: &str) -> Option<u64> {
         let dynamic = self.dynamic.lock().expect("dynamic module catalog");
-        if dynamic.notifying { return None; }
+        if dynamic.notifying != 0 { return None; }
         let index = *dynamic.by_name.get(name)?;
         let module = &dynamic.modules[index];
         if module.phase != ModulePhase::Ready || dynamic.cycle_batch_members.contains(&module.base) {

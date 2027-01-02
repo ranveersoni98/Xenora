@@ -1,4 +1,290 @@
+impl PhoenixV36ExecState {
+    /// Copy only the visible rows. A full-width source covering the viewport
+    /// replaces every pixel, so no clear-color initialization is needed.
+    fn capture_target(&mut self, source: &[u8], width: usize) {
+        let (w, h) = self.viewport;
+        let bytes = w * h * 4;
+        let frame = if width == w && source.len() >= bytes {
+            let mut frame = self.rendered_output.take().map(|(_, v)| v).unwrap_or_default();
+            let visible = &source[..bytes];
+            if frame.as_slice() != visible {
+                frame.clear();
+                frame.extend_from_slice(visible);
+            }
+            frame
+        } else {
+            let mut frame = self.clear_color.repeat(w * h);
+            GraphicsContext::copy_rgba_rows(source, width, &mut frame, w);
+            frame
+        };
+        self.rendered_output = Some((self.viewport, frame));
+    }
+}
+
+#[test]
+fn capture_target_refreshes_extent_and_last_byte() {
+    let mut state = PhoenixV36ExecState::new();
+    state.viewport = (2, 1);
+    state.capture_target(&[1; 8], 2);
+    state.viewport = (1, 2);
+    state.capture_target(&[1; 12], 1);
+    assert_eq!(state.rendered_output.as_ref().unwrap().0, (1, 2));
+    let mut source = [1; 8];
+    source[7] = 2;
+    state.capture_target(&source, 1);
+    assert_eq!(state.rendered_output.unwrap().1, source);
+}
+
+#[test]
+fn capture_target_reuses_full_frame_and_pads_short_rows() {
+    let mut state = PhoenixV36ExecState::new();
+    state.viewport = (2, 2);
+    state.clear_color = [9; 4];
+    state.capture_target(&[1; 24], 2);
+    let old = state.rendered_output.as_ref().unwrap().1.as_ptr();
+    state.capture_target(&[2; 16], 2);
+    let (_, pixels) = state.rendered_output.as_ref().unwrap();
+    assert_eq!(pixels.as_ptr(), old);
+    assert_eq!(pixels, &[2; 16]);
+    state.capture_target(&[3; 8], 1);
+    assert_eq!(state.rendered_output.unwrap().1, [[3; 4], [9; 4]].concat().repeat(2));
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// Draw-arm active-pipeline resolutions, counted per thread so parallel
+    /// tests cannot observe each other's draws.
+    static ACTIVE_PIPELINE_LOOKUPS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn reset_active_pipeline_lookup_count() {
+    ACTIVE_PIPELINE_LOOKUPS.with(|count| count.set(0));
+}
+
+#[cfg(test)]
+fn active_pipeline_lookup_count() -> usize {
+    ACTIVE_PIPELINE_LOOKUPS.with(std::cell::Cell::get)
+}
+
+/// Resolve the list's active pipeline entry from the per-step snapshot.
+///
+/// A draw arm resolves this once and reuses the borrow. The snapshot values
+/// are `Arc`s, so repeating the map lookup per branch and cloning the `Arc`
+/// only to end the borrow is wasted work. Under `cfg(test)` the number of
+/// resolutions is counted so a test can pin one lookup per draw.
+fn resolve_active_pipeline_entry<'a>(
+    active: Option<GraphicsHandle>,
+    snapshot: &'a PipelineMap,
+) -> Option<&'a Arc<Rdna2PipelineEntry>> {
+    #[cfg(test)]
+    ACTIVE_PIPELINE_LOOKUPS.with(|count| count.set(count.get() + 1));
+    active.and_then(|handle| snapshot.get(&handle))
+}
+
 impl GraphicsContext {
+    // These commands only mutate execution state. Borrow their vectors
+    // directly from the recorded list, including during replay.
+    fn apply_root_binding(
+        &self,
+        ctx: &PhoenixV36ExecCtx<'_>,
+        st: &mut PhoenixV36ExecState,
+        cmd: &GraphicsCommand,
+        validation: &mut TableValidation,
+    ) -> Result<(), GraphicsError> {
+        match cmd {
+            GraphicsCommand::SetDescriptorHeaps { heaps } => {
+                let (mut srv_heap, mut sampler_heap) = (None, None);
+                for &heap in heaps {
+                    match self.descriptor_heap(heap)?.heap_type {
+                        DescriptorHeapType::CbvSrvUav => srv_heap = Some(heap.id),
+                        DescriptorHeapType::Sampler => sampler_heap = Some(heap.id),
+                    }
+                }
+                // Changing the heaps invalidates tables bound in the old
+                // ones; setting the same heaps again keeps them.
+                if (srv_heap, sampler_heap) != (st.bindings.srv_heap, st.bindings.sampler_heap) {
+                    st.bindings.clear_tables();
+                }
+                st.bindings.srv_heap = srv_heap;
+                st.bindings.sampler_heap = sampler_heap;
+            }
+            GraphicsCommand::SetGraphicsRootSignature { root_signature } => {
+                validation.last = None;
+                let layout = self
+                    .root_signatures
+                    .get(root_signature)
+                    .ok_or(GraphicsError::InvalidDescriptor)?
+                    .clone();
+                // Static sampler records were validated at creation and stay in
+                // the model; a draw that never references one is unaffected.
+                if layout.device != ctx.device {
+                    return Err(GraphicsError::Unsupported(
+                        "root signature belongs to another device",
+                    ));
+                }
+                // Console COM layouts preserve equivalent bindings. The
+                // authored texture ABI invalidates tables on identity change.
+                if !st
+                    .bindings
+                    .root_signature
+                    .as_ref()
+                    .is_some_and(|(handle, bound)| {
+                        handle == root_signature
+                            || (layout.preserve_equal_com_layout && bound == &layout)
+                    })
+                {
+                    st.bindings.clear_root_bindings();
+                }
+                st.bindings.root_signature = Some((*root_signature, layout));
+            }
+            GraphicsCommand::SetGraphicsRootDescriptorTable {
+                root_parameter_index,
+                base,
+            } => {
+                let (_, layout) = st
+                    .bindings
+                    .root_signature
+                    .as_ref()
+                    .ok_or(GraphicsError::InvalidDescriptor)?;
+                let parameter = layout
+                    .model
+                    .parameters
+                    .get(*root_parameter_index as usize)
+                    .ok_or(GraphicsError::InvalidDescriptor)?;
+                let Binding::Table(ranges) = &parameter.binding else {
+                    return Err(GraphicsError::InvalidDescriptor);
+                };
+                // The codec rejects empty and mixed-kind tables at creation
+                // (root_signature_codec.rs), so the first range decides the
+                // heap type; the guard keeps a directly constructed model
+                // from panicking here instead of failing closed.
+                let Some(first_range) = ranges.first() else {
+                    return Err(GraphicsError::InvalidDescriptor);
+                };
+                let sampler_table = first_range.kind == 3;
+                let bound_heap = if sampler_table {
+                    st.bindings.sampler_heap
+                } else {
+                    st.bindings.srv_heap
+                };
+                // The base must name an aligned slot of the bound heap of
+                // the table's type, and every descriptor in every range
+                // must fit that heap. Descriptor contents are read at the
+                // draw so destroying or rewriting a slot is observed then.
+                // Console guests pass the guest-address form of the base
+                // (see `decode_root_table_base`); the canonical GPU form is
+                // what gets stored, so draw-time resolution decodes it in
+                // the one space it expects.
+                let (heap_id, index, canonical_base) = self
+                    .decode_root_table_base(base.0)
+                    .ok_or(GraphicsError::InvalidDescriptor)?;
+                if bound_heap != Some(heap_id) {
+                    return Err(GraphicsError::InvalidDescriptor);
+                }
+                let heap = self
+                    .descriptor_heaps
+                    .get(&heap_id)
+                    .ok_or(GraphicsError::InvalidDescriptor)?;
+                if heap.device != ctx.device || layout.device != ctx.device {
+                    return Err(GraphicsError::Unsupported(
+                        "descriptor binding belongs to another device",
+                    ));
+                }
+                let key = (*root_parameter_index, heap_id, index);
+                if validation.last != Some(key) {
+                    Self::validate_table_capacity(ranges, index, heap.slots.len())?;
+                    #[cfg(test)]
+                    {
+                        validation.scans += 1;
+                    }
+                    self.check_table_descriptors_live(heap, ranges, index)?;
+                    validation.last = Some(key);
+                }
+                if std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
+                    // First 1024 binds log as before; past the cap, log only
+                    // wrap transitions (index below the last traced/sampled
+                    // index) and every 216th bind, so bind progression past
+                    // ~present 1007 stays visible without flooding. Diagnostic
+                    // only: no effect on the bind itself below.
+                    static TABLE_BIND_TRACE: std::sync::atomic::AtomicUsize =
+                        std::sync::atomic::AtomicUsize::new(0);
+                    static TABLE_BIND_LAST_INDEX: std::sync::atomic::AtomicUsize =
+                        std::sync::atomic::AtomicUsize::new(usize::MAX);
+                    static TABLE_BIND_WRAP_COUNT: std::sync::atomic::AtomicUsize =
+                        std::sync::atomic::AtomicUsize::new(0);
+                    let bind =
+                        TABLE_BIND_TRACE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    let prev = TABLE_BIND_LAST_INDEX.load(std::sync::atomic::Ordering::Relaxed);
+                    let is_wrap =
+                        prev != usize::MAX && table_bind_wrap_detected(prev, index);
+                    if is_wrap {
+                        let wraps =
+                            TABLE_BIND_WRAP_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                                + 1;
+                        eprintln!(
+                            "[PHOENIX-V44-TABLE-BIND-WRAP] bind={bind} from={prev} to={index} wraps={wraps}"
+                        );
+                    }
+                    let sampled = bind % 216 == 0;
+                    if bind <= 1024 || sampled {
+                        eprintln!(
+                            "[PHOENIX-V44-TABLE-BIND] parameter={} raw={:#x} heap={heap_id} index={index} canonical={canonical_base:?} ranges={}",
+                            *root_parameter_index as usize,
+                            base.0,
+                            ranges.len()
+                        );
+                    }
+                    if is_wrap || bind <= 1024 || sampled {
+                        TABLE_BIND_LAST_INDEX.store(index, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+                let parameter = *root_parameter_index as usize;
+                st.bindings.tables[parameter] = Some(canonical_base);
+                st.bindings.table_revisions[parameter] = Some(heap.revision);
+            }
+            GraphicsCommand::SetGraphicsRoot32BitConstants {
+                root_parameter_index,
+                dest_offset,
+                values,
+            } => {
+                let (_, layout) = st
+                    .bindings
+                    .root_signature
+                    .as_ref()
+                    .ok_or(GraphicsError::InvalidDescriptor)?;
+                let parameter = layout
+                    .model
+                    .parameters
+                    .get(*root_parameter_index as usize)
+                    .ok_or(GraphicsError::InvalidDescriptor)?;
+                let Binding::Constants { count, .. } = parameter.binding else {
+                    return Err(GraphicsError::InvalidDescriptor);
+                };
+                let end = dest_offset
+                    .checked_add(values.len() as u32)
+                    .filter(|&end| end <= count)
+                    .ok_or(GraphicsError::InvalidDescriptor)?;
+                let _ = end;
+                let slot = st
+                    .bindings
+                    .root_constants
+                    .entry(*root_parameter_index as usize)
+                    .or_insert_with(|| vec![0u32; count as usize]);
+                let start = *dest_offset as usize;
+                slot[start..start + values.len()].copy_from_slice(values);
+                st.bindings
+                    .phoenix_v44_written
+                    .entry(*root_parameter_index as usize)
+                    .or_default()
+                    .extend(*dest_offset..end);
+            }
+            _ => unreachable!("expected a root binding command"),
+        }
+        Ok(())
+    }
+
     /// Apply one recorded command to the executing list state.
     ///
     /// Returns `Ok(false)` only for an unmet `WaitValue`: the caller either
@@ -32,6 +318,9 @@ impl GraphicsContext {
             self.remirror_bound_descriptor_tables(&mut st.bindings, memory);
         }
         match cmd {
+            GraphicsCommand::BuildAccelerationStructures(batch) => {
+                self.execute_ray_builds(memory,batch)?;
+            }
             GraphicsCommand::PhoenixV30WaitValue {
                 address,
                 width,
@@ -293,9 +582,7 @@ impl GraphicsContext {
                 if st.target_handle == Some(*target) {
                     st.pending_clear = false;
                     let width = resource.desc.width as usize;
-                    let mut frame = st.clear_color.repeat(st.viewport.0 * st.viewport.1);
-                    Self::copy_rgba_rows(&resource.data, width, &mut frame, st.viewport.0);
-                    st.rendered_output = Some((st.viewport, frame));
+                    st.capture_target(&resource.data, width);
                 }
             }
             GraphicsCommand::CopyBufferRegion {
@@ -376,7 +663,9 @@ impl GraphicsContext {
                     .get_mut(dst)
                     .ok_or(GraphicsError::InvalidResourceHandle)?;
                 ctx.memory_access.write_buffer(dst_resource, 0, &buf)?;
-                dst_resource.data.copy_from_slice(&buf);
+                // The read already produced a complete owned shadow. Keep
+                // the previous destination allocation for a bound frame.
+                std::mem::swap(&mut dst_resource.data, &mut buf);
                 // Copy-only operations are never genuine rendered frames.
                 dst_resource.draw_count_since_present = 0;
                 // A copy into the bound target replaces the target's
@@ -387,9 +676,14 @@ impl GraphicsContext {
                 {
                     st.pending_clear = false;
                     let width = dst_resource.desc.width as usize;
-                    let mut frame = st.clear_color.repeat(st.viewport.0 * st.viewport.1);
-                    Self::copy_rgba_rows(&dst_resource.data, width, &mut frame, st.viewport.0);
-                    st.rendered_output = Some((st.viewport, frame));
+                    if width == st.viewport.0 && buf.len() == width * st.viewport.1 * 4 {
+                        if buf != dst_resource.data {
+                            buf.copy_from_slice(&dst_resource.data);
+                        }
+                        st.rendered_output = Some((st.viewport, buf));
+                    } else {
+                        st.capture_target(&dst_resource.data, width);
+                    }
                 }
             }
             GraphicsCommand::CopyBufferToTextureMip {
@@ -647,184 +941,11 @@ impl GraphicsContext {
                     pixels,
                 )?;
             }
-            GraphicsCommand::SetDescriptorHeaps { heaps } => {
-                let (mut srv_heap, mut sampler_heap) = (None, None);
-                for &heap in heaps {
-                    match self.descriptor_heap(heap)?.heap_type {
-                        DescriptorHeapType::CbvSrvUav => srv_heap = Some(heap.id),
-                        DescriptorHeapType::Sampler => sampler_heap = Some(heap.id),
-                    }
-                }
-                // Changing the heaps invalidates tables bound in the old
-                // ones; setting the same heaps again keeps them.
-                if (srv_heap, sampler_heap) != (st.bindings.srv_heap, st.bindings.sampler_heap) {
-                    st.bindings.clear_tables();
-                }
-                st.bindings.srv_heap = srv_heap;
-                st.bindings.sampler_heap = sampler_heap;
-            }
-            GraphicsCommand::SetGraphicsRootSignature { root_signature } => {
-                let layout = self
-                    .root_signatures
-                    .get(root_signature)
-                    .ok_or(GraphicsError::InvalidDescriptor)?
-                    .clone();
-                // Static sampler records were validated at creation and stay in
-                // the model; a draw that never references one is unaffected.
-                if layout.device != ctx.device {
-                    return Err(GraphicsError::Unsupported(
-                        "root signature belongs to another device",
-                    ));
-                }
-                // Console COM layouts preserve equivalent bindings. The
-                // authored texture ABI invalidates tables on identity change.
-                if !st
-                    .bindings
-                    .root_signature
-                    .as_ref()
-                    .is_some_and(|(handle, bound)| {
-                        handle == root_signature
-                            || (layout.preserve_equal_com_layout && bound == &layout)
-                    })
-                {
-                    st.bindings.clear_root_bindings();
-                }
-                st.bindings.root_signature = Some((*root_signature, layout));
-            }
-            GraphicsCommand::SetGraphicsRootDescriptorTable {
-                root_parameter_index,
-                base,
-            } => {
-                let (_, layout) = st
-                    .bindings
-                    .root_signature
-                    .as_ref()
-                    .ok_or(GraphicsError::InvalidDescriptor)?;
-                let parameter = layout
-                    .model
-                    .parameters
-                    .get(*root_parameter_index as usize)
-                    .ok_or(GraphicsError::InvalidDescriptor)?;
-                let Binding::Table(ranges) = &parameter.binding else {
-                    return Err(GraphicsError::InvalidDescriptor);
-                };
-                // The codec rejects empty and mixed-kind tables at creation
-                // (root_signature_codec.rs), so the first range decides the
-                // heap type; the guard keeps a directly constructed model
-                // from panicking here instead of failing closed.
-                let Some(first_range) = ranges.first() else {
-                    return Err(GraphicsError::InvalidDescriptor);
-                };
-                let sampler_table = first_range.kind == 3;
-                let bound_heap = if sampler_table {
-                    st.bindings.sampler_heap
-                } else {
-                    st.bindings.srv_heap
-                };
-                // The base must name an aligned slot of the bound heap of
-                // the table's type, and every descriptor in every range
-                // must fit that heap. Descriptor contents are read at the
-                // draw so destroying or rewriting a slot is observed then.
-                // Console guests pass the guest-address form of the base
-                // (see `decode_root_table_base`); the canonical GPU form is
-                // what gets stored, so draw-time resolution decodes it in
-                // the one space it expects.
-                let (heap_id, index, canonical_base) = self
-                    .decode_root_table_base(base.0)
-                    .ok_or(GraphicsError::InvalidDescriptor)?;
-                if bound_heap != Some(heap_id) {
-                    return Err(GraphicsError::InvalidDescriptor);
-                }
-                let heap = self
-                    .descriptor_heaps
-                    .get(&heap_id)
-                    .ok_or(GraphicsError::InvalidDescriptor)?;
-                if heap.device != ctx.device || layout.device != ctx.device {
-                    return Err(GraphicsError::Unsupported(
-                        "descriptor binding belongs to another device",
-                    ));
-                }
-                Self::validate_table_capacity(ranges, index, heap.slots.len())?;
-                // Filled descriptors must still view a live resource at bind
-                // time; a stale slot faults here instead of at the GPU.
-                self.check_table_descriptors_live(heap, ranges, index)?;
-                if std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
-                    // First 1024 binds log as before; past the cap, log only
-                    // wrap transitions (index below the last traced/sampled
-                    // index) and every 216th bind, so bind progression past
-                    // ~present 1007 stays visible without flooding. Diagnostic
-                    // only: no effect on the bind itself below.
-                    static TABLE_BIND_TRACE: std::sync::atomic::AtomicUsize =
-                        std::sync::atomic::AtomicUsize::new(0);
-                    static TABLE_BIND_LAST_INDEX: std::sync::atomic::AtomicUsize =
-                        std::sync::atomic::AtomicUsize::new(usize::MAX);
-                    static TABLE_BIND_WRAP_COUNT: std::sync::atomic::AtomicUsize =
-                        std::sync::atomic::AtomicUsize::new(0);
-                    let bind =
-                        TABLE_BIND_TRACE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                    let prev = TABLE_BIND_LAST_INDEX.load(std::sync::atomic::Ordering::Relaxed);
-                    let is_wrap =
-                        prev != usize::MAX && table_bind_wrap_detected(prev, index);
-                    if is_wrap {
-                        let wraps =
-                            TABLE_BIND_WRAP_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                                + 1;
-                        eprintln!(
-                            "[PHOENIX-V44-TABLE-BIND-WRAP] bind={bind} from={prev} to={index} wraps={wraps}"
-                        );
-                    }
-                    let sampled = bind % 216 == 0;
-                    if bind <= 1024 || sampled {
-                        eprintln!(
-                            "[PHOENIX-V44-TABLE-BIND] parameter={} raw={:#x} heap={heap_id} index={index} canonical={canonical_base:?} ranges={}",
-                            *root_parameter_index as usize,
-                            base.0,
-                            ranges.len()
-                        );
-                    }
-                    if is_wrap || bind <= 1024 || sampled {
-                        TABLE_BIND_LAST_INDEX.store(index, std::sync::atomic::Ordering::Relaxed);
-                    }
-                }
-                let parameter = *root_parameter_index as usize;
-                st.bindings.tables[parameter] = Some(canonical_base);
-                st.bindings.table_revisions[parameter] = Some(heap.revision);
-            }
-            GraphicsCommand::SetGraphicsRoot32BitConstants {
-                root_parameter_index,
-                dest_offset,
-                values,
-            } => {
-                let (_, layout) = st
-                    .bindings
-                    .root_signature
-                    .as_ref()
-                    .ok_or(GraphicsError::InvalidDescriptor)?;
-                let parameter = layout
-                    .model
-                    .parameters
-                    .get(*root_parameter_index as usize)
-                    .ok_or(GraphicsError::InvalidDescriptor)?;
-                let Binding::Constants { count, .. } = parameter.binding else {
-                    return Err(GraphicsError::InvalidDescriptor);
-                };
-                let end = dest_offset
-                    .checked_add(values.len() as u32)
-                    .filter(|&end| end <= count)
-                    .ok_or(GraphicsError::InvalidDescriptor)?;
-                let _ = end;
-                let slot = st
-                    .bindings
-                    .root_constants
-                    .entry(*root_parameter_index as usize)
-                    .or_insert_with(|| vec![0u32; count as usize]);
-                let start = *dest_offset as usize;
-                slot[start..start + values.len()].copy_from_slice(values);
-                st.bindings
-                    .phoenix_v44_written
-                    .entry(*root_parameter_index as usize)
-                    .or_default()
-                    .extend(*dest_offset..end);
+            GraphicsCommand::SetDescriptorHeaps { .. }
+            | GraphicsCommand::SetGraphicsRootSignature { .. }
+            | GraphicsCommand::SetGraphicsRootDescriptorTable { .. }
+            | GraphicsCommand::SetGraphicsRoot32BitConstants { .. } => {
+                self.apply_root_binding(ctx, st, cmd, &mut TableValidation::default())?;
             }
             GraphicsCommand::DrawIndexedInstanced {
                 index_count_per_instance,
@@ -833,12 +954,20 @@ impl GraphicsContext {
                 base_vertex_location,
                 start_instance_location,
             } => {
-                if let Some(entry) = st
-                    .active_rdna2_pipeline
-                    .and_then(|h| ctx.rdna2_pipelines_snapshot.get(&h))
-                    .filter(|e| e.phoenix_v44.is_some())
-                    .cloned()
-                {
+                // Includes expanded indirect commands. Submission here means
+                // executor entry; validation and native execution still follow.
+                static FIRST_SUBMITTED: std::sync::Once = std::sync::Once::new();
+                FIRST_SUBMITTED.call_once(|| {
+                    eprintln!(
+                        "[PHOENIX-INDEXED] submitted list={list:?} command={command_index} indices={index_count_per_instance} instances={instance_count} first={start_index_location} base={base_vertex_location} first_instance={start_instance_location} pipeline={:?} topology={:?} target={:?}",
+                        st.active_rdna2_pipeline, st.primitive_topology, st.target_handle
+                    );
+                });
+                let pipeline_entry = resolve_active_pipeline_entry(
+                    st.active_rdna2_pipeline,
+                    &ctx.rdna2_pipelines_snapshot,
+                );
+                if let Some(entry) = pipeline_entry.filter(|e| e.phoenix_v44.is_some()) {
                     if *instance_count == 0 || *index_count_per_instance < 3 {
                         return Ok(true);
                     }
@@ -856,7 +985,7 @@ impl GraphicsContext {
                     match &mut ctx.memory_access {
                         PhoenixV27Memory::Live(m) => self.phoenix_v44_draw_explicit(
                             st,
-                            &entry,
+                            entry,
                             m,
                             ctx.device,
                             count,
@@ -865,7 +994,7 @@ impl GraphicsContext {
                         )?,
                         PhoenixV27Memory::ReadOnly(m) => self.phoenix_v44_draw_explicit_ro(
                             st,
-                            &entry,
+                            entry,
                             m,
                             ctx.device,
                             count,
@@ -876,11 +1005,12 @@ impl GraphicsContext {
                     return Ok(true);
                 }
                 if st.additional[0].is_some()
-                    && !st
-                        .active_rdna2_pipeline
-                        .and_then(|h| ctx.rdna2_pipelines_snapshot.get(&h))
-                        .is_some_and(|e| e.phoenix_v36_graphics.is_some())
+                    && !pipeline_entry.is_some_and(|e| e.phoenix_v36_graphics.is_some())
                 {
+                    static FIRST_MRT_DROP: std::sync::Once = std::sync::Once::new();
+                    FIRST_MRT_DROP.call_once(|| {
+                        eprintln!("[PHOENIX-INDEXED] dropped list={list:?} command={command_index} reason=mrt-no-native-pipeline pipeline={:?}", st.active_rdna2_pipeline);
+                    });
                     if let Some(n) = submit_sync_log_sample(&MRT_DRAW_DROP_LOG_COUNT) {
                         eprintln!("[PHOENIX-MRT-DRAW-DROP] count={n} no matching native pipeline");
                     }
@@ -890,15 +1020,16 @@ impl GraphicsContext {
                     || st
                         .target_handle
                         .is_some_and(|h| self.phoenix_v16_msaa.contains_key(&h)))
-                    && !st
-                        .active_rdna2_pipeline
-                        .and_then(|h| ctx.rdna2_pipelines_snapshot.get(&h))
-                        .is_some_and(|e| e.phoenix_v36_graphics.is_some())
+                    && !pipeline_entry.is_some_and(|e| e.phoenix_v36_graphics.is_some())
                 {
                     // The list's pipeline was recorded but never translated to
                     // a native one (its bind is dropped at the service
                     // boundary). Drop the draw, as larp drops draws against
                     // uncompiled pipelines, instead of faulting the guest.
+                    static FIRST_UNTRANSLATED: std::sync::Once = std::sync::Once::new();
+                    FIRST_UNTRANSLATED.call_once(|| {
+                        eprintln!("[PHOENIX-INDEXED] dropped list={list:?} command={command_index} reason=depth-or-msaa-untranslated pipeline={:?}", st.active_rdna2_pipeline);
+                    });
                     if let Some(n) = submit_sync_log_sample(&DRAW_DROP_LOG_COUNT) {
                         eprintln!(
                             "[PHOENIX-V36.8-DRAW-DROP] count={n} depth={} pipeline={:?} reason=untranslated",
@@ -921,11 +1052,7 @@ impl GraphicsContext {
                         "triangle-strip indexed draws are not expanded outside V44",
                     ));
                 }
-                if let Some(entry) = st
-                    .active_rdna2_pipeline
-                    .and_then(|h| ctx.rdna2_pipelines_snapshot.get(&h))
-                    .filter(|p| p.phoenix_v36_graphics.is_some())
-                    .cloned()
+                if let Some(entry) = pipeline_entry.filter(|p| p.phoenix_v36_graphics.is_some())
                 {
                     if *instance_count == 0 || *index_count_per_instance < 3 {
                         return Ok(true);
@@ -970,7 +1097,7 @@ impl GraphicsContext {
                     }
                     self.phoenix_v36_draw_pulling(
                         st,
-                        &entry,
+                        entry,
                         memory,
                         ctx.device,
                         count,
@@ -990,10 +1117,7 @@ impl GraphicsContext {
                 if *index_count_per_instance < 3 || *instance_count == 0 {
                     return Ok(true);
                 }
-                if let Some(entry) = st
-                    .active_rdna2_pipeline
-                    .and_then(|h| ctx.rdna2_pipelines_snapshot.get(&h))
-                    .filter(|e| e.abi.is_some())
+                if let Some(entry) = pipeline_entry.filter(|e| e.abi.is_some())
                 {
                     let abi = entry.abi.as_ref().unwrap();
                     let compiled = entry.compiled.as_ref().ok_or(GraphicsError::Unsupported(
@@ -1043,9 +1167,8 @@ impl GraphicsContext {
                     }
                     let triangle_count = *index_count_per_instance / 3;
                     let draw_vertices = triangle_count * 3;
-                    let mut gathered =
-                        Vec::with_capacity(draw_vertices as usize * st.vertex_stride);
-                    let mut one_vertex = vec![0u8; st.vertex_stride];
+                    let mut gathered = vec![0u8; draw_vertices as usize * st.vertex_stride];
+                    let mut remaining = gathered.as_mut_slice();
                     for triangle in 0..triangle_count {
                         let first = start_index_location
                             .checked_add(triangle * 3)
@@ -1060,8 +1183,9 @@ impl GraphicsContext {
                                 .checked_mul(st.vertex_stride)
                                 .and_then(|b| b.checked_add(st.vertex_offset))
                                 .ok_or(GraphicsError::IndexOutOfRange)?;
-                            Self::read_resource(vertex_res, memory, v_off, &mut one_vertex)?;
-                            gathered.extend_from_slice(&one_vertex);
+                            let (vertex, rest) = remaining.split_at_mut(st.vertex_stride);
+                            Self::read_resource(vertex_res, memory, v_off, vertex)?;
+                            remaining = rest;
                         }
                     }
                     let constant_buffers = if entry.phoenix_v27_roots.is_some() {
@@ -1219,9 +1343,7 @@ impl GraphicsContext {
                     let range = index_range(triangle)?;
                     let (pixels, coverage) = if let Some(root_signature) = textured {
                         let indices = Self::resolve_triangle_indices(memory, view, range)?;
-                        let custom_msl = st
-                            .active_rdna2_pipeline
-                            .and_then(|h| ctx.rdna2_pipelines_snapshot.get(&h))
+                        let custom_msl = pipeline_entry
                             .and_then(|p| p.compiled.as_ref())
                             .filter(|_| ctx.rdna2_backend.is_some())
                             .map(|c| (&*c.msl, ctx.rdna2_backend.as_ref().unwrap()));
@@ -1239,9 +1361,7 @@ impl GraphicsContext {
                         let vertices =
                             self.fetch_indexed_positions(memory, vertex_view, view, range)?;
                         let coverage = Self::triangle_coverage(&vertices, st.viewport)?;
-                        let custom_msl = st
-                            .active_rdna2_pipeline
-                            .and_then(|h| ctx.rdna2_pipelines_snapshot.get(&h))
+                        let custom_msl = pipeline_entry
                             .and_then(|p| p.compiled.as_ref())
                             .filter(|_| ctx.rdna2_backend.is_some())
                             .map(|c| (&*c.msl, ctx.rdna2_backend.as_ref().unwrap()));
@@ -1295,12 +1415,11 @@ impl GraphicsContext {
                 start_vertex_location,
                 start_instance_location,
             } => {
-                if let Some(entry) = st
-                    .active_rdna2_pipeline
-                    .and_then(|h| ctx.rdna2_pipelines_snapshot.get(&h))
-                    .filter(|e| e.phoenix_v44.is_some())
-                    .cloned()
-                {
+                let pipeline_entry = resolve_active_pipeline_entry(
+                    st.active_rdna2_pipeline,
+                    &ctx.rdna2_pipelines_snapshot,
+                );
+                if let Some(entry) = pipeline_entry.filter(|e| e.phoenix_v44.is_some()) {
                     if *instance_count == 0 || *vertex_count_per_instance < 3 {
                         return Ok(true);
                     }
@@ -1318,7 +1437,7 @@ impl GraphicsContext {
                     match &mut ctx.memory_access {
                         PhoenixV27Memory::Live(m) => self.phoenix_v44_draw_explicit(
                             st,
-                            &entry,
+                            entry,
                             m,
                             ctx.device,
                             count,
@@ -1327,7 +1446,7 @@ impl GraphicsContext {
                         )?,
                         PhoenixV27Memory::ReadOnly(m) => self.phoenix_v44_draw_explicit_ro(
                             st,
-                            &entry,
+                            entry,
                             m,
                             ctx.device,
                             count,
@@ -1338,10 +1457,7 @@ impl GraphicsContext {
                     return Ok(true);
                 }
                 if st.additional[0].is_some()
-                    && !st
-                        .active_rdna2_pipeline
-                        .and_then(|h| ctx.rdna2_pipelines_snapshot.get(&h))
-                        .is_some_and(|e| e.phoenix_v36_graphics.is_some())
+                    && !pipeline_entry.is_some_and(|e| e.phoenix_v36_graphics.is_some())
                 {
                     if let Some(n) = submit_sync_log_sample(&MRT_DRAW_DROP_LOG_COUNT) {
                         eprintln!("[PHOENIX-MRT-DRAW-DROP] count={n} no matching native pipeline");
@@ -1352,10 +1468,7 @@ impl GraphicsContext {
                     || st
                         .target_handle
                         .is_some_and(|h| self.phoenix_v16_msaa.contains_key(&h)))
-                    && !st
-                        .active_rdna2_pipeline
-                        .and_then(|h| ctx.rdna2_pipelines_snapshot.get(&h))
-                        .is_some_and(|e| e.phoenix_v36_graphics.is_some())
+                    && !pipeline_entry.is_some_and(|e| e.phoenix_v36_graphics.is_some())
                 {
                     // The list's pipeline was recorded but never translated to
                     // a native one (its bind is dropped at the service
@@ -1383,11 +1496,7 @@ impl GraphicsContext {
                         "triangle-strip draws are not expanded outside V44",
                     ));
                 }
-                if let Some(entry) = st
-                    .active_rdna2_pipeline
-                    .and_then(|h| ctx.rdna2_pipelines_snapshot.get(&h))
-                    .filter(|p| p.phoenix_v36_graphics.is_some())
-                    .cloned()
+                if let Some(entry) = pipeline_entry.filter(|p| p.phoenix_v36_graphics.is_some())
                 {
                     if *instance_count == 0 || *vertex_count_per_instance < 3 {
                         return Ok(true);
@@ -1401,7 +1510,7 @@ impl GraphicsContext {
                     }
                     self.phoenix_v36_draw_pulling(
                         st,
-                        &entry,
+                        entry,
                         memory,
                         ctx.device,
                         count,
@@ -1418,9 +1527,7 @@ impl GraphicsContext {
                         .filter(|(_, signature)| {
                             signature.srv.is_some()
                                 && signature.sampler.is_some()
-                                && !st
-                                    .active_rdna2_pipeline
-                                    .and_then(|h| ctx.rdna2_pipelines_snapshot.get(&h))
+                                && !pipeline_entry
                                     .is_some_and(|e| e.phoenix_v27_roots.is_some())
                         })
                 {
@@ -1487,9 +1594,7 @@ impl GraphicsContext {
                     }
                     st.draw_count += 1;
                     for triangle in 0..triangle_count {
-                        let custom_msl = st
-                            .active_rdna2_pipeline
-                            .and_then(|h| ctx.rdna2_pipelines_snapshot.get(&h))
+                        let custom_msl = pipeline_entry
                             .and_then(|p| p.compiled.as_ref())
                             .filter(|_| ctx.rdna2_backend.is_some())
                             .map(|c| (&*c.msl, ctx.rdna2_backend.as_ref().unwrap()));
@@ -1526,10 +1631,7 @@ impl GraphicsContext {
                 if *vertex_count_per_instance < 3 || *instance_count == 0 {
                     return Ok(true);
                 }
-                if let Some(entry) = st
-                    .active_rdna2_pipeline
-                    .and_then(|h| ctx.rdna2_pipelines_snapshot.get(&h))
-                    .filter(|e| e.abi.is_some())
+                if let Some(entry) = pipeline_entry.filter(|e| e.abi.is_some())
                 {
                     let abi = entry.abi.as_ref().unwrap();
                     let compiled = entry.compiled.as_ref().ok_or(GraphicsError::Unsupported(
@@ -1662,9 +1764,7 @@ impl GraphicsContext {
                     return Err(GraphicsError::InvalidDescriptor);
                 }
 
-                let custom_msl = st
-                    .active_rdna2_pipeline
-                    .and_then(|h| ctx.rdna2_pipelines_snapshot.get(&h))
+                let custom_msl = pipeline_entry
                     .and_then(|p| p.compiled.as_ref())
                     .filter(|_| ctx.rdna2_backend.is_some())
                     .map(|c| (&*c.msl, ctx.rdna2_backend.as_ref().unwrap()));

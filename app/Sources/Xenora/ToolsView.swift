@@ -261,13 +261,13 @@ struct DoctorReportView: View {
 
 private struct DoctorSection: View {
     @Bindable var tools: BundledToolModel
-    @State private var format = "json"
-    @State private var verbose = false
-    @State private var selfTest = false
-    @State private var pe: URL?
-    @State private var mgc: URL?
-    @State private var content: URL?
-    @State private var saveDir: URL?
+    @ViewState private var format = "json"
+    @ViewState private var verbose = false
+    @ViewState private var selfTest = false
+    @ViewState private var pe: URL?
+    @ViewState private var mgc: URL?
+    @ViewState private var content: URL?
+    @ViewState private var saveDir: URL?
 
     var body: some View {
         Section("Diagnostics — Doctor") {
@@ -327,12 +327,12 @@ private struct DoctorSection: View {
 
 private struct ProfilesToolSection: View {
     @Bindable var tools: BundledToolModel
-    @State private var action = "list"
-    @State private var rootText = ""
-    @State private var key = ""
-    @State private var displayName = ""
-    @State private var locale = ""
-    @State private var region = ""
+    @ViewState private var action = "list"
+    @ViewState private var rootText = ""
+    @ViewState private var key = ""
+    @ViewState private var displayName = ""
+    @ViewState private var locale = ""
+    @ViewState private var region = ""
 
     var body: some View {
         Section("Guest profiles") {
@@ -378,13 +378,13 @@ private struct ProfilesToolSection: View {
 
 private struct SavesToolSection: View {
     @Bindable var tools: BundledToolModel
-    @State private var action = "list"
-    @State private var rootText = ""
-    @State private var session = ""
-    @State private var container = ""
-    @State private var fileText = ""
-    @State private var previous = false
-    @State private var confirmingRestore = false
+    @ViewState private var action = "list"
+    @ViewState private var rootText = ""
+    @ViewState private var session = ""
+    @ViewState private var container = ""
+    @ViewState private var fileText = ""
+    @ViewState private var previous = false
+    @ViewState private var confirmingRestore = false
 
     var body: some View {
         Section("Saves") {
@@ -452,14 +452,14 @@ private struct SavesToolSection: View {
 
 private struct PresentationProbeSection: View {
     @Bindable var tools: BundledToolModel
-    @State private var presentMode = "headless"
-    @State private var resolution = ""
-    @State private var widthText = ""
-    @State private var heightText = ""
-    @State private var fullscreen = false
-    @State private var framesText = "120"
-    @State private var probePE: URL?
-    @State private var probeReportDir: URL?
+    @ViewState private var presentMode = "headless"
+    @ViewState private var resolution = ""
+    @ViewState private var widthText = ""
+    @ViewState private var heightText = ""
+    @ViewState private var fullscreen = false
+    @ViewState private var framesText = "120"
+    @ViewState private var probePE: URL?
+    @ViewState private var probeReportDir: URL?
 
     var body: some View {
         Section("Presentation & PE probe") {
@@ -468,7 +468,8 @@ private struct PresentationProbeSection: View {
                 Text("Window").tag("window")
             }
             Picker("Resolution preset", selection: $resolution) {
-                Text("Not set").tag("")
+                Text("Default (720p) / Custom").tag("")
+                Text("720p").tag("720p")
                 Text("1080p").tag("1080p")
                 Text("1440p").tag("1440p")
             }
@@ -509,15 +510,15 @@ private struct PresentationProbeSection: View {
 
 private struct DeveloperToolsSection: View {
     @Bindable var tools: BundledToolModel
-    @State private var shaderJSON = false
-    @State private var shaderFile: URL?
-    @State private var importsReportDir: URL?
-    @State private var importsCheck = false
-    @State private var importsOutDir: URL?
-    @State private var genSource = "csv"
-    @State private var genPE: URL?
-    @State private var genCSV: URL?
-    @State private var genCheck = false
+    @ViewState private var shaderJSON = false
+    @ViewState private var shaderFile: URL?
+    @ViewState private var importsReportDir: URL?
+    @ViewState private var importsCheck = false
+    @ViewState private var importsOutDir: URL?
+    @ViewState private var genSource = "csv"
+    @ViewState private var genPE: URL?
+    @ViewState private var genCSV: URL?
+    @ViewState private var genCheck = false
 
     var body: some View {
         Section("Developer tools") {
@@ -590,14 +591,14 @@ private struct DeveloperToolsSection: View {
 
 private struct EmbeddedSessionSection: View {
     @Bindable var tools: BundledToolModel
-    @State private var workload = "persistent"
-    @State private var backend = "metal"
-    @State private var stepsText = ""
-    @State private var frameDir: URL?
-    @State private var directions: [String] = []
-    @State private var replayFile: URL?
-    @State private var interactiveProcess: InteractiveToolProcess?
-    @State private var interactiveText = ""
+    @ViewState private var workload = "persistent"
+    @ViewState private var backend = "metal"
+    @ViewState private var stepsText = ""
+    @ViewState private var frameDir: URL?
+    @ViewState private var directions: [String] = []
+    @ViewState private var replayFile: URL?
+    @ViewState private var interactiveProcess: InteractiveToolProcess?
+    @ViewState private var interactiveText = ""
 
     var body: some View {
         Section("Embedded session fixture (xenora-session)") {

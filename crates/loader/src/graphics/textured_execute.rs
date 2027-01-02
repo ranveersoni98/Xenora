@@ -35,6 +35,29 @@ impl GraphicsContext {
         swizzle: xenora_texture::SwizzleMode,
         tiled_bytes: &[u8],
     ) -> Result<GraphicsHandle, GraphicsError> {
+        self.create_standard_texture_backing(
+            device,
+            width,
+            height,
+            format,
+            swizzle,
+            tiled_bytes.len(),
+            Some(tiled_bytes),
+        )
+    }
+
+    // Guest-backed views need a correctly sized shadow for the alias proof,
+    // but no caller-owned pixels to copy into it.
+    fn create_standard_texture_backing(
+        &mut self,
+        device: GraphicsHandle,
+        width: u32,
+        height: u32,
+        format: TextureFormat,
+        swizzle: xenora_texture::SwizzleMode,
+        size: usize,
+        pixels: Option<&[u8]>,
+    ) -> Result<GraphicsHandle, GraphicsError> {
         use xenora_texture::{ElementLayout, SwizzleMode, TiledSurfaceDesc, TiledSurfaceLayout};
         let elem = match format {
             TextureFormat::R8Unorm | TextureFormat::A8Unorm => 1,
@@ -75,14 +98,18 @@ impl GraphicsContext {
             pipe_bank_xor: 0,
         })
         .map_err(|_| GraphicsError::Unsupported("standard texture layout"))?;
-        if tiled_bytes.len() != layout.tiled_byte_len() {
+        if size != layout.tiled_byte_len() || pixels.is_some_and(|bytes| bytes.len() != size) {
             return Err(GraphicsError::InvalidDescriptor);
         }
         let mut backing = Vec::new();
         backing
-            .try_reserve_exact(tiled_bytes.len())
+            .try_reserve_exact(size)
             .map_err(|_| GraphicsError::Unsupported("standard texture backing allocation"))?;
-        backing.extend_from_slice(tiled_bytes);
+        if let Some(bytes) = pixels {
+            backing.extend_from_slice(bytes);
+        } else {
+            backing.resize(size, 0);
+        }
         let resource = self.create_committed_resource_with_texture_format(
             device,
             ResourceDesc {
@@ -314,15 +341,8 @@ impl GraphicsContext {
             }
         }
 
-        let mut shadow = Vec::new();
-        shadow
-            .try_reserve_exact(size)
-            .map_err(|_| GraphicsError::InvalidDescriptor)?;
-        shadow.resize(size, 0);
-
-        let handle = self.create_committed_standard_texture2d_format(
-            device, width, height, format, swizzle, &shadow,
-        )?;
+        let handle = self
+            .create_standard_texture_backing(device, width, height, format, swizzle, size, None)?;
 
         // The validated borrowed span above (4096-aligned base, readable
         // guest range, no overlap with live guest backing) is the proof;
@@ -425,18 +445,14 @@ impl GraphicsContext {
             }
         }
 
-        let mut shadow = Vec::new();
-        shadow
-            .try_reserve_exact(size)
-            .map_err(|_| GraphicsError::InvalidDescriptor)?;
-        shadow.resize(size, 0);
-        let handle = self.create_committed_standard_texture2d_format(
+        let handle = self.create_standard_texture_backing(
             device,
             width,
             height,
             format,
             SwizzleMode::Linear,
-            &shadow,
+            size,
+            None,
         )?;
         if let Err(error) = self.bind_proven_guest_backing(handle, base, 256) {
             let _ = self.destroy_resource(handle);
@@ -486,6 +502,30 @@ impl GraphicsContext {
         Ok(bytes)
     }
 
+    fn detile_resource(
+        texture: &GraphicsResource,
+        memory: &GuestMemory,
+        backing: Option<u64>,
+        tiled_len: usize,
+        detile: impl FnOnce(&[u8]) -> Result<Vec<u8>, GraphicsError>,
+    ) -> Result<Vec<u8>, GraphicsError> {
+        // Only the host shadow can be borrowed directly. A mapped or bound
+        // guest range may change without advancing the write epoch.
+        if backing.is_none() {
+            return detile(
+                texture
+                    .data
+                    .get(..tiled_len)
+                    .ok_or(GraphicsError::IndexOutOfRange)?,
+            );
+        }
+        Self::read_and_detile_tiled_scratch(
+            tiled_len,
+            |buf| Self::read_resource_with_backing(texture, memory, 0, buf, backing),
+            detile,
+        )
+    }
+
     /// Read a whole tiled level into a retained thread-local scratch
     /// buffer and detile it into a fresh linear buffer, returning the
     /// linear bytes. The tiled buffer is pure intermediate scratch (the
@@ -498,11 +538,8 @@ impl GraphicsContext {
     /// thread allocates its own.
     fn read_and_detile_tiled_scratch(
         tiled_len: usize,
-        linear_len: usize,
-        read_error: GraphicsError,
-        linear_error: GraphicsError,
         read: impl FnOnce(&mut [u8]) -> Result<(), GraphicsError>,
-        detile: impl FnOnce(&[u8], &mut [u8]) -> Result<(), GraphicsError>,
+        detile: impl FnOnce(&[u8]) -> Result<Vec<u8>, GraphicsError>,
     ) -> Result<Vec<u8>, GraphicsError> {
         /// Largest scratch capacity retained between reads.
         const MAX_RETAINED_TILED_SCRATCH: usize = 32 * 1024 * 1024;
@@ -515,7 +552,7 @@ impl GraphicsContext {
         let result = (|| {
             scratch
                 .try_reserve_exact(tiled_len)
-                .map_err(|_| read_error)?;
+                .map_err(|_| GraphicsError::Unsupported("tiled sample allocation"))?;
             // SAFETY: `try_reserve_exact` guarantees at least `tiled_len`
             // writable spare slots after the cleared length-0 vector; the
             // buffer is exclusively owned here and not read until `read`
@@ -530,7 +567,7 @@ impl GraphicsContext {
             // SAFETY: `read` returned `Ok`, so all `tiled_len` bytes are
             // initialized (the one-fill contract of the caller).
             unsafe { scratch.set_len(tiled_len) };
-            Self::fill_uninit_buffer(linear_len, linear_error, |out| detile(&scratch, out))
+            detile(&scratch)
         })();
         // Return the scratch for reuse unless a nested read already
         // retained one or this allocation exceeds the retention cap.
@@ -628,11 +665,8 @@ impl GraphicsContext {
     ) -> Option<Vec<u8>> {
         let context = Self::bc_detile_context()?;
         let tiled_len = layout.byte_len();
-        let wrapped = memory.with_dense_uma(
-            backing,
-            tiled_len as u64,
-            &context,
-            |buffer, offset| {
+        let wrapped =
+            memory.with_dense_uma(backing, tiled_len as u64, &context, |buffer, offset| {
                 let end = offset.checked_add(tiled_len)?;
                 let tiled = buffer.as_bytes().get(offset..end)?;
                 let upload = xenora_texture::TiledBcUpload::new(layout, tiled).ok()?;
@@ -645,8 +679,7 @@ impl GraphicsContext {
                         None
                     }
                 }
-            },
-        );
+            });
         match wrapped {
             Ok(bytes) => bytes.flatten(),
             Err(error) => {
@@ -707,27 +740,26 @@ impl GraphicsContext {
             let content_hash = compute_hash.then(|| Self::sampled_texture_content_hash(&linear));
             return Ok(((texture_format, width, height, linear), content_hash));
         }
-        let linear = Self::read_and_detile_tiled_scratch(
-            layout.byte_len(),
-            layout.linear_layout().byte_len(),
-            GraphicsError::Unsupported("tiled sample allocation"),
-            GraphicsError::Unsupported("sample allocation"),
-            |buf| Self::read_resource_with_backing(texture, memory, 0, buf, backing),
-            |tiled, out| {
-                if let Some(gpu) = Self::try_gpu_detile_bc1(&layout, tiled) {
-                    if gpu.len() == out.len() {
-                        out.copy_from_slice(&gpu);
-                        return Ok(());
-                    }
-                    Self::note_bc_detile_fallback("GPU detile length mismatch");
+        let linear = Self::detile_resource(texture, memory, backing, layout.byte_len(), |tiled| {
+            let len = layout.linear_layout().byte_len();
+            if let Some(gpu) = Self::try_gpu_detile_bc1(&layout, tiled) {
+                if gpu.len() == len {
+                    return Ok(gpu);
                 }
-                let upload = xenora_texture::TiledBcUpload::new(&layout, tiled)
-                    .map_err(|_| GraphicsError::Unsupported("tiled BC upload"))?;
-                upload
-                    .linearize_cpu_into(0, 0, out)
-                    .map_err(|_| GraphicsError::Unsupported("detile BC texture"))
-            },
-        )?;
+                Self::note_bc_detile_fallback("GPU detile length mismatch");
+            }
+            let upload = xenora_texture::TiledBcUpload::new(&layout, tiled)
+                .map_err(|_| GraphicsError::Unsupported("tiled BC upload"))?;
+            Self::fill_uninit_buffer(
+                len,
+                GraphicsError::Unsupported("sample allocation"),
+                |out| {
+                    upload
+                        .linearize_cpu_into(0, 0, out)
+                        .map_err(|_| GraphicsError::Unsupported("detile BC texture"))
+                },
+            )
+        })?;
         let content_hash = compute_hash.then(|| Self::sampled_texture_content_hash(&linear));
         Ok(((texture_format, width, height, linear), content_hash))
     }
@@ -1013,6 +1045,7 @@ impl GraphicsContext {
             for heap in self.descriptor_heaps.values() {
                 heap.slots.visit(|descriptor| match descriptor {
                     Descriptor::Uav { resource, .. }
+                    | Descriptor::TypedBufferUav { resource, .. }
                     | Descriptor::RawBufferUav { resource, .. } => {
                         resources.push(resource.to_u64());
                     }
@@ -1291,18 +1324,21 @@ impl GraphicsContext {
                     let detile_base = entry.desc.base;
                     let linear = Self::read_and_detile_tiled_scratch(
                         tiled_len,
-                        detile_layout.linear_byte_len(),
-                        GraphicsError::Unsupported("tiled sample allocation"),
-                        GraphicsError::Unsupported("sample allocation"),
                         |buf| {
                             memory
                                 .read_bytes(detile_base, buf)
                                 .map_err(|_| GraphicsError::InvalidDescriptor)
                         },
-                        |tiled, buf| {
-                            detile_layout
-                                .detile_into(tiled, buf)
-                                .map_err(|_| GraphicsError::Unsupported("detile texture"))
+                        |tiled| {
+                            Self::fill_uninit_buffer(
+                                detile_layout.linear_byte_len(),
+                                GraphicsError::Unsupported("sample allocation"),
+                                |buf| {
+                                    detile_layout
+                                        .detile_into(tiled, buf)
+                                        .map_err(|_| GraphicsError::Unsupported("detile texture"))
+                                },
+                            )
                         },
                     )?;
                     let content_hash =
@@ -1399,12 +1435,6 @@ impl GraphicsContext {
             {
                 return Err(GraphicsError::InvalidDescriptor);
             }
-            // Detile straight into the reserved linear buffer instead of
-            // `detile_to_linear` allocating a second vector: both buffers
-            // are uninitialized until the read/detile overwrites every byte.
-            // The tiled read goes through the retained scratch above, so
-            // only the returned linear buffer allocates per read.
-            //
             // Freshness note: this read deliberately does NOT skip the
             // live guest read/detile when `guest_write_epoch` is unchanged.
             // The epoch only counts writes Xenora observes (guest-CPU
@@ -1414,16 +1444,21 @@ impl GraphicsContext {
             // `guest_backed_tiled_plane_is_film_and_rehashes_every_read`)
             // leaves it unchanged, so the content hash/live read remains
             // the freshness authority for film planes.
-            let linear = Self::read_and_detile_tiled_scratch(
+            let linear = Self::detile_resource(
+                texture,
+                memory,
+                backing,
                 layout.tiled_byte_len(),
-                layout.linear_byte_len(),
-                GraphicsError::Unsupported("tiled sample allocation"),
-                GraphicsError::Unsupported("sample allocation"),
-                |buf| Self::read_resource_with_backing(texture, memory, 0, buf, backing),
-                |tiled, buf| {
-                    layout
-                        .detile_into(tiled, buf)
-                        .map_err(|_| GraphicsError::Unsupported("detile texture"))
+                |tiled| {
+                    Self::fill_uninit_buffer(
+                        layout.linear_byte_len(),
+                        GraphicsError::Unsupported("sample allocation"),
+                        |buf| {
+                            layout
+                                .detile_into(tiled, buf)
+                                .map_err(|_| GraphicsError::Unsupported("detile texture"))
+                        },
+                    )
                 },
             )?;
             let content_hash = compute_hash.then(|| Self::sampled_texture_content_hash(&linear));
@@ -3198,6 +3233,43 @@ mod proven_guest_backing_tests {
     }
 
     #[test]
+    fn tiled_atlas_borrows_shadow_but_keeps_independent_sample_snapshots() {
+        let mut g = GraphicsContext::new();
+        let device = g.create_device().unwrap();
+        let memory = GuestMemory::new();
+        let h = g
+            .create_committed_standard_texture2d(
+                device,
+                2,
+                2,
+                xenora_texture::SwizzleMode::Block4KBS,
+                &[3; 4096],
+            )
+            .unwrap();
+        let texture = &g.resources[&h];
+        let output = vec![7; 16];
+        let ptr = output.as_ptr();
+        let result = GraphicsContext::detile_resource(texture, &memory, None, 4096, |input| {
+            assert_eq!(input.as_ptr(), texture.data.as_ptr());
+            Ok(output)
+        })
+        .unwrap();
+        assert_eq!(result.as_ptr(), ptr);
+
+        let format = TextureFormat::Rgba8Unorm;
+        let (first, before) = g
+            .read_sampled_texture_level_hashed(h, &memory, format, 0)
+            .unwrap();
+        g.resources.get_mut(&h).unwrap().data.fill(9);
+        let (second, after) = g
+            .read_sampled_texture_level_hashed(h, &memory, format, 0)
+            .unwrap();
+        assert_eq!(first.3, [3; 16]);
+        assert_eq!(second.3, [9; 16]);
+        assert_ne!(before, after);
+    }
+
+    #[test]
     fn guest_backed_tiled_plane_is_film_and_rehashes_every_read() {
         // The Bink shape in Xenora: a borrowed-standard texture is
         // Block4KBS-tiled and guest-backed, so the swizzle-only test used
@@ -3244,6 +3316,7 @@ mod proven_guest_backing_tests {
             .unwrap()
             .3;
         assert_eq!(second, vec![0xAAu8; 16]);
+        assert_eq!(first, [0; 16]);
         assert_eq!(
             stored(),
             Some(GraphicsContext::sampled_texture_content_hash(&second))
@@ -3384,6 +3457,9 @@ mod proven_guest_backing_tests {
         // Same frame, guest rewrites the plane: no probe slot was spent and
         // the epoch is unchanged, so the once-per-frame gate serves the
         // legacy path (live bytes, no hash) and the stored state stands.
+        // A second context must not restart the first context's rotation.
+        let other = GraphicsContext::new();
+        assert!(!other.sampled_first_write_probe_wants(plane, 0));
         m.write_bytes(0x90000, &[7; 16]).unwrap();
         let (_, _, _, bytes, hash) = g
             .read_sampled_texture_level_with_hash(plane, &m, TextureFormat::R8Unorm, 0)

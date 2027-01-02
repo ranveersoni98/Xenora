@@ -13,16 +13,20 @@ fn phoenix_v368_placed_shape(raw: &[u8; 64], cv: &[u8; 20], layout: u64) -> Opti
     let fmt = read32(raw, 32);
     let flags = read32(raw, 48);
     let depth = matches!(fmt, 19 | 20);
+    let levels = u32::from(read16(raw, 30));
+    let longest = read64(raw, 16).max(u64::from(read32(raw, 24)));
+    let color_chain = fmt == 28 && flags == 0x300005 && read32(raw, 44) == 0
+        && (2..=64 - longest.leading_zeros()).contains(&levels);
     // PHOENIX_V70_PLACED_GENERAL: initial-state/layout values observed from
     // the guest are 3 and 6; extension word 56 must be zero (word 60 may
     // carry the same opaque extension byte as allocation-info descs).
     if read32(raw, 0) != 3
         || read64(raw, 8) != 0
         || read16(raw, 28) != 1
-        || read16(raw, 30) != 1
+        || (levels != 1 && !color_chain)
         || read32(raw, 36) != 1
         || read32(raw, 40) != 0
-        || read32(raw, 44) != 0
+        || !matches!(read32(raw, 44), 0 | 0x100)
         || !matches!(layout, 3 | 6)
         || raw[56..60].iter().any(|&b| b != 0)
     {
@@ -58,12 +62,37 @@ fn phoenix_v368_placed_shape(raw: &[u8; 64], cv: &[u8; 20], layout: u64) -> Opti
         }
     }
     let base: &[u8; 56] = raw[..56].try_into().ok()?;
-    let (size, align) = phoenix_v11_shape(base)?;
+    let (size, align) = if read32(raw, 44) == 0x100 {
+        super::xg_linear_computer::linear_attachment_allocation(base)?
+    } else {
+        phoenix_v11_shape(base)?
+    };
     if align != 65536 || size == 0 || size > 128 * 1024 * 1024 {
         return None;
     }
     Some((size, depth))
 }
+#[cfg(test)]
+#[test]
+fn linear_color_placement_accounts_for_padded_rows() {
+    let mut raw = [0u8; 64];
+    let mut clear = [0u8; 20];
+    for (offset, value) in [(0, 3u32), (16, 1), (24, 1), (28, 0x10001),
+                            (32, 2), (36, 1), (44, 0x100), (48, 0x300001)] {
+        raw[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    clear[0] = 2;
+    assert_eq!(phoenix_v368_placed_shape(&raw, &clear, 6), Some((65536, false)));
+    // 257 rows of 16 bytes occupy 257 * 256 bytes, crossing a page.
+    raw[24..28].copy_from_slice(&257u32.to_le_bytes());
+    assert_eq!(phoenix_v368_placed_shape(&raw, &clear, 3), Some((131072, false)));
+    clear[0] = 28;
+    assert!(phoenix_v368_placed_shape(&raw, &clear, 3).is_none());
+    clear[0] = 2;
+    raw[48] = 2;
+    assert!(phoenix_v368_placed_shape(&raw, &clear, 3).is_none());
+}
+
 #[cfg(test)]
 #[test]
 fn phoenix_v36_8_placed_shape() {
@@ -93,6 +122,17 @@ fn phoenix_v36_8_placed_shape() {
     );
     assert!(phoenix_v368_placed_shape(&r, &cv, 0).is_none());
     assert!(phoenix_v368_placed_shape(&r, &cv, 4).is_none());
+    let mut chain = r;
+    for (offset, value) in [(16, 512u32), (24, 512), (28, 0x60001), (32, 28), (48, 0x300005)] {
+        chain[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    let mut clear = [0; 20];
+    clear[0] = 28;
+    assert_eq!(phoenix_v368_placed_shape(&chain, &clear, 3), Some((0x160000, false)));
+    for levels in [0, 11] {
+        chain[30] = levels;
+        assert!(phoenix_v368_placed_shape(&chain, &clear, 3).is_none());
+    }
     // Guest color desc class: fmt10, flags 0x300005, extension byte at 63.
     let mut g = r;
     for (o, v) in [(32, 10u32), (48, 0x300005)] {
@@ -252,7 +292,32 @@ fn cxxviii_create_placed_resource_x(
             "[phoenix-cxxix] placed args clear={clear:#x} iid_ptr={iid:#x} iid={requested:02x?} out={out:#x} words={words:08x?}"
         );
     }
-    if overlaps(a.rdx, width) {
+    let volume = if read32(&raw, 0) == 4 {
+        let base: &[u8; 56] = raw[..56].try_into().unwrap();
+        tiled_volume_allocation(base).filter(|_| {
+            clear == 0 && a.r9 == 3 && read32(&raw, 48) == 0x300004
+                && raw[56..] == [0; 8]
+                && (volume_payload(base).is_some()
+                    || (read32(base, 32) != 34
+                        && crate::graphics::tiled_view_block(read32(base, 32)).is_some())
+                    || (read32(base, 32) == 34 && read64(base, 8) == 0
+                        && width == 30 && read32(base, 24) == 17 && read16(base, 28) == 32))
+        })
+    } else {
+        None
+    };
+    let linear_1d = read32(&raw, 0) == 2 && read64(&raw, 8) == 0 && width == 4096
+        && read32(&raw, 24) == 1 && read32(&raw, 28) == 0x10001
+        && read32(&raw, 32) == 41 && read64(&raw, 36) == 1
+        && read32(&raw, 44) == 0x100 && read32(&raw, 48) == 0x300004
+        && clear == 0 && a.r9 == 3 && raw[56..] == [0; 8];
+    let texture = if linear_1d {
+        phoenix_v11_shape(raw[..56].try_into().unwrap())
+    } else {
+        volume
+    };
+    let span = texture.map_or(width, |(size, _)| size);
+    if overlaps(a.rdx, span) {
         return Ok(INVALID);
     }
     let mut o = objects.lock().unwrap();
@@ -668,6 +733,9 @@ fn cxxviii_create_placed_resource_x(
         let mut cv = [0u8; 20];
         m.read_bytes(clear, &mut cv)
             .map_err(ExitReason::MemoryFault)?;
+        if read32(&raw, 44) == 0x100 && !super::xg_linear_computer::experimental_xg_enabled() {
+            return Ok(UNSUPPORTED);
+        }
         let Some((size, depth)) = phoenix_v368_placed_shape(&raw, &cv, a.r9) else {
             eprintln!(
                 "[PHOENIX-V36.8-PLACED-REJECT] desc={raw:02x?} clear={cv:02x?} layout={:#x}",
@@ -703,13 +771,14 @@ fn cxxviii_create_placed_resource_x(
         }
         let format = read32(&raw, 32);
         let height = read32(&raw, 24);
+        let levels = read16(&raw, 30);
         let desc = crate::graphics::PhoenixV16MsaaDesc {
             base: a.rdx,
             bytes: size,
             width: width as usize,
             height: height as usize,
             samples: 1,
-            mip_levels: 1,
+            mip_levels: u32::from(levels),
             depth,
             clear: cv,
         };
@@ -733,7 +802,7 @@ fn cxxviii_create_placed_resource_x(
                     dimension: ResourceDimension::Texture2D,
                     width,
                     height,
-                    mip_levels: 1,
+                    mip_levels: levels,
                     format,
                     initial_state: 0xc0,
                     flags,
@@ -769,14 +838,28 @@ fn cxxviii_create_placed_resource_x(
     // guest-visible DXGI_ERROR_UNSUPPORTED (0x887A0004, FAILED(hr), not
     // S_FALSE) with `out` already zeroed above: an honest failed placement
     // the guest may handle and retry around, not a success with a null out.
-    let rejection = if clear != 0 {
+    let rejection = if texture.is_some() {
+        None
+    } else if clear != 0 {
         Some("clear-value")
     } else if a.r9 as u32 != u32::MAX {
         Some("initial-layout")
-    } else if a.rdx % 64 != 0 {
-        // PHOENIX_V77_PLACED_SUBALIGN: the guest sub-allocates a 16-byte UAV
-        // buffer at heap offset 0xc0 (run 58 witness, base 0x1c579c6fc0);
-        // texture branches above keep their own 64 KiB checks.
+    } else if a.rdx % 64 != 0
+        && !(a.rdx % 16 == 0
+            && ((flags == 4 && width > 0 && width % 16 == 0)
+                || (flags == 0x20004 && width == 52))
+            && std::env::var_os("XENORA_EXPERIMENTAL_UAV_ALIGN16").is_some_and(|v| v == "1"))
+        && !(flags == 0 && a.rdx % 16 == 0 && width > 0 && width % 16 == 0)
+        && !(a.rdx % 16 == 0
+            && ((flags == 4 && matches!(width, 4 | 8 | 12 | 16 | 48))
+                || (flags == 0x20004 && (width == 20 || (width > 0 && width % 16 == 0)))))
+        && !(a.rdx % 32 == 0
+            && ((flags == 4 && width != 0 && width % 32 == 0)
+                || (flags == 0x20004 && width == 52)))
+    {
+        // Whole units use 16-byte alignment for 0x20004 and 32 for plain
+        // UAVs. Partial-unit exceptions remain explicit.
+        // All remaining buffer descriptor and backing checks still apply.
         Some("base-alignment")
     } else if read32(&raw, 0) != 1 {
         Some("dimension")
@@ -799,7 +882,9 @@ fn cxxviii_create_placed_resource_x(
         Some("sample")
     } else if read32(&raw, 44) != 1 {
         Some("layout")
-    } else if flags & !0x20007 != 0 || flags & 4 == 0 {
+    } else if flags == 0 && width % 4 != 0 {
+        Some("plain-buffer-width")
+    } else if flags != 0 && (flags & !0x20007 != 0 || flags & 4 == 0) {
         // PHOENIX_V70_PLACED_BUFFER_FLAGS: plain UAV (0x4) observed beside
         // the previously admitted 0x20004 shape.
         Some("flags")
@@ -822,20 +907,25 @@ fn cxxviii_create_placed_resource_x(
     // padding so GetDesc does not expose uninitialized caller stack bytes.
     raw[4..8].fill(0);
     raw[52..56].fill(0);
-    if width > CXXVIII_MAX_PLACED as u64 {
+    if span > CXXVIII_MAX_PLACED as u64 {
         return Ok(OUT_OF_MEMORY);
     }
-    let bytes = width as usize;
+    let bytes = span as usize;
+    if let Some((_, align)) = texture
+        && (a.rdx % align != 0 || !m.can_write(a.rdx, bytes))
+    {
+        return Ok(INVALID);
+    }
     // PHOENIX_V70_PLACED_BUFFER_SPARSE: wave49 demand-backed heaps are
     // sparse-backed rather than physical spans (rerun #37 diagnostic);
     // accept the same backing classes as the texture placement branches.
-    if !m.cxxviii_is_physical_span(a.rdx, width) && m.clxxvii_sparse_backing(a.rdx, width).is_none()
+    if !m.cxxviii_is_physical_span(a.rdx, span) && m.clxxvii_sparse_backing(a.rdx, span).is_none()
     {
         eprintln!(
-            "[sparse-contract] placed-buffer-backing-reject base={:#x} bytes={width:#x} physical={} sparse_backing={}",
+            "[sparse-contract] placement-backing-reject base={:#x} bytes={span:#x} physical={} sparse_backing={}",
             a.rdx,
-            m.cxxviii_is_physical_span(a.rdx, width),
-            m.clxxvii_sparse_backing(a.rdx, width).is_some()
+            m.cxxviii_is_physical_span(a.rdx, span),
+            m.clxxvii_sparse_backing(a.rdx, span).is_some()
         );
         return Ok(INVALID);
     }
@@ -849,11 +939,25 @@ fn cxxviii_create_placed_resource_x(
         return Ok(OUT_OF_MEMORY);
     }
     let dev = device.handle;
-    let total: usize =
-        o.0.values()
-            .filter(|x| x.cxxviii_placed_desc.is_some())
-            .filter_map(|x| x.resource.as_ref().map(|r| r.bytes))
-            .sum();
+    // Count every placed resource, including metadata-only textures. Defer
+    // the first range failure until the budget check has taken precedence.
+    let mut total = 0usize;
+    let mut stop = a.rdx.checked_add(span);
+    let mut alias = None;
+    for r in o.0.values()
+        .filter(|x| x.cxxviii_placed_desc.is_some())
+        .filter_map(|x| x.resource.as_ref())
+    {
+        total = total.saturating_add(r.bytes);
+        let (Some(end), Some(p), None) = (stop, r.upload, alias) else {
+            continue;
+        };
+        match p.checked_add(r.bytes as u64) {
+            None => stop = None,
+            Some(existing_end) if a.rdx < existing_end && p < end => alias = Some((p, r.bytes)),
+            Some(_) => {}
+        }
+    }
     if total.saturating_add(bytes) > CXXVIII_MAX_PLACED_TOTAL {
         eprintln!(
             "[phoenix-cxxix] placed rejected reason=total-budget total={total} bytes={bytes} base={:#x}",
@@ -861,38 +965,45 @@ fn cxxviii_create_placed_resource_x(
         );
         return Ok(OUT_OF_MEMORY);
     }
-    // A distinct view overlapping an existing borrowed buffer would require
-    // stronger alias ordering; admit only non-overlapping placed objects.
-    let stop = a.rdx.checked_add(width).ok_or(FAULT)?;
-    for r in
-        o.0.values()
-            .filter(|x| x.cxxviii_placed_desc.is_some())
-            .filter_map(|x| x.resource.as_ref())
-    {
-        if let Some(p) = r.upload {
-            if a.rdx < p.checked_add(r.bytes as u64).ok_or(FAULT)? && p < stop {
-                eprintln!(
-                    "[sparse-contract] placed-buffer-alias-reject base={:#x} bytes={width:#x} existing_upload={p:#x} existing_bytes={:#x}",
-                    a.rdx, r.bytes
-                );
-                return Ok(INVALID);
-            }
-        }
+    stop.ok_or(FAULT)?;
+    if let Some((p, existing_bytes)) = alias {
+        eprintln!(
+            "[sparse-contract] placed-buffer-alias-reject base={:#x} bytes={width:#x} existing_upload={p:#x} existing_bytes={existing_bytes:#x}",
+            a.rdx
+        );
+        return Ok(INVALID);
     }
     let vt = o.2.clone();
     if vt.len() < 12 {
         return Err(FAULT);
     }
+    let dimension = if linear_1d && texture.is_some() {
+        ResourceDimension::Texture1D
+    } else if volume.is_some() {
+        ResourceDimension::Texture3D
+    } else {
+        ResourceDimension::Buffer
+    };
     let desc = ResourceDesc {
-        dimension: ResourceDimension::Buffer,
+        dimension,
         width,
-        height: 1,
-        depth_or_array_size: 1,
+        height: read32(&raw, 24),
+        depth_or_array_size: read16(&raw, 28),
         mip_levels: 1,
         format_rgba8: false,
     };
     let mut g = state.graphics.lock().unwrap();
-    let Ok(h) = g.create_committed_resource(dev, desc, ResourceStates::COMMON, Some(a.rdx)) else {
+    let h = if texture.is_some() {
+        match g.place_typed_texture_metadata(dev, desc, a.rdx, span, read32(&raw, 32)) {
+            Ok(handle) => handle,
+            Err(error) => {
+                eprintln!("[placed-volume] rejected base={:#x} bytes={span} error={error:?}", a.rdx);
+                return Ok(INVALID);
+            }
+        }
+    } else if let Ok(handle) = g.create_committed_resource(dev, desc, ResourceStates::COMMON, Some(a.rdx)) {
+        handle
+    } else {
         eprintln!(
             "[phoenix-cxxix] placed rejected reason=create-committed base={:#x} width={width}",
             a.rdx
@@ -905,18 +1016,28 @@ fn cxxviii_create_placed_resource_x(
             obj.cxxviii_placed_desc = Some(raw);
             obj.resource = Some(ResourceInfo {
                 bytes,
-                upload: Some(a.rdx),
-                dimension: ResourceDimension::Buffer,
+                upload: texture.is_none().then_some(a.rdx),
+                dimension,
                 width,
-                height: 1,
+                height: read32(&raw, 24),
                 mip_levels: 1,
-                format: 0,
-                initial_state: 0,
+                format: read32(&raw, 32),
+                initial_state: if texture.is_some() { ResourceStates::UNORDERED_ACCESS.0 } else { 0 },
                 flags,
                 device_ptr: a.rcx,
                 maps: 0,
             });
-            m.write_u64(out, ptr).map_err(ExitReason::MemoryFault)?;
+            if let Err(error) = m.write_u64(out, ptr) {
+                g.destroy_resource(h).map_err(|_| FAULT)?;
+                o.0.remove(&ptr);
+                o.0.get_mut(&a.rcx).ok_or(FAULT)?.references -= 1;
+                m.release_heap_allocation(PROCESS_HEAP, ptr);
+                return Err(ExitReason::MemoryFault(error));
+            }
+            if texture.is_some() {
+                eprintln!("[placed-texture] object={ptr:#x} base={:#x} bytes={bytes} format={} metadata only", a.rdx, read32(&raw, 32));
+                return Ok(0);
+            }
             eprintln!(
                 "[phoenix-cxxviii] placed buffer object={ptr:#x} base={:#x} bytes={bytes} flags={flags:#x} layout=undefined backing=borrowed-guest",
                 a.rdx

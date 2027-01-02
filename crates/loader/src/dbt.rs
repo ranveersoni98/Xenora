@@ -18,6 +18,7 @@ use crate::dbt_pressure::{
     CachePressure, MemoryProfile, PressureSample, current_pressure, watch_host_pressure,
 };
 use crate::jit::{JitBlock, JitBranchSite, JitError, SharedCodeArena};
+use std::sync::Arc;
 use crate::memory::{GuestMemory, MemoryError, MemoryPermissions, SharedMemory};
 use crate::memory_ledger;
 use crate::x86_decode::{
@@ -45,7 +46,11 @@ const WAIT_HINT_MIN_SLICE_INSTRUCTIONS: usize = 64;
 include!("dbt_parts/diagnostics.rs");
 include!("dbt_parts/profile.rs");
 include!("dbt_parts/cache.rs");
+#[path = "dbt_parts/hybrid.rs"]
+mod hybrid;
 include!("dbt_parts/access.rs");
+#[path = "dbt_parts/windows.rs"]
+pub(crate) mod windows;
 
 /// Guest RIPs registered programmatically for execution counting (see
 /// [`register_watch_rip`]), merged with the `XENORA_WATCH_RIPS` env list at
@@ -899,6 +904,117 @@ struct BlockEntryHooks {
 }
 
 impl BlockEntryHooks {
+    fn entry_enabled(&self) -> bool {
+        self.predicate_trace
+            || self.bink_writeback_watch
+            || self.force_free_lock
+            || self.traces_enabled()
+    }
+
+    fn step_enabled(&self, range_enabled: bool) -> bool {
+        range_enabled || self.predicate_trace || self.bink_writeback_watch
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn before_block(&self, cpu: &CpuState, access: &mut GuestAccess<'_>) {
+        // Predicate witness, gated by the slice-captured env latch:
+        // with the trace off (the normal case) this costs one local
+        // bool test instead of a call plus its RIP range checks.
+        if self.predicate_trace {
+            phoenix_predicate_witness(cpu, access.read());
+        }
+
+        // Bink writeback watch at this block entry, gated by the
+        // slice-captured latch. Arms at the writeback entry RIP and
+        // snapshots present planes on arrival at the armed return
+        // RIP, queueing spans for the scheduler-turn drain — the DBT
+        // counterpart of the interpreter step hook.
+        if self.bink_writeback_watch {
+            crate::cpu::bink_writeback_before_block(cpu, access.read());
+        }
+
+        if self.traces_enabled() {
+            self.trace(cpu, access.read());
+        }
+
+        // Lock-force A/B (`XENORA_FORCE_FREE_LOCK`, see
+        // `cpu::force_free_lock_before_block`): a forcing diagnostic,
+        // so it takes an exclusive window like the service calls above
+        // and is skipped rather than failing the slice when none is
+        // available. It writes once, then the latched bool makes it a
+        // no-op.
+        if self.force_free_lock {
+            access.with_exclusive(crate::cpu::force_free_lock_before_block);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn diagnostic_limit(
+        &self,
+        cpu: &CpuState,
+        access: &GuestAccess<'_>,
+        phoenix_xciii: Option<(u64, u64, u64, u64)>,
+        block_limit: usize,
+    ) -> usize {
+        // Limit blocks near the trace range to one instruction; this prevents
+        // a fall-through block from passing over its entry unnoticed.
+        let block_limit = if let Some((lo, hi, _, lo_expanded)) = phoenix_xciii {
+            if (lo_expanded..hi).contains(&cpu.rip) {
+                if (lo..hi).contains(&cpu.rip) {
+                    phoenix_xciii_record(cpu, access.read());
+                }
+                1
+            } else {
+                block_limit
+            }
+        } else {
+            block_limit
+        };
+        // Predicate witness: single-step the callback acceptance
+        // window so its RIPs are observed at block entries. The
+        // slice-captured latch short-circuits first, so with the
+        // trace off neither the window ranges nor the witness
+        // `OnceLock` inside `phoenix_predicate_watch` is touched.
+        let block_limit = if self.predicate_trace && phoenix_predicate_watch(cpu.rip) {
+            1
+        } else {
+            block_limit
+        };
+        // Bink writeback watch: single-step the writeback entry and
+        // any armed return RIP. Only full blocks carry link stubs,
+        // so these one-instruction blocks can never be link targets
+        // a predecessor jumps into unobserved. Gated on the
+        // slice-captured latch so a disabled watch skips the probe
+        // (entry-VA computation plus thread-local pending scans)
+        // entirely; while enabled the probe itself still runs per
+        // block entry, because its pending-return arm depends on
+        // thread-local state this loop cannot mirror safely.
+        if self.bink_writeback_watch && crate::cpu::bink_writeback_single_step(cpu, access.read()) {
+            1
+        } else {
+            block_limit
+        }
+    }
+
+    fn traces_enabled(&self) -> bool {
+        self.node_trace.is_some()
+            || self.dep_trace.is_some()
+            || self.notify_trace.is_some()
+            || self.walk_trace.is_some()
+            || self.sing_trace.is_some()
+    }
+
+    #[cold]
+    fn trace(&self, cpu: &CpuState, memory: &GuestMemory) {
+        node_trace_before_block(cpu, memory, self.node_trace);
+        dep_trace_before_block(cpu, memory, self.dep_trace);
+        notify_trace_before_block(cpu, memory, self.notify_trace);
+        walk_trace_before_block(cpu, memory, self.walk_trace);
+        sing_trace_before_block(cpu, memory, self.sing_trace);
+    }
+
     fn capture() -> Self {
         Self {
             predicate_trace: phoenix_predicate_trace_enabled(),
@@ -913,6 +1029,80 @@ impl BlockEntryHooks {
     }
 }
 
+#[cold]
+#[inline(never)]
+fn record_watched_rips(
+    cpu: &CpuState,
+    access: &GuestAccess<'_>,
+    hits: &[(u64, std::sync::Arc<std::sync::atomic::AtomicU64>)],
+) {
+    use std::sync::atomic::Ordering::Relaxed;
+    for (rip, counter) in hits {
+        debug_assert_eq!(cpu.rip, *rip);
+        let n = counter.fetch_add(1, Relaxed);
+        crate::module_store::note_bink_real_open_hit(*rip);
+        if n == 0 || n % 1000 == 999 {
+            eprintln!("[watch-rip] rip={rip:#x} hits={}", n + 1);
+        }
+        if n < watch_rip_regs_cap()
+            || watch_rip_rcx_filter() == Some(cpu.get(crate::cpu::Register::Rcx))
+            || watch_rip_rsi_filter() == Some(cpu.get(crate::cpu::Register::Rsi))
+        {
+            eprintln!(
+                "[watch-rip-regs] rip={rip:#x} hits={} teb={:#x} rax={:#x} rbx={:#x} rcx={:#x} rdx={:#x} rsi={:#x} rdi={:#x} r8={:#x} r9={:#x} rsp={:#x}",
+                n + 1,
+                cpu.gs_base,
+                cpu.get(crate::cpu::Register::Rax),
+                cpu.get(crate::cpu::Register::Rbx),
+                cpu.get(crate::cpu::Register::Rcx),
+                cpu.get(crate::cpu::Register::Rdx),
+                cpu.get(crate::cpu::Register::Rsi),
+                cpu.get(crate::cpu::Register::Rdi),
+                cpu.get(crate::cpu::Register::R8),
+                cpu.get(crate::cpu::Register::R9),
+                cpu.get(crate::cpu::Register::Rsp),
+            );
+            if watch_rip_deref_r8() {
+                let r8 = cpu.get(crate::cpu::Register::R8);
+                let words = [0u64, 8, 16, 24]
+                    .map(|off| access.read().read_u64(r8.wrapping_add(off)).unwrap_or(0));
+                eprintln!(
+                    "[watch-rip-deref] rip={rip:#x} hits={} r8={r8:#x} words=[{:#x},{:#x},{:#x},{:#x}]",
+                    n + 1,
+                    words[0],
+                    words[1],
+                    words[2],
+                    words[3]
+                );
+            }
+            if std::env::var_os("XENORA_WATCH_RIP_DEREF_RSI").is_some_and(|v| v == "1") {
+                let rsi = cpu.get(crate::cpu::Register::Rsi);
+                let rsp = cpu.get(crate::cpu::Register::Rsp);
+                let rd = |off: u64| access.read().read_u64(rsi.wrapping_add(off)).unwrap_or(0);
+                let sd = |off: u64| access.read().read_u64(rsp.wrapping_add(off)).unwrap_or(0);
+                eprintln!(
+                    "[watch-rip-obj] rip={rip:#x} hits={} rsi={rsi:#x} buf={:#x},{:#x},{:#x} c25a0={:#x} c25a4={:#x} c25a8={:#x} c25ac={:#x} c25b0={:#x} c25b4={:#x} stack88={:#x} stack58={:#x} stack68={:#x} stack70={:#x} stack60={:#x}",
+                    n + 1,
+                    rd(0x1d0),
+                    rd(0x1d8),
+                    rd(0x1e0),
+                    rd(0x5a0) & 0xffff_ffff,
+                    rd(0x5a4) & 0xffff_ffff,
+                    rd(0x5a8) & 0xffff_ffff,
+                    rd(0x5ac) & 0xffff_ffff,
+                    rd(0x5b0) & 0xffff_ffff,
+                    rd(0x5b4) & 0xffff_ffff,
+                    sd(0x88),
+                    sd(0x58),
+                    sd(0x68),
+                    sd(0x70),
+                    sd(0x60)
+                );
+            }
+        }
+    }
+}
+
 /// Range of entries in the RIP-sorted `watched` list whose RIP equals
 /// `rip`; empty (at the insertion point) on a miss. Duplicate watched
 /// RIPs stay contiguous under the stable sort, so every duplicate
@@ -921,6 +1111,17 @@ fn watched_rip_range(
     watched: &[(u64, std::sync::Arc<std::sync::atomic::AtomicU64>)],
     rip: u64,
 ) -> (usize, usize) {
+    // Module watches cluster in a narrow address range. Reject unrelated
+    // blocks before searching the current sorted snapshot.
+    let Some((first, rest)) = watched.split_first() else {
+        return (0, 0);
+    };
+    if rip < first.0 {
+        return (0, 0);
+    }
+    if rip > rest.last().unwrap_or(first).0 {
+        return (watched.len(), watched.len());
+    }
     let start = watched.partition_point(|(r, _)| *r < rip);
     let mut end = start;
     while end < watched.len() && watched[end].0 == rip {
@@ -931,8 +1132,51 @@ fn watched_rip_range(
 
 #[cfg(test)]
 mod watch_rip_range_tests {
-    use super::{merged_watch_rips, parse_watch_hex_text, watched_rip_range};
+    use super::{BlockEntryHooks, merged_watch_rips, parse_watch_hex_text, watched_rip_range};
     use std::sync::{Arc, atomic::AtomicU64};
+
+    #[test]
+    fn diagnostic_gates_keep_single_stepping_separate_from_entry_traces() {
+        let off = BlockEntryHooks {
+            predicate_trace: false,
+            bink_writeback_watch: false,
+            force_free_lock: false,
+            node_trace: None,
+            dep_trace: None,
+            notify_trace: None,
+            walk_trace: None,
+            sing_trace: None,
+        };
+        assert!(!off.entry_enabled());
+        assert!(!off.step_enabled(false));
+        assert!(off.step_enabled(true));
+        for hooks in [
+            BlockEntryHooks {
+                predicate_trace: true,
+                ..off
+            },
+            BlockEntryHooks {
+                bink_writeback_watch: true,
+                ..off
+            },
+        ] {
+            assert!(hooks.entry_enabled());
+            assert!(hooks.step_enabled(false));
+        }
+        for hooks in [
+            BlockEntryHooks {
+                force_free_lock: true,
+                ..off
+            },
+            BlockEntryHooks {
+                sing_trace: Some(0),
+                ..off
+            },
+        ] {
+            assert!(hooks.entry_enabled());
+            assert!(!hooks.step_enabled(false));
+        }
+    }
 
     fn sorted_watch(rips: &[u64]) -> Vec<(u64, Arc<AtomicU64>)> {
         rips.iter()
@@ -1265,6 +1509,38 @@ mod shared_reclamation_tests {
         assert!(!engine.pressure_retires_pending_link);
         assert_eq!(missed, 0x1000 as *mut LinkSlot);
     }
+
+    /// A sibling must see the same persistent translation cache as the
+    /// engine that attached it: per-engine copies meant only the main
+    /// engine ever consulted the on-disk cache.
+    #[test]
+    fn sibling_shares_the_persistent_translation_cache() {
+        use crate::dbt_cache::{CacheLimits, PersistentTranslationCache, default_identity};
+        let mut engine = engine_with_translation();
+        let root = std::env::temp_dir().join(format!(
+            "xenora-sibling-cache-{}",
+            std::process::id()
+        ));
+        let code = [0xB8, 0x01, 0x00, 0x00, 0x00, 0xF4]; // mov eax, 1; hlt
+        let identity = default_identity(&code);
+        engine.attach_persistent_cache(
+            PersistentTranslationCache::open(&root, CacheLimits::default()).unwrap(),
+            identity.clone(),
+        );
+        let mut sibling = engine.sibling();
+        let parent = engine.persistent_cache.as_ref().unwrap();
+        let child = sibling.persistent_cache.as_ref().unwrap();
+        assert!(
+            std::sync::Arc::ptr_eq(parent, child),
+            "the family must share one cache store"
+        );
+        assert_eq!(sibling.cache_identity.as_ref(), Some(&identity));
+        // Detaching on one engine must not blind the other.
+        sibling.detach_persistent_cache();
+        assert!(engine.persistent_cache.is_some());
+        assert!(engine.cache_identity.is_some());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
 
 #[cfg(test)]
@@ -1285,6 +1561,16 @@ mod select_block_hit_timing {
     #[test]
     #[ignore = "manual select_block hit-path timing run; release build on an otherwise idle host"]
     fn select_block_fresh_hit_timing() {
+        time_selection(false);
+    }
+
+    #[test]
+    #[ignore = "manual select_block verification timing; use a release build"]
+    fn select_block_verified_hit_timing() {
+        time_selection(true);
+    }
+
+    fn time_selection(reverify: bool) {
         use std::hint::black_box;
         use std::time::Instant;
 
@@ -1319,9 +1605,13 @@ mod select_block_hit_timing {
         let expected: u64 = (0..accesses).map(|step| codes[step & mask]).sum();
         let mut timings = Vec::with_capacity(9);
         for sample in 0..11 {
+            let before = engine.profile.verified_cache_bytes;
             let started = Instant::now();
             let mut sum = 0u64;
             for step in 0..accesses {
+                if reverify && step & mask == 0 {
+                    engine.advance_epoch();
+                }
                 let rip = black_box(BASE + (step as u64 & mask as u64) * 0x1000);
                 let selected = engine
                     .select_block(rip, &memory, MAX_BLOCK_INSTRUCTIONS)
@@ -1330,13 +1620,18 @@ mod select_block_hit_timing {
             }
             let elapsed = started.elapsed();
             assert_eq!(sum, expected, "sample {sample}");
+            assert_eq!(
+                engine.profile.verified_cache_bytes - before,
+                if reverify { accesses as u64 * 6 } else { 0 }
+            );
             if sample >= 2 {
                 timings.push(elapsed.as_nanos() as f64 / accesses as f64);
             }
         }
         timings.sort_by(f64::total_cmp);
+        let kind = if reverify { "verified" } else { "fresh" };
         println!(
-            "select-block-fresh-hit blocks={BLOCKS} accesses={accesses} samples=9 median_ns_per_select={:.3}",
+            "select-block-{kind}-hit blocks={BLOCKS} accesses={accesses} samples=9 median_ns_per_select={:.3} timings={timings:?}",
             timings[timings.len() / 2]
         );
     }
@@ -1361,12 +1656,17 @@ struct FamilyCodePages {
 
 impl FamilyCodePages {
     fn record(&self, start: u64, len: u64) {
-        self.pages
+        if len == 0 {
+            return;
+        }
+        let mut pages = self
+            .pages
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(start, len);
-        self.version
-            .fetch_add(1, std::sync::atomic::Ordering::Release);
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if pages.insert(start, len) {
+            self.version
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
     }
 }
 
@@ -1377,7 +1677,8 @@ impl FamilyCodePages {
 /// A full block whose last instruction has static successors (the next
 /// instruction after a block that ends at the instruction quota, the target
 /// of a relative `JMP` or `CALL`, both sides of a `Jcc`) ends with an exit
-/// stub. The stub may jump straight to the translated block of that successor
+/// stub. Native returns also have a stub for their last destination.
+/// The stub may jump straight to the translated block of that successor
 /// instead of returning to the dispatcher. Links are words in host data
 /// memory, read by the stub. By default emitted code is never rewritten.
 /// The opt-in native-publication constructor reserves a NOP for each static
@@ -1386,10 +1687,9 @@ impl FamilyCodePages {
 ///
 /// The stub follows a link only when all of these hold:
 ///
-/// - the target block starts at the guest address control reaches (proven
-///   at installation time — `install_link` installs a target only when its
-///   `start` equals the slot's successor RIP — so the stub need not re-check
-///   it);
+/// - the target block starts at the guest address control reaches (checked
+///   at installation for static edges and against the popped RIP on every
+///   return);
 /// - in the current verification epoch, the dispatcher selected that block
 ///   for its address after its trampoline and service checks, and either
 ///   translated it or found its guest bytes unchanged;
@@ -1430,6 +1730,7 @@ pub struct DbtEngine {
     cache_pressure: Option<CachePressure>,
     watch_rips: WatchRipSnapshot,
     report_memory: bool,
+    integer_regions: bool,
     #[cfg(test)]
     simulated_pressure: std::collections::VecDeque<(PressureSample, Instant)>,
     #[cfg(test)]
@@ -1440,6 +1741,7 @@ pub struct DbtEngine {
     // `dbt_parts/cache.rs`): the dispatcher probes these on every block
     // entry, so the key hash is one multiply-shift instead of SipHash.
     block_cache: SharedBlockCache<u64, CachedBlock>,
+    selection_hints: SelectionHints,
     limited_block_cache: SharedBlockCache<(u64, usize), CachedBlock>,
     /// Monotonic dispatcher access counter stamped into cached blocks for
     /// approximate-LRU compaction victim choice.
@@ -1451,9 +1753,6 @@ pub struct DbtEngine {
     fault_guard_scratch: Vec<usize>,
     /// Reused during cold decoding. Emitted code cannot borrow this storage.
     decode_scratch: Vec<Insn>,
-    /// Kept through the JIT epoch because emitted shared-semantics calls
-    /// hold pointers into these boxed slices.
-    decoded_blocks: Vec<Box<[Insn]>>,
     links: SharedLinkArena,
     /// Current verification epoch; see the type documentation.
     epoch: u64,
@@ -1505,7 +1804,11 @@ pub struct DbtEngine {
     exited: Option<u32>,
     /// Optional on-disk translations. Only blocks the emitter proved portable
     /// are stored, and every restored block is verified before publication.
-    persistent_cache: Option<PersistentTranslationCache>,
+    /// Shared (`Arc`) with every sibling engine: the cache is one
+    /// internally synchronized store for the whole process, and a per-engine
+    /// copy meant only the main engine ever consulted it.
+    persistent_cache: Option<Arc<PersistentTranslationCache>>,
+    hybrid: Option<Box<hybrid::Hybrid>>,
     cache_identity: Option<CacheIdentity>,
     last_persistent_cache_error: Option<String>,
 }
@@ -1581,6 +1884,12 @@ impl DbtEngine {
         sibling.family_code_pages = Some(family);
         sibling.services = self.services.clone();
         sibling.import_registry = self.import_registry.clone();
+        // The persistent translation cache is one synchronized store for the
+        // process: every engine of the family must be able to consult it, or
+        // per-thread engines re-translate what the main engine already has
+        // on disk. Only the last error latch stays per engine.
+        sibling.persistent_cache = self.persistent_cache.clone();
+        sibling.cache_identity = self.cache_identity.clone();
         sibling.linking = self.linking;
         sibling.native_branch_publication = self.native_branch_publication;
         sibling.report_memory = self.report_memory;
@@ -1613,6 +1922,8 @@ impl DbtEngine {
             cache_pressure: None,
             watch_rips: WatchRipSnapshot::default(),
             report_memory: false,
+            integer_regions: std::env::var_os("XENORA_DBT_INTEGER_REGIONS")
+                .is_some_and(|value| value == "1"),
             #[cfg(test)]
             simulated_pressure: std::collections::VecDeque::new(),
             #[cfg(test)]
@@ -1620,12 +1931,12 @@ impl DbtEngine {
             #[cfg(test)]
             pressure_retires_pending_link: false,
             block_cache,
+            selection_hints: SelectionHints::default(),
             limited_block_cache,
             cache_access_stamp: 0,
             assembler: Arm64Assembler::new(),
             fault_guard_scratch: Vec::new(),
             decode_scratch: Vec::new(),
-            decoded_blocks: Vec::new(),
             links,
             epoch: RETIRED_EPOCH,
             epoch_source: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -1648,6 +1959,7 @@ impl DbtEngine {
             profiling: false,
             exited: None,
             persistent_cache: None,
+            hybrid: None,
             cache_identity: None,
             last_persistent_cache_error: None,
         }
@@ -1659,7 +1971,7 @@ impl DbtEngine {
         let profile = std::env::var_os("XENORA_MEMORY_PROFILE");
         let profile = MemoryProfile::parse(profile.as_deref())?;
         let override_mib = std::env::var_os("XENORA_JIT_CACHE_MIB");
-        let mut capacity = profiled_jit_capacity(
+        let capacity = profiled_jit_capacity(
             profile,
             host_ram,
             override_mib.as_deref().and_then(std::ffi::OsStr::to_str),
@@ -1667,15 +1979,28 @@ impl DbtEngine {
         // The concurrent executor runs one DBT engine per guest thread over
         // one shared code arena and never reclaims it (see
         // `disable_shared_jit_reclamation`), so the family needs the
-        // arena's full size, not the single-engine default. Size it to the
-        // documented maximum unless the operator chose a size; the
-        // publication limit starts at capacity and stays family-wide
-        // because every sibling clones this same arena.
-        if crate::scheduler::concurrent_execution() {
-            let family = hosted_jit_capacity(host_ram, Some("256"));
-            capacity = capacity.max(family);
+        // full mapping from the start. Stage publication under the arena
+        // mutex so siblings can grow into the second half without remapping.
+        //
+        // The 1 GiB family floor replaced a 256 MiB one after a long title
+        // run exhausted it (`JitCacheExhausted`) at ~5.1B steps. For scale,
+        // the reference native runtime ahead-of-time lifts the same title
+        // into about 3 GiB of translated code, so even 1 GiB is a small
+        // fraction of what the guest's code actually needs.
+        let mut engine = if crate::scheduler::concurrent_execution() {
+            let mut engine = Self::new(1024 * JIT_MIB)?;
+            engine.jit.stage_publication(512 * JIT_MIB);
+            engine
+        } else {
+            Self::new(capacity)?
+        };
+        if let Some(path) = std::env::var_os("XENORA_DBT_HOT_PROFILE")
+            && !path.is_empty()
+        {
+            engine.hybrid = hybrid::Hybrid::start(path.into(), engine.integer_regions)
+                .map_err(|error| eprintln!("DBT hot profile unavailable: {error}"))
+                .ok();
         }
-        let mut engine = Self::new(capacity)?;
         engine.set_jit_recycling(true);
         engine.report_memory = memory_ledger::is_active();
         if watch_host_pressure() {
@@ -1953,13 +2278,14 @@ impl DbtEngine {
             body,
             portable: _,
             helper_insns,
-        } = emit_translation_words(
+        } = emit_translation_with_regions(
             asm,
             &mut self.fault_guard_scratch,
             insns,
             rip,
             block_limit,
             link_ref,
+            self.integer_regions,
         );
 
         let native_bytes = asm.instructions().len() * 4;
@@ -1996,7 +2322,7 @@ impl DbtEngine {
         };
         // Published code may call helpers through pointers into these
         // boxed slices; retain them for the life of this code epoch.
-        self.decoded_blocks.extend(helper_insns);
+        self.links.retain_operands(helper_insns);
 
         self.code_start = self.code_start.min(start_rip);
         self.code_end = self.code_end.max(rip);
@@ -2029,7 +2355,6 @@ impl DbtEngine {
         self.assembler.clear();
         self.fault_guard_scratch.clear();
         self.links = SharedLinkArena::new();
-        self.decoded_blocks.clear();
         self.code_pages = CodePages::default();
         // Force the next block entry to re-adopt the family's set (which is
         // never cleared here: a sibling may still execute its blocks).
@@ -2094,7 +2419,6 @@ impl DbtEngine {
             self.limited_block_cache.shrink_to_fit();
             self.assembler = Arm64Assembler::new();
             self.fault_guard_scratch = Vec::new();
-            self.decoded_blocks = Vec::new();
             match self.jit.discard_code() {
                 Ok(bytes) => advised_bytes = bytes,
                 Err(error) => eprintln!("[jit-cache] host declined code-page discard: {error}"),
@@ -2139,7 +2463,7 @@ impl DbtEngine {
         cache: PersistentTranslationCache,
         identity: CacheIdentity,
     ) {
-        self.persistent_cache = Some(cache);
+        self.persistent_cache = Some(Arc::new(cache));
         self.cache_identity = Some(identity);
         self.last_persistent_cache_error = None;
     }
@@ -2192,7 +2516,7 @@ impl DbtEngine {
         translation: &CachedTranslation,
         start_rip: u64,
         block_limit: usize,
-    ) -> Result<(), CacheError> {
+    ) -> Result<Arm64Assembler, CacheError> {
         let source = translation.source();
         let mut source_memory = GuestMemory::new();
         source_memory
@@ -2227,7 +2551,7 @@ impl DbtEngine {
         if !emitted.portable || asm.instructions() != translation.native() {
             return Err(CacheError::TranslationValidation);
         }
-        Ok(())
+        Ok(asm)
     }
 
     /// Enable or disable bounded hot-block execution profiling.
@@ -2299,6 +2623,8 @@ impl DbtEngine {
             code_cache_publication_limit_bytes: self.jit.publication_limit(),
             cached_source_bytes,
             retained_instruction_bytes: self
+                .links
+                .records()
                 .decoded_blocks
                 .iter()
                 .map(|block| std::mem::size_of_val(block.as_ref()))
@@ -2410,7 +2736,7 @@ impl DbtEngine {
             .code_pages
             .runs
             .last()
-            .map_or(0, |&(_, end)| end << CODE_PAGE_SHIFT);
+            .map_or(0, |&(_, end)| end.saturating_mul(1 << CODE_PAGE_SHIFT));
         self.code_pages_version = version;
     }
 
@@ -2515,9 +2841,11 @@ impl DbtEngine {
         let mut instructions_count = 0;
         // Block-entry armed flags, captured once per slice (see
         // `BlockEntryHooks`): the dispatch loop below then pays one
-        // local bool test per hook instead of an atomic load or a
+        // local test per group instead of an atomic load or a
         // `OnceLock` acquire per block entry.
         let hooks = BlockEntryHooks::capture();
+        let traces_enabled = hooks.traces_enabled();
+        let entry_hooks_enabled = hooks.entry_enabled();
         // `links_enabled` is likewise only mutated by `&mut self`
         // setters between runs, never while a slice executes.
         let links_enabled = self.links_enabled();
@@ -2526,6 +2854,7 @@ impl DbtEngine {
         // no saturating subtraction per block entry.
         let phoenix_xciii =
             phoenix_xciii_range().map(|(lo, hi, fault)| (lo, hi, fault, lo.saturating_sub(240)));
+        let step_hooks_enabled = hooks.step_enabled(phoenix_xciii.is_some());
         // Env-gated diagnostics latched once, like the gates in
         // `dbt_parts/diagnostics.rs`: an `env::var_os` read per `execute`
         // call allocated an `OsString` and locked the environment.
@@ -2543,6 +2872,44 @@ impl DbtEngine {
         let mut missed_slot: *mut LinkSlot = std::ptr::null_mut();
         let monitor_pressure = self.cache_pressure.is_some();
         let mut next_pressure_poll = 0usize;
+        // Keep the shared hint in place across dispatches. Generation checks
+        // still happen after gate entry, even on a consecutive block.
+        let mut ctx = BlockContext {
+            memory_ptr: std::ptr::null_mut(),
+            shared: u64::from(matches!(*access, GuestAccess::Shared { .. })),
+            pending_exclusive: 0,
+            faulted: 0,
+            epoch: self.epoch,
+            headroom: 0,
+            links_followed: 0,
+            missed_slot: 0,
+            code_start: self.code_start,
+            code_end: self.code_end,
+            code_pages: std::ptr::null(),
+            code_page_runs: 0,
+            exit_reason: None,
+            helper_instructions: 0,
+            guest_memory_calls: 0,
+            profile_helpers: self.profiling,
+            vector_scratch: [0; 2],
+            fast_guest_base: 0,
+            fast_guest_end: 0,
+            fast_host_base: 0,
+            fast_guest_base2: 0,
+            fast_guest_end2: 0,
+            fast_host_base2: 0,
+            fast_epoch: 0,
+            shared_page: Default::default(),
+            wait_hint: 0,
+            fallback_hist: if fallback_hist_enabled {
+                Some([0; FALLBACK_HISTOGRAM_CLASSES])
+            } else {
+                None
+            },
+            rep_retired: 0,
+            budget: 0,
+        };
+        let mut mapping_generation = 0;
 
         // Env-gated guest watchpoints for the wave-38 descriptor-gate
         // investigation: dump the 14-byte RAGE descriptor at the guest
@@ -2606,7 +2973,7 @@ impl DbtEngine {
                 && let Some(service) = self.services.get(&cpu.rip)
             {
                 self.metrics.service_calls += 1;
-                let Some(served) = access.with_exclusive(|memory| service(cpu, memory)) else {
+                let Some(served) = access.measured_exclusive(windows::Source::Host(cpu.rip), |memory| service(cpu, memory)) else {
                     // Retry later, as above.
                     return ExecutionResult {
                         instructions_executed: instructions_count,
@@ -2627,50 +2994,8 @@ impl DbtEngine {
                 continue;
             }
 
-            // Predicate witness, gated by the slice-captured env latch:
-            // with the trace off (the normal case) this costs one local
-            // bool test instead of a call plus its RIP range checks.
-            if hooks.predicate_trace {
-                phoenix_predicate_witness(cpu, access.read());
-            }
-
-            // Bink writeback watch at this block entry, gated by the
-            // slice-captured latch. Arms at the writeback entry RIP and
-            // snapshots present planes on arrival at the armed return
-            // RIP, queueing spans for the scheduler-turn drain — the DBT
-            // counterpart of the interpreter step hook.
-            if hooks.bink_writeback_watch {
-                crate::cpu::bink_writeback_before_block(cpu, access.read());
-            }
-
-            // Graph node field trace at the traced block entry
-            // (diagnostic, see `node_trace_before_block`).
-            node_trace_before_block(cpu, access.read(), hooks.node_trace);
-
-            // Dependency-container trace at its own traced block entry
-            // (diagnostic, see `dep_trace_before_block`).
-            dep_trace_before_block(cpu, access.read(), hooks.dep_trace);
-
-            // Dependency-notification trace at its own traced block entry
-            // (diagnostic, see `notify_trace_before_block`).
-            notify_trace_before_block(cpu, access.read(), hooks.notify_trace);
-
-            // Dependent-walk trace at its own traced block entry
-            // (diagnostic, see `walk_trace_before_block`).
-            walk_trace_before_block(cpu, access.read(), hooks.walk_trace);
-
-            // Singleton-walk trace at its own traced block entry
-            // (diagnostic, see `sing_trace_before_block`).
-            sing_trace_before_block(cpu, access.read(), hooks.sing_trace);
-
-            // Lock-force A/B (`XENORA_FORCE_FREE_LOCK`, see
-            // `cpu::force_free_lock_before_block`): a forcing diagnostic,
-            // so it takes an exclusive window like the service calls above
-            // and is skipped rather than failing the slice when none is
-            // available. It writes once, then the latched bool makes it a
-            // no-op.
-            if hooks.force_free_lock {
-                access.with_exclusive(crate::cpu::force_free_lock_before_block);
+            if entry_hooks_enabled {
+                hooks.before_block(cpu, access);
             }
 
             // Refresh only when a load has registered a new watch. The
@@ -2680,52 +3005,12 @@ impl DbtEngine {
             // hoisted to slice start like the latched flags above.
             let watched_rips = self.watch_rips.current();
             if !watched_rips.is_empty() {
-                use std::sync::atomic::Ordering::Relaxed;
                 // `watched_rips` is RIP-sorted (see `merged_watch_rips`):
                 // one binary search per block entry instead of a linear
                 // scan over every watched RIP.
                 let (watch_lo, watch_hi) = watched_rip_range(watched_rips, cpu.rip);
-                for (rip, counter) in &watched_rips[watch_lo..watch_hi] {
-                    if cpu.rip == *rip {
-                        let n = counter.fetch_add(1, Relaxed);
-                        crate::module_store::note_bink_real_open_hit(*rip);
-                        if n == 0 || n % 1000 == 999 {
-                            eprintln!("[watch-rip] rip={rip:#x} hits={}", n + 1);
-                        }
-                        if n < watch_rip_regs_cap()
-                            || watch_rip_rcx_filter() == Some(cpu.get(crate::cpu::Register::Rcx))
-                            || watch_rip_rsi_filter() == Some(cpu.get(crate::cpu::Register::Rsi))
-                        {
-                            eprintln!(
-                                "[watch-rip-regs] rip={rip:#x} hits={} teb={:#x} rax={:#x} rbx={:#x} rcx={:#x} rdx={:#x} rsi={:#x} rdi={:#x} r8={:#x} r9={:#x} rsp={:#x}",
-                                n + 1,
-                                cpu.gs_base,
-                                cpu.get(crate::cpu::Register::Rax),
-                                cpu.get(crate::cpu::Register::Rbx),
-                                cpu.get(crate::cpu::Register::Rcx),
-                                cpu.get(crate::cpu::Register::Rdx),
-                                cpu.get(crate::cpu::Register::Rsi),
-                                cpu.get(crate::cpu::Register::Rdi),
-                                cpu.get(crate::cpu::Register::R8),
-                                cpu.get(crate::cpu::Register::R9),
-                                cpu.get(crate::cpu::Register::Rsp),
-                            );
-                            if watch_rip_deref_r8() {
-                                let r8 = cpu.get(crate::cpu::Register::R8);
-                                let words = [0u64, 8, 16, 24].map(|off| {
-                                    access.read().read_u64(r8.wrapping_add(off)).unwrap_or(0)
-                                });
-                                eprintln!(
-                                    "[watch-rip-deref] rip={rip:#x} hits={} r8={r8:#x} words=[{:#x},{:#x},{:#x},{:#x}]",
-                                    n + 1,
-                                    words[0],
-                                    words[1],
-                                    words[2],
-                                    words[3]
-                                );
-                            }
-                        }
-                    }
+                if watch_lo != watch_hi {
+                    record_watched_rips(cpu, access, &watched_rips[watch_lo..watch_hi]);
                 }
             }
 
@@ -2735,43 +3020,8 @@ impl DbtEngine {
             } else {
                 MAX_BLOCK_INSTRUCTIONS
             };
-            // Limit blocks near the trace range to one instruction; this prevents
-            // a fall-through block from passing over its entry unnoticed.
-            let block_limit = if let Some((lo, hi, _, lo_expanded)) = phoenix_xciii {
-                if (lo_expanded..hi).contains(&cpu.rip) {
-                    if (lo..hi).contains(&cpu.rip) {
-                        phoenix_xciii_record(cpu, access.read());
-                    }
-                    1
-                } else {
-                    block_limit
-                }
-            } else {
-                block_limit
-            };
-            // Predicate witness: single-step the callback acceptance
-            // window so its RIPs are observed at block entries. The
-            // slice-captured latch short-circuits first, so with the
-            // trace off neither the window ranges nor the witness
-            // `OnceLock` inside `phoenix_predicate_watch` is touched.
-            let block_limit = if hooks.predicate_trace && phoenix_predicate_watch(cpu.rip) {
-                1
-            } else {
-                block_limit
-            };
-            // Bink writeback watch: single-step the writeback entry and
-            // any armed return RIP. Only full blocks carry link stubs,
-            // so these one-instruction blocks can never be link targets
-            // a predecessor jumps into unobserved. Gated on the
-            // slice-captured latch so a disabled watch skips the probe
-            // (entry-VA computation plus thread-local pending scans)
-            // entirely; while enabled the probe itself still runs per
-            // block entry, because its pending-return arm depends on
-            // thread-local state this loop cannot mirror safely.
-            let block_limit = if hooks.bink_writeback_watch
-                && crate::cpu::bink_writeback_single_step(cpu, access.read())
-            {
-                1
+            let block_limit = if step_hooks_enabled {
+                hooks.diagnostic_limit(cpu, access, phoenix_xciii, block_limit)
             } else {
                 block_limit
             };
@@ -2821,7 +3071,7 @@ impl DbtEngine {
                     // caught by the guest's own exception handlers.
                     emit_fault_diagnostics("decode", &reason, cpu, access.read());
                     phoenix_xciii_dump(cpu);
-                    let Some(dispatched) = access.with_exclusive(|memory| {
+                    let Some(dispatched) = access.measured_exclusive(windows::Source::DecodeFault, |memory| {
                         crate::exceptions::dispatch_fault(reason, true, cpu, memory)
                     }) else {
                         // A shared slice cannot dispatch: keep the original
@@ -2876,37 +3126,28 @@ impl DbtEngine {
             // A sibling may have translated a block since this engine's
             // last entry; the store test must cover its page too.
             self.refresh_code_pages();
-            let mut ctx = BlockContext {
-                memory_ptr: access.read() as *const GuestMemory as *mut GuestMemory,
-                shared: u64::from(matches!(*access, GuestAccess::Shared { .. })),
-                pending_exclusive: 0,
-                faulted: 0,
-                epoch: self.epoch,
-                headroom,
-                links_followed: 0,
-                missed_slot: 0,
-                code_start: self.code_start,
-                code_end: self.code_end,
-                code_pages: self.code_pages.runs.as_ptr(),
-                code_page_runs: self.code_pages.runs.len(),
-                exit_reason: None,
-                helper_instructions: 0,
-                guest_memory_calls: 0,
-                profile_helpers: self.profiling,
-                vector_scratch: [0; 2],
-                fast_guest_base: 0,
-                fast_guest_end: 0,
-                fast_host_base: 0,
-                fast_guest_base2: 0,
-                fast_guest_end2: 0,
-                fast_host_base2: 0,
-                fast_epoch: 0,
-                wait_hint: 0,
-                fallback_hist: [0; FALLBACK_HISTOGRAM_CLASSES],
-                fallback_hist_enabled,
-                rep_retired: 0,
-                budget: remaining as u64,
-            };
+            ctx.memory_ptr = access.read() as *const GuestMemory as *mut GuestMemory;
+            ctx.pending_exclusive = 0;
+            ctx.faulted = 0;
+            ctx.epoch = self.epoch;
+            ctx.headroom = headroom;
+            ctx.links_followed = 0;
+            ctx.missed_slot = 0;
+            ctx.code_start = self.code_start;
+            ctx.code_end = self.code_end;
+            ctx.code_pages = self.code_pages.runs.as_ptr();
+            ctx.code_page_runs = self.code_pages.runs.len();
+            ctx.exit_reason = None;
+            ctx.helper_instructions = 0;
+            ctx.guest_memory_calls = 0;
+            // Vector operands overwrite scratch before reading it. Empty
+            // both dense ranges and force the first probe to reset its cache.
+            ctx.fast_guest_end = 0;
+            ctx.fast_guest_end2 = 0;
+            ctx.fast_epoch = 0;
+            ctx.wait_hint = 0;
+            ctx.rep_retired = 0;
+            ctx.budget = remaining as u64;
 
             self.metrics.dbt_dispatches += 1;
             let cpu_raw_ptr = cpu as *mut CpuState as *mut u64;
@@ -2917,6 +3158,20 @@ impl DbtEngine {
             } else {
                 None
             };
+            // Acquire before changing FPCR: a retry must leave the host
+            // floating-point environment untouched.
+            let Ok(block_permit) = access.enter_block() else {
+                return ExecutionResult {
+                    instructions_executed: instructions_count,
+                    final_state: cpu.clone(),
+                    exit_reason: ExitReason::GuestYield,
+                };
+            };
+            // The gate can park us at enter_block. Only check the generation
+            // after entry, before a helper could dereference a cached lock.
+            if ctx.shared != 0 {
+                refresh_block_mappings(&mut mapping_generation, &mut ctx.shared_page);
+            }
             // Mirror a non-reset guest MXCSR (FTZ/DAZ or non-nearest
             // rounding, typically enabled by physics/audio code after the
             // opening scene) into the host FPCR for this block call only,
@@ -2926,25 +3181,19 @@ impl DbtEngine {
             // mirror is per dispatch, not per instruction.
             let saved_fpcr = if cpu.mxcsr.0 & (MXCSR_FTZ | MXCSR_DAZ | MXCSR_RC_MASK) != 0 {
                 let host = host_fpcr();
-                set_host_fpcr(guest_fpcr(cpu.mxcsr.0, host));
-                Some(host)
+                let guest = guest_fpcr(cpu.mxcsr.0, host);
+                (guest != host).then(|| {
+                    set_host_fpcr(guest);
+                    host
+                })
             } else {
                 None
             };
-            let Ok(block_permit) = access.enter_block() else {
-                // A window held the gate past the bound: retry this slice
-                // later rather than run the block beside it.
-                return ExecutionResult {
-                    instructions_executed: instructions_count,
-                    final_state: cpu.clone(),
-                    exit_reason: ExitReason::GuestYield,
-                };
-            };
             let insns_in_block = unsafe { block_fn(cpu_raw_ptr, &mut ctx) };
-            drop(block_permit);
             if let Some(host) = saved_fpcr {
                 set_host_fpcr(host);
             }
+            drop(block_permit);
             if let Some(started) = dispatch_started {
                 self.profile.dispatch_ns += started.elapsed().as_nanos();
             }
@@ -2956,13 +3205,9 @@ impl DbtEngine {
             instructions_count += executed;
             self.metrics.instructions_executed += executed;
             self.metrics.interpreter_fallbacks += ctx.helper_instructions as usize;
-            if ctx.fallback_hist_enabled {
-                for (total, delta) in self
-                    .fallback_histogram
-                    .iter_mut()
-                    .zip(ctx.fallback_hist.iter())
-                {
-                    *total += u64::from(*delta);
+            if let Some(hist) = &mut ctx.fallback_hist {
+                for (total, delta) in self.fallback_histogram.iter_mut().zip(hist) {
+                    *total += u64::from(std::mem::take(delta));
                 }
                 crate::cpu::publish_dbt_fallback_histogram(&self.fallback_histogram);
             }
@@ -2989,10 +3234,38 @@ impl DbtEngine {
                 // instruction at the block boundary, where the quiescence gate
                 // can hold every other slice out of its blocks, then resume.
                 let rip = cpu.rip;
-                let retried = access.with_exclusive(|memory| {
-                    let mut insns = Vec::new();
-                    decode_block(memory, rip, 1, &mut insns)?;
-                    let insn = insns[0];
+                let mut retired = 1;
+                ctx.rep_retired = 0;
+                let retried = access.measured_exclusive(windows::Source::InstructionRetry, |memory| {
+                    let insn = decode_exclusive_retry(memory, rip)?;
+                    // Keep the exclusive window bounded. A partial repeat
+                    // resumes at the same RIP with the remaining count.
+                    if insn.rep && !cpu.df
+                        && matches!(insn.op, Op::Movs | Op::Stos)
+                        && !traces_enabled && phoenix_xciii.is_none()
+                        && !va_watch_enabled() && !pc_watch_enabled()
+                        && !guest_word_watch_armed(memory)
+                        && insn.memory().is_none_or(|operand| operand.segment.is_none())
+                    {
+                        let count = cpu.get(Register::Rcx)
+                            .min(REP_STRING_CHUNK_ELEMENTS)
+                            .min(max_instructions.saturating_sub(instructions_count) as u64);
+                        let bytes = count * u64::from(insn.size);
+                        let dst = cpu.get(Register::Rdi);
+                        let src = cpu.get(Register::Rsi);
+                        // Keep faults, aliased physical pages, and writes to
+                        // the instruction being repeated on the scalar path.
+                        if count > 1
+                            && (dst >= insn.next_rip() || dst.saturating_add(bytes) <= rip)
+                            && memory.dense_write_span(dst, bytes).is_some()
+                            && (insn.op == Op::Stos || memory.dense_read_span(src, bytes).is_some())
+                            && let Some(result) = execute_rep_string(&mut ctx, count, cpu, memory, &insn)
+                        {
+                            retired = ctx.rep_retired as usize
+                                + usize::from(result.is_ok() && cpu.rip != rip);
+                            return result.map(|()| None);
+                        }
+                    }
                     // `execute` commits RIP itself: an ordinary instruction
                     // advances it (a repeated string instruction may leave it
                     // on the same RIP), while a branch, call or return
@@ -3004,11 +3277,17 @@ impl DbtEngine {
                 });
                 match retried {
                     Some(Ok(None)) => {
-                        instructions_count += 1;
+                        instructions_count += retired;
+                        self.metrics.instructions_executed += retired;
                         self.metrics.interpreter_fallbacks += 1;
+                        ctx.shared_page = Default::default();
                         continue;
                     }
                     Some(Ok(Some(reason))) | Some(Err(reason)) => {
+                        if ctx.rep_retired != 0 {
+                            instructions_count += ctx.rep_retired as usize;
+                            self.metrics.instructions_executed += ctx.rep_retired as usize;
+                        }
                         // The instruction itself ended the guest or faulted:
                         // hand the reason to the normal exit path below.
                         ctx.exit_reason = Some(reason);
@@ -3027,7 +3306,7 @@ impl DbtEngine {
                 // A guest instruction's fault may be caught by the guest's
                 // own exception handlers; RIP is at that instruction.
                 emit_fault_diagnostics("execute", &exit, cpu, access.read());
-                let Some(dispatched) = access.with_exclusive(|memory| {
+                let Some(dispatched) = access.measured_exclusive(windows::Source::ExecutionExit, |memory| {
                     crate::exceptions::dispatch_fault(exit, false, cpu, memory)
                 }) else {
                     // A shared slice cannot dispatch: keep the original reason.
@@ -3160,21 +3439,26 @@ impl DbtEngine {
     }
 
     /// Point `slot`, which a block's exit stub could not follow, at the block
-    /// the dispatcher then selected, when that is a full block for the
-    /// slot's own successor address.
+    /// the dispatcher then selected for the actual successor RIP. Return
+    /// slots publish only a data pointer, never a patched branch.
     fn install_link(&mut self, slot: *mut LinkSlot, selected: &SelectedBlock, rip: u64) {
         if slot.is_null() || selected.links.is_null() || !self.links_enabled() {
             return;
         }
-        // SAFETY: slots and targets are owned by `self.links` and outlive
-        // this call; no translated code runs while the dispatcher holds them.
+        // SAFETY: slots and targets belong to the shared arena. Siblings
+        // may read the published pointer, so update it atomically. Only
+        // the exclusive native publication mode has branch sites.
         unsafe {
-            if (*slot).rip != rip || (*selected.links).target.start != rip {
+            if (*slot).static_rip.is_some_and(|fixed| fixed != rip)
+                || (*selected.links).target.start != rip
+            {
                 return;
             }
             let target = std::ptr::addr_of!((*selected.links).target) as u64;
             if Self::load_link_slot_target(slot) != target {
-                if let Some(site) = (*slot).branch_site.as_mut() {
+                if (*slot).static_rip.is_some()
+                    && let Some(site) = (*slot).branch_site.as_mut()
+                {
                     // The dispatcher exclusively owns this engine and no
                     // translated code is executing. Publish before changing
                     // the data target, so its epoch and direct branch always
@@ -3208,12 +3492,16 @@ impl DbtEngine {
         memory: &GuestMemory,
         block_limit: usize,
     ) -> Result<SelectedBlock, ExitReason> {
-        if !self.profiling {
-            return self.select_block(rip, memory, block_limit);
-        }
-        let started = Instant::now();
+        let started = self.profiling.then(Instant::now);
         let result = self.select_block(rip, memory, block_limit);
-        self.profile.block_selection_ns += started.elapsed().as_nanos();
+        if let Some(started) = started {
+            self.profile.block_selection_ns += started.elapsed().as_nanos();
+        }
+        if let Some(hybrid) = &mut self.hybrid
+            && let Ok(selected) = &result
+        {
+            hybrid.observe(memory, selected);
+        }
         result
     }
 
@@ -3226,6 +3514,42 @@ impl DbtEngine {
         let key = (rip, block_limit);
         let epoch = self.epoch;
         let stamp = self.next_cache_access_stamp();
+        let probe = if block_limit == MAX_BLOCK_INSTRUCTIONS {
+            self.block_cache.probe_selection(
+                rip,
+                memory,
+                epoch,
+                stamp,
+                self.selection_hints.slot(rip),
+            )
+        } else {
+            None
+        };
+        if let Some(BlockProbe::Hit { code, links, source_len, native_bytes, compared }) = probe {
+            self.metrics.cache_hits += 1;
+            if compared {
+                self.link_metrics.bytes_verified += source_len;
+                self.profile.verified_cache_bytes += source_len as u64;
+            } else {
+                self.profile.epoch_skipped_verifications += 1;
+            }
+            return Ok(SelectedBlock { code, links, key, source_len, native_bytes });
+        }
+        self.select_slow(key, memory, stamp, probe)
+    }
+
+    // Keep compiler and publication temporaries out of the full-block hit
+    // frame. Carry the first result through, including a stale link target.
+    #[inline(never)]
+    fn select_slow(
+        &mut self,
+        key: (u64, usize),
+        memory: &GuestMemory,
+        stamp: u64,
+        mut probe: Option<BlockProbe>,
+    ) -> Result<SelectedBlock, ExitReason> {
+        let (rip, block_limit) = key;
+        let epoch = self.epoch;
         if block_limit == MAX_BLOCK_INSTRUCTIONS {
             // A selection repeats only when a sibling sharing this cache
             // replaces an entry between the unlocked verification and the
@@ -3233,7 +3557,7 @@ impl DbtEngine {
             // translated. The miss is counted once across those repeats.
             let mut miss_counted = false;
             loop {
-                match probe_block(&self.block_cache, &rip, memory, epoch, stamp) {
+                match probe {
                     Some(BlockProbe::Hit {
                         code,
                         links,
@@ -3322,6 +3646,14 @@ impl DbtEngine {
                         }
                     }
                 }
+                probe = probe_with_hint(
+                    &self.block_cache,
+                    &rip,
+                    memory,
+                    epoch,
+                    stamp,
+                    self.selection_hints.slot(rip),
+                );
             }
         }
 
@@ -3427,18 +3759,23 @@ impl DbtEngine {
                     // Digest checks alone are not authority to execute bytes.
                     // Re-derive the ARM64 words from the verified guest source
                     // before the code reaches the executable cache.
-                    if let Err(error) =
-                        self.validate_cached_translation(&translation, start_rip, block_limit)
-                    {
-                        if let Some(cache) = self.persistent_cache.as_ref() {
-                            cache.record_validation_rejection();
+                    let words = match self.validate_cached_translation(
+                        &translation,
+                        start_rip,
+                        block_limit,
+                    ) {
+                        Ok(words) => words,
+                        Err(error) => {
+                            if let Some(cache) = self.persistent_cache.as_ref() {
+                                cache.record_validation_rejection();
+                            }
+                            return Err(self.reject_persistent_cache(error));
                         }
-                        return Err(self.reject_persistent_cache(error));
-                    }
-                    let native_bytes = translation.native().len() * 4;
+                    };
+                    let native_bytes = words.instructions().len() * 4;
                     let emitted = self
                         .jit
-                        .emit_block(translation.native())
+                        .emit_block(words.instructions())
                         .map_err(|_| ExitReason::JitCacheExhausted)?;
                     self.metrics.native_bytes_emitted += native_bytes;
                     let source = translation.into_source();
@@ -3471,6 +3808,13 @@ impl DbtEngine {
                 Ok(None) => {}
                 Err(error) => return Err(self.reject_persistent_cache(error)),
             }
+        }
+
+        if block_limit == MAX_BLOCK_INSTRUCTIONS
+            && let Some(hybrid) = &mut self.hybrid
+            && let Some(prepared) = hybrid.take(start_rip, memory)
+        {
+            return self.publish_prepared(start_rip, prepared);
         }
 
         // Decode the whole block first: lowering needs to know whether a later
@@ -3506,13 +3850,14 @@ impl DbtEngine {
             // SAFETY: allocated by `self.links` and not reachable elsewhere.
             Some(unsafe { &mut *links })
         };
-        let emitted_words = emit_translation_words(
+        let emitted_words = emit_translation_with_regions(
             asm,
             &mut self.fault_guard_scratch,
             insns,
             rip,
             block_limit,
             link_ref,
+            self.integer_regions,
         );
         if let Some(started) = codegen_started {
             self.profile.codegen_ns += started.elapsed().as_nanos();
@@ -3557,7 +3902,7 @@ impl DbtEngine {
         };
         // Once the bytes are published, their helper operands must stay live
         // through the code epoch, even if a later validation or cache step fails.
-        self.decoded_blocks.extend(helper_insns);
+        self.links.retain_operands(helper_insns);
         let emitted = emitted.map_err(|_| ExitReason::JitCacheExhausted)?;
         if let Some(started) = publish_started {
             self.profile.jit_publish_ns += started.elapsed().as_nanos();
@@ -3635,6 +3980,70 @@ mod tests {
 
     include!("dbt_parts/tests.rs");
     include!("dbt_parts/shared_tests.rs");
+
+    #[test]
+    fn dispatch_context_counts_rep_once_across_exact_block_boundaries() {
+        // REP STOSB; JMP next; NOP; JMP next; NOP; HLT.
+        let (mut engine, mut cpu, mut memory) =
+            fixture(&[0xf3, 0xaa, 0xeb, 0, 0x90, 0xeb, 0, 0x90, 0xf4]);
+        engine.set_block_linking(false);
+        memory
+            .map_region(SHARED_DATA, 32, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        cpu.set(Register::Rdi, SHARED_DATA);
+        cpu.set(Register::Rcx, 32);
+        let result = engine.run(&mut cpu, &mut memory, 36);
+        assert_eq!(result.exit_reason, ExitReason::StepLimitExceeded);
+        assert_eq!(result.instructions_executed, 36);
+        assert_eq!(engine.metrics.instructions_executed, 36);
+        assert_eq!(cpu.rip, ENTRY + 8);
+        assert_eq!(cpu.get(Register::Rdi), SHARED_DATA + 32);
+    }
+
+    #[test]
+    fn dispatch_context_clears_shared_retry_before_next_block() {
+        // Bulk REP STOSB; JMP next; INC eax; HLT.
+        let (mut engine, mut cpu, mut memory) = fixture(&[0xf3, 0xaa, 0xeb, 0, 0xff, 0xc0, 0xf4]);
+        engine.set_block_linking(false);
+        memory
+            .map_region(SHARED_DATA, 150, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        cpu.set(Register::Rdi, SHARED_DATA);
+        cpu.set(Register::Rcx, 150);
+        cpu.set(Register::Rax, 1);
+        let result = engine.run_slice(&mut cpu, GuestAccess::shared(&memory).unwrap(), 256);
+        assert_eq!(result.exit_reason, ExitReason::Halt);
+        assert_eq!(result.instructions_executed, 153);
+        assert_eq!(memory.read_u8(SHARED_DATA + 149).unwrap(), 1);
+        assert_eq!(cpu.get(Register::Rax), 2);
+    }
+
+    #[test]
+    fn shared_short_stos_counts_one_step_even_with_zero_count() {
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(
+                SHARED_CODE,
+                5,
+                MemoryPermissions::READ_EXECUTE,
+                &[0xf3, 0xaa, 0xf3, 0xaa, 0xf4],
+            )
+            .unwrap();
+        memory
+            .map_region(SHARED_DATA, 1, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let mut engine = DbtEngine::new(1 << 20).unwrap();
+        let mut cpu = CpuState::new(SHARED_CODE, 0);
+        cpu.set(Register::Rcx, 1);
+        cpu.set(Register::Rax, 0xab);
+        cpu.set(Register::Rdi, SHARED_DATA);
+        let result = engine.run_slice(&mut cpu, GuestAccess::shared(&memory).unwrap(), 100);
+        assert_eq!(result.exit_reason, ExitReason::Halt);
+        assert_eq!(result.instructions_executed, 3);
+        assert_eq!(engine.metrics.instructions_executed, 3);
+        assert_eq!(cpu.get(Register::Rdi), SHARED_DATA + 1);
+        assert_eq!(memory.read_u8(SHARED_DATA).unwrap(), 0xab);
+    }
 
     /// A sibling executes translations made by another engine, so its store
     /// test must know those blocks' code pages, not only the pages it

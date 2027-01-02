@@ -11,7 +11,7 @@ import UniformTypeIdentifiers
 struct LaunchAdvancedView: View {
     @Bindable var model: ProgramRunModel
     let executableURL: URL?
-    @State private var shaComputeError: String?
+    @ViewState private var shaComputeError: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -132,7 +132,8 @@ struct LaunchAdvancedView: View {
             Toggle("Present window", isOn: $model.advanced.presentWindow)
                 .disabled(model.graphicsBackend != .metal)
             Picker("Resolution preset", selection: resolutionBinding) {
-                Text("Not set").tag("")
+                Text("Default (720p) / Custom").tag("")
+                Text("720p").tag("720p")
                 Text("1080p").tag("1080p")
                 Text("1440p").tag("1440p")
             }
@@ -144,6 +145,9 @@ struct LaunchAdvancedView: View {
             .disabled(model.graphicsBackend != .metal || model.advanced.resolution != nil)
             Toggle("Fullscreen", isOn: $model.advanced.fullscreen)
                 .disabled(model.graphicsBackend != .metal || !model.advanced.presentWindow)
+            if model.graphicsBackend == .metal && model.advanced.presentWindow {
+                DisplayMemoryView(configuration: model.advanced)
+            }
             Text("Presentation options need the Metal graphics backend (CLI rule).")
                 .font(.caption).foregroundStyle(.secondary)
         }
@@ -286,9 +290,9 @@ struct LaunchProfilesRow: View {
     @Bindable var model: ProgramRunModel
     let store: LaunchProfileStore
     let executableURL: URL?
-    @State private var newName = ""
-    @State private var includeEnvValues = false
-    @State private var message: String?
+    @ViewState private var newName = ""
+    @ViewState private var includeEnvValues = false
+    @ViewState private var message: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {

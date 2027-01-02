@@ -98,7 +98,7 @@ fn v2_unpack(blob:&[u8])->Result<Vec<u8>,&'static str> {
     let unpacked=v2_usize(v2_u64(blob,16)?)?;
     if packed==0 || unpacked==0 || packed>V2_NATIVE_MAX || unpacked>V2_NATIVE_MAX {return Err("XBCH size limit");}
     let input=v2_span(blob,24,packed)?;
-    crate::zlib::decompress_zlib_exact(input,unpacked,V2_NATIVE_MAX).map_err(|_|"XBCH inflate failed")
+    inflate_cache::unpack(input, unpacked)
 }
 fn v2_fssm(blob:&[u8])->Result<Vec<NativeRecordCensus>,&'static str> {
     if blob.get(..4)!=Some(&b"FSSM"[..]) || v2_u32(blob,4)?!=0x101 {return Err("unsupported FSSM version");}
@@ -230,6 +230,48 @@ pub fn phoenix_v3_extract_numeric_programs(container: &[u8], expected: ShaderSta
 
 // PHOENIX_COMPUTE_BATCH_V8: independently authored bounded FSPX reader. The
 // ACCC part can carry this envelope rather than a DXIL/XDAT native record.
+// Preserve raw resource fields separately from XDAT: root and resource
+// kind numbers are format-specific. These records do not size constants.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FspxResource {
+    pub kind: u8,
+    pub root_kind: u8,
+    pub table_offset_dwords: u32,
+    pub lower_bound: u32,
+    pub descriptor_words: u8,
+    pub user_data: u8,
+    pub root_slot: u8,
+}
+
+fn fspx_resources(records: &[u8]) -> Result<Vec<FspxResource>, &'static str> {
+    let mut resources = Vec::new();
+    let mut chunks = records.chunks_exact(32);
+    for record in chunks.by_ref() {
+        match record[0] {
+            0x43 => return Ok(resources),
+            0x42 => continue,
+            0x41 => {}
+            _ => return Err("unknown FSPX metadata record"),
+        }
+        if resources.len() == 1024 {
+            return Err("FSPX resource census limit");
+        }
+        resources.push(FspxResource {
+            kind: record[4],
+            root_kind: record[5],
+            table_offset_dwords: v2_u32(record, 8)?,
+            lower_bound: v2_u32(record, 12)?,
+            descriptor_words: record[20],
+            user_data: record[21],
+            root_slot: record[22],
+        });
+    }
+    if !chunks.remainder().is_empty() {
+        return Err("truncated FSPX metadata record");
+    }
+    Ok(resources)
+}
+
 // Preserve threadgroup and register information without inventing a root ABI.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PhoenixV8Fspx {
@@ -238,6 +280,7 @@ pub struct PhoenixV8Fspx {
     pub wave32: bool,
     pub pgm_rsrc: [u32;2],
     pub metadata_bytes: usize,
+    pub resources: Result<Vec<FspxResource>, &'static str>,
 }
 pub fn phoenix_v8_extract_fspx(part: &[u8]) -> Result<PhoenixV8Fspx, &'static str> {
     if part.len()>MAX_CONTAINER_BYTES || part.get(..4)!=Some(&b"FSPX"[..]) || v2_u32(part,4)?!=1 {
@@ -275,7 +318,8 @@ pub fn phoenix_v8_extract_fspx(part: &[u8]) -> Result<PhoenixV8Fspx, &'static st
     let product=threads.iter().try_fold(1u32,|a,&b|a.checked_mul(b)).ok_or("FSPX group overflow")?;
     if threads.contains(&0) || product>1024 {return Err("FSPX invalid threadgroup");}
     Ok(PhoenixV8Fspx{code:code.to_vec(),threads,wave32:w(18)&16!=0,
-        pgm_rsrc:[v2_u32(regs,20)?,v2_u32(regs,24)?],metadata_bytes:meta.len()})
+        pgm_rsrc:[v2_u32(regs,20)?,v2_u32(regs,24)?],metadata_bytes:meta.len(),
+        resources:fspx_resources(&meta[24..])})
 }
 
 /// Read-only native decode and compute-lowering evidence. Do not expose guest
@@ -319,7 +363,13 @@ pub fn phoenix_v8_probe_native(container:&[u8], stage:ShaderStage, lower_compute
         if let Ok(c)=DxbcContainer::parse(container) {
             if let Some(p)=c.part(b"ACCC") {
                 match phoenix_v8_extract_fspx(p) {
-                    Ok(p)=>{eprintln!("[PHOENIX-V8-FSPX] group={:?} wave32={} rsrc={:x?} metadata_bytes={}",p.threads,p.wave32,p.pgm_rsrc,p.metadata_bytes);inspect(&p.code,Some(p.wave32),"FSPX");},
+                    Ok(p)=>{
+                        eprintln!("[PHOENIX-V8-FSPX] group={:?} wave32={} rsrc={:x?} metadata_bytes={} resource_count={:?} first_resources={:?}",
+                            p.threads,p.wave32,p.pgm_rsrc,p.metadata_bytes,
+                            p.resources.as_ref().map(Vec::len),
+                            p.resources.as_ref().map(|r| &r[..r.len().min(8)]));
+                        inspect(&p.code,Some(p.wave32),"FSPX");
+                    },
                     Err(e)=>eprintln!("[PHOENIX-V8-FSPX] rejected={e}"),
                 }
                 return;
@@ -341,6 +391,27 @@ pub fn phoenix_v8_probe_native(container:&[u8], stage:ShaderStage, lower_compute
 #[cfg(test)]
 mod phoenix_v8_fspx_tests {
     use super::*;
+    #[test]
+    fn resource_records_preserve_raw_fields_and_reject_partial_results() {
+        let mut p = fixture();
+        p.resize(216, 0);
+        p[12..16].copy_from_slice(&216u32.to_le_bytes());
+        p[56..60].copy_from_slice(&120u32.to_le_bytes());
+        p[120] = 0x42;
+        p[152] = 0x41;
+        p[156..158].copy_from_slice(&[3, 3]);
+        p[160..168].copy_from_slice(&[8, 1, 0, 0, 7, 0, 0, 0]);
+        p[172..175].copy_from_slice(&[8, 5, 2]);
+        p[184] = 0x43;
+        assert_eq!(phoenix_v8_extract_fspx(&p).unwrap().resources.unwrap(), vec![FspxResource {
+            kind: 3, root_kind: 3, table_offset_dwords: 264, lower_bound: 7,
+            descriptor_words: 8, user_data: 5, root_slot: 2,
+        }]);
+        assert!(fspx_resources(&p[120..215]).is_err());
+        p[184] = 0xff;
+        assert!(phoenix_v8_extract_fspx(&p).unwrap().resources.is_err());
+        assert!(fspx_resources(&[0x41; 32 * 1025]).is_err());
+    }
     fn fixture()->Vec<u8>{
         let mut p=vec![0u8;120];p[..4].copy_from_slice(b"FSPX");
         for (o,v) in [(4,1u32),(8,3),(12,120),(16,0),(20,64),(24,28),(32,6),(36,92),(40,4),(48,7),(52,96),(56,24),(76,1|(1<<16)),(80,1|(16<<16)),(92,0xbf810000),(104,1)] {

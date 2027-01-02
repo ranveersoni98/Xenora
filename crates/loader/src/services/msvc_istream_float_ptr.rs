@@ -9,6 +9,7 @@ use crate::cpu::ExitReason;
 use crate::memory::GuestMemory;
 use crate::services::msvc_ios_lifecycle::{BASIC_IOS_LAST_FIELD, field};
 
+#[cfg(test)]
 const ISTREAM_IOS: u64 = 24;
 
 const IOS_STATE_OFFSET: u64 = 16;
@@ -20,8 +21,7 @@ const EOFBIT: u32 = 1;
 const FAILBIT: u32 = 2;
 const SKIPWS: u32 = 0x0001;
 
-const STREAMBUF_GNEXT_PTR: u64 = 40;
-const STREAMBUF_GCOUNT_PTR: u64 = 56;
+use super::msvc_streambuf::{IGCOUNT as STREAMBUF_GCOUNT_PTR, IGNEXT as STREAMBUF_GNEXT_PTR};
 
 #[derive(Clone, Copy)]
 enum ExtractKind {
@@ -103,7 +103,7 @@ fn extract_value(
     out_ptr: u64,
     kind: ExtractKind,
 ) -> Result<u64, ExitReason> {
-    let ios = field(istream, ISTREAM_IOS)?;
+    let ios = super::msvc_ios_lifecycle::input_ios(memory, istream)?;
     memory
         .read_u64(field(ios, BASIC_IOS_LAST_FIELD)?)
         .map_err(ExitReason::MemoryFault)?;
@@ -364,6 +364,8 @@ mod tests {
             .map_region(base, 0x4000, crate::memory::MemoryPermissions::READ_WRITE)
             .expect("map");
         let istream = base;
+        memory.write_u64(istream, base + 0x800).unwrap();
+        memory.write_u32(base + 0x804, 24).unwrap();
         let ios = istream + ISTREAM_IOS;
         let rdbuf = base + 0x1000;
         let gnext_ptr = base + 0x1200;

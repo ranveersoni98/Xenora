@@ -1,3 +1,13 @@
+// Local to one synchronous list or cooperative step. Only shared-borrow
+// root bindings can carry a proof forward, and changing the signature
+// ends it. Heap and slot are decoded anew, including for guest aliases.
+#[derive(Default)]
+struct TableValidation {
+    last: Option<(u32, u32, usize)>,
+    #[cfg(test)]
+    scans: usize,
+}
+
 impl GraphicsContext {
     /// Apply the command recorded at `command_index` in `list` without
     /// cloning the `GraphicsCommand` for the variants handled here.
@@ -10,19 +20,15 @@ impl GraphicsContext {
     /// `self.command_lists`, that borrow ends, and the (moved, unchanged)
     /// arm body runs on the owned payload — the same borrow split the
     /// callers' clone bought, without copying the whole command enum.
-    /// Every other variant keeps the historical clone-and-apply path in
-    /// `phoenix_v36_apply_command`: memory waits/writes, clears, copies
-    /// and resolves (their bodies interleave `ctx`, `self` and live
-    /// guest-memory access), root-signature/table binds, every draw,
-    /// and the `Vec`-carrying variants (`DrawAbiGeometry`,
-    /// `SetDescriptorHeaps`, `SetGraphicsRoot32BitConstants`), whose
-    /// clone allocates and is left exactly as it was.
+    /// Root bindings borrow the command directly. Remaining variants
+    /// use the owned clone path for mutable access to the context.
     fn phoenix_v36_apply_command_at(
         &mut self,
         ctx: &mut PhoenixV36ExecCtx<'_>,
         st: &mut PhoenixV36ExecState,
         list: GraphicsHandle,
         command_index: usize,
+        validation: &mut TableValidation,
     ) -> Result<bool, GraphicsError> {
         // Cached: a per-command `var_os` locks the process environment and
         // allocates on every command. The census is a launch-time
@@ -40,6 +46,7 @@ impl GraphicsContext {
             }
         }
         enum CopyPayload {
+            BindingApplied,
             SetProvisionedDxilPipeline {
                 id: u32,
             },
@@ -131,6 +138,13 @@ impl GraphicsContext {
             let commands = &self.command_lists.get(&list).unwrap().commands;
             let cmd = &commands[command_index];
             let payload = match cmd {
+                GraphicsCommand::SetDescriptorHeaps { .. }
+                | GraphicsCommand::SetGraphicsRootSignature { .. }
+                | GraphicsCommand::SetGraphicsRootDescriptorTable { .. }
+                | GraphicsCommand::SetGraphicsRoot32BitConstants { .. } => {
+                    self.apply_root_binding(ctx, st, cmd, validation)?;
+                    Some(CopyPayload::BindingApplied)
+                }
                 GraphicsCommand::SetProvisionedDxilPipeline { id } => {
                     Some(CopyPayload::SetProvisionedDxilPipeline { id: *id })
                 }
@@ -259,11 +273,15 @@ impl GraphicsContext {
                 }),
                 _ => None,
             };
+            if !matches!(&payload, Some(CopyPayload::BindingApplied)) {
+                validation.last = None;
+            }
             let cloned_command = payload.is_none().then(|| cmd.clone());
             (commands.len(), payload, cloned_command)
         };
         if let Some(payload) = payload {
             match payload {
+                CopyPayload::BindingApplied => {}
                 CopyPayload::SetProvisionedDxilPipeline { id } => {
                     st.dxil_id = Some(id);
                 }

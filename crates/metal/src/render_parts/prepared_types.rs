@@ -20,6 +20,9 @@ pub enum PreparedRenderTargetFormat {
     /// DXGI 87: linear values, BGRA channel order.
     Bgra8Unorm,
     Rgba16Float,
+    Rg16Float,
+    Rg8Unorm,
+    R16Float,
     R8Unorm,
     /// `DXGI_FORMAT_A8_UNORM`: one channel, and D3D12 render-target writes
     /// land in **alpha**. Metal's `A8Unorm` has the identical layout, so the
@@ -38,6 +41,7 @@ impl PreparedRenderTargetFormat {
     pub const fn phoenix_v366_bpp(self) -> usize {
         match self {
             Self::Rgba16Float => 8,
+            Self::Rg8Unorm | Self::R16Float => 2,
             Self::R8Unorm | Self::A8Unorm => 1,
             _ => 4,
         }
@@ -52,6 +56,9 @@ impl PreparedRenderTargetFormat {
             28 => Some(Self::Rgba8Unorm),
             87 => Some(Self::Bgra8Unorm),
             10 => Some(Self::Rgba16Float),
+            34 => Some(Self::Rg16Float),
+            49 => Some(Self::Rg8Unorm),
+            54 => Some(Self::R16Float),
             61 => Some(Self::R8Unorm),
             65 => Some(Self::A8Unorm),
             29 => Some(Self::Rgba8Srgb),
@@ -73,6 +80,9 @@ impl PreparedRenderTargetFormat {
             Self::Rgba8Unorm => MTLPixelFormat::RGBA8Unorm,
             Self::Bgra8Unorm => MTLPixelFormat::BGRA8Unorm,
             Self::Rgba16Float => MTLPixelFormat::RGBA16Float,
+            Self::Rg16Float => MTLPixelFormat::RG16Float,
+            Self::Rg8Unorm => MTLPixelFormat::RG8Unorm,
+            Self::R16Float => MTLPixelFormat::R16Float,
             Self::R8Unorm => MTLPixelFormat::R8Unorm,
             Self::A8Unorm => MTLPixelFormat::A8Unorm,
             Self::Rgba8Srgb => MTLPixelFormat::RGBA8Unorm_sRGB,

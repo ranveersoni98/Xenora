@@ -115,6 +115,7 @@ const SUPPORTED_RESOURCE_FLAGS: u32 = 0x1 | 0x4 | 0x8 | 0x20;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct SurfaceLayout {
     dim: u32,
+    display_microtile: bool,
     swizzle: xenora_texture::SwizzleMode,
     width: u64,
     height: u32,
@@ -295,10 +296,7 @@ fn phoenix_v37_full_2d_linear_mode(d: &[u8; 56]) -> Option<u32> {
         || (q(16) == 1 && w(24) == 1)
         || h(28) != 1
         || h(30) > 15
-        || !matches!(
-            w(32),
-            2 | 10 | 28 | 29 | 30 | 41 | 42 | 43 | 49 | 54 | 56 | 61 | 65 | 87 | 91
-        )
+        || surface_element_bytes(w(32)).is_none()
         || w(36) != 1
         || w(40) != 0
         || w(48) != 0x300000
@@ -308,6 +306,19 @@ fn phoenix_v37_full_2d_linear_mode(d: &[u8; 56]) -> Option<u32> {
         return None;
     }
     Some(0x100)
+}
+
+// Uncompressed, power-of-two texel sizes supported by the address computer.
+// A byte layout does not establish shader or render-target support.
+fn surface_element_bytes(format: u32) -> Option<u64> {
+    match format {
+        2..=4 => Some(16),
+        10..=14 | 16..=18 => Some(8),
+        24..=26 | 28..=32 | 34..=38 | 41..=43 | 67 | 87 | 91 => Some(4),
+        49..=52 | 54 | 56..=59 => Some(2),
+        61..=65 => Some(1),
+        _ => None,
+    }
 }
 
 pub(super) fn phoenix_v4_surface_mode(d: &[u8; 56]) -> Option<u32> {
@@ -332,6 +343,13 @@ pub(super) fn phoenix_v4_surface_mode(d: &[u8; 56]) -> Option<u32> {
     let w = |o: usize| u32::from_le_bytes(d[o..o + 4].try_into().unwrap());
     let q = |o: usize| u64::from_le_bytes(d[o..o + 8].try_into().unwrap());
     let h = |o: usize| u16::from_le_bytes(d[o..o + 2].try_into().unwrap());
+    if w(0) == 3 && matches!(w(32), 2 | 56) && w(48) == 0x300000
+        && (1..=16384).contains(&q(16)) && (1..=16384).contains(&w(24))
+        && h(28) == 1 && h(30) == 1 && w(36) == 1 && w(40) == 0
+        && matches!((w(44), q(8)), (0x105, 0 | 4096))
+    {
+        return Some(w(44));
+    }
     // PHOENIX_NATIVE_BATCH_V10: a singleton 3D texture has exactly one
     // texel and one subresource. Reuse the experimental standard tile model
     // only for this degenerate volume, not general 3D swizzling.
@@ -340,7 +358,8 @@ pub(super) fn phoenix_v4_surface_mode(d: &[u8; 56]) -> Option<u32> {
         || w(24) != 1
         || h(28) != 1
         || h(30) != 1
-        || !matches!(w(32), 28 | 29 | 30 | 41 | 42 | 43 | 87 | 91)
+        || !(matches!(w(32), 28 | 29 | 30 | 41 | 42 | 43 | 87 | 91)
+            || (w(0) == 3 && surface_element_bytes(w(32)).is_some()))
         || w(36) != 1
         || w(40) != 0
         || w(48) != 0x300000
@@ -348,6 +367,7 @@ pub(super) fn phoenix_v4_surface_mode(d: &[u8; 56]) -> Option<u32> {
         return None;
     }
     match (w(44), q(8)) {
+        (0x100 | 0x101, 0 | 256 | 65536) if w(0) == 3 => Some(w(44)),
         // Default follows the existing standard 4 KiB sampled-texture policy.
         (0 | 0x105, 0 | 4096) => Some(0x105),
         (0 | 0x109, 65536) | (0x109, 0) => Some(0x109),
@@ -393,6 +413,32 @@ fn phoenix_v36_linear_2d_mode(d: &[u8; 56]) -> Option<u32> {
         return None;
     }
     Some(0x100)
+}
+
+/// Match explicit linear color attachments separately from sampled textures:
+/// each row is padded to 256 bytes and the allocation to 64 KiB.
+pub(super) fn linear_attachment_allocation(d: &[u8; 56]) -> Option<(u64, u64)> {
+    let w = |o: usize| u32::from_le_bytes(d[o..o + 4].try_into().unwrap());
+    if w(44) != 0x100 || !matches!(w(48), 0x300001 | 0x300004 | 0x300005)
+        || w(0) != 3 || w(28) != 0x10001
+    {
+        return None;
+    }
+    let (layout, _) = parse_with_policy(d, true).ok()?;
+    Some((layout.total_bytes, layout.alignment))
+}
+
+/// Sparse typed descriptors carry no mip range or swizzle. Only record a
+/// whole, single-level surface; the byte span includes all row/tile padding.
+pub(super) fn typed_2d_metadata_allocation(d: &[u8; 56]) -> Option<(u64, u64)> {
+    if !matches!(u32::from_le_bytes(d[32..36].try_into().ok()?), 2 | 56)
+        || d[48..52] != 0x300000u32.to_le_bytes()
+    {
+        return None;
+    }
+    let (layout, _) = parse_with_policy(d, true).ok()?;
+    (layout.dim == 3 && layout.layers == 1 && layout.mips == 1)
+        .then_some((layout.total_bytes, layout.alignment))
 }
 
 pub(super) fn phoenix_v4_surface_allocation(d: &[u8; 56]) -> Option<(u64, u64)> {
@@ -442,7 +488,24 @@ fn parse_with_policy(d: &[u8; 56], experimental: bool) -> Result<(SurfaceLayout,
     if u32::from(mips) > full_mips {
         return Err(INVALID);
     }
-    let experimental_mode = if experimental {
+    // Public GFX10 SW_256_D has standard tile extents. For 4-byte
+    // elements Navi1x and RB+ disagree on X2/Y2: admit only the common
+    // region until the guest variant has been established.
+    let display_microtile = experimental && dim == 3 && w(44) == 0x102
+        && layers == 1 && raw_mips == 1 && matches!(q(8), 0 | 256 | 65536)
+        && matches!(w(48), 0x300004 | 0x300000)
+        && (surface_element_bytes(w(32)) != Some(4) || (width <= 4 && height <= 4));
+    // Explicit linear attachments use the ordinary row pitch, but the
+    // allocation service reserves whole 64 KiB pages. Keep this separate
+    // from sampled surface suggestions so allocation policy stays intact.
+    let linear_attachment = experimental && dim == 3 && w(44) == 0x100
+        && layers == 1 && raw_mips == 1 && matches!(q(8), 0 | 65536)
+        && matches!(w(48), 0x300001 | 0x300004 | 0x300005);
+    let experimental_mode = if linear_attachment {
+        Some(0x100)
+    } else if display_microtile {
+        Some(0x101)
+    } else if experimental {
         phoenix_v4_surface_mode(d)
     } else {
         None
@@ -467,12 +530,13 @@ fn parse_with_policy(d: &[u8; 56], experimental: bool) -> Result<(SurfaceLayout,
         28 | 29 | 30 | 41 | 42 | 43 | 87 | 91 => 4,
         49 | 54 | 56 => 2,
         61 | 65 => 1,
+        _ if experimental && dim == 3 => surface_element_bytes(w(32)).ok_or(UNSUPPORTED)?,
         _ => return Err(UNSUPPORTED),
     };
     let base = SurfaceComputer::new(width, height, element, swizzle).ok_or(INVALID)?;
     let pitch = base.pitch_bytes;
     let phoenix_v22 = experimental && phoenix_v22_1d_mode(d).is_some();
-    let alignment = if phoenix_v22 { 65536 } else { base.alignment };
+    let alignment = if phoenix_v22 || linear_attachment { 65536 } else { base.alignment };
     if q(8) != 0 && q(8) != alignment && q(8) != 65536 && !(phoenix_v22 && q(8) == 4096) {
         return Err(UNSUPPORTED);
     }
@@ -483,13 +547,14 @@ fn parse_with_policy(d: &[u8; 56], experimental: bool) -> Result<(SurfaceLayout,
         let level = SurfaceComputer::new(mw, mh, element, swizzle).ok_or(INVALID)?;
         layer_bytes = layer_bytes.checked_add(level.size()).ok_or(INVALID)?;
     }
-    if phoenix_v22 {
+    if phoenix_v22 || linear_attachment {
         layer_bytes = layer_bytes.checked_add(alignment - 1).ok_or(INVALID)? & !(alignment - 1);
     }
     let total_bytes = layer_bytes.checked_mul(u64::from(layers)).ok_or(INVALID)?;
     Ok((
         SurfaceLayout {
             dim,
+            display_microtile,
             swizzle,
             width,
             height,
@@ -501,7 +566,7 @@ fn parse_with_policy(d: &[u8; 56], experimental: bool) -> Result<(SurfaceLayout,
             layer_bytes,
             total_bytes,
         },
-        canonical_layout,
+        if display_microtile { 0x102 } else { canonical_layout },
     ))
 }
 
@@ -550,6 +615,28 @@ pub(super) fn experimental_r8_allocation(d: &[u8; 56]) -> Option<(u64, u64)> {
 }
 
 impl SurfaceLayout {
+    fn surface_offset(self, surface: &SurfaceComputer, x: u64, y: u64) -> Option<u64> {
+        if !self.display_microtile {
+            return surface.texel(x, y);
+        }
+        // GFX10_SW_256_D_PATINFO selects NIBBLE01 rows 5, 1, 2/39, 6, 7.
+        if x >= self.width || y >= u64::from(self.height) {
+            return None;
+        }
+        let (tw, th) = surface.layout.tile_extent_elements();
+        let tile = (y / th as u64) * self.width.div_ceil(tw as u64) + x / tw as u64;
+        let byte = match self.element {
+            1 => (x & 7) | ((y & 2) << 2) | ((y & 1) << 4) | ((y & 4) << 3)
+                | ((x & 8) << 3) | ((y & 8) << 4),
+            2 => ((x & 7) << 1) | ((y & 7) << 4) | ((x & 8) << 4),
+            4 => (x << 2) | (y << 4),
+            8 => ((x & 1) << 3) | ((y & 1) << 4) | ((x & 6) << 4) | ((y & 2) << 6),
+            16 => ((x & 1) << 4) | ((y & 1) << 5) | ((x & 2) << 5) | ((y & 2) << 6),
+            _ => return None,
+        };
+        Some(tile * 256 + byte)
+    }
+
     fn mip_layout(self, mip: u32) -> Option<(u64, u64, u32)> {
         if mip >= u32::from(self.mips) {
             return None;
@@ -590,7 +677,7 @@ impl SurfaceLayout {
             return None;
         }
         let surface = SurfaceComputer::new(mw, mh, self.element, self.swizzle)?;
-        let in_mip = surface.texel(x, y)?;
+        let in_mip = self.surface_offset(&surface, x, y)?;
         let slice_off = slice.checked_mul(self.layer_bytes)?;
         slice_off.checked_add(mip_off)?.checked_add(in_mip)
     }
@@ -665,6 +752,7 @@ impl SurfaceLayout {
         w(&mut b, p + 0x2c, u32::from(self.mips));
         let swizzle_word = match self.swizzle {
             xenora_texture::SwizzleMode::Linear => 0,
+            xenora_texture::SwizzleMode::Micro256BS if self.display_microtile => 2,
             xenora_texture::SwizzleMode::Micro256BS => 1,
             xenora_texture::SwizzleMode::Block4KBS => 5,
             xenora_texture::SwizzleMode::Block64KBS => 9,
@@ -800,7 +888,8 @@ fn phoenix_v7_copy_surface(
     let e = layout.element as usize;
     for y in 0..u64::from(height) {
         for x in 0..width {
-            let t = usize::try_from(surface.texel(x, y).ok_or(INVALID)?).map_err(|_| INVALID)?;
+            let t = usize::try_from(layout.surface_offset(&surface, x, y).ok_or(INVALID)?)
+                .map_err(|_| INVALID)?;
             let l = usize::try_from(y * row + x * layout.element).map_err(|_| INVALID)?;
             if t.checked_add(e).is_none_or(|v| v > tn) || l.checked_add(e).is_none_or(|v| v > ln) {
                 return Err(INVALID);
@@ -1084,7 +1173,7 @@ pub(super) fn register(registry: &mut ImportRegistry) {
             let parsed = parse_with_policy(
                 &d, experimental_xg_enabled()
             );
-            if std::env::var_os("XENORA_XG_TRACE").is_some() {
+            if parsed.is_err() || std::env::var_os("XENORA_XG_TRACE").is_some() {
                 let w = |o: usize| u32::from_le_bytes(d[o..o + 4].try_into().unwrap());
                 let q = |o: usize| u64::from_le_bytes(d[o..o + 8].try_into().unwrap());
                 let h = |o: usize| u16::from_le_bytes(d[o..o + 2].try_into().unwrap());
@@ -1139,6 +1228,176 @@ mod tests {
         d[44..48].copy_from_slice(&0x100u32.to_le_bytes());
         d
     }
+    #[test]
+    fn linear_attachment_copy_keeps_allocation_and_padding() {
+        let mut d = desc();
+        d[0] = 3;
+        d[16] = 1;
+        d[32] = 2;
+        let mut m = crate::memory::GuestMemory::new();
+        m.map_region(0x10000, 0x11000, crate::memory::MemoryPermissions::READ_WRITE).unwrap();
+        let src: Vec<u8> = (1..=16).collect();
+        m.write_bytes(0x20000, &src).unwrap();
+        for flags in [0x300001u32, 0x300004, 0x300005] {
+            d[48..52].copy_from_slice(&flags.to_le_bytes());
+            assert!(parse(&d).is_err());
+            let (layout, mode) = parse_with_policy(&d, true).unwrap();
+            assert_eq!((mode, layout.pitch, layout.alignment, layout.total_bytes),
+                       (0x100, 256, 65536, 65536));
+            m.write_bytes(0x10000, &[0xee; 256]).unwrap();
+            phoenix_v7_copy_surface(layout, &mut m, 0x10000, 0x20000, 0, 0, 16, 16, true).unwrap();
+            let mut row = [0; 256];
+            m.read_bytes(0x10000, &mut row).unwrap();
+            assert_eq!(&row[..16], &src);
+            assert_eq!(&row[16..], &[0xee; 240]);
+        }
+        for (offset, value) in [(36, 2u32), (48, 0x300002), (28, 0x10002), (44, 0x106)] {
+            let mut bad = d;
+            bad[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+            assert!(parse_with_policy(&bad, true).is_err());
+        }
+    }
+
+    #[test]
+    fn experimental_2d_format_and_layout_matrix() {
+        let mut d = desc();
+        d[0] = 3;
+        d[16] = 1;
+        d[48..52].copy_from_slice(&0x300000u32.to_le_bytes());
+        for (bytes, formats) in [
+            (1, &[61u8, 62, 63, 64, 65][..]),
+            (2, &[49, 50, 51, 52, 54, 56, 57, 58, 59]),
+            (4, &[24, 25, 26, 28, 29, 30, 31, 32, 34, 35, 36, 37, 38, 41, 42, 43, 67, 87, 91]),
+            (8, &[10, 11, 12, 13, 14, 16, 17, 18]),
+            (16, &[2, 3, 4]),
+        ] {
+            for &fmt in formats {
+                d[32] = fmt;
+                for (mode, size) in [(0x100u32, 256), (0x101, 256), (0x102, 256),
+                                     (0x105, 4096), (0x109, 65536)] {
+                    d[44..48].copy_from_slice(&mode.to_le_bytes());
+                    let (layout, actual) = parse_with_policy(&d, true).unwrap();
+                    assert_eq!((actual, layout.element, layout.total_bytes), (mode, bytes, size));
+                    assert_eq!(layout.texel(0, 0, 0, 0, 0, 0), Some(0));
+                    assert!(parse(&d).is_err());
+                }
+            }
+        }
+        for fmt in [0, 1, 6, 40, 55, 71, 255] {
+            d[32] = fmt;
+            assert!(parse_with_policy(&d, true).is_err());
+        }
+    }
+
+    #[test]
+    fn display_microtiles_cover_each_byte_once() {
+        let mut d = desc();
+        d[0] = 3;
+        d[44..48].copy_from_slice(&0x102u32.to_le_bytes());
+        d[48..52].copy_from_slice(&0x300004u32.to_le_bytes());
+        for (fmt, w, h, x, y, expected) in [
+            (61, 16, 16, 8, 2, 72),
+            (54, 16, 8, 8, 1, 144),
+            (28, 4, 4, 3, 2, 44),
+            (10, 8, 4, 4, 2, 192),
+            (2, 4, 4, 2, 1, 96),
+        ] {
+            d[32] = fmt;
+            d[16] = w;
+            d[24] = h;
+            let (layout, _) = parse_with_policy(&d, true).unwrap();
+            assert_eq!(layout.texel(0, 0, x, y, 0, 0), Some(expected));
+            let mut seen = [false; 256];
+            for row in 0..u64::from(h) {
+                for col in 0..u64::from(w) {
+                    let offset = layout.texel(0, 0, col, row, 0, 0).unwrap();
+                    for i in offset..offset + layout.element {
+                        assert!(!std::mem::replace(&mut seen[i as usize], true));
+                    }
+                }
+            }
+            if fmt == 28 {
+                d[16] = 5;
+                assert!(parse_with_policy(&d, true).is_err());
+            } else {
+                assert!(seen.iter().all(|&v| v));
+                d[16] = w + 1;
+                let (next, _) = parse_with_policy(&d, true).unwrap();
+                assert_eq!(next.texel(0, 0, u64::from(w), 0, 0, 0), Some(256));
+            }
+        }
+    }
+
+    #[test]
+    fn typed_metadata_bounds_include_padding_and_exclude_extra_levels() {
+        for (format, pitch) in [(56, 256), (2, 1280)] {
+            let mut d = desc();
+            d[0] = 3;
+            d[24] = 3;
+            d[32] = format;
+            d[48..52].copy_from_slice(&0x300000u32.to_le_bytes());
+            assert_eq!(typed_2d_metadata_allocation(&d), Some((pitch * 3, 256)));
+            d[44] = 5;
+            let tiles = if format == 2 { 5 } else { 2 };
+            assert_eq!(typed_2d_metadata_allocation(&d), Some((tiles * 4096, 4096)));
+            d[44] = 0xff;
+            assert_eq!(typed_2d_metadata_allocation(&d), None);
+            d[44] = 0;
+            for (layers, levels) in [(1, 0), (1, 2), (2, 1)] {
+                d[28] = layers;
+                d[30] = levels;
+                assert_eq!(typed_2d_metadata_allocation(&d), None);
+            }
+        }
+    }
+
+    #[test]
+    fn sampled_rgba32f_singleton_uses_first_texel_only() {
+        let mut d = desc();
+        for (offset, value) in [(0, 3u32), (16, 1), (32, 2), (48, 0x300000)] {
+            d[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        for mode in [0u32, 0x100, 0x101, 0x102, 0x105, 0x109] {
+            d[44..48].copy_from_slice(&mode.to_le_bytes());
+            assert!(parse(&d).is_err());
+            let (layout, _) = parse_with_policy(&d, true).unwrap();
+            assert_eq!(layout.element, 16);
+            assert_eq!(layout.texel(0, 0, 0, 0, 0, 0), Some(0));
+            assert_eq!(layout.texel(0, 0, 1, 0, 0, 0), None);
+        }
+        d[16] = 2;
+        assert!(parse_with_policy(&d, true).is_err());
+    }
+
+    #[test]
+    fn display_rgba32f_copy_matches_microtile_and_preserves_padding() {
+        let mut d = desc();
+        for (offset, value) in [(0, 3u32), (16, 2), (24, 2), (32, 2), (44, 0x102), (48, 0x300004)] {
+            d[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        assert_eq!(parse(&d), Err(UNSUPPORTED));
+        let (layout, mode) = parse_with_policy(&d, true).unwrap();
+        assert_eq!((mode, layout.total_bytes), (0x102, 256));
+        let mut m = crate::memory::GuestMemory::new();
+        m.map_region(0x1000, 4096, crate::memory::MemoryPermissions::READ_WRITE).unwrap();
+        m.write_bytes(0x1000, &[0xee; 256]).unwrap();
+        let src: Vec<u8> = (0..64).collect();
+        m.write_bytes(0x1200, &src).unwrap();
+        phoenix_v7_copy_surface(layout, &mut m, 0x1000, 0x1200, 0, 0, 32, 64, true).unwrap();
+        let mut tile = [0; 256];
+        m.read_bytes(0x1000, &mut tile).unwrap();
+        assert_eq!(&tile[..64], &src);
+        assert_eq!(&tile[64..], &[0xee; 192]);
+        d[16] = 5;
+        d[24] = 5;
+        let (layout, _) = parse_with_policy(&d, true).unwrap();
+        for (x, y, offset) in [(2, 0, 64), (0, 2, 128), (3, 3, 240), (4, 0, 256), (0, 4, 512)] {
+            assert_eq!(layout.texel(0, 0, x, y, 0, 0), Some(offset));
+        }
+        d[36] = 2;
+        assert!(parse_with_policy(&d, true).is_err());
+    }
+
     #[test]
     fn phoenix_v36_linear_admits_wave34_2d_shapes() {
         // Measured wave-34 rejects: dim=3, layout 0x100, flags 0x300000,
@@ -1381,6 +1640,7 @@ mod tests {
             Ok((
                 SurfaceLayout {
                     dim: 2,
+                    display_microtile: false,
                     swizzle: xenora_texture::SwizzleMode::Linear,
                     width: 65,
                     height: 1,

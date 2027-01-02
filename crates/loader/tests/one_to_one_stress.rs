@@ -31,7 +31,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use xenora_loader::cpu::{CpuState, ExitReason, Register};
 use xenora_loader::dbt::DbtEngine;
 use xenora_loader::imports::ImportRegistry;
@@ -572,7 +572,16 @@ fn latch_all_cores_environment() {
 #[test]
 fn one_to_one_threads_hand_off_through_objects_and_words() {
     latch_all_cores_environment();
+    let started = Instant::now();
     let run = run_with("main_stress").halted();
+    let elapsed = started.elapsed();
+    // The supervisor only fires at 120 s; a stalled wave barrier used to sit
+    // just under it. The ring finishes far sooner, so this catches a return of
+    // the barrier stall without waiting for the supervisor.
+    assert!(
+        elapsed < Duration::from_secs(30),
+        "the all-cores run took {elapsed:?}, so a wave barrier stalled again"
+    );
     assert!(
         run.parallel > 0,
         "the all-cores scheduler never overlapped two slices, so the handoff contention was not exercised"

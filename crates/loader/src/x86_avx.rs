@@ -9,22 +9,38 @@
 //! otherwise. Every instruction is all-or-nothing.
 
 use crate::cpu::{CpuState, ExitReason, Mxcsr, RFlags};
-use crate::memory::{GuestMemory, MemoryError};
+use crate::memory::MemoryError;
 use crate::x86_decode::{Encoding, Insn, RmOperand, Vex};
 use crate::x86_exec::{
-    address, canonical_access, read_mem, read_reg, rm_operand, write_mem, write_reg,
+    ExecMemory, address, canonical_access, read_mem, read_reg, rm_operand, write_mem, write_reg,
 };
 use crate::x86_float;
 use crate::x86_simd::{
     aes, carryless_multiply_selected, controlled, execute_legacy, insert_general, lane,
     lane_immediate, packed, select, shift_by, widen_pair,
 };
-use crate::x86_table::{FORMS, Op};
+use crate::x86_table::{FORMS, Op, lane_binary_rule};
 
 /// The low and high halves of a 256-bit vector.
 type Vector = [u128; 2];
 
 const LOW: u128 = u64::MAX as u128;
+
+/// Gathers can update the destination and mask before a later lane faults.
+#[inline]
+pub(crate) fn is_gather(op: Op) -> bool {
+    matches!(
+        op,
+        Op::Gatherdd
+            | Op::Gatherdq
+            | Op::Gatherqd
+            | Op::Gatherqq
+            | Op::Gatherdps
+            | Op::Gatherqps
+            | Op::Gatherdpd
+            | Op::Gatherqpd
+    )
+}
 
 fn read_ymm(cpu: &CpuState, index: u8) -> Vector {
     let index = usize::from(index);
@@ -52,7 +68,7 @@ fn vector_address(cpu: &CpuState, insn: &Insn) -> Result<Option<u64>, ExitReason
 }
 
 /// `size` bytes of memory, zero-extended.
-fn read_bytes(memory: &mut GuestMemory, address: u64, size: u8) -> Result<Vector, ExitReason> {
+fn read_bytes<M: ExecMemory>(memory: &mut M, address: u64, size: u8) -> Result<Vector, ExitReason> {
     if !canonical_access(address, size) {
         return Err(ExitReason::GeneralProtection);
     }
@@ -64,8 +80,8 @@ fn read_bytes(memory: &mut GuestMemory, address: u64, size: u8) -> Result<Vector
     Ok([halves[0], halves[1]].map(u128::from_le_bytes))
 }
 
-fn write_bytes(
-    memory: &mut GuestMemory,
+fn write_bytes<M: ExecMemory>(
+    memory: &mut M,
     address: u64,
     size: u8,
     value: Vector,
@@ -82,9 +98,9 @@ fn write_bytes(
 }
 
 /// The register or memory named by ModRM `rm`.
-fn read_source(
+fn read_source<M: ExecMemory>(
     cpu: &CpuState,
-    memory: &mut GuestMemory,
+    memory: &mut M,
     insn: &Insn,
 ) -> Result<Vector, ExitReason> {
     match (vector_address(cpu, insn)?, rm_operand(insn)?) {
@@ -153,9 +169,9 @@ fn half(a: Vector, b: Vector, control: u64) -> u128 {
 }
 
 /// Execute a VEX-encoded instruction. RIP is advanced by the caller.
-pub(crate) fn execute(
+pub(crate) fn execute<M: ExecMemory>(
     cpu: &mut CpuState,
-    memory: &mut GuestMemory,
+    memory: &mut M,
     insn: &Insn,
     vex: Vex,
 ) -> Result<(), ExitReason> {
@@ -165,6 +181,16 @@ pub(crate) fn execute(
     // The first source: VEX.vvvv, or nothing for a form without one.
     let first = vex.source.map_or([0; 2], |index| read_ymm(cpu, index));
     let halves = usize::from(length / 16);
+    if let Some(kind) = vex.dot_product {
+        let source = read_source(cpu, memory, insn)?;
+        let mut result = read_ymm(cpu, reg);
+        for half in 0..halves {
+            result[half] =
+                crate::x86_simd::dot_product(kind, result[half], first[half], source[half]);
+        }
+        write_ymm(cpu, reg, result, length);
+        return Ok(());
+    }
     match (insn.op, insn.encoding) {
         (Op::Vzeroupper, _) => cpu.ymm_high = [0; 16],
         (Op::Vzeroall, _) => {
@@ -316,17 +342,7 @@ pub(crate) fn execute(
         // written and its mask lane cleared as it completes, so a fault in a
         // later lane leaves exactly the partial state the manuals specify for
         // a restart. Masked lanes are never accessed.
-        (
-            Op::Gatherdd
-            | Op::Gatherdq
-            | Op::Gatherqd
-            | Op::Gatherqq
-            | Op::Gatherdps
-            | Op::Gatherqps
-            | Op::Gatherdpd
-            | Op::Gatherqpd,
-            _,
-        ) => {
+        (op, _) if is_gather(op) => {
             let bits = if vex.wide { 64 } else { 32 };
             let ibits = if matches!(
                 insn.op,
@@ -495,6 +511,10 @@ pub(crate) fn execute(
                 (None, RmOperand::Mem(_)) => return Err(ExitReason::IllegalInstruction(0)),
             }
         }
+        (Op::Movaps | Op::Movups | Op::Movdqa | Op::Movdqu | Op::Movntdqa | Op::Lddqu, _) => {
+            let source = read_source(cpu, memory, insn)?;
+            write_ymm(cpu, reg, source, length);
+        }
         (Op::Vextractf128 | Op::Vextracti128, _) => {
             let value = read_ymm(cpu, reg)[(insn.imm & 1) as usize];
             match (vector_address(cpu, insn)?, rm_operand(insn)?) {
@@ -502,6 +522,16 @@ pub(crate) fn execute(
                 (None, RmOperand::Reg(target)) => write_ymm(cpu, target.index, [value, 0], 16),
                 (None, RmOperand::Mem(_)) => return Err(ExitReason::IllegalInstruction(0)),
             }
+        }
+        // These integer rules operate independently on each active half.
+        // Read the entire operand before committing either half.
+        (op, Encoding::XmmRm) if lane_binary_rule(op).is_some() => {
+            let source = read_source(cpu, memory, insn)?;
+            let mut result = [0; 2];
+            for half in 0..halves {
+                result[half] = packed(op, first[half], source[half]);
+            }
+            write_ymm(cpu, reg, result, length);
         }
         (op, encoding) => {
             // F16C: VCVTPH2PS reads the ModRM operand; VCVTPS2PH writes it and
@@ -566,10 +596,6 @@ pub(crate) fn execute(
                 return Ok(());
             }
             let result = match (op, encoding) {
-                (
-                    Op::Movaps | Op::Movups | Op::Movdqa | Op::Movdqu | Op::Movntdqa | Op::Lddqu,
-                    _,
-                ) => source,
                 (Op::Movddup, _) => source.map(|half| doubles(half, |_| 0)),
                 (Op::Movsldup, _) => source.map(|half| singles(half, |index| index & !1)),
                 (Op::Movshdup, _) => source.map(|half| singles(half, |index| index | 1)),
@@ -754,6 +780,52 @@ pub(crate) fn execute(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn vex_integer_subtract_alias_preserves_flags_and_clears_inactive_half() {
+        for (prefix, high) in [(0xe1, 0), (0xe5, 5)] {
+            // vpsubd xmm2, xmm3, xmm2 (and its YMM form)
+            let code = [0xc5, prefix, 0xfa, 0xd2];
+            let insn =
+                crate::x86_decode::decode(0, |addr| code.get(addr as usize).copied().ok_or(()))
+                    .unwrap();
+            let mut cpu = CpuState::new(0, 0);
+            cpu.flags.cf = true;
+            cpu.mxcsr.0 |= 0x21;
+            cpu.xmm[2] = 1;
+            cpu.xmm[3] = 2 << 32;
+            cpu.ymm_high[2] = 4;
+            cpu.ymm_high[3] = 9;
+            let old = cpu.clone();
+            execute(&mut cpu, &mut GuestMemory::new(), &insn).unwrap();
+            assert_eq!(cpu.xmm[2], 0x2_ffff_ffff);
+            assert_eq!(cpu.ymm_high[2], high);
+            assert_eq!(cpu.flags, old.flags);
+            assert_eq!(cpu.mxcsr.0, old.mxcsr.0);
+        }
+    }
+
+    #[test]
+    fn vex_integer_add_fault_in_upper_half_is_atomic() {
+        // vpaddd ymm2, ymm3, [rax]
+        let code = [0xc5, 0xe5, 0xfe, 0x10];
+        let insn = crate::x86_decode::decode(0, |addr| code.get(addr as usize).copied().ok_or(()))
+            .unwrap();
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region(0x2000, 0x1000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let mut cpu = CpuState::new(0, 0);
+        cpu.set(Register::Rax, 0x2ff0);
+        cpu.xmm[2] = 11;
+        cpu.ymm_high[2] = 22;
+        let old = cpu.clone();
+        assert!(matches!(
+            execute(&mut cpu, &mut memory, &insn),
+            Err(ExitReason::MemoryFault(_))
+        ));
+        assert_eq!(cpu, old);
+    }
+
     const WAVE56_SHAPES: [(u8, u32, u32); 6] = [
         (0, 8, 16),
         (1, 8, 32),
@@ -1300,6 +1372,42 @@ mod tests {
     use crate::dbt::DbtEngine;
     use crate::memory::{GuestMemory, MemoryError, MemoryPermissions};
     use crate::x86_exec::execute;
+
+    #[test]
+    fn translated_packed_moves_count_only_completed_instructions() {
+        let code = [
+            0xc5, 0xfc, 0x10, 0xc1, // vmovups ymm0, ymm1
+            0xc5, 0xfc, 0x11, 0x00, // vmovups [rax], ymm0
+            0xc5, 0xfc, 0x10, 0x50, 0x20, // vmovups ymm2, [rax+32] (unmapped)
+            0xf4,
+        ];
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(0x1000, code.len(), MemoryPermissions::READ_EXECUTE, &code)
+            .unwrap();
+        memory
+            .map_region_with_data(0x2000, 32, MemoryPermissions::READ_WRITE, &[0; 32])
+            .unwrap();
+        let mut cpu = CpuState::new(0x1000, 0);
+        cpu.set(Register::Rax, 0x2000);
+        cpu.xmm[1] = u128::from_le_bytes([3; 16]);
+        cpu.ymm_high[1] = u128::from_le_bytes([7; 16]);
+        cpu.xmm[2] = 11;
+        cpu.ymm_high[2] = 12;
+        let mut expected = cpu.clone();
+        expected.xmm[0] = cpu.xmm[1];
+        expected.ymm_high[0] = cpu.ymm_high[1];
+        expected.rip += 8;
+        let mut engine = DbtEngine::new(64 * 1024).unwrap();
+        let result = engine.run(&mut cpu, &mut memory, 16);
+        assert!(matches!(result.exit_reason, ExitReason::MemoryFault(_)));
+        assert_eq!(result.instructions_executed, 2);
+        assert_eq!(cpu, expected);
+        let mut stored = [0; 32];
+        memory.read_bytes(0x2000, &mut stored).unwrap();
+        assert_eq!(stored[..16], [3; 16]);
+        assert_eq!(stored[16..], [7; 16]);
+    }
 
     #[test]
     fn vex_masked_moves_reject_element_address_overflow() {

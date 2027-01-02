@@ -1,5 +1,116 @@
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn empty_write_preserves_mapping_boundaries_and_fault_address() {
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(0x1000, 1, MemoryPermissions::READ_EXECUTE, &[0x90])
+            .unwrap();
+        assert_eq!(memory.write_bytes(0x1000, &[]), Ok(()));
+        assert_eq!(memory.write_bytes(0x1001, &[]), Ok(()));
+        assert_eq!(
+            memory.write_bytes(0x1002, &[]),
+            Err(MemoryError::UnmappedAddress(0x1002))
+        );
+        assert_eq!(memory.write_fault, Some(0x1002));
+        assert_eq!(memory.fetch_instruction_byte(0x1000), Ok(0x90));
+    }
+
+    #[test]
+    fn image_verification_reuses_mapping_across_pages_and_rechecks_after_insert() {
+        let mut memory = GuestMemory::new();
+        let base = 0x10000;
+        memory
+            .map_region_with_data(base, 0x20000, MemoryPermissions::READ_EXECUTE, &vec![0x90; 0x20000])
+            .unwrap();
+        assert_eq!(memory.contiguous_code_matches::<4>(base, &[0x90; 4]), Some(true));
+        FIRST_ENDING_AFTER_CALLS.with(|calls| calls.set(0));
+        for page in 0..32 {
+            assert_eq!(memory.hot_image_code_matches(base + page * 4096, &[0x90; 4]), Some(true));
+        }
+        FIRST_ENDING_AFTER_CALLS.with(|calls| assert_eq!(calls.get(), 1));
+        memory.map_region(0x1000, 4096, MemoryPermissions::READ_WRITE).unwrap();
+        assert_eq!(memory.hot_image_code_matches(base, &[0xcc; 4]), Some(false));
+        assert_eq!(memory.hot_image_code_matches(base + 0x1ffff, &[0x90; 4]), None);
+    }
+
+    #[test]
+    fn code_comparison_follows_replaced_storage_and_writable_windows() {
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(0x4000, 4, MemoryPermissions::READ_EXECUTE, &[1; 4])
+            .unwrap();
+        let matches = |m: &GuestMemory, byte| {
+            m.contiguous_code_matches::<4>(0x4000, &[byte; 4]) == Some(true)
+        };
+        assert_eq!(memory.hot_image_code_matches(0x4000, &[1; 4]), None);
+        assert!(matches(&memory, 1));
+        assert_eq!(memory.hot_image_code_matches(0x4000, &[1; 4]), Some(true));
+        assert_eq!(memory.hot_image_code_matches(0x4000, &[2; 4]), Some(false));
+        assert_eq!(memory.hot_image_code_matches(0x4001, &[1; 4]), None);
+        let probe = |m: &GuestMemory, expected: u8, cached: bool| {
+            let mut dst = [0; 2];
+            let span = SharedMemory::new(m)
+                .read_with_image_span::<true>(0x4002, &mut dst)
+                .unwrap();
+            assert_eq!(dst, [expected; 2]);
+            assert_eq!(span.is_some(), cached);
+        };
+        probe(&memory, 1, true);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    assert!(matches(&memory, 1));
+                    assert!(!matches(&memory, 2));
+                });
+            }
+        });
+        memory.regions[0].permissions.write = true;
+        assert_eq!(memory.hot_image_code_matches(0x4000, &[1; 4]), None);
+        memory
+            .with_dense_exclusive(0x4000, |v| *v = vec![2; 4])
+            .unwrap();
+        assert!(matches(&memory, 2));
+        probe(&memory, 2, false);
+        memory.regions[0].permissions.write = false;
+        assert_eq!(memory.hot_image_code_matches(0x4000, &[1; 4]), None);
+        assert!(matches(&memory, 2));
+        assert_eq!(memory.hot_image_code_matches(0x4000, &[2; 4]), Some(true));
+        let RegionData::Dense(bytes) = &mut memory.regions[0].data else {
+            panic!("expected dense code");
+        };
+        *bytes.get_mut() = vec![3; 4];
+        assert!(!matches(&memory, 2));
+        assert!(matches(&memory, 3));
+        probe(&memory, 3, true);
+    }
+
+    #[test]
+    fn uncommitted_gpu_span_requires_one_reservation_and_grants_no_access() {
+        use crate::memory::GuestMemory;
+        let mut memory = GuestMemory::new();
+        memory.wave48_configure_gpu_va(3).unwrap();
+        let base = memory.wave48_reserve_gpu_va(0, 65536).unwrap();
+        memory.wave48_reserve_gpu_va(base + 65536, 65536).unwrap();
+        assert!(memory.uncommitted_gpu_span(base + 4096, 39304));
+        assert!(!memory.uncommitted_gpu_span(base + 65535, 2));
+        assert!(!memory.uncommitted_gpu_span(base, 0));
+        assert!(!memory.uncommitted_gpu_span(u64::MAX, 2));
+        assert!(memory.read_u8(base + 4096).is_err());
+    }
+
+    #[test]
+    fn volume_allocation_requires_live_bounded_storage() {
+        use crate::memory::{GuestMemory, MemoryPermissions};
+        let mut memory = GuestMemory::new();
+        let base = memory.map_xmem_allocation(0, 65536, MemoryPermissions::READ_WRITE).unwrap();
+        assert!(memory.volume_allocation(base + 4096, 39304));
+        assert!(!memory.volume_allocation(base + 65535, 2));
+        assert!(!memory.volume_allocation(u64::MAX, 2));
+        assert!(memory.release_xmem_allocation(base));
+        assert!(!memory.volume_allocation(base, 39304));
+    }
+
     /// CPU proof for the dense-region UMA view: it aliases the region's own
     /// host bytes (no copy), and its keeper keeps those bytes alive after
     /// the whole `GuestMemory` is dropped.
@@ -42,6 +153,37 @@ mod tests {
         );
         assert!(!base.is_null());
         drop(view);
+    }
+
+    #[test]
+    fn free_span_revisits_paused_streams_and_keeps_first_fit() {
+        let mut memory = GuestMemory::new();
+        for base in [16, 48, 96] {
+            memory
+                .map_region(base, 8, MemoryPermissions::READ_WRITE)
+                .unwrap();
+        }
+        memory.module_reservations = vec![(8, 16), (40, 48)];
+        memory.wave48_sparse = vec![(32, 40)];
+        memory.virtual_reservations.push(super::VirtualReservation {
+            base: 24,
+            end: 32,
+            allocation_protect: 0,
+        });
+        let occupied = memory.occupied_intervals();
+        for alignment in [1, 3, 8, 16] {
+            for size in [1, 8, 40, 41] {
+                for lower in 0..=96 {
+                    let expected = (lower..=104 - size)
+                        .find(|&b| {
+                            b % alignment == 0
+                                && occupied.iter().all(|&(s, e)| b + size <= s || b >= e)
+                        })
+                        .ok_or(MemoryError::AllocationFailed);
+                    assert_eq!(memory.find_free_span(size, lower, 104, alignment), expected);
+                }
+            }
+        }
     }
 
     #[test]
@@ -289,6 +431,20 @@ mod tests {
     }
 
     #[test]
+    fn page_data_check_covers_group_edges_and_unaligned_tails() {
+        let mut storage = [0u8; 323];
+        for len in [0, 1, 31, 32, 33, 159, 160, 161, 288, 322] {
+            let bytes = &mut storage[1..1 + len];
+            assert!(!page_has_data(bytes));
+            for i in 0..len {
+                bytes[i] = 1;
+                assert!(page_has_data(bytes), "len={len} i={i}");
+                bytes[i] = 0;
+            }
+        }
+    }
+
+    #[test]
     fn wave49_demand_backing_zero_cross_page_clone_release() {
         let mut m = GuestMemory::new();
         let large = 0x4940_0000u64;
@@ -306,6 +462,10 @@ mod tests {
         let at = c + W49_PAGE as u64 - 3;
         m.write_u64(at, 0x1234_5678_9abc_def0).unwrap();
         assert_eq!(m.read_u64(at), Ok(0x1234_5678_9abc_def0));
+        assert_eq!(m.read_u8(at + 2), Ok(0xbc));
+        assert_eq!(m.read_u16(at + 1), Ok(0xbcde));
+        assert_eq!(m.read_u32(at + 3), Ok(0x3456_789a));
+        assert_eq!(m.read_u64(at + 3), Ok(0x12_3456_789a));
         let r = m.regions.iter().find(|r| r.base == c).unwrap();
         match &r.data {
             RegionData::Wave49 { pages, .. } => assert_eq!(pages.len(), 2),
@@ -370,6 +530,87 @@ mod tests {
         let p = m.wave48_reserve_gpu_va(lo, W49_ALIGN).unwrap();
         assert!(m.wave101_commit_reserved_gpu_va(p + 65536).is_err());
         assert!(m.wave48_release_gpu_va(p));
+    }
+
+    #[test]
+    fn shared_sparse_atomic_updates_serialize_and_preserve_snapshots() {
+        let mut live = GuestMemory::new();
+        live.wave48_configure_gpu_va(4).unwrap();
+        let base = live.wave49_commit_gpu_va(W49_ALIGN).unwrap();
+        live.write_u64(base, 1).unwrap();
+        let snapshot = live.clone();
+        let before = live.wave50_xmem_usage();
+        let shared = crate::memory::SharedMemory::new(&live);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(move || {
+                    for _ in 0..1024 {
+                        shared.atomic_rmw(base, 8, |bytes| {
+                            let old = u64::from_le_bytes(bytes.try_into().unwrap());
+                            bytes.copy_from_slice(&(old + 1).to_le_bytes());
+                            ((), true)
+                        }).unwrap();
+                    }
+                });
+            }
+        });
+        assert_eq!(live.read_u64(base), Ok(4097));
+        assert_eq!(snapshot.read_u64(base), Ok(1));
+        for offset in [W49_PAGE - 1, W49_PAGE] {
+            assert!(shared.atomic_rmw::<()>(base + offset as u64, 8, |_| unreachable!()).is_err());
+        }
+        shared.atomic_rmw(base, 8, |bytes| {
+            bytes.fill(0);
+            ((), true)
+        }).unwrap();
+        assert_eq!(live.read_u64(base), Ok(0));
+        assert_eq!(live.wave50_xmem_usage(), before);
+    }
+
+    #[test]
+    fn shared_sparse_writers_detach_from_snapshot_without_changing_residency() {
+        let mut live = GuestMemory::new();
+        live.wave48_configure_gpu_va(4).unwrap();
+        let base = live.wave49_commit_gpu_va(W49_ALIGN).unwrap();
+        live.write_u64(base, u64::MAX).unwrap();
+        let snapshot = live.clone();
+        let before = live.wave50_xmem_usage();
+        let shared = crate::memory::SharedMemory::new(&live);
+        std::thread::scope(|scope| {
+            for i in 0..8u8 {
+                scope.spawn(move || shared.write_bytes(base + u64::from(i), &[i]).unwrap());
+            }
+        });
+        assert_eq!(live.read_u64(base), Ok(0x0706_0504_0302_0100));
+        assert_eq!(snapshot.read_u64(base), Ok(u64::MAX));
+        assert!(shared.write_bytes(base, &[0; W49_PAGE]).is_err());
+        assert!(shared.write_bytes(base + W49_PAGE as u64, &[1]).is_err());
+        assert_eq!(live.wave50_xmem_usage(), before);
+    }
+
+    #[test]
+    fn sparse_snapshots_isolate_writes_fills_and_resident_charges() {
+        let mut live = GuestMemory::new();
+        live.wave50_limits = Some(Wave50Budget {
+            logical: W49_ALIGN,
+            resident: 2 * W49_PAGE as u64,
+        });
+        live.wave48_configure_gpu_va(4).unwrap();
+        let p = live.wave49_commit_gpu_va(W49_ALIGN).unwrap();
+        let second = p + W49_PAGE as u64;
+        live.write_u64(second - 4, u64::MAX).unwrap();
+        let mut snapshot = live.clone();
+        live.write_bytes(second - 4, &[0]).unwrap();
+        live.write_bytes(second, &[7]).unwrap();
+        assert_eq!(snapshot.read_u64(second - 4), Ok(u64::MAX));
+        let original = snapshot.clone();
+        snapshot.wave51_fill_bytes(second - 4, 4, 0).unwrap();
+        snapshot.wave51_fill_bytes(second, 4, 9).unwrap();
+        assert_eq!(original.read_u64(second - 4), Ok(u64::MAX));
+        assert_eq!(live.read_u64(second - 4), Ok(0xffff_ff07_ffff_ff00));
+        assert_eq!(snapshot.read_u64(second - 4), Ok(0x0909_0909_0000_0000));
+        assert_eq!(snapshot.wave50_xmem_usage().1, W49_PAGE as u64);
+        assert_eq!(original.wave50_xmem_usage().1, 2 * W49_PAGE as u64);
     }
 
     #[test]
@@ -1889,6 +2130,145 @@ mod region_lookup_contract_tests {
     }
 
     #[test]
+    fn dense_vector_stores_preserve_unaligned_neighbors() {
+        for width in [16, 32] {
+            let bytes = DenseRegion::new(vec![0xaa; width + 2]);
+            let src: Vec<_> = (0..width as u8).collect();
+            bytes.write(1..width + 1, &src);
+            let mut dst = vec![0; width];
+            bytes.read(1..width + 1, &mut dst);
+            assert_eq!(dst, src);
+            let guard = bytes.guard();
+            assert_eq!((guard[0], guard[width + 1]), (0xaa, 0xaa));
+        }
+    }
+
+    #[test]
+    fn dense_unaligned_scalar_reads_observe_shared_writes_at_region_end() {
+        let bytes = DenseRegion::new(vec![0; 17]);
+        for width in [1, 2, 4, 8, 3, 16] {
+            let start = 17 - width;
+            let mut dst = [0xee; 17];
+            let src = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+            bytes.write(start..17, &src[..width]);
+            bytes.read(start..17, &mut dst[..width]);
+            assert_eq!(dst[..width], src[..width]);
+            assert_eq!(dst[width], 0xee);
+        }
+    }
+
+    #[test]
+    fn streaming_window_refill_rechecks_live_mapping() {
+        let mut memory = GuestMemory::new();
+        pad_front(&mut memory, 8);
+        let base = 0x20_0000;
+        memory.map_region(base, 0x20_0000, P::READ_WRITE).unwrap();
+        EXACT_SEARCH_CALLS.set(0);
+        for window in 0..32 {
+            let address = base + window * 0x10000 + 13;
+            assert_eq!(memory.refill_region_hit(address), Some(8));
+            assert_eq!(memory.region_hit(address), Some(8));
+        }
+        assert_eq!(EXACT_SEARCH_CALLS.get(), 1);
+        // Shift the cached index, then cross into a protected successor.
+        memory.map_region(0x80_000, 1, P::NO_ACCESS).unwrap();
+        assert_eq!(memory.refill_region_hit(base + 0x1f_0000), Some(9));
+        let end = base + 0x20_0000;
+        memory.map_region(end, 1, P::NO_ACCESS).unwrap();
+        assert_eq!(memory.refill_region_hit(end), Some(10));
+        assert_eq!(
+            memory.read_u8(end),
+            Err(MemoryError::PermissionViolation {
+                address: end,
+                required: "read",
+            })
+        );
+    }
+
+    #[test]
+    fn window_hint_promotes_adjacent_pages_and_rechecks_overlays() {
+        let mut memory = GuestMemory::new();
+        pad_front(&mut memory, 8);
+        let base = 0x20_0000;
+        insert_direct(
+            &mut memory,
+            direct_region(base, &[1; 0x4000], P::READ_WRITE),
+        );
+        assert_eq!(memory.refill_region_hit(base), Some(8));
+        assert_eq!(memory.region_hit(base + 0x1000), None);
+        assert_eq!(memory.refill_region_hit(base + 0x1000), Some(8));
+        assert_eq!(memory.region_hit(base + 0x1000), Some(8));
+        let overlay = base + 0x2000;
+        insert_direct(&mut memory, direct_region(overlay, &[2], P::READ_WRITE));
+        assert_eq!(memory.refill_region_hit(overlay), Some(9));
+        assert_eq!(memory.read_u8(overlay), Ok(2));
+    }
+
+    #[test]
+    fn shared_page_hit_rechecks_earlier_peers_across_an_empty_mapping() {
+        let mut memory = GuestMemory::new();
+        pad_front(&mut memory, 8);
+        insert_direct(&mut memory, direct_region(LOW, &[1; 4], P::READ_ONLY));
+        insert_direct(&mut memory, direct_region(LOW, &[], P::READ_WRITE));
+        insert_direct(&mut memory, direct_region(LOW, &[2; 16], P::READ_WRITE));
+        let shared = SharedMemory::new(&memory);
+        shared.write_bytes(LOW + 4, &[7]).unwrap();
+        assert_eq!(memory.checked_region_hit(LOW + 4, 10), Some(10));
+        assert_eq!(memory.checked_region_hit(LOW + 3, 10), None);
+        assert_eq!(
+            shared.write_bytes(LOW + 3, &[9]),
+            Err(MemoryError::PermissionViolation {
+                address: LOW + 3,
+                required: "write",
+            })
+        );
+        let mut byte = [0];
+        shared.read_bytes(LOW + 3, &mut byte).unwrap();
+        assert_eq!(byte, [1]);
+        shared.read_bytes(LOW + 4, &mut byte).unwrap();
+        assert_eq!(byte, [7]);
+    }
+
+    #[test]
+    fn shared_page_hit_checks_for_guards_beyond_equal_base_successors() {
+        let mut memory = GuestMemory::new();
+        pad_front(&mut memory, 8);
+        insert_direct(&mut memory, direct_region(LOW, &[1; 32], P::READ_WRITE));
+        insert_direct(&mut memory, direct_region(LOW, &[2; 16], P::READ_WRITE));
+        let mut guard = direct_region(LOW + 8, &[3; 4], P::READ_WRITE);
+        guard.guard = true;
+        insert_direct(&mut memory, guard);
+        let shared = SharedMemory::new(&memory);
+        shared.write_bytes(LOW + 7, &[5]).unwrap();
+        assert_eq!(memory.checked_region_hit(LOW + 7, 8), Some(8));
+        assert_eq!(memory.checked_region_hit(LOW + 8, 8), None);
+        assert_eq!(memory.checked_region_hit(LOW + 12, 8), None);
+        let fault = Err(MemoryError::PermissionViolation {
+            address: LOW + 8,
+            required: "guard",
+        });
+        let mut byte = [0xee];
+        assert_eq!(shared.read_bytes(LOW + 8, &mut byte), fault);
+        assert_eq!(byte, [0xee]);
+        assert_eq!(shared.write_bytes(LOW + 8, &[9]), fault);
+    }
+
+    #[test]
+    fn region_hint_survives_unrelated_growth_but_yields_to_new_overlay() {
+        let mut memory = GuestMemory::new();
+        pad_front(&mut memory, 8);
+        let base = 0x20_0000;
+        let address = base + 8;
+        insert_direct(&mut memory, direct_region(base, &[1; 16], P::READ_WRITE));
+        memory.store_region_hit(address, 8);
+        insert_direct(&mut memory, direct_region(base + 32, &[2], P::READ_WRITE));
+        assert_eq!(memory.region_hit(address), Some(8));
+        insert_direct(&mut memory, direct_region(address, &[3], P::READ_WRITE));
+        assert_eq!(memory.region_hit(address), None);
+        assert_eq!(memory.read_u8(address), Ok(3));
+    }
+
+    #[test]
     fn region_hit_returns_highest_base_overlay_not_enclosing_region() {
         const ENCLOSING: u64 = 0x20_0000;
         const OVERLAY: u64 = ENCLOSING + 0x800;
@@ -1961,7 +2341,7 @@ mod region_lookup_contract_tests {
         }
         // Splitting replaces the one region with prefix/guard, page and
         // suffix/guard pieces: the cached index now holds the prefix
-        // piece, whose end differs from the cached fingerprint.
+        // piece, which no longer spans the suffix.
         assert!(memory.consume_guard_page(SPLIT + 0x1010));
         let pieces: Vec<u64> = memory
             .regions
@@ -2859,5 +3239,56 @@ mod planned_write_tests {
         assert_eq!(resolves(), 1);
         assert!(memory.dense_read_span(0x20_0000, 8).is_some());
         assert!(!memory.can_write(0x20_0000, 8));
+    }
+
+    #[test]
+    fn shared_fill_handles_dense_sparse_zero_and_alloc_boundaries() {
+        use crate::memory::{MemoryError, SharedMemory};
+        let mut memory = GuestMemory::new();
+        memory
+            .map_region_with_data(0x8000, 32, MemoryPermissions::READ_WRITE, &[7; 32])
+            .unwrap();
+        {
+            let shared = SharedMemory::new(&memory);
+            shared.fill_bytes(0x8004, 0, 16).unwrap();
+            shared.fill_bytes(0x8000, 3, 4).unwrap();
+            assert!(matches!(
+                shared.fill_bytes(0x8000, 3, 33),
+                Err(MemoryError::UnmappedAddress(_))
+            ));
+        }
+        let mut dense = [0; 32];
+        memory.read_bytes(0x8000, &mut dense).unwrap();
+        assert_eq!(&dense[..4], &[3; 4]);
+        assert_eq!(&dense[4..20], &[0; 16]);
+        assert_eq!(&dense[20..], &[7; 12]);
+
+        memory.wave48_configure_gpu_va(4).unwrap();
+        let base = memory.wave49_commit_gpu_va(W49_ALIGN).unwrap();
+        memory.write_u64(base, u64::MAX).unwrap();
+        let snapshot = memory.clone();
+        let before = memory.wave50_xmem_usage();
+        let shared = SharedMemory::new(&memory);
+        shared.fill_bytes(base + 8, 0, 8).unwrap();
+        assert_eq!(memory.read_u64(base), Ok(u64::MAX));
+        assert_eq!(memory.read_u64(base + 8), Ok(0));
+        assert!(matches!(
+            shared.fill_bytes(base, 0, W49_PAGE),
+            Err(MemoryError::PermissionViolation {
+                required: "dense-shared",
+                ..
+            })
+        ));
+        assert_eq!(memory.read_u64(base), Ok(u64::MAX));
+        assert!(matches!(
+            shared.fill_bytes(base + W49_PAGE as u64, 1, W49_PAGE),
+            Err(MemoryError::PermissionViolation { .. })
+        ));
+        shared.fill_bytes(base + 8, 9, 8).unwrap();
+        assert_eq!(memory.read_u64(base), Ok(u64::MAX));
+        assert_eq!(memory.read_u64(base + 8), Ok(0x0909_0909_0909_0909));
+        assert_eq!(snapshot.read_u64(base), Ok(u64::MAX));
+        assert_eq!(snapshot.read_u64(base + 8), Ok(0));
+        assert_eq!(memory.wave50_xmem_usage(), before);
     }
 }

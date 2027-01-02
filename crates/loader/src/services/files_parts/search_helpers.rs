@@ -201,26 +201,34 @@ fn find_first(
     if !directory.is_empty() && !objects.directories.contains(directory.as_str()) {
         return Err(PATH_NOT_FOUND);
     }
+    // Reuse the drive's ordered indexes. All descendants share one contiguous
+    // prefix; the parent check below excludes deeper levels. Root spans all keys.
+    let prefix = if directory.is_empty() {
+        String::new()
+    } else {
+        format!("{directory}\\")
+    };
+    let range = (std::ops::Bound::Included(prefix.as_str()), std::ops::Bound::Unbounded);
     let candidates = objects
         .directories
-        .iter()
-        .map(|path| (path, 0x10, 0))
+        .range::<str, _>(range)
+        .take_while(|path| path.starts_with(&prefix))
+        .map(|path| (path, 0x10, None))
         .chain(
             objects
                 .files
-                .iter()
-                .map(|(path, data)| (path, 0x80, data.lock().expect("synthetic file").len())),
+                .range::<str, _>(range)
+                .take_while(|(path, _)| path.starts_with(&prefix))
+                .map(|(path, data)| (path, 0x80, Some(data))),
         )
-        .chain(objects.hardlinks.iter().map(|(alias, canonical)| {
-            let size = objects
-                .files
-                .get(canonical)
-                .map_or(0, |data| data.lock().expect("synthetic file").len());
-            (alias, 0x80, size)
-        }))
-        .chain(objects.symlinks.keys().map(|link| (link, 0x80 | 0x400, 0)));
+        .chain(objects.hardlinks.range::<str, _>(range)
+            .take_while(|(path, _)| path.starts_with(&prefix))
+            .map(|(alias, canonical)| (alias, 0x80, objects.files.get(canonical))))
+        .chain(objects.symlinks.range::<str, _>(range)
+            .take_while(|(path, _)| path.starts_with(&prefix))
+            .map(|(link, _)| (link, 0x80 | 0x400, None)));
     let mut entries = Vec::new();
-    for (path, attributes, size) in
+    for (path, attributes, data) in
         candidates.filter(|(path, _, _)| parent(path) == directory.as_str())
     {
         let name = path.rsplit('\\').next().expect("candidate name");
@@ -234,6 +242,7 @@ fn find_first(
             continue;
         }
         if wildcard_match(pattern, name) {
+            let size = data.map_or(0, |file| file.lock().expect("synthetic file").len());
             let times_key = objects
                 .hardlinks
                 .get(path.as_str())

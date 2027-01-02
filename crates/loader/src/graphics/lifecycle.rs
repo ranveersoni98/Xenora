@@ -173,10 +173,65 @@ impl GraphicsContext {
         Ok(())
     }
 
+    /// Placed buffer and typed texture views do not own guest allocations. On final
+    /// release invalidate every copy, including reverse lookup records,
+    /// only when no other reference can still use the storage.
+    pub(crate) fn release_placed_resource(&mut self, handle: GraphicsHandle) -> Result<(), GraphicsError> {
+        let refs = self.resource_references(handle);
+        if refs.descriptors == 0 {
+            return if self.resources.get(&handle).is_some_and(|r| r.desc.dimension == ResourceDimension::Buffer) {
+                self.release_recorded_buffer(handle)
+            } else {
+                self.destroy_resource(handle)
+            };
+        }
+        if refs.descriptors != refs.total()
+            || !self.resources.get(&handle).is_some_and(|r|
+                r.guest_backing_addr.is_some() && match r.desc.dimension {
+                    ResourceDimension::Buffer => true,
+                    ResourceDimension::Texture3D => tiled_view_block(r.dxgi_format).is_some(),
+                    ResourceDimension::Texture1D => r.dxgi_format == 41,
+                    _ => false,
+                })
+        {
+            return Err(GraphicsError::ResourceLifetimeViolation);
+        }
+        let mut indices = Vec::new();
+        for (&id, heap) in &mut self.descriptor_heaps {
+            let mut collect = |i, view| {
+                if Self::descriptor_view_resource(view) == Some(handle) {
+                    indices.push(i);
+                }
+            };
+            match &heap.slots {
+                DescriptorSlots::Dense(slots) => {
+                    for (i, slot) in slots.iter().enumerate() {
+                        if let Some(view) = slot {
+                            collect(i, *view);
+                        }
+                    }
+                }
+                DescriptorSlots::Sparse { pages, .. } => {
+                    for &(i, view) in pages.iter().flat_map(|p| &p.entries) {
+                        collect(i, view);
+                    }
+                }
+            }
+            for i in indices.drain(..) {
+                heap.slots.set(i, None)?;
+                if let Some(record) = heap.mirror_records.remove(&i) {
+                    Self::mirror_index_forget(&mut self.descriptor_mirror_index, &record, id, i);
+                }
+                heap.revision = heap.revision.saturating_add(1);
+            }
+        }
+        self.destroy_resource(handle)
+    }
+
     /// The last COM owner can disappear before a closed list releases its
     /// recorded references. Keep the storage live for replay until reset or
     /// list destruction. Never defer an in-flight, mapped or viewed resource.
-    pub(crate) fn release_swapchain_buffer(
+    pub(crate) fn release_recorded_buffer(
         &mut self,
         handle: GraphicsHandle,
     ) -> Result<(), GraphicsError> {
@@ -221,6 +276,7 @@ impl GraphicsContext {
             return Err(GraphicsError::ResourceLifetimeViolation);
         }
         self.resources.remove(&resource);
+        self.ray_structures.retain(|_, entry| entry.owner != resource);
         self.bump_range_table_version();
         self.swizzle_modes.remove(&resource);
         self.address_r8_resources.retain(|&h| h != resource);
@@ -248,10 +304,18 @@ impl GraphicsContext {
                     matches!(
                         slot,
                         Descriptor::Srv { resource: named, .. }
+                            | Descriptor::StructuredBufferSrv { resource: named, .. }
                             | Descriptor::RawBufferSrv { resource: named, .. }
                             | Descriptor::R16UintBufferSrv { resource: named, .. }
+                            | Descriptor::R32UintBufferSrv { resource: named, .. }
+                            | Descriptor::R8UintBufferSrv { resource: named, .. }
+                            | Descriptor::TypedBufferSrv { resource: named, .. }
+                            | Descriptor::TypedBufferUav { resource: named, .. }
                             | Descriptor::PhoenixV17MsaaSrv { resource: named, .. }
                             | Descriptor::LargeTextureSrv { resource: named, .. }
+                            | Descriptor::SharedExponentSrv { resource: named }
+                            | Descriptor::R32Float1DView { resource: named, .. }
+                            | Descriptor::TiledVolumeView { resource: named, .. }
                             | Descriptor::RawBufferUav { resource: named, .. }
                             | Descriptor::Cbv { resource: named, .. }
                             | Descriptor::Uav { resource: named, .. }

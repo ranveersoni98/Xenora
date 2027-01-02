@@ -19,7 +19,7 @@ use xenora_loader::graphics::{
     D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_MIRROR,
     D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE, D3D12_TEXTURE_ADDRESS_MODE_WRAP, FenceOperation,
     GraphicsBackendId, GraphicsError, GraphicsHandle, NativeFence, Rdna2Draw,
-    SamplerDesc as GuestSamplerDesc, TextureFormat, TextureView, TexturedDraw,
+    SamplerDesc as GuestSamplerDesc, TextureFormat, TextureView, TexturedDraw, zero_rgba_seed,
 };
 use xenora_loader::memory_ledger::{self, MetalMemoryReading};
 use xenora_loader::{ServicesState, log_phase_footprint};
@@ -112,13 +112,8 @@ pub type WindowFrameObserver = Arc<dyn Fn(&[u8], usize, usize, u64) + Send + Syn
 /// Only a single plane with the same resource ID, generation and extent
 /// as the completed draw may use the retained texture.
 pub type WindowTextureFrameObserver = Arc<
-    dyn Fn(
-            &xenora_metal::presentation::TextureFrameSource,
-            usize,
-            usize,
-            u64,
-            Option<PresentSlotGuard>,
-        ) + Send
+    dyn Fn(xenora_metal::presentation::TextureFrame, usize, usize, u64, Option<PresentSlotGuard>)
+        + Send
         + Sync,
 >;
 
@@ -133,7 +128,7 @@ pub type WindowTextureFrameObserver = Arc<
 /// completes, per `encode_present_texture`'s ordering contract.
 struct PendingTextureFrame {
     handle: GraphicsHandle,
-    source: xenora_metal::presentation::TextureFrameSource,
+    source: xenora_metal::presentation::TextureFrame,
     width: usize,
     height: usize,
     /// Ring slot this texture came from, when it was produced by the
@@ -173,7 +168,14 @@ type PendingTextureSlot = Arc<Mutex<HashMap<GraphicsHandle, PendingTextureFrame>
 /// lives in `present_window.rs`, which this change did not touch. This
 /// fixed capacity is the bounded-ring target for that design; slots are
 /// materialized lazily so only used slots cost texture memory.
-const PRESENT_RESOLVE_DST_RING: usize = 6;
+///
+/// The depth must exceed the present pipeline it feeds - the mailbox holds
+/// up to six queued packets and three more can be in flight - or a slot is
+/// still sampled by a queued present when a frame needs it, which the live
+/// run showed as a permanent readback fallback after the first few presents.
+/// Twelve leaves margin without materializing more than a few slots in
+/// practice (slots are lazy, and each is one present-sized plane).
+const PRESENT_RESOLVE_DST_RING: usize = 12;
 
 /// A committed resolve/copy command buffer whose completion has not
 /// been checked yet. Retained per ring slot by the present-resolve
@@ -958,19 +960,7 @@ fn present_seam_enabled() -> bool {
 }
 
 fn present_seam_content_stats(pixels: &[u8]) -> (u64, bool, usize) {
-    let mut hash = 0xcbf29ce484222325u64;
-    let mut varied = false;
-    let mut nonblack = 0usize;
-    if let Some(first) = pixels.get(..4) {
-        for p in pixels.chunks_exact(4) {
-            varied |= p != first;
-            nonblack += usize::from(p[0] | p[1] | p[2] != 0);
-            for &b in p {
-                hash = (hash ^ u64::from(b)).wrapping_mul(0x100000001b3);
-            }
-        }
-    }
-    (hash, varied, nonblack)
+    xenora_loader::graphics::present_plane_content_stats(pixels)
 }
 
 /// Whether a present at `sequence` (the loader present numbering the
@@ -980,6 +970,32 @@ fn present_seam_content_stats(pixels: &[u8]) -> (u64, bool, usize) {
 /// early splash window, not a sampled series.
 fn present_dump_sequence(sequence: u64) -> bool {
     sequence <= 8 || sequence == 120
+}
+
+/// Keep at most four distinct late samples even when the window is offscreen.
+/// The source is the loader's pixel packet, not the composited desktop.
+#[derive(Default)]
+struct LateSamples(Vec<u64>);
+
+impl LateSamples {
+    fn admit(&mut self, hash: u64, varied: bool, nonblack: usize) -> bool {
+        if !varied || nonblack == 0 || self.0.len() >= 4 || self.0.contains(&hash) {
+            return false;
+        }
+        self.0.push(hash);
+        true
+    }
+}
+
+fn late_sample_dir(hash: u64, varied: bool, nonblack: usize) -> Option<&'static PathBuf> {
+    static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+    static SAMPLES: std::sync::Mutex<LateSamples> =
+        std::sync::Mutex::new(LateSamples(Vec::new()));
+    let dir = DIR.get_or_init(|| {
+        present_dump_dir_from_env(std::env::var_os("XENORA_LATE_FRAME_DIR").as_deref())
+            .filter(|path| path.is_absolute())
+    }).as_ref()?;
+    SAMPLES.lock().ok()?.admit(hash, varied, nonblack).then_some(dir)
 }
 
 /// Parse the `XENORA_DUMP_PRESENT_FRAMES` directory value: unset or
@@ -2092,7 +2108,8 @@ fn install_metal_backend(
                             handle: dst_handle,
                             source: xenora_metal::presentation::TextureFrameSource(
                                 dst.texture().clone(),
-                            ),
+                            )
+                            .into(),
                             width,
                             height,
                             slot: Some(guard),
@@ -2212,6 +2229,7 @@ fn install_metal_backend(
             gpu.trim_binary_archives(true);
         }
         xenora_metal::resources::relieve_idle_heap_residency();
+        xenora_metal::resources::purge_staging_pool();
     }));
     let sampled_gpu = Arc::clone(&gpu);
     let sampled_profile = profile.clone();
@@ -2547,6 +2565,13 @@ fn install_metal_backend(
         })
     },move |draw| {
         let desc = draw.prepared_desc.ok_or(GraphicsError::NativeMetalRequired)?;
+        if std::env::var_os("XENORA_SLOT86_TRACE").is_some() {
+            static MSL_DUMP: std::sync::atomic::AtomicUsize =
+                std::sync::atomic::AtomicUsize::new(0);
+            if MSL_DUMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 2 {
+                eprintln!("[PHOENIX-V44-MSL-BEGIN]\n{}\n[PHOENIX-V44-MSL-END]", desc.msl);
+            }
+        }
         let (expected_t, expected_s) = desc.expected_fragment_slots.as_ref()
             .ok_or(GraphicsError::InvalidDescriptor)?;
         let pipeline = cached_prepare_render_pipeline(&v44_reprepare_cache, &v44_render_gpu, desc)?;
@@ -2581,7 +2606,10 @@ fn install_metal_backend(
             // uploads natively as R8Unorm (samples as (r,0,0,1), identical
             // to the old [r,0,0,255] CPU expansion), and Rgba16Float decodes
             // only inside the cache-miss closure, so a hit expands nothing.
-            if !matches!(tex.format,TextureFormat::Rgba8Unorm|TextureFormat::R8Unorm|TextureFormat::Rgba16Float|TextureFormat::X32TypelessG8X24Uint|TextureFormat::Bc3Unorm|TextureFormat::Bc7Unorm){return Err(GraphicsError::Unsupported("V46 sampled format"));}
+            if tex.format == TextureFormat::A8Unorm && tex.bytes.len() != tex.format.level_size(tex.width, tex.height) {
+                return Err(GraphicsError::InvalidDescriptor);
+            }
+            if !matches!(tex.format,TextureFormat::Rgba8Unorm|TextureFormat::R8Unorm|TextureFormat::A8Unorm|TextureFormat::Rgba16Float|TextureFormat::X32TypelessG8X24Uint|TextureFormat::Bc3Unorm|TextureFormat::Bc7Unorm){return Err(GraphicsError::Unsupported("V46 sampled format"));}
             let key=sampled_texture_key_with_hash(tex.format,tex.width,tex.height,tex.bytes,tex.sampled_content_hash()).ok_or(GraphicsError::InvalidDescriptor)?;
             let texture=cached_sampled_rgba8_texture(&v44_texture_cache,key,||{
                 if tex.format==TextureFormat::R8Unorm{
@@ -2589,7 +2617,10 @@ fn install_metal_backend(
                 }
                 let expanded;
                 let bytes=match tex.format{
-                    // PHOENIX_V70_FMT10: unpack R10G10B10A2 to the RGBA8 upload format.
+                    TextureFormat::A8Unorm => {
+                        expanded = xenora_loader::graphics::decode_a8_rgba8(tex.bytes);
+                        expanded.as_slice()
+                    }
                     TextureFormat::Rgba16Float=>{expanded=xenora_loader::graphics::decode_rgba16f_rgba8(tex.bytes);expanded.as_slice()},
                     // Stencil plane: expand packed depth-stencil texels to
                     // (0, stencil, 0, 255) so the float-typed sample reads
@@ -2638,7 +2669,15 @@ fn install_metal_backend(
         let samplers:Vec<_>=native_samplers.iter().map(|(slot,sampler)|xenora_metal::MetalSamplerBinding{stage:xenora_metal::MetalResourceStage::Fragment,slot:*slot,sampler}).collect();
         let attachments: Vec<_> = std::iter::once(draw.initial)
             .chain(draw.additional.iter().copied().map(Some))
-            .map(|initial| xenora_metal::PreparedColorAttachment { clear: draw.clear, initial, retained: None })
+            .enumerate()
+            .map(|(index, initial)| {
+                let rgba8 = desc.color_formats.get(index) == Some(&xenora_metal::PreparedRenderTargetFormat::Rgba8Unorm);
+                if rgba8 && initial.is_some_and(|bytes| zero_rgba_seed(bytes, draw.viewport)) {
+                    xenora_metal::PreparedColorAttachment { clear: [0; 4], initial: None, retained: None }
+                } else {
+                    xenora_metal::PreparedColorAttachment { clear: draw.clear, initial, retained: None }
+                }
+            })
             .collect();
         v44_render_gpu.render_with_prepared_color_targets(prepared,&vertex,&constants,None,draw.vertex_count,1,
             [draw.viewport.0,draw.viewport.1],&attachments,&textures,&samplers,None,depth,stencil).map_err(backend_error)
@@ -3000,7 +3039,7 @@ fn install_metal_backend(
                                             handle: draw.target_handle,
                                             source: xenora_metal::presentation::TextureFrameSource(
                                                 token.texture().clone(),
-                                            ),
+                                            ).into(),
                                             width: scaled_w,
                                             height: scaled_h,
                                             slot: None,
@@ -3089,7 +3128,7 @@ fn install_metal_backend(
                                 handle: draw.target_handle,
                                 source: xenora_metal::presentation::TextureFrameSource(
                                     native.texture().clone(),
-                                ),
+                                ).into(),
                                 width: draw.viewport.0,
                                 height: draw.viewport.1,
                                 slot: None,
@@ -3356,9 +3395,12 @@ fn install_metal_backend(
             // the seam stats hash just computed, never recomputed.
             // A failed dump logs loudly and the present proceeds
             // unchanged — evidence collection must not break a present.
-            if present_dump_sequence(sequence)
-                && let Some(dir) = present_dump_dir()
-            {
+            let dump_dir = if present_dump_sequence(sequence) {
+                present_dump_dir()
+            } else {
+                late_sample_dir(hash, varied, nonblack)
+            };
+            if let Some(dir) = dump_dir {
                 match write_present_dump_ppm(dir, sequence, pixels, width, height) {
                     Ok(path) => eprintln!(
                         "[PHOENIX-PRESENT-DUMP] seq={sequence} path={} width={width} height={height} hash={hash:016x} varied={varied} nonblack_texels={nonblack} route={route:?}; RGBA8 pixels as-is, alpha stripped, rows top-to-bottom in stored order",
@@ -3388,7 +3430,7 @@ fn install_metal_backend(
                         slot,
                         ..
                     } = pending;
-                    observer(&source, pending_width, pending_height, sequence, slot);
+                    observer(source, pending_width, pending_height, sequence, slot);
                 }
                 return Ok(());
             }
@@ -3904,6 +3946,8 @@ fn sampled_texture_key_for_level(
         TextureFormat::X32TypelessG8X24Uint => 3,
         TextureFormat::Bc3Unorm => 4,
         TextureFormat::Bc7Unorm => 5,
+        // A8 and R8 have identical source sizes but different sampled channels.
+        TextureFormat::A8Unorm => 6,
         _ => return None,
     };
     let (hash_lo, hash_hi) =
@@ -4715,6 +4759,22 @@ fn phoenix_v39_explicit_abi_contract() {
 
 #[cfg(test)]
 #[test]
+fn zero_rgba_seed_requires_every_channel_and_exact_extent() {
+    let mut seed = vec![0; 4100];
+    assert!(zero_rgba_seed(&seed, (1025, 1)));
+    assert!(!zero_rgba_seed(&seed, (1024, 1)));
+    assert!(!zero_rgba_seed(&seed, (1026, 1)));
+    assert!(!zero_rgba_seed(&seed, (usize::MAX, 2)));
+    assert!(!zero_rgba_seed(&[], (0, 0)));
+    for i in [0, 2049, 4094, 4099] {
+        seed[i] = 1;
+        assert!(!zero_rgba_seed(&seed, (1025, 1)));
+        seed[i] = 0;
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn sampled_texture_key_codes_stencil_plane_distinctly() {
     // The stencil-plane format expands to RGBA8 only on a cache miss;
     // its key must not collide with another format's entry for the
@@ -4730,6 +4790,7 @@ fn sampled_texture_key_codes_stencil_plane_distinctly() {
         (TextureFormat::Rgba16Float, 2),
         (TextureFormat::Bc3Unorm, 4),
         (TextureFormat::Bc7Unorm, 5),
+        (TextureFormat::A8Unorm, 6),
     ] {
         let key = sampled_texture_key_with_hash(format, 2, 2, &bytes, None).unwrap();
         assert_eq!(key.format_code, code);
@@ -5013,6 +5074,20 @@ fn present_seam_stats_count_nonblack_rgb_texels() {
         present_seam_content_stats(&[]),
         (0xcbf29ce484222325, false, 0)
     );
+}
+
+#[cfg(test)]
+#[test]
+fn late_samples_skip_blank_and_duplicate_frames_and_stop_at_four() {
+    let mut samples = LateSamples::default();
+    assert!(!samples.admit(1, false, 0));
+    assert!(!samples.admit(1, true, 0));
+    assert!(!samples.admit(1, false, 100));
+    for hash in 1..=4 {
+        assert!(samples.admit(hash, true, 20));
+        assert!(!samples.admit(hash, true, 20));
+    }
+    assert!(!samples.admit(5, true, 20));
 }
 
 #[cfg(test)]
@@ -6021,7 +6096,7 @@ fn phoenix_v44_render_target_format(
     color: u32,
 ) -> Result<xenora_metal::PreparedRenderTargetFormat, GraphicsError> {
     match color {
-        28 | 87 | 10 | 24 | 29 | 61 | 65 | 91 => {
+        28 | 87 | 10 | 24 | 29 | 34 | 49 | 54 | 61 | 65 | 91 => {
             xenora_metal::PreparedRenderTargetFormat::from_dxgi(color)
                 .ok_or(GraphicsError::InvalidDescriptor)
         }
@@ -6117,6 +6192,9 @@ fn phoenix_v44_render_target_format_subset() {
         (10, F::Rgba16Float),
         (24, F::Rgb10A2Unorm),
         (29, F::Rgba8Srgb),
+        (34, F::Rg16Float),
+        (49, F::Rg8Unorm),
+        (54, F::R16Float),
         (61, F::R8Unorm),
         (65, F::A8Unorm),
         (91, F::Bgra8Srgb),

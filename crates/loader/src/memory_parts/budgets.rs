@@ -75,7 +75,10 @@ impl GuestMemory {
                 used = used
                     .checked_add(region.data.len() as u64)
                     .ok_or(MemoryError::Overflow)?;
-                if !self.scatter_regions.contains(&region.base) {
+                // Mapping a page splits the backing, not the allocation.
+                if region.base == region.allocation_base
+                    && !self.scatter_regions.contains(&region.base)
+                {
                     count += 1;
                 }
             }
@@ -231,9 +234,28 @@ impl GuestMemory {
         Some((region.base, region.data.len() as u64))
     }
 
+    /// Metadata-only volume views may reference ordinary guest allocations.
+    /// Require one readable allocation with no physical overlays.
+    pub(crate) fn volume_allocation(&self, base: u64, bytes: usize) -> bool {
+        let Some(end) = base.checked_add(bytes as u64) else { return false };
+        bytes != 0 && self.first_ending_after(base).is_some_and(|(index, r)| {
+            matches!(r.allocation, AllocationKind::Xmem | AllocationKind::Virtual | AllocationKind::Heap(_) | AllocationKind::MappedView)
+                && !r.guard && r.permissions.read && !r.permissions.execute
+                && r.contains(base, bytes)
+                && self.regions.get(index + 1).is_none_or(|next| next.base >= end)
+                && !self.cxxvii_mapped_ranges.iter().any(|(&lo, &(hi, _, _))| base < hi && lo < end)
+        })
+    }
+
     /// Explicit fixture release only; native Xbox release flags remain unknown.
     pub(crate) fn wave49_release_gpu_va(&mut self, base: u64) -> bool {
-        if self.cxxvii_mapped_ranges.contains_key(&base) {
+        if self.cxxvii_mapped_ranges.contains_key(&base)
+            || self.regions.iter().any(|r| {
+                r.allocation == AllocationKind::Wave49Committed
+                    && (r.base == base || r.allocation_base == base)
+                    && r.base != r.allocation_base
+            })
+        {
             return false;
         }
         self.release_dynamic_allocation(base, AllocationKind::Wave49Committed)
@@ -424,14 +446,20 @@ impl GuestMemory {
         if (size as u64) > logical_cap.saturating_sub(logical_used) {
             return Err(MemoryError::AllocationFailed);
         }
-        let sparse_regions = self
-            .regions
-            .iter()
-            .filter(|region| {
-                region.allocation == allocation && matches!(region.data, RegionData::Wave49 { .. })
-            })
-            .count();
-        if sparse_regions >= 262_144 {
+        // A subset cannot reach the cap before the full table does.
+        const SPARSE_LIMIT: usize = 262_144;
+        if self.regions.len() >= SPARSE_LIMIT
+            && self
+                .regions
+                .iter()
+                .filter(|region| {
+                    region.allocation == allocation
+                        && matches!(region.data, RegionData::Wave49 { .. })
+                })
+                .take(SPARSE_LIMIT)
+                .count()
+                == SPARSE_LIMIT
+        {
             return Err(MemoryError::AllocationFailed);
         }
         self.insert_region(
@@ -788,8 +816,10 @@ impl GuestMemory {
     ) -> Result<u64, MemoryError> {
         // Bound retained host storage independently for each allocation kind.
         let allocated = self.dynamic_bytes(allocation);
+        const HEAP_REGION_LIMIT: usize = 262_144;
         if size > clxviii_dynamic_budget(allocation).saturating_sub(allocated)
             || (matches!(allocation, AllocationKind::Heap(_))
+                && self.regions.len() >= HEAP_REGION_LIMIT
                 // PHOENIX_V70_CAPACITY: guest shader warmups materialize
                 // thousands of live COM objects (each a small heap-region
                 // vtable allocation); the former 4096-region count bound
@@ -802,8 +832,9 @@ impl GuestMemory {
                     .filter(|r| {
                         matches!(r.allocation, AllocationKind::Heap(_) | AllocationKind::HostCom)
                     })
+                    .take(HEAP_REGION_LIMIT)
                     .count()
-                    >= 262144)
+                    == HEAP_REGION_LIMIT)
         {
             return Err(MemoryError::AllocationFailed);
         }
@@ -878,6 +909,58 @@ impl GuestMemory {
         let mut base = lower
             .checked_next_multiple_of(alignment)
             .ok_or(MemoryError::Overflow)?;
+        if size != 0 {
+            // A collision rules out every aligned start up to the interval's
+            // end, regardless of the other streams. Walk the large region
+            // table without comparing three reservation heads per mapping.
+            // Revisit each paused stream whenever another advances the cursor.
+            // Empty requests still need the merged adjacency rules below.
+            let mut regions = self
+                .regions
+                .iter()
+                .map(|r| (r.base, r.base + r.data.len() as u64))
+                .peekable();
+            let mut modules = self.module_reservations.iter().copied().peekable();
+            let mut sparse = self.wave48_sparse.iter().copied().peekable();
+            let mut reservations = self
+                .virtual_reservations
+                .iter()
+                .map(|r| (r.base, r.end))
+                .peekable();
+            fn advance(
+                intervals: &mut std::iter::Peekable<impl Iterator<Item = (u64, u64)>>,
+                mut base: u64,
+                size: u64,
+                alignment: u64,
+            ) -> Result<u64, MemoryError> {
+                while let Some(&(start, end)) = intervals.peek() {
+                    if base.checked_add(size).ok_or(MemoryError::Overflow)? <= start {
+                        break;
+                    }
+                    if base < end {
+                        base = end
+                            .checked_next_multiple_of(alignment)
+                            .ok_or(MemoryError::Overflow)?;
+                    }
+                    intervals.next();
+                }
+                Ok(base)
+            }
+            loop {
+                base = advance(&mut regions, base, size, alignment)?;
+                let after_regions = base;
+                base = advance(&mut modules, base, size, alignment)?;
+                base = advance(&mut sparse, base, size, alignment)?;
+                base = advance(&mut reservations, base, size, alignment)?;
+                if base == after_regions {
+                    return if base.checked_add(size).ok_or(MemoryError::Overflow)? <= upper {
+                        Ok(base)
+                    } else {
+                        Err(MemoryError::AllocationFailed)
+                    };
+                }
+            }
+        }
         // Stream the same four base-sorted sources `occupied_intervals`
         // merges, coalescing overlapping and adjacent intervals on the
         // fly, and run the cursor walk over each completed interval as

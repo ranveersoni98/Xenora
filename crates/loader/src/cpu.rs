@@ -716,6 +716,17 @@ mod guest_int3_tests {
         cpu.set(super::Register::Rdi, 0x1000);
         let line = guest_int3_log_line(&cpu, &memory);
         assert!(!line.contains("xmem_hint"), "{line}");
+
+        // A descriptor failure can leave the same stack pointer in both
+        // registers. Interpreting that pointer as a size always exceeds
+        // the apparent remaining span, even without any allocator call.
+        cpu.set(super::Register::Rax, 0x60905ebd0);
+        cpu.set(super::Register::Rdi, 0x60905ebd0);
+        cpu.set(super::Register::Rdx, 0x3004f0000);
+        cpu.set(super::Register::Rsi, 0x60905ecb0);
+        let line = guest_int3_log_line(&cpu, &memory);
+        assert!(!line.contains("xmem_hint"), "{line}");
+        assert!(line.contains("action=fault-at-int3-not-stepped-over"));
     }
 
     #[test]
@@ -1599,7 +1610,7 @@ fn guest_int3_xmem_pool_hint(cpu: &CpuState) -> String {
         cpu.get(Register::Rdi),
         cpu.get(Register::Rsi),
     );
-    if end <= base || size == 0 {
+    if end <= base || size == 0 || size == end {
         return String::new();
     }
     let align = 1u64 << ((attrs >> 24) & 0x1f).max(4);

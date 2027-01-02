@@ -6,15 +6,15 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 
 | Measure | Count |
 | --- | ---: |
-| Services with a declared ABI | 1182 |
+| Services with a declared ABI | 1183 |
 | Data exports (variables, not functions) | 15 |
-| Generated adapters | 1167 |
-| Unique handler implementations | 1092 |
-| Implemented | 296 |
+| Generated adapters | 1168 |
+| Unique handler implementations | 1093 |
+| Implemented | 297 |
 | Partial | 881 |
 | Stub | 5 |
-| Conformance-tested through guest dispatch | 1182 |
-| API-set aliases (not services) | 975 |
+| Conformance-tested through guest dispatch | 1183 |
+| API-set aliases (not services) | 976 |
 | Independently accepted | 0 |
 
 | Service | Signature | Status | Failure |
@@ -934,6 +934,7 @@ A declared service is not a claim of compatibility. `implemented` and `partial` 
 | `ucrtbase.dll!rand` | `() -> u64` | implemented | never: the recurrence always advances; each thread starts at seed 1 |
 | `ucrtbase.dll!srand` | `(seed: u64) -> u64` | implemented | never: seeding cannot fail |
 | `msvcrt.dll!_umask` | `(mask: u64) -> u64` | partial | never: the mask is state without effect today, which is what makes this partial |
+| `ucrtbase.dll!_isnan` | `(x: f64) -> u64` | implemented | never: classifies the binary64 bit pattern |
 | `ucrtbase.dll!_fdsign` | `(x: f32) -> u64` | implemented | never: extracting a sign bit cannot fail |
 | `ucrtbase.dll!_fdtest` | `(input: ptr) -> u64` | implemented | stops the guest for memory it cannot read |
 | `ucrtbase.dll!_dtest` | `(input: ptr) -> u64` | implemented | stops the guest for memory it cannot read |

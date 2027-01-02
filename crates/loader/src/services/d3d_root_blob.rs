@@ -272,8 +272,17 @@ pub(super) fn register(registry: &mut ImportRegistry) {
                     None => Ok(OOM),
                 },
                 Err(error) => {
-                    // PHOENIX_GRAPHICS_BATCH_V3: bounded ABI evidence; preserve the HRESULT.
-                    if std::env::var_os("XENORA_ROOT_SIGNATURE_TRACE").is_some() {
+                    // A caller can omit the error blob. Keep one header for that
+                    // case even when detailed descriptor tracing is disabled.
+                    static FIRST_FAILURE: std::sync::Once = std::sync::Once::new();
+                    let trace = std::env::var_os("XENORA_ROOT_SIGNATURE_TRACE").is_some();
+                    if !trace && a.r8 == 0 {
+                        FIRST_FAILURE.call_once(|| {
+                            let word = |off: u64| a.rcx.checked_add(off).and_then(|p| m.read_u32(p).ok());
+                            eprintln!("[ROOT-SERIALIZE] desc={:#x} error={error:?} version={:?} count={:?} samplers={:?} flags={:08x?}", a.rcx, word(0), word(8), word(24), word(40));
+                        });
+                    }
+                    if trace {
                         let word = |off: u64| a.rcx.checked_add(off).and_then(|p| m.read_u32(p).ok());
                         let ptr = |off: u64| a.rcx.checked_add(off).and_then(|p| m.read_u64(p).ok());
                         let version = word(0);
@@ -294,10 +303,24 @@ pub(super) fn register(registry: &mut ImportRegistry) {
                             }
                         }
                         if let (Some(n),Some(base)) = (count,params) {
-                            for i in 0..n.min(8) {
+                            for i in 0..n.min(64) {
                                 if let Some(p) = base.checked_add(u64::from(i)*32) {
                                     let w = |off: u64| p.checked_add(off).and_then(|v| m.read_u32(v).ok());
                                     eprintln!("[ROOT-V3] param={i} kind={:?} union0={:?} union1={:?} union2={:?} visibility={:?}",w(0),w(8),w(12),w(16),w(24));
+                                    if w(0) == Some(0)
+                                        && let Some(v @ (1 | 2)) = version
+                                        && let Some(len) = w(8)
+                                        && let Some(table) = p.checked_add(16).and_then(|q| m.read_u64(q).ok())
+                                        && table != 0
+                                    {
+                                        let stride = if v == 1 { 20 } else { 24 };
+                                        for j in 0..len.min(32) {
+                                            let Some(r) = table.checked_add(u64::from(j) * stride) else { break };
+                                            let field = |off: u64| r.checked_add(off).and_then(|q| m.read_u32(q).ok());
+                                            let flags = if v == 1 { Some(0) } else { field(16) };
+                                            eprintln!("[ROOT-RANGE] param={i} index={j} kind={:?} count={:?} register={:?} space={:?} flags={flags:x?} offset={:?}", field(0), field(4), field(8), field(12), field(stride - 4));
+                                        }
+                                    }
                                 }
                             }
                         }

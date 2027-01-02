@@ -82,7 +82,8 @@ fn command_method(
                     }
                     return Err(FAULT);
                 }
-                let mut lists = Vec::with_capacity(count);
+                let mut single = None;
+                let mut batch = if count > 1 { Vec::with_capacity(count) } else { Vec::new() };
                 for index in 0..count {
                     let at = a.r8.checked_add(index as u64 * 8).ok_or(FAULT)?;
                     let ptr = m.read_u64(at).map_err(ExitReason::MemoryFault)?;
@@ -98,8 +99,13 @@ fn command_method(
                         }
                         return Err(FAULT);
                     }
-                    lists.push(list.handle);
+                    if count == 1 {
+                        single = Some(list.handle);
+                    } else {
+                        batch.push(list.handle);
+                    }
                 }
+                let lists = if count == 1 { single.as_slice() } else { batch.as_slice() };
                 if trace {
                     eprintln!(
                         "[graphics-submit] queue={:#x} lists={count}",
@@ -115,26 +121,32 @@ fn command_method(
                 if g.has_deferred_execute(obj.handle)
                     || lists.iter().any(|&list| g.command_list_recording(list))
                 {
-                    g.defer_execute(obj.handle, lists);
+                    g.defer_execute(obj.handle, if count == 1 { lists.to_vec() } else { batch });
                     return Ok(0);
                 }
-                if let Err(error) = g.phoenix_v27_execute_guest_lists(obj.handle, &lists, m) {
+                if let Err(error) = g.phoenix_v27_execute_guest_lists(obj.handle, lists, m) {
                     if trace {
                         eprintln!("[graphics-submit] failed: {error:?}");
                     }
                     return Err(FAULT);
                 }
-                g.note_guest_submission(obj.handle, &lists);
-                let poll_key = format!(
+                g.note_guest_submission(obj.handle, lists);
+                let poll_key = || format!(
                     "QueueExecute queue={:#x} lists={lists:?}",
                     obj.handle.to_u64()
                 );
                 match g.poll_ready_fence_events() {
                     Ok(mut ready) => {
-                        super::events::note_fence_poll_outcome(&poll_key, !ready.is_empty());
+                        if super::events::fence_poll_diag_enabled() {
+                            super::events::note_fence_poll_outcome(&poll_key(), !ready.is_empty());
+                        }
                         ready_events.append(&mut ready);
                     }
-                    Err(error) => super::events::note_fence_poll_error(&poll_key, &error),
+                    Err(error) => {
+                        if super::events::fence_poll_diag_enabled() {
+                            super::events::note_fence_poll_error(&poll_key(), &error);
+                        }
+                    }
                 }
                 if trace {
                     eprintln!(

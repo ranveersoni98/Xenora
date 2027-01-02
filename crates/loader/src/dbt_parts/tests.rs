@@ -1,5 +1,83 @@
 const ENTRY: u64 = 0x1000;
 
+#[test]
+fn dword_regions_match_interpreter_at_wrap_alias_and_width_boundaries() {
+    for tail in [[0x01, 0xc0], [0x2b, 0xc0], [0x03, 0xc1], [0x29, 0xc8]] {
+        let mut code = vec![
+            0x83, 0xc0, 1, // add eax, 1
+            0x83, 0xe8, 2, // sub eax, 2
+        ];
+        code.extend(tail);
+        code.extend([0x48, 0x83, 0xc0, 1, 0x48, 0x8b, 0x1a]); // add rax,1; mov rbx,[rdx]
+        for budget in 1..=5 {
+            let run = |regions: Option<bool>| {
+                let (mut engine, mut cpu, mut memory) = fixture(&code);
+                cpu.set(Register::Rax, u64::MAX);
+                cpu.set(Register::Rcx, 0x8000_0001);
+                if let Some(enabled) = regions {
+                    engine.integer_regions = enabled;
+                    engine.run(&mut cpu, &mut memory, budget)
+                } else {
+                    crate::cpu::Interpreter::new(cpu, &mut memory, budget).run()
+                }
+            };
+            let expected = run(None);
+            for enabled in [false, true] {
+                let actual = run(Some(enabled));
+                assert_eq!(actual.instructions_executed, expected.instructions_executed);
+                assert_eq!(actual.exit_reason, expected.exit_reason);
+                assert_eq!(actual.final_state, expected.final_state);
+            }
+        }
+    }
+}
+
+#[test]
+fn integer_regions_preserve_budget_cuts_wrap_and_fault_state() {
+    let mut code = [0x48, 0x83, 0xc0, 1].repeat(17); // add rax, 1
+    code.extend_from_slice(&[0x48, 0x2d, 2, 0, 0, 0]); // sub rax, 2
+    code.extend_from_slice(&[0x48, 0x8b, 0x19]); // mov rbx, [rcx] (unmapped)
+    for budget in 1..=19 {
+        let run = |enabled| {
+            let (mut engine, mut cpu, mut memory) = fixture(&code);
+            engine.integer_regions = enabled;
+            cpu.set(Register::Rax, u64::MAX - 15);
+            let result = engine.run(&mut cpu, &mut memory, budget);
+            (result, engine.metrics.native_bytes_emitted)
+        };
+        let (baseline, original_bytes) = run(false);
+        let (actual, region_bytes) = run(true);
+        assert_eq!(actual.exit_reason, baseline.exit_reason, "budget {budget}");
+        assert_eq!(actual.final_state, baseline.final_state, "budget {budget}");
+        assert_eq!(actual.instructions_executed, budget.min(18));
+        if budget == 19 {
+            assert!(matches!(actual.exit_reason, ExitReason::MemoryFault(_)));
+            assert_eq!(actual.final_state.get(Register::Rax), u64::MAX);
+            assert_eq!(actual.final_state.rip, ENTRY + 74);
+            if wait_trace_ranges().is_empty() {
+                assert!(region_bytes < original_bytes);
+            }
+        }
+    }
+}
+
+#[test]
+fn integer_region_loop_preserves_branch_flags_and_linked_execution() {
+    let code = [
+        0x48, 0x83, 0xe8, 1, // sub rax, 1
+        0x48, 0x83, 0xe8, 1, // sub rax, 1
+        0x75, 0xf6, // jnz entry
+        0xf4,
+    ];
+    let (mut engine, mut cpu, mut memory) = fixture(&code);
+    engine.integer_regions = true;
+    cpu.set(Register::Rax, 200);
+    let result = engine.run(&mut cpu, &mut memory, 1024);
+    assert_eq!(result.exit_reason, ExitReason::Halt);
+    assert_eq!(result.instructions_executed, 301);
+    assert_eq!(cpu.get(Register::Rax), 0);
+}
+
 fn fixture(code: &[u8]) -> (DbtEngine, CpuState, GuestMemory) {
     let mut memory = GuestMemory::new();
     memory
@@ -35,6 +113,61 @@ fn rax_after_run(engine: &mut DbtEngine, memory: &mut GuestMemory, limit: usize)
     let result = engine.run(&mut cpu, memory, limit);
     assert_eq!(result.exit_reason, ExitReason::Halt);
     cpu.get(Register::Rax)
+}
+
+#[test]
+fn exclusive_retry_fetches_only_the_live_instruction() {
+    let mut dense = [0x90; 32];
+    dense[..4].copy_from_slice(&[0xf0, 0x0f, 0xc1, 0x08]);
+    let (_, _, image) = fixture(&dense);
+    let locked = decode_exclusive_retry(&image, ENTRY).unwrap();
+    assert!(locked.lock);
+    assert_eq!(locked.next_rip(), ENTRY + 4);
+
+    let mut memory = GuestMemory::new();
+    memory
+        .map_region_with_data(ENTRY, 1, MemoryPermissions::READ_EXECUTE, &[0x0f])
+        .unwrap();
+    assert!(matches!(
+        decode_exclusive_retry(&memory, ENTRY),
+        Err(ExitReason::MemoryFault(MemoryError::UnmappedAddress(a))) if a == ENTRY + 1
+    ));
+    memory
+        .map_region_with_data(ENTRY + 1, 1, MemoryPermissions::READ_EXECUTE, &[0x31])
+        .unwrap();
+    let insn = decode_exclusive_retry(&memory, ENTRY).unwrap();
+    assert_eq!(insn.op, Op::Rdtsc);
+    assert_eq!(insn.next_rip(), ENTRY + 2);
+}
+
+#[test]
+#[ignore = "manual release timing for exclusive retry decoding"]
+fn exclusive_retry_decode_timing() {
+    use std::hint::black_box;
+    let mut dense = [0x90; 64];
+    dense[..4].copy_from_slice(&[0xf0, 0x0f, 0xc1, 0x08]);
+    dense[16..18].copy_from_slice(&[0x0f, 0x31]);
+    let (_, _, memory) = fixture(&dense);
+    for block in [true, false] {
+        let mut samples = Vec::new();
+        for _ in 0..11 {
+            let start = std::time::Instant::now();
+            for i in 0..100_000 {
+                let rip = black_box(ENTRY + (i & 1) * 16);
+                let insn = if block {
+                    let mut insns = Vec::new();
+                    decode_block(&memory, rip, 1, &mut insns).unwrap();
+                    insns[0]
+                } else {
+                    decode_exclusive_retry(&memory, rip).unwrap()
+                };
+                black_box(insn);
+            }
+            samples.push(start.elapsed().as_nanos() as f64 / 100_000.0);
+        }
+        samples.sort_by(f64::total_cmp);
+        println!("block={block} median {} ns/decode", samples[5]);
+    }
 }
 
 #[test]
@@ -584,6 +717,7 @@ fn profile_counts_each_checked_guest_memory_helper_once() {
 /// mirror would call the probe on all four loads.
 #[test]
 fn alternating_loads_hit_both_mirrored_spans_inline() {
+    let _exclusive = crate::scheduler::ConcurrentOverride::set(false);
     // mov eax, [0x2000]; mov ebx, [0x3000]; mov ecx, [0x2000];
     // mov edx, [0x3000]; hlt  (absolute SIB addressing).
     let code = [
@@ -1187,7 +1321,9 @@ fn wave55_hosted_capacity_is_bounded_and_configurable() {
     assert_eq!(hosted_jit_capacity(None, None), 16 * JIT_MIB);
     assert_eq!(hosted_jit_capacity(None, Some("1")), JIT_MIB);
     assert_eq!(hosted_jit_capacity(None, Some("256")), 256 * JIT_MIB);
-    for invalid in ["0", "257", "garbage", "-1"] {
+    assert_eq!(hosted_jit_capacity(None, Some("257")), 257 * JIT_MIB);
+    assert_eq!(hosted_jit_capacity(None, Some("1024")), 1024 * JIT_MIB);
+    for invalid in ["0", "1025", "garbage", "-1"] {
         assert_eq!(hosted_jit_capacity(None, Some(invalid)), 16 * JIT_MIB);
     }
 }
@@ -1325,7 +1461,7 @@ fn dbt_pressure_preserves_current_epoch_when_inactive_pages_can_be_advised() {
     assert!(!links.is_null());
     // SAFETY: the link record belongs to the current epoch.
     let handle = unsafe { (*links).target.native_block.unwrap() };
-    let operands = engine.decoded_blocks[0].as_ptr();
+    let operands = engine.links.records().decoded_blocks[0].as_ptr();
     let used = engine.jit.used();
 
     let initial_pressure = PressureSample::default();
@@ -1344,7 +1480,7 @@ fn dbt_pressure_preserves_current_epoch_when_inactive_pages_can_be_advised() {
     assert_eq!(engine.jit.used(), used);
     assert_eq!(engine.jit.entry_ptr(handle), Ok(code));
     assert_eq!(engine.block_cache.get(&ENTRY).unwrap().links, links);
-    assert_eq!(engine.decoded_blocks[0].as_ptr(), operands);
+    assert_eq!(engine.links.records().decoded_blocks[0].as_ptr(), operands);
 
     // Poll the same pressure through run, so no host notification can
     // interfere with the test.
@@ -1368,7 +1504,7 @@ fn dbt_pressure_preserves_current_epoch_when_inactive_pages_can_be_advised() {
     assert_eq!(engine.jit_recycles(), 2);
     assert!(engine.block_cache.is_empty());
     assert!(engine.links.chunks_len() == 0);
-    assert!(engine.decoded_blocks.is_empty());
+    assert!(engine.links.records().decoded_blocks.is_empty());
     assert_eq!(
         engine.jit.entry_ptr(handle),
         Err(JitError::InvalidCodeHandle)
@@ -1389,6 +1525,46 @@ fn dbt_pressure_preserves_current_epoch_when_inactive_pages_can_be_advised() {
 }
 
 #[test]
+fn failed_publication_preserves_a_siblings_newer_link_record() {
+    let arena = SharedLinkArena::new();
+    let sibling = arena.clone();
+    for start in 0..LINK_CHUNK - 1 {
+        arena.allocate(start as u64, false);
+    }
+    let older = arena.allocate(0x1000, false);
+    let newer = sibling.allocate(0x2000, false);
+    sibling.finish_publication(newer, Ok(())).unwrap();
+    assert!(matches!(
+        arena.finish_publication::<()>(older, Err(JitError::InvalidCodeHandle)),
+        Err(ExitReason::JitCacheExhausted)
+    ));
+    assert_eq!(arena.chunks_len(), 2);
+    assert_eq!(arena.used(), 1);
+    assert_ne!(arena.allocate(0x3000, false), newer);
+    // SAFETY: the published record remains owned by the live arena.
+    assert_eq!(unsafe { (*newer).target.start }, 0x2000);
+}
+
+#[test]
+fn cached_helper_survives_translating_worker_exit() {
+    let (mut engine, mut cpu, mut memory) = fixture(&[0x48, 0xf7, 0xf1, 0xf4]);
+    let mut worker = engine.sibling();
+    worker
+        .select_block(ENTRY, &memory, MAX_BLOCK_INSTRUCTIONS)
+        .unwrap();
+    let operands = worker.links.records().decoded_blocks[0].as_ptr();
+    drop(worker);
+    assert_eq!(engine.links.records().decoded_blocks[0].as_ptr(), operands);
+    cpu.set(Register::Rax, 84);
+    cpu.set(Register::Rcx, 2);
+    let result = engine.run(&mut cpu, &mut memory, 100);
+    assert_eq!(result.exit_reason, ExitReason::Halt);
+    assert_eq!(result.instructions_executed, 2);
+    assert_eq!(result.final_state.get(Register::Rax), 42);
+    assert_eq!(engine.metrics.cache_hits, 1);
+}
+
+#[test]
 fn decode_scratch_survives_retry_without_overwriting_helper_operands() {
     let code = [
         0xB8, 7, 0, 0, 0, 0xF4, // mov eax, 7; hlt
@@ -1403,7 +1579,7 @@ fn decode_scratch_survives_retry_without_overwriting_helper_operands() {
         .select_block(ENTRY, &memory, MAX_BLOCK_INSTRUCTIONS)
         .unwrap();
     let scratch = engine.decode_scratch.as_ptr();
-    assert!(engine.decoded_blocks.is_empty());
+    assert!(engine.links.records().decoded_blocks.is_empty());
 
     let code_used = engine.jit.used();
     engine.jit.set_publication_limit(code_used);
@@ -1411,15 +1587,15 @@ fn decode_scratch_survives_retry_without_overwriting_helper_operands() {
         engine.select_block(helper, &memory, MAX_BLOCK_INSTRUCTIONS),
         Err(ExitReason::JitCacheExhausted)
     ));
-    assert!(engine.decoded_blocks.is_empty());
+    assert!(engine.links.records().decoded_blocks.is_empty());
     assert_eq!(engine.jit.used(), code_used);
     engine.jit.set_publication_limit(engine.jit.capacity());
     engine
         .select_block(helper, &memory, MAX_BLOCK_INSTRUCTIONS)
         .unwrap();
     assert_eq!(engine.decode_scratch.as_ptr(), scratch);
-    assert_eq!(engine.decoded_blocks.len(), 1);
-    let operands = engine.decoded_blocks[0].as_ptr();
+    assert_eq!(engine.links.records().decoded_blocks.len(), 1);
+    let operands = engine.links.records().decoded_blocks[0].as_ptr();
     assert_ne!(operands, scratch);
 
     assert!(matches!(
@@ -1454,8 +1630,8 @@ fn decode_scratch_survives_retry_without_overwriting_helper_operands() {
     assert_eq!(result.instructions_executed, 2);
     assert_eq!(result.final_state.get(Register::Rax), 42);
     assert_eq!(engine.metrics.cache_hits, hits + 1);
-    assert_eq!(engine.decoded_blocks.len(), 1);
-    assert_eq!(engine.decoded_blocks[0].as_ptr(), operands);
+    assert_eq!(engine.links.records().decoded_blocks.len(), 1);
+    assert_eq!(engine.links.records().decoded_blocks[0].as_ptr(), operands);
 }
 
 #[test]
@@ -1484,7 +1660,9 @@ fn only_shared_semantics_blocks_keep_decoded_instructions() {
         assert_eq!(actual.instructions_executed, 4);
         let profile = engine.profile();
         assert_eq!(profile.cached_source_bytes, 13);
-        assert_eq!(profile.retained_instruction_bytes, 2 * size_of::<Insn>());
+        // Only the shared DIV embeds its instruction address; the native HLT
+        // beside it is not retained.
+        assert_eq!(profile.retained_instruction_bytes, size_of::<Insn>());
     }
     assert_eq!(engine.metrics.blocks_compiled, 2);
     assert_eq!(engine.metrics.interpreter_fallbacks, 2);
@@ -1500,6 +1678,23 @@ fn only_shared_semantics_blocks_keep_decoded_instructions() {
 }
 
 #[test]
+fn retained_helper_instructions_exclude_native_neighbours() {
+    // One block: 62 native NOPs, a shared DIV, and HLT. Only the DIV embeds
+    // its instruction address, so only it may be retained; copying the whole
+    // block would pin all 64 instructions for the engine's life.
+    let mut code = vec![0x90u8; 62];
+    code.extend_from_slice(&[0x48, 0xF7, 0xF1, 0xF4]); // div rcx; hlt
+    let (mut engine, _, memory) = fixture(&code);
+    engine
+        .select_block(ENTRY, &memory, MAX_BLOCK_INSTRUCTIONS)
+        .unwrap();
+    let profile = engine.profile();
+    assert_eq!(profile.retained_instruction_bytes, size_of::<Insn>());
+    assert_eq!(engine.links.records().decoded_blocks.len(), 1);
+    assert_eq!(engine.links.records().decoded_blocks[0].len(), 1);
+}
+
+#[test]
 fn wave55_recycle_discards_link_targets_and_recompiles() {
     let code = counted_loop(200);
     let (mut engine, mut cpu, mut memory) = fixture(&code);
@@ -1510,7 +1705,7 @@ fn wave55_recycle_discards_link_targets_and_recompiles() {
     engine.recycle_jit();
     assert!(engine.block_cache.is_empty());
     assert!(engine.limited_block_cache.is_empty());
-    assert!(engine.decoded_blocks.is_empty());
+    assert!(engine.links.records().decoded_blocks.is_empty());
     assert!(engine.links.chunks_len() == 0);
     assert!(engine.code_pages.runs.is_empty());
     assert_eq!(engine.jit.used(), 0);
@@ -1654,7 +1849,7 @@ fn wave90_native_branch_recycling_preserves_guest_state() {
     engine.recycle_jit();
     assert!(engine.block_cache.is_empty());
     assert!(engine.limited_block_cache.is_empty());
-    assert!(engine.decoded_blocks.is_empty());
+    assert!(engine.links.records().decoded_blocks.is_empty());
     assert!(engine.links.chunks_len() == 0);
     assert!(engine.code_pages.runs.is_empty());
     assert_eq!(engine.jit.used(), 0);
@@ -3475,9 +3670,9 @@ fn register_cmpxchg_widths_aliases_and_high_bytes_are_native() {
 
 /// `xchg [rax], rax` names its own destination through the register it
 /// replaces: the memory address is RAX's old value, the memory receives the
-/// old RAX, and RAX receives the old memory word. The plain memory form is not
-/// natively lowered (only the LOCK-prefixed RMW is), so the DBT runs it
-/// through the shared semantics.
+/// old RAX, and RAX receives the old memory word. The plain memory form is
+/// implicitly atomic on x86 and lowers through the locked-RMW path like the
+/// LOCK-prefixed form.
 #[test]
 fn xchg_memory_with_its_own_address_register_uses_the_old_address() {
     let code = [0x48, 0x87, 0x00, 0xF4]; // xchg qword ptr [rax], rax; hlt
@@ -3490,7 +3685,7 @@ fn xchg_memory_with_its_own_address_register_uses_the_old_address() {
     native_memory.write_u64(0x2000, word).unwrap();
     let translated = engine.run(&mut native, &mut native_memory, 16);
     assert_eq!(translated.exit_reason, ExitReason::Halt);
-    assert_eq!(engine.metrics.interpreter_fallbacks, 1);
+    assert_eq!(engine.metrics.interpreter_fallbacks, 0);
 
     let (_, mut interpreted, mut memory) = fixture(&code);
     memory
@@ -4835,6 +5030,31 @@ fn static_successors_cover_quota_jumps_calls_and_both_branch_sides() {
 }
 
 #[test]
+fn repeated_native_returns_chain_with_exact_budget() {
+    // call F; jmp entry; F: ret. Only two of every three edges are static.
+    let code = [0xe8, 2, 0, 0, 0, 0xeb, 0xf9, 0xc3];
+    for budget in [63, 64, 65, 66, 67, 300, 301, 302] {
+        let engine = agree_three_ways(&code, MemoryPermissions::READ_EXECUTE, budget);
+        if budget >= 300 {
+            assert!(engine.link_metrics.links_followed > 202);
+        }
+    }
+}
+
+#[test]
+fn native_return_rechecks_destination_and_faults_before_linking() {
+    // Both calls reach the same RET. Its first continuation is still
+    // verified when the second call pushes a different return address.
+    // Finally jump to RET with an empty stack and a populated link.
+    let code = [0xe8, 7, 0, 0, 0, 0xe8, 2, 0, 0, 0, 0xeb, 0, 0xc3];
+    let permissions = MemoryPermissions::READ_EXECUTE;
+    let expected = interpreted(&code, permissions, 256);
+    assert!(matches!(expected.exit_reason, ExitReason::MemoryFault(_)));
+    assert_eq!(expected.instructions_executed, 5);
+    agree_three_ways(&code, permissions, 256);
+}
+
+#[test]
 fn quota_fallthrough_and_relative_calls_are_linked() {
     // mov ecx, 5
     // L: add rax, 1 (20 times; the loop body spans a block quota)
@@ -4858,9 +5078,7 @@ fn quota_fallthrough_and_relative_calls_are_linked() {
     let expected = interpreted(&code, MemoryPermissions::READ_EXECUTE, 10_000);
     assert_eq!(expected.final_state.get(Register::Rax), 100);
     assert_eq!(expected.final_state.get(Register::Rbx), 10);
-    // From the third iteration on, the quota fallthrough, the call and
-    // the taken branch each follow a link; RET returns through the
-    // dispatcher.
+    // The quota fallthrough, call, return and taken branch can all link.
     assert!(
         engine.link_metrics.links_followed >= 5,
         "{:?}",
@@ -4992,6 +5210,23 @@ fn a_warm_engine_retranslates_code_stored_on_a_page_above_the_stack() {
 }
 
 #[test]
+fn family_code_pages_refresh_only_for_new_coverage() {
+    let family = FamilyCodePages {
+        pages: std::sync::Mutex::new(CodePages::default()),
+        version: std::sync::atomic::AtomicU64::new(1),
+    };
+    let version = || family.version.load(std::sync::atomic::Ordering::Acquire);
+    family.record(0x1000, 0);
+    assert_eq!(version(), 1);
+    family.record(0x1000, 1);
+    family.record(0x1fff, 1);
+    assert_eq!(version(), 2);
+    family.record(0x1fff, 2);
+    assert_eq!(version(), 3);
+    assert_eq!(family.pages.lock().unwrap().runs, [(1, 3)]);
+}
+
+#[test]
 fn code_pages_merge_and_answer_page_granular_stores() {
     let mut pages = CodePages::default();
     pages.insert(0x1ffe, 4); // pages 1 and 2
@@ -5008,6 +5243,7 @@ fn code_pages_merge_and_answer_page_granular_stores() {
     assert_eq!(pages.runs, [(1, 6), (7, 8), (9, 10)]);
 
     let runs = &pages.runs;
+    assert!(!CodePages::touches(runs, 0x1001, 0));
     assert!(!CodePages::touches(runs, 0x0fff, 1));
     // A store that straddles into a code page touches it.
     assert!(CodePages::touches(runs, 0x0fff, 2));
@@ -5532,6 +5768,19 @@ fn dbt_store_inside_counted_scope_bumps_guest_write_epoch() {
     );
 }
 
+fn checked_watch_line(line: &str) -> String {
+    if line.starts_with("[watch-va] ") && line.contains(" kind=") {
+        let timed = line.strip_prefix("[watch-va] ms=").unwrap();
+        let (ms, rest) = timed.split_once(" thread=").unwrap();
+        ms.parse::<u128>().unwrap();
+        let (thread, event) = rest.split_once(' ').unwrap();
+        assert_eq!(Some(thread), std::thread::current().name());
+        format!("[watch-va] {event}")
+    } else {
+        line.to_owned()
+    }
+}
+
 #[test]
 fn watch_va_fixture() {
     if std::env::var_os("XENORA_WATCH_FIXTURE_CHILD").is_some() {
@@ -5557,17 +5806,29 @@ fn watch_va_fixture() {
             engine.run(&mut cpu, &mut memory, 16).exit_reason,
             ExitReason::Halt
         );
-        // One probe, one scalar store and two vector helpers. The
-        // three remaining scalar loads must hit the inline cache.
-        assert_eq!(engine.profile().guest_memory_helper_calls, 4);
+        // Cooperative: one probe, one scalar store, two vector helpers
+        // and three inline hits. Direct mode checks all seven transfers.
+        let helpers = match std::env::var("XENORA_THREADS").unwrap().as_str() {
+            "cooperative" => 4,
+            "direct" => 7,
+            mode => panic!("unexpected mode {mode}"),
+        };
+        assert_eq!(engine.profile().guest_memory_helper_calls, helpers);
         let mut copied = [0; 32];
         memory.read_bytes(0x4020, &mut copied).unwrap();
         assert_eq!(copied, data[..32]);
         return;
     }
 
+    for mode in ["cooperative", "direct"] {
+        check_watch_va_fixture(mode);
+    }
+}
+
+fn check_watch_va_fixture(mode: &str) {
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "dbt::tests::watch_va_fixture", "--nocapture"])
+        .env("XENORA_THREADS", mode)
         .env("XENORA_WATCH_FIXTURE_CHILD", "1")
         .env("XENORA_WATCH_VA", "0x3fff:0x4000,0x4020:0x4020")
         .env("XENORA_WATCH_CAP", "5")
@@ -5579,6 +5840,7 @@ fn watch_va_fixture() {
     let lines: Vec<_> = stderr
         .lines()
         .filter(|s| s.starts_with("[watch-va]"))
+        .map(checked_watch_line)
         .collect();
     assert_eq!(
         lines,
@@ -5738,6 +6000,7 @@ fn watch_va_interpreter_and_fallback() {
     let lines: Vec<_> = stderr
         .lines()
         .filter(|s| s.starts_with("[watch-va]"))
+        .map(checked_watch_line)
         .collect();
     assert_eq!(
         lines,
@@ -5943,6 +6206,7 @@ fn watch_pc_shared_cap_with_va() {
     let lines: Vec<_> = stderr
         .lines()
         .filter(|s| s.starts_with("[watch-va]") || s.starts_with("[watch-pc]"))
+        .map(checked_watch_line)
         .collect();
     assert_eq!(
         lines,
@@ -6908,6 +7172,85 @@ fn bt_immediate_matches_the_interpreter() {
                 native, interpreted,
                 "code={code:02x?} value={value:#x}"
             );
+        }
+    }
+}
+
+#[test]
+fn vex_shuffle_register_splats() {
+    for code in [
+        [0xc5, 0xe8, 0xc6, 0xd4, 0x00], // distinct sources
+        [0xc5, 0xf0, 0xc6, 0xc9, 0x11], // distinct selectors
+    ] {
+        let insn = decode(ENTRY, |address| {
+            code.get(address.wrapping_sub(ENTRY) as usize)
+                .copied()
+                .ok_or(MemoryError::UnmappedAddress(address))
+        })
+        .unwrap();
+        assert!(!vex_vector_native(&insn));
+    }
+    for (code, dst, lane) in [
+        ([0xc5, 0xf0, 0xc6, 0xc9, 0x55], 1, 1u128),
+        ([0xc5, 0xf0, 0xc6, 0xd1, 0xaa], 2, 2),
+        ([0xc5, 0xf0, 0xc6, 0xc9, 0xff], 1, 3),
+    ] {
+        let (mut engine, mut cpu, mut memory) = fixture(&code);
+        cpu.xmm[1] = 0x00000003_00000002_00000001_00000000;
+        cpu.ymm_high[dst] = u128::MAX;
+        let result = engine.run_slice(&mut cpu, GuestAccess::Exclusive(&mut memory), 1);
+        assert_eq!(result.instructions_executed, 1);
+        assert_eq!(cpu.rip, ENTRY + 5);
+        assert_eq!(cpu.xmm[dst], lane * 0x00000001_00000001_00000001_00000001);
+        assert_eq!(cpu.ymm_high[dst], 0);
+        assert_eq!(engine.metrics.interpreter_fallbacks, 0);
+    }
+}
+
+#[test]
+fn vex_register_unpack_emits_zip_per_half() {
+    // Destination aliases the second source. Each byte identifies its source
+    // and position; interleave the selected eight bytes in element-sized chunks.
+    for (opcode, size, start, zip) in [
+        (0x60, 1, 0, 0x4e01_3800),
+        (0x61, 2, 0, 0x4e41_3800),
+        (0x62, 4, 0, 0x4e81_3800),
+        (0x6c, 8, 0, 0x4ec1_3800),
+        (0x68, 1, 8, 0x4e01_7800),
+        (0x69, 2, 8, 0x4e41_7800),
+        (0x6a, 4, 8, 0x4e81_7800),
+        (0x6d, 8, 8, 0x4ec1_7800),
+    ] {
+        for wide in [false, true] {
+            let prefix = if wide { 0xf5 } else { 0xf1 };
+            let (mut engine, mut cpu, mut memory) = fixture(&[0xc5, prefix, opcode, 0xd2, 0xf4]);
+            let bytes = |base: u8| u128::from_le_bytes(std::array::from_fn(|i| base + i as u8));
+            cpu.xmm[1] = bytes(0);
+            cpu.xmm[2] = bytes(32);
+            cpu.ymm_high[1] = bytes(16);
+            cpu.ymm_high[2] = bytes(48);
+            cpu.flags.cf = true;
+            cpu.flags.of = true;
+            let flags = cpu.flags;
+            let expected = |base: usize| {
+                u128::from_le_bytes(std::array::from_fn(|i| {
+                    (base + start + i / (2 * size) * size + i % size + (i / size % 2) * 32) as u8
+                }))
+            };
+            let result = engine.run_slice(&mut cpu, GuestAccess::Exclusive(&mut memory), 8);
+            assert_eq!(result.exit_reason, ExitReason::Halt);
+            assert_eq!(result.instructions_executed, 2);
+            assert_eq!(engine.metrics.interpreter_fallbacks, 0);
+            assert_eq!(cpu.flags, flags);
+            let block = engine.block_cache.get(&ENTRY).unwrap();
+            // SAFETY: the cache owns this complete, idle block throughout the read.
+            let words = unsafe {
+                std::slice::from_raw_parts(block.code.cast::<u32>(), block.native_bytes / 4)
+            };
+            assert!(words.contains(&zip), "{opcode:x} {wide} {words:x?}");
+            assert_eq!(words.contains(&(zip + 0x0002_0042)), wide);
+            assert_eq!(cpu.xmm[2], expected(0), "{opcode:x} {wide} {words:x?}");
+            assert_eq!(cpu.ymm_high[2], if wide { expected(16) } else { 0 });
         }
     }
 }

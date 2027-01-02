@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::fmt::{self, Write};
 
+pub mod air;
 mod graphics;
 // PHOENIX_FIRST_LIGHT_V11
 pub mod native_wave64;

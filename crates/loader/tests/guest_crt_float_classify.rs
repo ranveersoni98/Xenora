@@ -53,6 +53,26 @@ fn original_guest_classifies_raw_bits_through_exact_math_api_set_imports() {
 }
 
 #[test]
+fn isnan_classifies_xmm_low_double() {
+    let registry = registry();
+    let mut memory = GuestMemory::new();
+    let mut cpu = CpuState::default();
+    for module in [API_SET, "ucrtbase.dll"] {
+        let service = registry.resolve(module, &ImportName::Name("_isnan".into())).unwrap();
+        for (bits, expected) in [
+            (0u64, 0), (1, 0), (f64::MAX.to_bits(), 0), (f64::INFINITY.to_bits(), 0),
+            (0x7ff0_0000_0000_0001, 1), (0x7ff8_0000_0000_0000, 1),
+        ] {
+            for sign in [0, 1u64 << 63] {
+                cpu.xmm[0] = (u128::from(u64::MAX) << 64) | u128::from(bits | sign);
+                let args = Win64Args::new(&cpu);
+                assert_eq!((service.handler)(&args, &mut cpu, &mut memory).unwrap(), expected);
+            }
+        }
+    }
+}
+
+#[test]
 fn classifier_checks_the_full_width_of_its_guest_operand() {
     const BASE: u64 = 0x1000;
     const SIZE: usize = 0x1000;

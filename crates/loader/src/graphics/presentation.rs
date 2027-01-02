@@ -16,8 +16,9 @@ fn present_resolve_switch() -> bool {
 #[link(name = "System")]
 unsafe extern "C" {
     /// CommonCrypto's SHA-256; on Apple Silicon it runs the ARMv8 SHA2
-    /// instructions, while the RustCrypto backend built here is software
-    /// only.
+    /// instructions, as does the RustCrypto backend built here when sha2's
+    /// `asm-aarch64` feature is enabled (it falls back to software on CPUs
+    /// without the instructions).
     fn CC_SHA256(data: *const u8, len: u32, md: *mut u8) -> *mut u8;
 }
 
@@ -1036,37 +1037,45 @@ fn compose_present_planes_owned(
             return Err((GraphicsError::InvalidDescriptor, out));
         }
     }
-    // The blend loop stays in its branch-free form on purpose: a
-    // synthetic 1920x1080 microbench (4K overlay, both alpha modes)
-    // measured column-LUT and alpha-shortcut variants 1.3-2.5x slower
-    // than this loop on dense/mid-alpha overlays — the added branches
-    // stop the auto-vectorizer, and division by the constant 255 is
-    // already strength-reduced by the compiler. The shortcuts only won
-    // on mostly-transparent straight-alpha overlays, which is not the
-    // Series S premultiplied shape. The win kept here is allocation
-    // reuse (owned base in, no clone), not loop shape.
+    // Keep alpha shortcuts out of the dense loop. Each rounded product
+    // fits in u16 (255 * 255 + 127), and the sum is at most 510.
+    let blend = |dst: &mut [u8; 4], src: &[u8; 4]| {
+        let alpha = u16::from(src[3]);
+        let inverse = 255 - alpha;
+        for channel in 0..4 {
+            let value = u16::from(src[channel]);
+            let weighted = if premultiplied || channel == 3 {
+                value
+            } else {
+                (value * alpha + 127) / 255
+            };
+            let background = (u16::from(dst[channel]) * inverse + 127) / 255;
+            dst[channel] = (weighted + background).min(255) as u8;
+        }
+    };
     for &(overlay_width, overlay_height, source) in overlays {
-        for dst_y in 0..base_height {
+        // A cleared RGBA plane contributes nothing in either alpha mode.
+        // Check all channels: premultiplied RGB can contribute at zero alpha.
+        if !crate::memory::page_has_data(source) {
+            continue;
+        }
+        for (dst_y, row) in out.chunks_exact_mut(base_width * 4).enumerate() {
             let src_y = dst_y * overlay_height / base_height;
-            for dst_x in 0..base_width {
-                let src_x = dst_x * overlay_width / base_width;
-                let src_index = (src_y * overlay_width + src_x) * 4;
-                let dst_index = (dst_y * base_width + dst_x) * 4;
-                let alpha = u32::from(source[src_index + 3]);
-                let inverse = 255 - alpha;
-                for channel in 0..3 {
-                    let source_channel = u32::from(source[src_index + channel]);
-                    let weighted = if premultiplied {
-                        source_channel
-                    } else {
-                        (source_channel * alpha + 127) / 255
-                    };
-                    let blended =
-                        weighted + (u32::from(out[dst_index + channel]) * inverse + 127) / 255;
-                    out[dst_index + channel] = blended.min(255) as u8;
+            let start = src_y * overlay_width * 4;
+            let src_row = &source[start..start + overlay_width * 4];
+            if !crate::memory::page_has_data(src_row) {
+                continue;
+            }
+            let src = src_row.as_chunks::<4>().0;
+            let dst = row.as_chunks_mut::<4>().0;
+            if overlay_width == base_width {
+                for (pixel, sample) in dst.iter_mut().zip(src) {
+                    blend(pixel, sample);
                 }
-                let blended_alpha = alpha + (u32::from(out[dst_index + 3]) * inverse + 127) / 255;
-                out[dst_index + 3] = blended_alpha.min(255) as u8;
+            } else {
+                for (x, pixel) in dst.iter_mut().enumerate() {
+                    blend(pixel, &src[x * overlay_width / base_width]);
+                }
             }
         }
     }
@@ -1124,7 +1133,38 @@ fn present_plane_content_hash(pixels: &[u8]) -> (u64, bool) {
     (hash, varied)
 }
 
-/// [`present_plane_content_hash`] plus the count of texels whose RGB
+/// FNV-1a over verified zero bytes reduces to one modular power. Leave
+/// the first mixed chunk intact so the suffix starts on a texel boundary.
+fn hash_zero_prefix(bytes: &[u8]) -> (u64, &[u8]) {
+    const OFFSET: u64 = 0xcbf29ce484222325;
+    if bytes.len() > u32::MAX as usize {
+        return (OFFSET, bytes);
+    }
+    let (chunks, tail) = bytes.as_chunks::<128>();
+    let len = match chunks.iter().position(crate::memory::block_has_data) {
+        Some(index) => index * 128,
+        None if tail.iter().any(|&b| b != 0) => bytes.len() - tail.len(),
+        None => bytes.len(),
+    };
+    let hash = OFFSET.wrapping_mul(0x100000001b3u64.wrapping_pow(len as u32));
+    (hash, &bytes[len..])
+}
+
+/// True when a transparent clear exactly reproduces a full RGBA8 upload.
+/// Leave malformed lengths to the backend's normal validation.
+#[must_use]
+pub fn zero_rgba_seed(bytes: &[u8], (width, height): (usize, usize)) -> bool {
+    !bytes.is_empty()
+        && width.checked_mul(height).and_then(|n| n.checked_mul(4)) == Some(bytes.len())
+        && !crate::memory::page_has_data(bytes)
+}
+
+pub(crate) fn zero_frame_hash(bytes: &[u8]) -> Option<u64> {
+    let (hash, suffix) = hash_zero_prefix(bytes);
+    suffix.is_empty().then_some(hash)
+}
+
+/// FNV-1a hash, variation flag and count of complete texels whose RGB
 /// channels are not all zero (alpha ignored, so opaque black
 /// `[0, 0, 0, 255]` counts as black). The hash/varied pair alone
 /// cannot tell a mostly-black frame with a small varied region from
@@ -1133,12 +1173,12 @@ fn present_plane_content_hash(pixels: &[u8]) -> (u64, bool) {
 /// frames were black — so the sampled traces carry this count too.
 /// Only computed on the sampled/trace-gated paths that call it, never
 /// as an unconditional per-present walk.
-fn present_plane_content_stats(pixels: &[u8]) -> (u64, bool, usize) {
-    let mut hash = 0xcbf29ce484222325u64;
+pub fn present_plane_content_stats(pixels: &[u8]) -> (u64, bool, usize) {
+    let (mut hash, suffix) = hash_zero_prefix(&pixels[..pixels.len() & !3]);
     let mut varied = false;
     let mut nonblack = 0usize;
     if let Some(first) = pixels.get(..4) {
-        for p in pixels.chunks_exact(4) {
+        for p in suffix.chunks_exact(4) {
             varied |= p != first;
             nonblack += usize::from(p[0] | p[1] | p[2] != 0);
             for &b in p {
@@ -1313,36 +1353,46 @@ fn convert_present_plane_pixels(
         return None;
     }
     record_present_cpu_conversion(conversion);
-    let mut out = Vec::with_capacity(texels.checked_mul(4)?);
+    // A zeroed allocation can stay demand-paged for a cleared shadow.
+    // Check every byte, including alpha and any trailing partial block.
+    let len = texels.checked_mul(4)?;
+    if conversion != PresentPixelConversion::R8 && !crate::memory::page_has_data(raw) {
+        return Some(vec![0; len]);
+    }
+    if conversion == PresentPixelConversion::Rgba8 {
+        return Some(raw.to_vec());
+    }
+    let mut out = vec![0; len];
+    let pixels = out.as_chunks_mut::<4>().0;
     match conversion {
-        PresentPixelConversion::Rgba8 => out.extend_from_slice(raw),
+        PresentPixelConversion::Rgba8 => unreachable!(),
         PresentPixelConversion::Bgra8 => {
-            for px in raw.as_chunks::<4>().0 {
-                out.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+            for (dst, px) in pixels.iter_mut().zip(raw.as_chunks::<4>().0) {
+                *dst = [px[2], px[1], px[0], px[3]];
             }
         }
         PresentPixelConversion::Rgb10A2 => {
-            for px in raw.as_chunks::<4>().0 {
+            for (dst, px) in pixels.iter_mut().zip(raw.as_chunks::<4>().0) {
                 let v = u32::from_le_bytes(*px);
                 let scale10 = |c: u32| ((c * 255 + 511) / 1023) as u8;
-                out.push(scale10((v >> 20) & 0x3ff));
-                out.push(scale10((v >> 10) & 0x3ff));
-                out.push(scale10(v & 0x3ff));
-                out.push((((v >> 30) & 0x3) * 85) as u8);
+                *dst = [
+                    scale10((v >> 20) & 0x3ff),
+                    scale10((v >> 10) & 0x3ff),
+                    scale10(v & 0x3ff),
+                    ((v >> 30) * 85) as u8,
+                ];
             }
         }
         PresentPixelConversion::Rgba16Float => {
-            for px in raw.as_chunks::<8>().0 {
-                for half in px.as_chunks::<2>().0 {
-                    out.push(present_half_channel_to_unorm8(u16::from_le_bytes(*half)));
-                }
+            for (dst, half) in out.iter_mut().zip(raw.as_chunks::<2>().0) {
+                *dst = present_half_channel_to_unorm8(u16::from_le_bytes(*half));
             }
         }
         // Same expansion as the sampled R8 decode (`decode_helpers`):
         // the single channel lands in R, G/B zero, alpha opaque.
         PresentPixelConversion::R8 => {
-            for &px in raw {
-                out.extend_from_slice(&[px, 0, 0, 255]);
+            for (dst, &px) in pixels.iter_mut().zip(raw) {
+                *dst = [px, 0, 0, 255];
             }
         }
     }
@@ -3455,19 +3505,36 @@ impl GraphicsContext {
                                 // of the match below applies the frame.
                                 None if texture_routed => {}
                                 None => reject = Some("no token readback callback".to_string()),
-                                Some(cb) => match cb(&token) {
-                                    Ok(bytes) if bytes.len() == snapshot.pixels.len() => {
-                                        raw = Some(bytes);
+                                Some(cb) => {
+                                    // A deferred snapshot's `pixels` are
+                                    // empty by construction (admission
+                                    // above fills them only when the
+                                    // texture route is not predicted), so
+                                    // the readback is measured against the
+                                    // plane's extent conversion, exactly
+                                    // what admission proved equals the
+                                    // shadow length - never against that
+                                    // deferred buffer.
+                                    let expected = snapshot
+                                        .width
+                                        .checked_mul(snapshot.height)
+                                        .and_then(|n| {
+                                            n.checked_mul(snapshot.conversion.bytes_per_texel())
+                                        });
+                                    match cb(&token) {
+                                        Ok(bytes) if expected == Some(bytes.len()) => {
+                                            raw = Some(bytes);
+                                        }
+                                        Ok(bytes) => {
+                                            reject = Some(format!(
+                                                "readback {} bytes != plane {} bytes",
+                                                bytes.len(),
+                                                expected.unwrap_or(0)
+                                            ))
+                                        }
+                                        Err(e) => reject = Some(format!("readback failed: {e:?}")),
                                     }
-                                    Ok(bytes) => {
-                                        reject = Some(format!(
-                                            "readback {} bytes != plane {} bytes",
-                                            bytes.len(),
-                                            snapshot.pixels.len()
-                                        ))
-                                    }
-                                    Err(e) => reject = Some(format!("readback failed: {e:?}")),
-                                },
+                                }
                             }
                         }
                     }
@@ -3947,11 +4014,27 @@ impl GraphicsContext {
             // sampling above so the early splash frames are hashed at
             // every hop instead of only at the draw.
             if present_trace_sampled(seq) {
-                let (hash, varied, nonblack) = present_plane_content_stats(&pixels);
+                // With no effective overlays the output is the final base
+                // snapshot, including any resolve or late materialization.
+                let base = &snapshots[base_index];
+                let (hash, varied, nonblack, level) = if frame_content_sampled
+                    && effective_overlay_count == 0
+                    && let Some(level) = plane_levels[base_index].2
+                {
+                    (
+                        base.content_hash,
+                        base.content_varied,
+                        base.content_nonblack,
+                        level,
+                    )
+                } else {
+                    let (hash, varied, nonblack) = present_plane_content_stats(&pixels);
+                    (hash, varied, nonblack, present_plane_strided_level(&pixels))
+                };
                 eprintln!(
                     "[PHOENIX-V36.8-FRAME-CONTENT] hash={hash:016x} varied_pixels={varied} draws={total_draws} nonblack_texels={nonblack} first_texel={:?} strided_level={}",
                     pixels.get(..4),
-                    present_plane_strided_level(&pixels)
+                    level
                 );
                 // Per-plane identity for the sampled frame: which handle
                 // actually supplied each plane, the epoch it was bound at
@@ -4203,7 +4286,9 @@ impl GraphicsContext {
         if let Ok(mut latest) = self.last_swapchain_presentation.lock() {
             *latest = Some(frame_record.clone());
         }
-        self.retain_presented_frame(frame_record.clone());
+        if self.presented_frame_history {
+            self.retain_presented_frame(frame_record.clone());
+        }
         if let Ok(mut pres) = self.last_presentation.lock() {
             pres.width = width;
             pres.height = height;
@@ -4233,6 +4318,68 @@ impl GraphicsContext {
 #[cfg(test)]
 mod multiplane_present_tests {
     use super::*;
+
+    #[test]
+    fn converted_planes_keep_final_alpha_and_validate_clear_lengths() {
+        use PresentPixelConversion as C;
+        for (format, tail) in [
+            (C::Bgra8, &[0, 0, 0, 255][..]),
+            (C::Rgb10A2, &[0, 0, 0, 192]),
+            (C::Rgba16Float, &[0, 0, 0, 0, 0, 0, 0, 60]),
+        ] {
+            let mut raw = vec![0; 67 * tail.len()];
+            let convert = |bytes: &[u8]| convert_present_plane_pixels(format, bytes, 67, 1);
+            assert_eq!(convert(&raw[..raw.len() - 1]), None);
+            let mut expected = vec![0; 268];
+            assert_eq!(convert(&raw).unwrap(), expected);
+            raw[66 * tail.len()..].copy_from_slice(tail);
+            expected[267] = 255;
+            assert_eq!(convert(&raw).unwrap(), expected);
+        }
+        assert_eq!(
+            convert_present_plane_pixels(C::R8, &[0; 67], 67, 1).unwrap(),
+            [0, 0, 0, 255].repeat(67)
+        );
+    }
+
+    #[test]
+    fn compose_sparse_rows_keep_last_sample_after_vertical_scaling() {
+        let base = [10, 20, 30, 40].repeat(65 * 5);
+        let mut overlay = vec![0; 65 * 3 * 4];
+        overlay[65 * 3 * 4 - 4] = 250;
+        for premultiplied in [false, true] {
+            let mut expected = base.clone();
+            if premultiplied {
+                expected[65 * 5 * 4 - 4] = 255;
+            }
+            assert_eq!(
+                compose_present_planes_with_alpha_mode(
+                    65,
+                    5,
+                    &base,
+                    &[(65, 3, &overlay)],
+                    premultiplied,
+                )
+                .unwrap(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn rgba_shadow_preserves_clears_and_late_nonzero_channels() {
+        let convert = |bytes: &[u8]| {
+            convert_present_plane_pixels(PresentPixelConversion::Rgba8, bytes, 43, 1)
+        };
+        let mut shadow = [0u8; 172];
+        assert_eq!(convert(&shadow).unwrap(), shadow);
+        for index in [0, 31, 32, 159, 160, 168, 171] {
+            shadow[index] = 73;
+            assert_eq!(convert(&shadow).unwrap(), shadow);
+            shadow[index] = 0;
+        }
+        assert!(convert(&shadow[..168]).is_none());
+    }
 
     fn presentable_plane(
         g: &mut GraphicsContext,
@@ -4458,6 +4605,29 @@ mod multiplane_present_tests {
             .unwrap(),
             vec![1, 1, 1, 255, 3, 3, 3, 255]
         );
+    }
+
+    #[test]
+    fn compose_cleared_planes_preserve_base_and_nonzero_tail() {
+        let base = [7, 8, 9, 17].repeat(65);
+        let clear = [0; 260];
+        let mut overlay = clear;
+        overlay[256] = 11;
+        for premultiplied in [false, true] {
+            let result = compose_present_planes_with_alpha_mode(
+                65,
+                1,
+                &base,
+                &[(65, 1, &clear), (65, 1, &overlay), (65, 1, &clear)],
+                premultiplied,
+            )
+            .unwrap();
+            let mut expected = base.clone();
+            if premultiplied {
+                expected[256] = 18;
+            }
+            assert_eq!(result, expected);
+        }
     }
 
     #[test]
@@ -5860,6 +6030,61 @@ mod multiplane_present_tests {
     }
 
     #[test]
+    fn present_resolve_readback_survives_texture_hook_refusal() {
+        // The texture route is predicted at admission (so the snapshot's
+        // pixels are deferred and empty) but the hook refuses, as the live
+        // run's busy ring does. The CPU readback then returns the full
+        // plane; it must be applied, not rejected against the deferred
+        // empty buffer, or the cleared plane is presented (a black frame).
+        let _guard = PRESENT_RESOLVE_ENV_LOCK.lock().unwrap();
+        let (mut g, queue, dst, src) = present_resolve_setup();
+        let seen: Arc<Mutex<Vec<(Vec<u8>, usize, usize, u64, Option<GraphicsHandle>)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let seen_presenter = Arc::clone(&seen);
+        g.set_resource_presenter(move |pixels, width, height, sequence, handle| {
+            seen_presenter
+                .lock()
+                .unwrap()
+                .push((pixels.to_vec(), width, height, sequence, handle));
+            Ok(())
+        });
+        let plane = |resource| PresentPlane {
+            guest_index: 0,
+            token: 0,
+            count: 1,
+            resources_null: false,
+            resource,
+            colour_space: 0,
+        };
+        // Ring slot busy: the route is predicted but the hook refuses.
+        g.set_present_resolve_texture_hook(|_, _, _, _, _, _| {
+            Err(GraphicsError::InvalidDescriptor)
+        });
+        // Sequence 21 is past the sampled window (first eight and every
+        // 120th always present pixels).
+        g.present_sequence = 20;
+        g.phoenix_v36_8_draw_seq = 5;
+        g.phoenix_v16_msaa
+            .get_mut(&src)
+            .unwrap()
+            .phoenix_v36_8_draw_seq = 5;
+        g.phoenix_v36_8_present_source = Some((src, 5));
+        unsafe { std::env::set_var("XENORA_PHOENIX_V36_8_PRESENT_RESOLVE", "1") };
+
+        g.present_display_planes(queue, &[plane(dst)]).unwrap();
+        unsafe { std::env::remove_var("XENORA_PHOENIX_V36_8_PRESENT_RESOLVE") };
+        *PRESENT_RESOLVE_TEXTURE_HOOK
+            .get_or_init(|| std::sync::Mutex::new(None))
+            .lock()
+            .unwrap() = None;
+
+        // The 2x2 RGBA8 plane is 16 bytes: the readback must reach the
+        // presenter and fill the shadow, despite the deferred snapshot.
+        assert_eq!(seen.lock().unwrap()[0].0, vec![77u8; 16]);
+        assert_eq!(g.resources[&dst].data, vec![77u8; 16]);
+    }
+
+    #[test]
     fn present_query_certain_texture_skips_snapshot_clone() {
         let _guard = PRESENT_RESOLVE_ENV_LOCK.lock().unwrap();
         let (mut g, queue, dst, _src) = present_resolve_setup();
@@ -6124,6 +6349,42 @@ mod multiplane_present_tests {
                     colour_space: 0,
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn zero_prefix_preserves_mixed_frame_statistics() {
+        for index in [255, 256, 259, 511, 512, 515, 516] {
+            let mut bytes = [0u8; 517];
+            bytes[index] = 127;
+            let hash = bytes[..516].iter().fold(0xcbf29ce484222325u64, |h, &b| {
+                (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
+            });
+            let nonblack = usize::from(index < 516 && index % 4 != 3);
+            assert_eq!(
+                present_plane_content_stats(&bytes),
+                (hash, index < 516, nonblack)
+            );
+        }
+    }
+
+    #[test]
+    fn zero_frame_hash_matches_bytewise_fnv_and_checks_boundaries() {
+        for len in [0, 1, 4, 255, 256, 257, 511, 512, 1025] {
+            let mut bytes = vec![0u8; len];
+            let expected = bytes.iter().fold(0xcbf29ce484222325u64, |h, &b| {
+                (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
+            });
+            assert_eq!(super::zero_frame_hash(&bytes), Some(expected));
+            for index in 0..len {
+                bytes[index] = 1;
+                assert_eq!(super::zero_frame_hash(&bytes), None);
+                bytes[index] = 0;
+            }
+        }
+        assert_eq!(
+            present_plane_content_stats(&[0, 0, 0, 0, 1]),
+            present_plane_content_stats(&[0; 4])
         );
     }
 

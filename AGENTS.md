@@ -34,19 +34,6 @@ No AI slop (section 29).
 
 Read docs/interfaces.md and docs/progress.md before implementation.
 
-## Claiming work before you start
-
-Several people and coding agents work on this repository at the same time. Claim an issue before you edit anything, and never take work someone else has claimed.
-
-1. **Check.** Read every comment on the issue and look for open pull requests that link it. A claim is any comment in which someone says they are taking the issue, in any words (for example "I'll take this" or `/claim`). If a claim exists and is not stale (step 4), pick another issue.
-2. **Claim.** Reply on the issue in plain words, for example: "I'm taking this. Plan: …". No command, label or bot step is needed. The earliest claim wins. Claim one issue per comment.
-3. **Stay in scope.** If the issue lists files, edit only those, and ask on the issue before widening the list. Do not start work that edits the same files as another claimed issue.
-4. **Stale claims.** A claim is stale when the claimer has not opened a pull request for the issue within about one week (7 days) of the claim. Only then may someone else take it, by replying on the issue, for example: "Taking this over: @name's claim from <date> has no pull request after 7 days." A claim with an open pull request is never stale; ask the claimer or the maintainer instead.
-5. **Release.** If you stop working on an issue, say so on the issue so others can take it.
-6. **Link.** Put `Closes #<n>` in the pull request description.
-
-A coding agent claims in the name of the person it works for and follows the same rules. It must read the comments before claiming, and must never claim over, remove or ignore another person's claim. The optional task-queue commands in `docs/coordination/agent-tasks.md` do not replace these rules: a plain-reply claim counts even though the bot does not track it.
-
 ## Changelog maintenance
 
 - At the start of every engineering task, read `CHANGELOG.md` alongside the relevant project documentation. Review the existing `[Unreleased]` entries before implementation to avoid duplicating completed work.
@@ -54,6 +41,12 @@ A coding agent claims in the name of the person it works for and follows the sam
 - Write concise entries that explain the effect for users or contributors. Distinguish implemented behavior, local verification and independent acceptance. Never invent release dates, versions, benchmark results, passing tests or compatibility claims.
 - Omit trivial formatting and intermediate steps unless they materially affect maintainability. Keep unreleased changes under `[Unreleased]` until a release is authorized.
 - Before concluding the task, check whether the changelog needs an update and make it when warranted. Rewrite historical entries only to correct factual errors. Preserve existing content when tightening the prose.
+
+## Pull requests
+
+- Open every pull request using `.github/PULL_REQUEST_TEMPLATE.md`, keeping all of its sections: `Summary`, `Implementation and evidence`, `Verification` (with the check table filled from actual commands and outcomes), `Compatibility and limitations`, `Checklist` and `AI assistance`.
+- Link the issue with `Closes #<n>`, or write `No linked issue: <reason>` when there is none. The description check fails a pull request that omits a section or the issue line, so fill the template rather than writing free-form prose.
+- Never check a checklist box for work that was not done, and never report a skipped or unrun test as passing.
 
 ## Public documentation and terminology
 
@@ -88,3 +81,8 @@ Preserve the configured Git author and committer identity.
 ## Ownership
 
 Xbox and claims owns public console research. ISA owns the decoder and oracle fixtures. Compiler owns the parser, IR and MSL. Metal owns the native GPU backend. Testing owns the independent reference and fixture validation. Infrastructure owns shared Cargo configuration, policies and the CPU boundary. R1 independently audits claims and release evidence. R2 independently validates semantic expectations and mutation results.
+
+## Naming in committed material
+
+- Never mention the explicit name of any game, or of any sibling reference project, in committed material - code, comments, docs, commit messages or PR text. Use "the title", "the game", or describe the behaviour instead.
+- This includes short forms and abbreviations of a title, and project names used as provenance. If a name is genuinely needed for clarity, it belongs only in untracked local notes or under artifacts/.

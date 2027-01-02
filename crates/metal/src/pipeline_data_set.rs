@@ -21,34 +21,17 @@
 //! This module is deliberately pure Rust. It mirrors the documented API
 //! surface and implements descriptor/data-set keying, manifest
 //! serialization/deserialization, and the serialize-or-recompile decision
-//! without touching Metal objects. The Metal wiring requires a GPU-capable
-//! macOS 26+ run and is an adoption task (below).
+//! without touching Metal objects. `NativeCompute::capture_compute_pipeline_script`
+//! separately exports one compute pipeline on supported macOS 26+ devices.
 //!
 //! Apple documentation:
 //! - <https://developer.apple.com/documentation/metal/mtl4pipelinedatasetserializer>
 //! - <https://developer.apple.com/documentation/metal/mtl4pipelinedatasetserializerdescriptor>
 //! - <https://developer.apple.com/documentation/metal/mtl4compilerdescriptor/pipelinedatasetserializer>
 //!
-//! ## Adoption plan
+//! ## Remaining archive work
 //!
-//! 1. `crates/metal/Cargo.toml:59` - add the
-//!    `"MTL4PipelineDataSetSerializer"` feature to the `objc2-metal`
-//!    dependency. `"MTL4Compiler"` is already enabled at
-//!    `crates/metal/Cargo.toml:61`, and objc2-metal 0.3.2 already contains the
-//!    generated bindings (`MTL4PipelineDataSetSerializerDescriptor`,
-//!    `MTL4PipelineDataSetSerializer`, and the
-//!    `MTL4CompilerDescriptor::pipelineDataSetSerializer` accessors).
-//! 2. `crates/metal/src/compute.rs:851` - `new_metal4_compiler` is the only
-//!    `MTL4Compiler` factory. Its macOS 26 gate is at `compute.rs:853` and its
-//!    descriptor creation at `compute.rs:863`. Before
-//!    `newCompilerWithDescriptor:error:` (`compute.rs:865`), create a
-//!    `MTL4PipelineDataSetSerializerDescriptor`, set the configuration bits
-//!    this module validates, obtain the serializer with
-//!    `newPipelineDataSetSerializerWithDescriptor:` (`MTLDevice.h:1489`),
-//!    and attach it with `descriptor.setPipelineDataSetSerializer(Some(..))`
-//!    (`MTL4Compiler.h:51`). Keep the existing device-identity check at
-//!    `compute.rs:875-879`.
-//! 3. Descriptor tracking - the serializer captures pipelines automatically,
+//! 1. Descriptor tracking - the serializer captures pipelines automatically,
 //!    but it cannot be read back. Insert a [`PipelineDescriptorKey`] for each
 //!    pipeline submitted to the compiler, at the prepared-pipeline creation
 //!    sites (`crates/metal/src/render_parts/prepared_prepare.rs:801` and the
@@ -57,7 +40,7 @@
 //!    (`crates/metal/src/render_parts/prepared_types.rs:164`) and
 //!    `crate::archive::msl_content_id_cached`
 //!    (`crates/metal/src/archive.rs:1287`).
-//! 4. Flush - when [`SerializationCandidate`] plus [`SerializationPolicy`]
+//! 2. Flush - when [`SerializationCandidate`] plus [`SerializationPolicy`]
 //!    return [`SerializationDecision::Serialize`], call
 //!    `serializeAsPipelinesScriptWithError` (requires
 //!    `CaptureDescriptors`) or `serializeAsArchiveAndFlushToURL_error`
@@ -65,10 +48,8 @@
 //!    [`DataSetIdentity::namespace`]. The archive output can be offered back
 //!    through `MTL4CompilerTaskOptions.lookupArchives`
 //!    (`MTL4Compiler.h:70`). Keep `crates/metal/src/archive.rs` as the
-//!    existing binary-archive store; the two namespaces must not collide
-//!    (that file is owned by another session, so integration there needs
-//!    coordination).
-//! 5. Verification - the policy and manifest logic are covered by CPU unit
+//!    existing binary-archive store; the two namespaces must not collide.
+//! 3. Verification - the policy and manifest logic are covered by CPU unit
 //!    tests here. Actual capture, flush, `metal-tt` consumption, and archive
 //!    lookup require a GPU run on macOS 26+ and are not demonstrated yet.
 

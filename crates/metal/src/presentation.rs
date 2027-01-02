@@ -42,10 +42,10 @@ use crate::sampler::MetalSampler;
 
 /// Maximum width or height accepted by the bounded presentation contract.
 pub const MAX_PRESENT_DIMENSION: usize = 4096;
-/// Default native Metal presentation width (1080p Full HD, 16:9).
-pub const DEFAULT_PRESENT_WIDTH: usize = 1920;
-/// Default native Metal presentation height (1080p Full HD, 16:9).
-pub const DEFAULT_PRESENT_HEIGHT: usize = 1080;
+/// Default native Metal presentation width (720p, 16:9).
+pub const DEFAULT_PRESENT_WIDTH: usize = 1280;
+/// Default native Metal presentation height (720p, 16:9).
+pub const DEFAULT_PRESENT_HEIGHT: usize = 720;
 /// High-quality native Metal presentation width (1440p QHD, 16:9).
 pub const HIGH_QUALITY_PRESENT_WIDTH: usize = 2560;
 /// High-quality native Metal presentation height (1440p QHD, 16:9).
@@ -158,12 +158,30 @@ fragment float4 xenora_present_fragment(
 {
     return source.sample(samp, in.uv);
 }
+
+static float3 xenora_linear_to_srgb(float3 linear) {
+    float3 c = clamp(linear, 0.0f, 1.0f);
+    float3 low = c * 12.92f;
+    float3 high = 1.055f * pow(c, float3(1.0f / 2.4f)) - 0.055f;
+    return select(high, low, c <= 0.0031308f);
+}
+
+fragment float4 xenora_present_fragment_srgb(
+    PresentVarying in [[stage_in]],
+    texture2d<float> source [[texture(0)]],
+    sampler samp [[sampler(0)]])
+{
+    float4 c = source.sample(samp, in.uv);
+    return float4(xenora_linear_to_srgb(c.rgb), c.a);
+}
 ";
 
 /// Standard 16:9 native Metal presentation presets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PresentationPreset {
-    /// 1920 x 1080 (16:9), default.
+    /// 1280 x 720 (16:9), default.
+    P720,
+    /// 1920 x 1080 (16:9).
     P1080,
     /// 2560 x 1440 (16:9), high-quality mode.
     P1440,
@@ -172,13 +190,15 @@ pub enum PresentationPreset {
 impl PresentationPreset {
     pub const fn extent(self) -> (usize, usize) {
         match self {
-            Self::P1080 => (DEFAULT_PRESENT_WIDTH, DEFAULT_PRESENT_HEIGHT),
+            Self::P720 => (DEFAULT_PRESENT_WIDTH, DEFAULT_PRESENT_HEIGHT),
+            Self::P1080 => (1920, 1080),
             Self::P1440 => (HIGH_QUALITY_PRESENT_WIDTH, HIGH_QUALITY_PRESENT_HEIGHT),
         }
     }
 
     pub fn parse(name: &str) -> Option<Self> {
         match name {
+            "720p" => Some(Self::P720),
             "1080p" => Some(Self::P1080),
             "1440p" => Some(Self::P1440),
             _ => None,
@@ -187,6 +207,7 @@ impl PresentationPreset {
 
     pub const fn name(self) -> &'static str {
         match self {
+            Self::P720 => "720p",
             Self::P1080 => "1080p",
             Self::P1440 => "1440p",
         }
@@ -202,7 +223,7 @@ pub enum PresentationResolution {
 
 impl Default for PresentationResolution {
     fn default() -> Self {
-        Self::Preset(PresentationPreset::P1080)
+        Self::Preset(PresentationPreset::P720)
     }
 }
 
@@ -516,7 +537,41 @@ struct PresentedTiming {
     /// stall visible in a snapshot.
     over_100ms: AtomicU64,
     over_150ms: AtomicU64,
-    recent_deltas: [AtomicU64; 512],
+    recent_deltas: [AtomicU64; RECENT_PRESENT_DELTAS],
+}
+
+/// Length of the recent on-glass present-interval history. A ring: entry
+/// `n % RECENT_PRESENT_DELTAS` holds the n-th recorded interval.
+const RECENT_PRESENT_DELTAS: usize = 512;
+
+/// Number of history entries a snapshot must read: the recorded interval
+/// count, capped at the ring length. Zero is the common early state (no
+/// presented callback has measured a gap yet), so a snapshot can return
+/// without copying or sorting the whole history. Entries past the count
+/// were never written, so reading them would only add zeroes to the sort.
+const fn presented_history_sample_count(recorded: u64) -> usize {
+    if recorded < RECENT_PRESENT_DELTAS as u64 {
+        recorded as usize
+    } else {
+        RECENT_PRESENT_DELTAS
+    }
+}
+
+/// Copy the live entries of the present-interval history through `load`
+/// into `store`, returning how many were copied. A zero recorded count
+/// returns before the first load, so the common early snapshot never
+/// touches the history at all; a short history loads only its live
+/// entries instead of the whole ring.
+fn copy_present_history(
+    recorded: u64,
+    mut load: impl FnMut(usize) -> u64,
+    mut store: impl FnMut(usize, u64),
+) -> usize {
+    let sample_count = presented_history_sample_count(recorded);
+    for index in 0..sample_count {
+        store(index, load(index));
+    }
+    sample_count
 }
 
 /// Bucket index for an on-glass present gap, in nanoseconds:
@@ -621,7 +676,7 @@ impl PresentedTiming {
             delta_count: AtomicU64::new(0),
             over_100ms: AtomicU64::new(0),
             over_150ms: AtomicU64::new(0),
-            recent_deltas: [const { AtomicU64::new(0) }; 512],
+            recent_deltas: [const { AtomicU64::new(0) }; RECENT_PRESENT_DELTAS],
             delta_buckets: [
                 AtomicU64::new(0),
                 AtomicU64::new(0),
@@ -704,19 +759,33 @@ impl PresentedTiming {
     fn snapshot_into(&self, stats: &mut PresentationStats) {
         // Snapshotting is advisory while presented callbacks are active.
         // Keep sorting and allocation off the drawable callback.
-        let mut samples = self
-            .recent_deltas
-            .each_ref()
-            .map(|n| n.load(Ordering::Relaxed));
-        samples.sort_unstable();
-        let valid = &samples[samples.partition_point(|&n| n == 0)..];
-        stats.recent_present_percentiles_ns = [50, 95, 99].map(|p| {
-            if valid.is_empty() {
-                0
-            } else {
-                valid[(valid.len() * p).div_ceil(100) - 1]
-            }
-        });
+        //
+        // The history is a ring whose live length is the recorded count,
+        // and that count is usually small (or zero before the first
+        // presented callback). Read only the live entries: a zero count
+        // returns without touching the history at all, and a short history
+        // sorts a short slice instead of 512 entries that are all zero.
+        let recorded = self.delta_count.load(Ordering::Relaxed);
+        let mut samples = [0u64; RECENT_PRESENT_DELTAS];
+        let sample_count = copy_present_history(
+            recorded,
+            |index| self.recent_deltas[index].load(Ordering::Relaxed),
+            |index, value| samples[index] = value,
+        );
+        if sample_count == 0 {
+            stats.recent_present_percentiles_ns = [0; 3];
+        } else {
+            let samples = &mut samples[..sample_count];
+            samples.sort_unstable();
+            let valid = &samples[samples.partition_point(|&n| n == 0)..];
+            stats.recent_present_percentiles_ns = [50, 95, 99].map(|p| {
+                if valid.is_empty() {
+                    0
+                } else {
+                    valid[(valid.len() * p).div_ceil(100) - 1]
+                }
+            });
+        }
         stats.last_presented_time_secs =
             f64::from_bits(self.last_presented_time_bits.load(Ordering::Relaxed));
         stats.frames_presented_on_glass = self.frames_presented_on_glass.load(Ordering::Relaxed);
@@ -1253,10 +1322,19 @@ struct CachedSourceTexture {
 /// cached independently: asking for one format or filter never builds its
 /// siblings, and a failed build leaves only its own slot empty so the next
 /// request retries it.
+fn is_srgb_pixel_format(format: MTLPixelFormat) -> bool {
+    matches!(
+        format,
+        MTLPixelFormat::RGBA8Unorm_sRGB | MTLPixelFormat::BGRA8Unorm_sRGB
+    )
+}
+
 #[derive(Default)]
 struct PresentPipelines {
     pso_rgba8: Option<Retained<ProtocolObject<dyn MTLRenderPipelineState>>>,
     pso_bgra8: Option<Retained<ProtocolObject<dyn MTLRenderPipelineState>>>,
+    pso_rgba8_srgb: Option<Retained<ProtocolObject<dyn MTLRenderPipelineState>>>,
+    pso_bgra8_srgb: Option<Retained<ProtocolObject<dyn MTLRenderPipelineState>>>,
     sampler_nearest: Option<MetalSampler>,
     sampler_bilinear: Option<MetalSampler>,
     /// Cached quad render-pass descriptor, configured on first demand
@@ -1272,20 +1350,26 @@ impl PresentPipelines {
     fn pso(
         &self,
         format: MTLPixelFormat,
+        encode_srgb: bool,
     ) -> Option<&Retained<ProtocolObject<dyn MTLRenderPipelineState>>> {
-        match format {
-            LAYER_PIXEL_FORMAT => self.pso_bgra8.as_ref(),
-            _ => self.pso_rgba8.as_ref(),
+        match (format, encode_srgb) {
+            (LAYER_PIXEL_FORMAT, false) => self.pso_bgra8.as_ref(),
+            (LAYER_PIXEL_FORMAT, true) => self.pso_bgra8_srgb.as_ref(),
+            (_, false) => self.pso_rgba8.as_ref(),
+            (_, true) => self.pso_rgba8_srgb.as_ref(),
         }
     }
 
     fn pso_slot(
         &mut self,
         format: MTLPixelFormat,
+        encode_srgb: bool,
     ) -> &mut Option<Retained<ProtocolObject<dyn MTLRenderPipelineState>>> {
-        match format {
-            LAYER_PIXEL_FORMAT => &mut self.pso_bgra8,
-            _ => &mut self.pso_rgba8,
+        match (format, encode_srgb) {
+            (LAYER_PIXEL_FORMAT, false) => &mut self.pso_bgra8,
+            (LAYER_PIXEL_FORMAT, true) => &mut self.pso_bgra8_srgb,
+            (_, false) => &mut self.pso_rgba8,
+            (_, true) => &mut self.pso_rgba8_srgb,
         }
     }
 
@@ -1484,6 +1568,22 @@ pub struct TemporalFrameInputs {
     pub depth_reversed: bool,
 }
 
+/// One producer submission. All planes must share the color texture's
+/// queue ordering and reuse protection through presentation completion.
+pub struct TextureFrame {
+    pub color: TextureFrameSource,
+    pub temporal: Option<TemporalFrameInputs>,
+}
+
+impl From<TextureFrameSource> for TextureFrame {
+    fn from(color: TextureFrameSource) -> Self {
+        Self {
+            color,
+            temporal: None,
+        }
+    }
+}
+
 impl TemporalFrameInputs {
     /// The colour-only packet: no depth, no motion, zero jitter/scale.
     /// Identical to [`TemporalFrameInputs::default`]; named so call
@@ -1610,7 +1710,10 @@ pub fn temporal_route(
             .motion_vector_scale
             .iter()
             .all(|value| value.is_finite())
-        || facts.exposure.is_some_and(|value| !value.is_finite())
+        || facts.motion_vector_scale.contains(&0.0)
+        || facts
+            .exposure
+            .is_some_and(|value| !value.is_finite() || value <= 0.0)
     {
         return TemporalRoute::Conventional;
     }
@@ -2301,14 +2404,20 @@ impl MetalPresenter {
         &mut self,
         format: MTLPixelFormat,
         filter: UpscaleFilter,
+        encode_srgb: bool,
     ) -> Result<&PresentPipelines, MetalError> {
-        if self.pipelines.pso(format).is_none() {
+        if self.pipelines.pso(format, encode_srgb).is_none() {
             let device = &self.device;
-            get_or_try_init(self.pipelines.pso_slot(format), || {
+            get_or_try_init(self.pipelines.pso_slot(format, encode_srgb), || {
                 let options = compile_options()?;
                 let library = compile_static_library(device, PRESENT_SHADER_SOURCE, &options)?;
                 let vertex = find_function(&library, "xenora_present_vertex")?;
-                let fragment = find_function(&library, "xenora_present_fragment")?;
+                let fragment_name = if encode_srgb {
+                    "xenora_present_fragment_srgb"
+                } else {
+                    "xenora_present_fragment"
+                };
+                let fragment = find_function(&library, fragment_name)?;
                 build_present_pso(device, &vertex, &fragment, format)
             })?;
         }
@@ -3386,8 +3495,14 @@ impl PresentFrame<'_> {
         target_extent: (usize, usize),
     ) -> Result<PresentationStageDesc, MetalError> {
         let target_format = self.texture.pixelFormat();
-        let pipelines = self.presenter.ensure_present_quad(target_format, filter)?;
-        let pso = pipelines.pso(target_format).expect("ensured above");
+        let encode_srgb = is_srgb_pixel_format(sampled_texture.pixelFormat())
+            && !is_srgb_pixel_format(target_format);
+        let pipelines = self
+            .presenter
+            .ensure_present_quad(target_format, filter, encode_srgb)?;
+        let pso = pipelines
+            .pso(target_format, encode_srgb)
+            .expect("ensured above");
         let sampler = pipelines.sampler(filter).expect("ensured above").raw();
 
         autoreleasepool(|_| {
@@ -3525,6 +3640,21 @@ impl PresentFrame<'_> {
         let stage = self.encode_present_texture(&intermediate, UpscaleFilter::Bilinear, None)?;
         self.intermediate_encoded = true;
         Ok(stage)
+    }
+
+    /// Forward the producer's complete submission through the usual route gates.
+    pub fn encode_texture_frame(
+        &mut self,
+        frame: &TextureFrame,
+        filter: UpscaleFilter,
+        aspect_fit: Option<(usize, usize)>,
+    ) -> Result<PresentationStageDesc, MetalError> {
+        self.encode_present_texture_with_temporal(
+            &frame.color.0,
+            filter,
+            aspect_fit,
+            frame.temporal.as_ref(),
+        )
     }
 
     /// Whether the intermediate frame just encoded is warm-up output that
@@ -3667,6 +3797,11 @@ impl PresentFrame<'_> {
         {
             self.temporal_encoded = true;
             scaled_texture = Some(output_texture);
+        } else if self.temporal_requested {
+            log_temporal_fallback_once(
+                &mut self.presenter.temporal_fallback_logged,
+                "temporal stage unavailable, live resize or incompatible frame inputs",
+            );
         }
 
         let sampled_texture = scaled_texture.as_deref().unwrap_or(source);
@@ -4296,8 +4431,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn resolution_presets_maintain_16_by_9_and_default_to_1080p() {
-        assert_eq!(PresentationResolution::default().extent(), (1920, 1080));
+    fn resolution_presets_maintain_16_by_9_and_default_to_720p() {
+        assert_eq!(PresentationResolution::default().extent(), (1280, 720));
+        assert_eq!(
+            PresentationPreset::parse("720p"),
+            Some(PresentationPreset::P720)
+        );
+        assert_eq!(PresentationPreset::P720.name(), "720p");
+        assert!(is_16_by_9(1280, 720));
         assert_eq!(PresentationPreset::P1080.extent(), (1920, 1080));
         assert_eq!(PresentationPreset::P1440.extent(), (2560, 1440));
         assert!(is_16_by_9(1920, 1080));
@@ -4320,9 +4461,8 @@ mod tests {
         // computed in u128 so the oracle itself cannot overflow.
         for width in 0usize..=512 {
             for height in 0usize..=512 {
-                let expected = width > 0
-                    && height > 0
-                    && (width as u128) * 9 == (height as u128) * 16;
+                let expected =
+                    width > 0 && height > 0 && (width as u128) * 9 == (height as u128) * 16;
                 assert_eq!(
                     is_16_by_9(width, height),
                     expected,
@@ -4361,6 +4501,81 @@ mod tests {
         }
         timing.snapshot_into(&mut stats);
         assert_eq!(stats.recent_present_percentiles_ns, [8_333_333; 3]);
+    }
+
+    #[test]
+    fn presented_history_snapshot_reads_only_recorded_intervals() {
+        // The live history length is the recorded count capped at the ring
+        // size, so the empty and short histories take a short path instead
+        // of copying and sorting the whole 512-entry ring.
+        assert_eq!(presented_history_sample_count(0), 0);
+        assert_eq!(presented_history_sample_count(1), 1);
+        assert_eq!(
+            presented_history_sample_count(RECENT_PRESENT_DELTAS as u64 - 1),
+            RECENT_PRESENT_DELTAS - 1
+        );
+        assert_eq!(
+            presented_history_sample_count(RECENT_PRESENT_DELTAS as u64),
+            RECENT_PRESENT_DELTAS
+        );
+        assert_eq!(
+            presented_history_sample_count(RECENT_PRESENT_DELTAS as u64 + 1),
+            RECENT_PRESENT_DELTAS
+        );
+        assert_eq!(
+            presented_history_sample_count(u64::MAX),
+            RECENT_PRESENT_DELTAS
+        );
+
+        // The early return performs no history read at all: the load
+        // counter stays at zero and nothing is stored. A recorded history
+        // loads exactly its live entries, in ring order.
+        let loads = std::cell::Cell::new(0usize);
+        let mut copied = Vec::new();
+        let count = copy_present_history(
+            0,
+            |_| {
+                loads.set(loads.get() + 1);
+                0
+            },
+            |index, value| copied.push((index, value)),
+        );
+        assert_eq!(count, 0);
+        assert_eq!(loads.get(), 0, "empty history must not be read");
+        assert!(copied.is_empty());
+        let count = copy_present_history(
+            3,
+            |index| {
+                loads.set(loads.get() + 1);
+                index as u64 * 10
+            },
+            |index, value| copied.push((index, value)),
+        );
+        assert_eq!(count, 3);
+        assert_eq!(loads.get(), 3);
+        assert_eq!(copied, [(0, 0), (1, 10), (2, 20)]);
+
+        // No interval recorded yet: the snapshot returns with zero
+        // percentiles without reading any history entry.
+        let timing = PresentedTiming::new();
+        let mut stats = PresentationStats::default();
+        assert_eq!(
+            presented_history_sample_count(timing.delta_count.load(Ordering::Relaxed)),
+            0
+        );
+        timing.snapshot_into(&mut stats);
+        assert_eq!(stats.recent_present_percentiles_ns, [0; 3]);
+
+        // One recorded interval: exactly one entry is live, and the
+        // percentile is that interval (the normal path is unchanged).
+        timing.record(1.0);
+        timing.record(1.01);
+        assert_eq!(
+            presented_history_sample_count(timing.delta_count.load(Ordering::Relaxed)),
+            1
+        );
+        timing.snapshot_into(&mut stats);
+        assert_eq!(stats.recent_present_percentiles_ns, [10_000_000; 3]);
     }
 
     #[test]
@@ -5422,7 +5637,7 @@ mod tests {
 
         let cold = Instant::now();
         presenter
-            .ensure_present_quad(PRESENT_PIXEL_FORMAT, UpscaleFilter::Nearest)
+            .ensure_present_quad(PRESENT_PIXEL_FORMAT, UpscaleFilter::Nearest, false)
             .unwrap();
         let cold = cold.elapsed();
         // Exactly the requested format and filter exist; no sibling variant.
@@ -5441,7 +5656,7 @@ mod tests {
         let nearest = presenter.pipelines.sampler_nearest.as_ref().unwrap() as *const MetalSampler;
         let warm = Instant::now();
         presenter
-            .ensure_present_quad(PRESENT_PIXEL_FORMAT, UpscaleFilter::Nearest)
+            .ensure_present_quad(PRESENT_PIXEL_FORMAT, UpscaleFilter::Nearest, false)
             .unwrap();
         let warm = warm.elapsed();
         assert_eq!(
@@ -5457,7 +5672,7 @@ mod tests {
 
         // A different format creates only that missing PSO.
         presenter
-            .ensure_present_quad(LAYER_PIXEL_FORMAT, UpscaleFilter::Nearest)
+            .ensure_present_quad(LAYER_PIXEL_FORMAT, UpscaleFilter::Nearest, false)
             .unwrap();
         assert!(presenter.pipelines.pso_bgra8.is_some());
         assert!(
@@ -5467,7 +5682,7 @@ mod tests {
 
         // A different filter creates only that missing sampler.
         presenter
-            .ensure_present_quad(LAYER_PIXEL_FORMAT, UpscaleFilter::Bilinear)
+            .ensure_present_quad(LAYER_PIXEL_FORMAT, UpscaleFilter::Bilinear, false)
             .unwrap();
         assert!(presenter.pipelines.sampler_bilinear.is_some());
         let allocated_after = gpu.device().currentAllocatedSize();
@@ -5506,7 +5721,7 @@ mod tests {
         let mut prebuilt = gpu.new_headless_presenter(8, 4).unwrap();
         // Build the unrelated bilinear sampler before the nearest present.
         prebuilt
-            .ensure_present_quad(PRESENT_PIXEL_FORMAT, UpscaleFilter::Bilinear)
+            .ensure_present_quad(PRESENT_PIXEL_FORMAT, UpscaleFilter::Bilinear, false)
             .unwrap();
         let prebuilt_pixels = render(&mut prebuilt);
 
@@ -5546,7 +5761,11 @@ mod tests {
             "the cache must hand back the same compiled library"
         );
         let names = first.functionNames();
-        for entry in ["xenora_present_vertex", "xenora_present_fragment"] {
+        for entry in [
+            "xenora_present_vertex",
+            "xenora_present_fragment",
+            "xenora_present_fragment_srgb",
+        ] {
             assert!(
                 names.iter().any(|name| name.to_string() == entry),
                 "{entry} must exist in the shared library"
@@ -5558,6 +5777,15 @@ mod tests {
             "present library: cold={cold:?} warm={warm:?} shared_functions={}",
             names.len()
         );
+    }
+
+    #[test]
+    fn is_srgb_pixel_format_matches_only_srgb_variants() {
+        assert!(is_srgb_pixel_format(MTLPixelFormat::RGBA8Unorm_sRGB));
+        assert!(is_srgb_pixel_format(MTLPixelFormat::BGRA8Unorm_sRGB));
+        assert!(!is_srgb_pixel_format(MTLPixelFormat::RGBA8Unorm));
+        assert!(!is_srgb_pixel_format(MTLPixelFormat::BGRA8Unorm));
+        assert!(!is_srgb_pixel_format(MTLPixelFormat::RGBA16Float));
     }
 
     #[test]
@@ -5879,6 +6107,29 @@ mod tests {
             ),
             TemporalRoute::Conventional
         );
+        for (motion_vector_scale, exposure) in [
+            ([0.0, 1.0], None),
+            ([1.0, -0.0], None),
+            ([1.0, 1.0], Some(0.0)),
+            ([1.0, 1.0], Some(-1.0)),
+        ] {
+            let facts = TemporalInputFacts {
+                motion_vector_scale,
+                exposure,
+                ..complete_temporal_facts()
+            };
+            assert_eq!(
+                temporal_route(
+                    MetalFxMode::Temporal,
+                    input,
+                    output,
+                    Some(facts),
+                    true,
+                    false
+                ),
+                TemporalRoute::Conventional
+            );
+        }
         // Equal extents, downscales (either axis), zero extents and
         // over-contract extents all stay conventional even with a
         // complete packet.

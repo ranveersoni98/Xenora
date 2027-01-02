@@ -323,7 +323,7 @@
         overlapped: u64,
     ) -> Outcome<u64> {
         let teb = context.teb;
-        super::files::read_write_file_typed(
+        let result = super::files::read_write_file_typed(
             context.state,
             teb,
             context.memory,
@@ -333,7 +333,14 @@
             transferred,
             overlapped,
             false,
-        )
+        );
+        if matches!(result, Ok(0)) && std::env::var_os("XENORA_CXI_IO_TRACE").is_some() {
+            let offset = overlapped.checked_add(16).filter(|_| overlapped != 0)
+                .and_then(|address| context.memory.read_u64(address).ok());
+            let error = context.state.last_error(teb);
+            eprintln!("[phoenix-cxi] ReadFile failed teb={teb:#x} handle={file:#x} buffer={buffer:#x} requested={count} offset={offset:x?} error={error}");
+        }
+        result
     }
 
     /// WriteFile transfers bytes into the file or pipe at its position.

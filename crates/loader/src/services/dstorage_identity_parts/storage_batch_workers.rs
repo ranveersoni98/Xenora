@@ -328,7 +328,157 @@ impl Drop for DsWatchdogDrainGuard {
     }
 }
 
+// Shared only by already charged jobs from one submission pass. A failed
+// wider read cannot determine which individual ranges remain readable.
+struct ReadGroup {
+    start: u64,
+    len: usize,
+    data: std::sync::OnceLock<Option<Vec<u8>>>,
+}
+
+impl ReadGroup {
+    // Keep at least half the cohort available for outstanding work.
+    // Larger cohorts can collect longer runs without splitting at eight.
+    fn refill_limit(workers: usize) -> usize {
+        (workers / 2).clamp(8, 16)
+    }
+
+    fn refill_ready(
+        free: usize,
+        limit: usize,
+        mut ranges: impl Iterator<Item = (u64, usize)>,
+    ) -> bool {
+        if free == 0 || free >= limit {
+            return free != 0;
+        }
+        let Some((start, len)) = ranges.next() else {
+            return false;
+        };
+        let mut end = start.saturating_add(len as u64);
+        for _ in 0..free {
+            let Some((offset, len)) = ranges.next() else {
+                return true;
+            };
+            let Some(next) = Self::extend(start, end, offset, len) else {
+                return true;
+            };
+            end = next;
+        }
+        false
+    }
+
+    fn extend(start: u64, end: u64, offset: u64, len: usize) -> Option<u64> {
+        let gap = offset.checked_sub(end)?;
+        let next = offset.checked_add(len as u64)?;
+        (gap <= 4096 && len != 0 && next.checked_sub(start)? <= 256 * 1024).then_some(next)
+    }
+
+    fn range(
+        &self,
+        offset: u64,
+        len: usize,
+        fetch: impl FnOnce(u64, &mut [u8]) -> std::io::Result<()>,
+    ) -> Option<&[u8]> {
+        let pos = usize::try_from(offset.checked_sub(self.start)?).ok()?;
+        let end = pos.checked_add(len)?;
+        if end > self.len {
+            return None;
+        }
+        let data = self.data.get_or_init(|| {
+            let mut bytes = Vec::new();
+            bytes.try_reserve_exact(self.len).ok()?;
+            bytes.resize(self.len, 0);
+            fetch(self.start, &mut bytes).ok()?;
+            Some(bytes)
+        }).as_ref()?;
+        data.get(pos..end)
+    }
+}
+
+#[test]
+fn grouped_read_fetches_once_and_keeps_failed_output_private() {
+    let new_group = || ReadGroup { start: 42, len: 8, data: std::sync::OnceLock::new() };
+    let group = new_group();
+    let tail = group.range(48, 2, |start, buf| {
+        assert_eq!(start, 42);
+        buf.copy_from_slice(b"abcdefgh");
+        Ok(())
+    }).unwrap();
+    assert_eq!(tail, b"gh");
+    let head = group.range(42, 2, |_, _| panic!("second host read")).unwrap();
+    assert_eq!(head, b"ab");
+    assert_eq!(tail.as_ptr(), head.as_ptr().wrapping_add(6));
+    assert!(group.range(49, 2, |_, _| unreachable!()).is_none());
+    assert!(group.range(41, 2, |_, _| unreachable!()).is_none());
+    let failed = new_group();
+    assert!(failed.range(42, 2, |_, buf| {
+        buf[0] = 1;
+        Err(std::io::ErrorKind::UnexpectedEof.into())
+    }).is_none());
+    assert!(failed.range(48, 2, |_, _| panic!("retried entire group")).is_none());
+    assert_eq!(head, b"ab");
+}
+
+#[test]
+fn grouped_read_refills_at_span_boundary_or_eight_slots() {
+    let limit = ReadGroup::refill_limit(16);
+    assert_eq!(limit, 8);
+    let ranges = (0..3676).map(|i| (i * 38 * 1024, 36 * 1024));
+    assert!(!ReadGroup::refill_ready(5, limit, ranges.clone()));
+    assert!(ReadGroup::refill_ready(6, limit, ranges.clone()));
+    assert!(ReadGroup::refill_ready(2, limit, ranges.take(2)));
+    let tiny = (0..32).map(|i| (i, 1));
+    assert!(!ReadGroup::refill_ready(7, limit, tiny.clone()));
+    assert!(ReadGroup::refill_ready(8, limit, tiny));
+
+    // Synthetic uniform spacing, six reads per 256 KiB span. Both
+    // schedulers start with 64 slots and refill after ordered landings.
+    let spans = |adaptive: bool| {
+        let mut remaining = 3676usize - 64;
+        let mut reads = 64usize.div_ceil(6);
+        while remaining > 0 {
+            let free = (1..=8)
+                .find(|&free| {
+                    free == 8 || (adaptive && ReadGroup::refill_ready(
+                        free,
+                        limit,
+                        (0..remaining as u64).map(|i| (i * 38 * 1024, 36 * 1024)),
+                    ))
+                })
+                .unwrap();
+            let batch = free.min(remaining);
+            reads += batch.div_ceil(6);
+            remaining -= batch;
+        }
+        reads
+    };
+    assert_eq!(spans(false), 914);
+    assert_eq!(spans(true), 613);
+}
+
+#[test]
+fn grouped_read_large_cohort_collects_dense_runs_only() {
+    let limit = ReadGroup::refill_limit(64);
+    assert_eq!(limit, 16);
+    let dense = (0..32).map(|i| (i * 16384, 16384));
+    assert!(!ReadGroup::refill_ready(8, limit, dense.clone()));
+    assert!(ReadGroup::refill_ready(16, limit, dense));
+    assert!(ReadGroup::refill_ready(1, limit, [(0, 16), (8192, 16)].into_iter()));
+    assert!(ReadGroup::refill_ready(1, limit, [(0, 16)].into_iter()));
+}
+
+#[cfg(test)]
+#[test]
+fn grouped_read_limits_forward_gaps_and_span() {
+    assert_eq!(ReadGroup::extend(0, 10, 4106, 20), Some(4126));
+    assert_eq!(ReadGroup::extend(0, 10, 4107, 20), None);
+    assert_eq!(ReadGroup::extend(0, 10, 9, 20), None);
+    assert_eq!(ReadGroup::extend(0, 262144, 262144, 1), None);
+    assert_eq!(ReadGroup::extend(0, u64::MAX, u64::MAX, 1), None);
+}
+
 struct FileJob {
+    group: Option<Arc<ReadGroup>>,
     source: Arc<ReadSource>,
     offset: u64,
     input: usize,
@@ -403,6 +553,9 @@ impl DecodedPool {
                 && best.is_none_or(|current| buf.capacity() < state.retained[current].capacity())
             {
                 best = Some(index);
+                if buf.capacity() == capacity {
+                    break;
+                }
             }
         }
         match best {
@@ -502,6 +655,7 @@ impl IoStats {
 
 enum FileData {
     Plain,
+    Grouped(Arc<ReadGroup>, std::ops::Range<usize>),
     Decoded(PooledBytes),
 }
 
@@ -522,23 +676,33 @@ impl FileJob {
         let data = (|| {
             let previous_capacity = scratch.capacity();
             let start = Instant::now();
-            let result = {
-                let source = &self.source;
-                let offset = self.offset;
+            let grouped = self.group.as_ref().and_then(|group| {
+                group.range(self.offset, self.input, |start, span| self.source.read_at(start, span))
+            });
+            // Keep the immutable group alive through a plain landing.
+            // Decoders only borrow the slice while this worker is running.
+            let compressed = self.zlib || self.bcpack != 0;
+            let result = if grouped.is_some() {
+                Ok(())
+            } else {
                 fill_input(scratch, self.input, |buf| {
-                    source.read_at(offset, buf).map_err(|e| ds_read_hr(&e))
+                    self.source.read_at(self.offset, buf).map_err(|e| ds_read_hr(&e))
                 })
             };
             io.read_time = start.elapsed();
             io.input_growths = u64::from(scratch.capacity() > previous_capacity);
             result?;
             io.read_bytes = self.input as u64;
-            if !self.zlib && self.bcpack == 0 {
+            if !compressed {
+                if let (Some(bytes), Some(group)) = (grouped, &self.group) {
+                    let start = (self.offset - group.start) as usize;
+                    return Ok(FileData::Grouped(Arc::clone(group), start..start + bytes.len()));
+                }
                 return Ok(FileData::Plain);
             }
             let start = Instant::now();
             let result = decode_worker_pooled(
-                scratch,
+                grouped.unwrap_or(scratch.as_slice()),
                 self.output,
                 self.zlib,
                 self.bcpack,
@@ -645,6 +809,7 @@ impl FileWorker {
         transfer: &Transfer,
         scratch: Vec<u8>,
         decoded_pool: Arc<DecodedPool>,
+        group: Option<Arc<ReadGroup>>,
     ) -> Result<(), Vec<u8>> {
         let Source::File(source, offset) = &transfer.source else {
             return Err(scratch);
@@ -653,6 +818,7 @@ impl FileWorker {
             return Err(scratch);
         };
         jobs.send(FileJob {
+            group,
             source: Arc::clone(source),
             offset: *offset,
             input: transfer.input,
@@ -683,9 +849,79 @@ impl Drop for FileWorker {
     }
 }
 
+// Keep potentially blocking filesystem advice off the factory lock. The
+// bounded queue holds no file handles, guest addresses or staging buffers.
+#[cfg(target_os = "macos")]
+struct ReadAhead {
+    send: SyncSender<(std::sync::Weak<ReadSource>, u64, usize)>,
+    thread: JoinHandle<()>,
+}
+
+#[cfg(target_os = "macos")]
+impl ReadAhead {
+    fn merged_len(start: u64, len: usize, offset: u64, size: usize) -> Option<usize> {
+        if len == 0 || size == 0 || offset < start || offset > start.checked_add(len as u64)? {
+            return None;
+        }
+        let end = offset.checked_add(size as u64)?;
+        let merged = len.max(usize::try_from(end - start).ok()?);
+        (merged <= 256 * 1024).then_some(merged)
+    }
+
+    fn start() -> std::io::Result<Self> {
+        let (send, receive) = mpsc::sync_channel::<(std::sync::Weak<ReadSource>, u64, usize)>(4096);
+        let thread = thread::Builder::new()
+            .name("xenora-storage-advice".into())
+            .spawn(move || {
+                let mut pending = None;
+                while let Some((source, offset, mut len)) = pending.take().or_else(|| receive.recv().ok()) {
+                    // Consume only hints already queued. Bound the work per
+                    // syscall even if a producer repeats the same range.
+                    for _ in 0..31 {
+                        let Ok(next) = receive.try_recv() else { break };
+                        if source.ptr_eq(&next.0)
+                            && let Some(total) = Self::merged_len(offset, len, next.1, next.2)
+                        {
+                            len = total;
+                        } else {
+                            pending = Some(next);
+                            break;
+                        }
+                    }
+                    if let Some(source) = source.upgrade() {
+                        let _ = source.advise(offset, len);
+                    }
+                }
+            })?;
+        Ok(Self { send, thread })
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn storage_advice_merges_only_contiguous_bounded_ranges() {
+    assert_eq!(ReadAhead::merged_len(4096, 4096, 8192, 4096), Some(8192));
+    assert_eq!(ReadAhead::merged_len(4096, 4096, 6144, 4096), Some(6144));
+    assert_eq!(ReadAhead::merged_len(4096, 4096, 8193, 1), None);
+    assert_eq!(ReadAhead::merged_len(0, 262144, 262144, 1), None);
+    assert_eq!(ReadAhead::merged_len(u64::MAX - 1, 1, u64::MAX, 1), None);
+}
+
 struct FileWorkers {
+    #[cfg(target_os = "macos")]
+    advice: Option<ReadAhead>,
     workers: Vec<FileWorker>,
     decoded_pool: Arc<DecodedPool>,
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for FileWorkers {
+    fn drop(&mut self) {
+        if let Some(advice) = self.advice.take() {
+            drop(advice.send);
+            let _ = advice.thread.join();
+        }
+    }
 }
 
 impl FileWorkers {
@@ -707,9 +943,24 @@ impl FileWorkers {
             }
         }
         Ok(Self {
+            #[cfg(target_os = "macos")]
+            advice: ReadAhead::start().ok(),
             workers,
             decoded_pool: Arc::new(DecodedPool::new()),
         })
+    }
+
+    #[cfg(target_os = "macos")]
+    fn advise(&self, transfer: &Transfer) {
+        if let Source::File(source, offset) = &transfer.source
+            && let Some(advice) = &self.advice
+        {
+            // Skip hints under backpressure. Never wait for a hint or
+            // change the staging or publication order.
+            let _ = advice
+                .send
+                .try_send((Arc::downgrade(source), *offset, transfer.input));
+        }
     }
 
     fn len(&self) -> usize {
@@ -726,8 +977,12 @@ impl FileWorkers {
     /// the capacity-1 job/result channels in `FileWorker::start`.
     /// On failure the scratch buffer is returned for reuse.
     fn submit(&self, slot: usize, transfer: &Transfer, scratch: Vec<u8>) -> Result<(), Vec<u8>> {
+        self.submit_group(slot, transfer, scratch, None)
+    }
+
+    fn submit_group(&self, slot: usize, transfer: &Transfer, scratch: Vec<u8>, group: Option<Arc<ReadGroup>>) -> Result<(), Vec<u8>> {
         match self.workers.get(slot) {
-            Some(worker) => worker.submit(transfer, scratch, Arc::clone(&self.decoded_pool)),
+            Some(worker) => worker.submit(transfer, scratch, Arc::clone(&self.decoded_pool), group),
             None => Err(scratch),
         }
     }
@@ -782,6 +1037,7 @@ fn reserve_input(input: &mut Vec<u8>, size: usize) -> Result<(), u64> {
 // only: `Transfer::write_output` -> one `GuestMemory::write_bytes` per
 // landing, no per-byte loops on any path):
 //
+// - Grouped file: one shared span -> guest or decoder via a checked slice.
 // - Worker plain file: file -> reused scratch (1 read), scratch ->
 //   guest (1 copy). The scratch bounce remains because worker threads
 //   own no `GuestMemory` handle; the drain thread owns `&mut
@@ -1070,6 +1326,19 @@ mod worker_copy_tests {
     fn pool_accounting(pool: &DecodedPool) -> (usize, usize) {
         let state = pool.lock_state();
         (state.retained.len(), state.bytes)
+    }
+
+    #[test]
+    fn decoded_pool_exact_fit_preserves_oldest_tie() {
+        let pool = DecodedPool::with_limits(1024, 512, 8);
+        pool.retain(sized_buffer(64));
+        let first = sized_buffer(32);
+        let address = first.as_ptr();
+        pool.retain(first);
+        pool.retain(sized_buffer(32));
+        let taken = pool.take(32);
+        assert_eq!(taken.as_ptr(), address);
+        assert_eq!(pool_accounting(&pool), (2, 96));
     }
 
     #[test]

@@ -410,6 +410,21 @@
     }
 
     #[test]
+    fn repeated_queries_share_the_vtable_but_create_distinct_objects() {
+        let (_state, registry, _private, mut memory) = setup();
+        let first = acquire(&registry, &mut memory);
+        let second = acquire(&registry, &mut memory);
+        assert_ne!(first, second);
+        let vtable = memory.read_u64(first).unwrap();
+        assert_ne!(vtable, 0);
+        assert_eq!(memory.read_u64(second).unwrap(), vtable);
+        assert_eq!(memory.read_u32(first + 8).unwrap(), 1);
+        assert_eq!(memory.read_u32(second + 8).unwrap(), 1);
+        let serial = memory.read_u32(first + 12).unwrap();
+        assert_eq!(memory.read_u32(second + 12).unwrap(), serial.wrapping_add(1));
+    }
+
+    #[test]
     fn threading_object_has_the_declared_vtable_and_refcounts() {
         let (_state, registry, private, mut memory) = setup();
         let object = acquire(&registry, &mut memory);

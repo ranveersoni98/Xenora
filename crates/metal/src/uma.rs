@@ -382,7 +382,8 @@ impl UmaSharedBuffer {
         bytes: &[u8],
     ) -> Result<Self, MetalError> {
         let mut uma = Self::allocate_aligned(device, bytes.len())?;
-        uma.as_bytes_mut()[..bytes.len()].copy_from_slice(bytes);
+        uma.as_bytes_mut_range(0..bytes.len())?
+            .copy_from_slice(bytes);
         Ok(uma)
     }
 

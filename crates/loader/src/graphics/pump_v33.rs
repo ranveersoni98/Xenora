@@ -235,12 +235,9 @@ impl GraphicsContext {
                     .get(&list)
                     .ok_or(GraphicsError::InvalidCommandListHandle)?;
                 let len = l.commands.len();
-                let cmd = l
-                    .commands
-                    .get(next)
-                    .ok_or(GraphicsError::SubmissionFailed)?
-                    .clone();
-                match cmd {
+                // Memory commands contain only scalar fields. Read them in
+                // place, including when a pending wait is polled repeatedly.
+                match *l.commands.get(next).ok_or(GraphicsError::SubmissionFailed)? {
                     GraphicsCommand::PhoenixV30WaitValue {
                         address,
                         width,
@@ -355,19 +352,26 @@ impl GraphicsContext {
         memory: &mut GuestMemory,
         fence_cells: &[(GraphicsHandle, u64)],
     ) -> Result<(), GraphicsError> {
-        let mut queues: Vec<_> = self
+        let mut active = self
             .queues
             .iter()
             .filter(|(_, q)| !q.phoenix_v33_jobs.is_empty())
-            .map(|(&h, _)| h)
-            .collect();
-        queues.sort_by_key(|h| h.to_u64());
-        if queues.is_empty() {
+            .map(|(&h, _)| h);
+        let Some(first) = active.next() else {
             return self.phoenix_sync_fence_cells(memory, fence_cells);
-        }
+        };
+        let mut multiple;
+        let queues = if let Some(second) = active.next() {
+            multiple = vec![first, second];
+            multiple.extend(active);
+            multiple.sort_by_key(|h| h.to_u64());
+            multiple.as_slice()
+        } else {
+            std::slice::from_ref(&first)
+        };
         for _ in 0..4096 {
             let mut progress = false;
-            for &queue in &queues {
+            for &queue in queues {
                 match self.phoenix_v33_step(queue, memory, fence_cells) {
                     Ok(v) => progress |= v,
                     Err(e) => {

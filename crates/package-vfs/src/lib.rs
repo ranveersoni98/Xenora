@@ -15,6 +15,8 @@ use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
+#[cfg(unix)]
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -496,6 +498,66 @@ impl PackageFile {
             .map_err(io_error)?;
         if bytes.len() as u64 > MAX_FILE_BYTES {
             return Err(VfsError::FileTooLarge);
+        }
+        Ok(bytes)
+    }
+
+    /// Reads up to `len` bytes starting at `offset` without moving the
+    /// handle's sequential cursor.
+    ///
+    /// The range is clamped to the captured file size, so a range past the end
+    /// returns a short read, and one entirely past the end returns an empty
+    /// vector. Read memory is budgeted for the clamped length actually
+    /// requested from the file, never for the whole file.
+    pub fn read_at(&self, offset: u64, len: usize) -> Result<Vec<u8>> {
+        self.check_active()?;
+        let available = self.size.saturating_sub(offset);
+        let to_read = (len as u64).min(available) as usize;
+        if to_read == 0 {
+            return Ok(Vec::new());
+        }
+        let _budget = self.vfs.acquire_read_budget(to_read as u64)?;
+        let mut bytes = vec![0u8; to_read];
+        #[cfg(unix)]
+        {
+            // The mutex only guards the sequential cursor used by `read_all`.
+            // Duplicate the descriptor under it and then perform the positional
+            // reads after releasing it, so neither read waits on the other.
+            let file = {
+                let locked = self
+                    .file
+                    .lock()
+                    .map_err(|_| VfsError::Io(io::ErrorKind::Other))?;
+                locked.try_clone().map_err(io_error)?
+            };
+            let mut filled = 0;
+            while filled < to_read {
+                let read = file
+                    .read_at(&mut bytes[filled..], offset + filled as u64)
+                    .map_err(io_error)?;
+                if read == 0 {
+                    break;
+                }
+                filled += read;
+            }
+            bytes.truncate(filled);
+        }
+        #[cfg(not(unix))]
+        {
+            let mut file = self
+                .file
+                .lock()
+                .map_err(|_| VfsError::Io(io::ErrorKind::Other))?;
+            file.seek(SeekFrom::Start(offset)).map_err(io_error)?;
+            let mut filled = 0;
+            while filled < to_read {
+                let read = file.read(&mut bytes[filled..]).map_err(io_error)?;
+                if read == 0 {
+                    break;
+                }
+                filled += read;
+            }
+            bytes.truncate(filled);
         }
         Ok(bytes)
     }

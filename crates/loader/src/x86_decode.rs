@@ -82,9 +82,19 @@ pub struct VexForm {
     pub vsib: bool,
 }
 
+/// AVX-VNNI variants sharing the VPMADDWD operand layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DotProduct {
+    Vpdpbusd,
+    Vpdpbusds,
+    Vpdpwssd,
+    Vpdpwssds,
+}
+
 /// The operands only a VEX-encoded instruction has.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Vex {
+    pub dot_product: Option<DotProduct>,
     /// Vector length in bytes: 16 or 32.
     pub length: u8,
     /// VEX.W. A form that accepts either value reads it to select an operand
@@ -268,6 +278,15 @@ impl Insn {
 
     /// Mnemonic stem. A VEX-encoded form of a legacy operation has a `v` prefix.
     pub fn name(&self) -> std::borrow::Cow<'static, str> {
+        if let Some(dot) = self.vex.and_then(|v| v.dot_product) {
+            return match dot {
+                DotProduct::Vpdpbusd => "vpdpbusd",
+                DotProduct::Vpdpbusds => "vpdpbusds",
+                DotProduct::Vpdpwssd => "vpdpwssd",
+                DotProduct::Vpdpwssds => "vpdpwssds",
+            }
+            .into();
+        }
         let name = self.op.name();
         if self.vex.is_some() && !name.starts_with('v') {
             format!("v{name}").into()
@@ -414,6 +433,15 @@ fn decode_vex<E, F: FnMut(u64) -> Result<u8, E>>(
     let opcode = cursor.u8()?;
     let unsupported = DecodeError::Unsupported(opcode);
     let key = u16::from(map) << 10 | u16::from(last & 3) << 8 | u16::from(opcode);
+    // Intel SDM, VPDPBUSD(S) and VPDPWSSD(S): VEX.66.0F38.W0.
+    let dot_product = match (key, wide) {
+        (0x950, false) => Some(DotProduct::Vpdpbusd),
+        (0x951, false) => Some(DotProduct::Vpdpbusds),
+        (0x952, false) => Some(DotProduct::Vpdpwssd),
+        (0x953, false) => Some(DotProduct::Vpdpwssds),
+        _ => None,
+    };
+    let key = if dot_product.is_some() { 0x5f5 } else { key };
     let start = VEX_FORMS.partition_point(|form| form.key < key);
     let candidates = || {
         VEX_FORMS[start..]
@@ -518,6 +546,7 @@ fn decode_vex<E, F: FnMut(u64) -> Result<u8, E>>(
         addr32,
         rex_w: false,
         vex: Some(Vex {
+            dot_product,
             length,
             wide,
             source: rule.nds.then_some(source),
@@ -704,7 +733,11 @@ pub fn decode<E>(
         &TWO_BYTE
     };
 
-    let entry = table[slot];
+    // AMD APM Vol. 4, MOVNTSS/MOVNTSD: F3/F2 0F 2B are memory-only
+    // scalar stores. The guest memory model ignores the cache hint, so
+    // lower to the matching 0F 11 store in both execution engines.
+    let scalar_nt = two_byte && three_byte.is_none() && opcode == 0x2B && (rep || repne);
+    let entry = if scalar_nt { table[0x11] } else { table[slot] };
     let mut modrm = 0;
     let form_index = match entry {
         Entry::Unsupported => return Err(DecodeError::Unsupported(opcode)),
@@ -746,6 +779,9 @@ pub fn decode<E>(
     }
     if form.has_modrm && matches!(entry, Entry::Form(_)) {
         modrm = cursor.u8()?;
+    }
+    if scalar_nt && modrm >> 6 == 3 {
+        return Err(DecodeError::Unsupported(opcode));
     }
 
     // Only MONITORX and CLZERO use the implicit address in RAX/EAX.

@@ -513,6 +513,32 @@ pub fn compile_alu_bound(
     regions: &[ScalarRegion],
     input_words: u32,
 ) -> Result<String, &'static str> {
+    compile_alu_with_exchange(
+        instructions,
+        abi,
+        regions,
+        input_words,
+        FirstLaneExchange::Reference,
+    )
+}
+
+/// Include this selection in the pipeline key when caching by guest code.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum FirstLaneExchange {
+    Reference,
+    /// Publish the active bit and the word together. Requires up to 1024
+    /// additional bytes of static threadgroup storage and a full Wave64 group.
+    Paired,
+}
+
+/// The paired path is opt-in pending device differential readback.
+pub fn compile_alu_with_exchange(
+    instructions: &[Instruction],
+    abi: &AluAbi,
+    regions: &[ScalarRegion],
+    input_words: u32,
+    exchange: FirstLaneExchange,
+) -> Result<String, &'static str> {
     if !regions.is_empty() && input_words == 0 {
         return Err("missing scalar memory extent");
     }
@@ -568,6 +594,7 @@ pub fn compile_alu_bound(
     let mut load_id = 0u32;
     let mut wave_masked = false;
     let mut lane_read_id = 0u32;
+    let mut first_lane_bank = 0;
     let mut ds_pending: Option<(u8, String)> = None;
     // A whole 64-lane group is a caller obligation. All lanes execute all
     // barriers, including lanes whose EXEC bit was cleared by CMPX.
@@ -595,6 +622,16 @@ pub fn compile_alu_bound(
         }
         out=out.replacen(signature,"uint lane [[thread_index_in_threadgroup]], uint phoenix_v16_group [[threads_per_threadgroup]]) {\nif(phoenix_v16_group!=64u) return;",1);
         out.push_str("threadgroup uint phoenix_v16_lanes[64]; bool phoenix_v16_exec=true;\n");
+        if exchange == FirstLaneExchange::Paired {
+            let sites = instructions
+                .iter()
+                .filter(|i| matches!(i, Instruction::NativeReadFirstLane { .. }))
+                .take(2)
+                .count();
+            if sites != 0 {
+                writeln!(out, "threadgroup uint2 first_lane_words[{sites}][64];").unwrap();
+            }
+        }
     }
     for &ins in instructions {
         if matches!(
@@ -917,9 +954,6 @@ pub fn compile_alu_bound(
             // model (`Wave64::read_first_lane`) and the exchange helper
             // (`x_readfirst64`) already implement that; this emitter used to
             // read slot 0 unconditionally, which is wrong under divergence.
-            // Two exchanges: each lane publishes its EXEC bit, every lane
-            // finds the lowest set one, then the value exchange is indexed by
-            // that lane.
             Instruction::NativeReadFirstLane { dst, src } => {
                 if dst > 105 || pending[usize::from(dst)].is_some() {
                     return Err("readfirstlane operand or pending SGPR");
@@ -928,7 +962,25 @@ pub fn compile_alu_bound(
                 let name = format!("phoenix_v70_rfl_{lane_read_id}");
                 let first = format!("phoenix_v70_first_{lane_read_id}");
                 lane_read_id += 1;
-                writeln!(out,"phoenix_v16_lanes[lane]=phoenix_v16_exec?1u:0u; threadgroup_barrier(mem_flags::mem_threadgroup); uint {first}=64u; for(uint i=0u;i<64u;i++){{ if(phoenix_v16_lanes[i]!=0u){{ {first}=i; break; }} }} threadgroup_barrier(mem_flags::mem_threadgroup); phoenix_v16_lanes[lane]={value}; threadgroup_barrier(mem_flags::mem_threadgroup); {first}=({first}==64u)?0u:{first}; uint {name}=phoenix_v16_lanes[{first}]; threadgroup_barrier(mem_flags::mem_threadgroup);").unwrap();
+                match exchange {
+                    FirstLaneExchange::Reference => {
+                        writeln!(out,"phoenix_v16_lanes[lane]=phoenix_v16_exec?1u:0u; threadgroup_barrier(mem_flags::mem_threadgroup); uint {first}=64u; for(uint i=0u;i<64u;i++){{ if(phoenix_v16_lanes[i]!=0u){{ {first}=i; break; }} }} threadgroup_barrier(mem_flags::mem_threadgroup); phoenix_v16_lanes[lane]={value}; threadgroup_barrier(mem_flags::mem_threadgroup); {first}=({first}==64u)?0u:{first}; uint {name}=phoenix_v16_lanes[{first}]; threadgroup_barrier(mem_flags::mem_threadgroup);").unwrap();
+                    }
+                    FirstLaneExchange::Paired => {
+                        // The next site's barrier completes all reads of this
+                        // bank before the following site can overwrite it.
+                        // No assumption about lockstep between SIMD groups.
+                        let bank = first_lane_bank;
+                        first_lane_bank ^= 1;
+                        writeln!(out, "first_lane_words[{bank}][lane]=uint2(uint({value}),uint(phoenix_v16_exec));
+threadgroup_barrier(mem_flags::mem_threadgroup);
+uint {first}=0u;
+for(uint i=0u;i<64u;i++) {{
+    if(first_lane_words[{bank}][i].y!=0u) {{ {first}=i; break; }}
+}}
+uint {name}=first_lane_words[{bank}][{first}].x;").unwrap();
+                    }
+                }
                 scalar[usize::from(dst)] = Some(name);
                 pointer_words[usize::from(dst)] = None;
                 continue;
@@ -1495,6 +1547,19 @@ fn phoenix_v70_readfirstlane_uses_the_first_active_lane() {
     assert!(msl.contains("phoenix_v16_lanes[phoenix_v70_first_0]"));
     assert!(!msl.contains("phoenix_v16_lanes[0u]"));
     assert_eq!(msl.matches("threadgroup_barrier").count(), 4);
+    let paired = compile_alu_with_exchange(&ins, &abi, &[], 0, FirstLaneExchange::Paired).unwrap();
+    assert_eq!(paired.matches("threadgroup_barrier").count(), 1);
+    assert!(paired.contains("threadgroup uint2 first_lane_words[1][64]"));
+    assert!(paired.contains("uint(phoenix_v16_exec)"));
+    assert!(paired.contains("uint phoenix_v70_first_0=0u;"));
+    assert!(paired.contains("first_lane_words[0][phoenix_v70_first_0].x"));
+    let repeated = [ins[0], ins[1], ins[1], ins[1], ins[2], ins[3]];
+    let paired =
+        compile_alu_with_exchange(&repeated, &abi, &[], 0, FirstLaneExchange::Paired).unwrap();
+    assert_eq!(paired.matches("threadgroup_barrier").count(), 3);
+    assert!(paired.contains("threadgroup uint2 first_lane_words[2][64]"));
+    assert!(paired.contains("first_lane_words[1][phoenix_v70_first_1].x"));
+    assert!(paired.contains("first_lane_words[0][phoenix_v70_first_2].x"));
 }
 
 // PHOENIX_FIRST_LIGHT_V16

@@ -982,6 +982,84 @@ impl Emitter<'_> {
         }
     }
 
+    /// Keep one accumulator in X9 until the last operation. Only dead flag
+    /// writes may be skipped; the final operation uses ordinary ALU lowering
+    /// so carry and overflow see its actual inputs, including after wrap.
+    fn integer_region(&mut self, insns: &[Insn], live: &[u8]) -> usize {
+        fn accumulator(insn: &Insn) -> Option<RegOperand> {
+            if !matches!(insn.size, 4 | 8)
+                || !matches!(insn.op, Op::Add | Op::Sub)
+                || insn.lock
+                || may_leave_block(insn)
+                || !is_native(insn)
+            {
+                return None;
+            }
+            match (insn.encoding, insn.rm) {
+                (Encoding::AccImm, _) => Some(insn.reg),
+                (Encoding::RmImm | Encoding::RmReg, Some(RmOperand::Reg(reg))) => Some(reg),
+                (Encoding::RegRm, Some(RmOperand::Reg(_))) => Some(insn.reg),
+                _ => None,
+            }
+        }
+
+        let Some(reg) = accumulator(&insns[0]) else {
+            return 0;
+        };
+        let mut count = 1;
+        while count < insns.len().min(16) {
+            let prev = &insns[count - 1];
+            if live[count - 1] & prev.op.flags_written() != 0
+                || !matches!(prev.encoding, Encoding::AccImm | Encoding::RmImm)
+                || insns[count].size != prev.size
+                || prev.imm > 0xfff
+                || accumulator(&insns[count]) != Some(reg)
+            {
+                break;
+            }
+            count += 1;
+        }
+        if count < 2 {
+            return 0;
+        }
+        self.load_reg(X9, reg);
+        // For a 32-bit chain only the low word feeds the final W operation.
+        // Carries into the high word cannot affect later low-word add/sub.
+        for insn in &insns[..count - 1] {
+            if insn.op == Op::Add {
+                self.asm.add_imm_64(X9, X9, insn.imm as u16);
+            } else {
+                self.asm.sub_imm_64(X9, X9, insn.imm as u16);
+            }
+        }
+        let last = &insns[count - 1];
+        let source = match (last.encoding, last.rm) {
+            (Encoding::RmReg, _) => Some(last.reg),
+            (Encoding::RegRm, Some(RmOperand::Reg(src))) => Some(src),
+            _ => None,
+        };
+        match source {
+            Some(src) if src == reg => self.asm.mov_reg_64(X10, X9),
+            Some(src) => self.load_reg(X10, src),
+            None => self.load_source(last),
+        }
+        self.compute(last.op, last.size == 8);
+        if live[count - 1] & last.op.flags_written() != 0 {
+            self.store_flags_sized(last.op, last.size, live[count - 1]);
+        }
+        self.store_alu_result(reg, last.size);
+        count
+    }
+
+    fn store_alu_result(&mut self, reg: RegOperand, size: u8) {
+        // compute writes W11 for dword operations, clearing the upper half.
+        if size == 4 {
+            self.asm.str_uoff_64(X11, X19, reg_offset(reg.index));
+        } else {
+            self.store_reg(reg, size, X11);
+        }
+    }
+
     fn alu(&mut self, insn: &Insn, completed: usize, live: u8) {
         let flags = live & insn.op.flags_written() != 0;
         let wide = insn.size == 8;
@@ -1027,7 +1105,7 @@ impl Emitter<'_> {
                     self.store_flags_sized(insn.op, insn.size, live);
                 }
                 if writes {
-                    self.store_reg(insn.reg, insn.size, X11);
+                    self.store_alu_result(insn.reg, insn.size);
                 }
             }
             Encoding::AccImm => {
@@ -1044,7 +1122,7 @@ impl Emitter<'_> {
                     self.store_flags_sized(insn.op, insn.size, live);
                 }
                 if writes {
-                    self.store_reg(insn.reg, insn.size, X11);
+                    self.store_alu_result(insn.reg, insn.size);
                 }
             }
             _ => {
@@ -1081,7 +1159,11 @@ impl Emitter<'_> {
                     self.store_flags_sized(insn.op, insn.size, live);
                 }
                 if writes {
-                    self.store_rm(insn, X11, completed);
+                    if let Some(RmOperand::Reg(reg)) = insn.rm {
+                        self.store_alu_result(reg, insn.rm_size);
+                    } else {
+                        self.store_rm(insn, X11, completed);
+                    }
                 }
             }
         }
@@ -2158,7 +2240,32 @@ impl Emitter<'_> {
         let wide = vex.length == 32;
         let reg = insn.reg.index;
         match (insn.op, insn.encoding, insn.rm) {
-            // Stores: VMOVAPS/VMOVUPS/VMOVDQA/VMOVDQU with a memory destination.
+            (Op::Movss | Op::Movsd, encoding, Some(RmOperand::Reg(rm))) => {
+                let (target, scalar) = if encoding == Encoding::XmmRm {
+                    (reg, rm.index)
+                } else {
+                    (rm.index, reg)
+                };
+                // Save the low lane before copying the merge source: the
+                // destination may itself supply the scalar.
+                let merge = vex.source.expect("native register move has a merge source");
+                self.asm.ldr_uoff_64(X9, X19, xmm_offset(scalar));
+                if merge != target {
+                    self.asm.ldr_q_uoff(0, X19, xmm_offset(merge));
+                    self.asm.str_q_uoff(0, X19, xmm_offset(target));
+                }
+                if insn.op == Op::Movss {
+                    self.asm.str_uoff_32(X9, X19, xmm_offset(target));
+                } else {
+                    self.asm.str_uoff_64(X9, X19, xmm_offset(target));
+                }
+                self.clear_upper(target);
+            }
+            (Op::Movss | Op::Movsd, Encoding::XmmRm, Some(RmOperand::Mem(_))) => {
+                self.vector_load(insn, completed);
+                self.clear_upper(reg);
+            }
+            // Scalar and full-width stores leave the source intact.
             (_, Encoding::RmXmm, Some(RmOperand::Mem(operand))) => {
                 if wide {
                     self.asm.ldr_q_uoff(0, X19, xmm_offset(reg));
@@ -2250,6 +2357,12 @@ impl Emitter<'_> {
                     None => return,
                 }
                 self.store_halves(reg, X9, XZR);
+                self.clear_upper(reg);
+            }
+            (Op::Shufps, Encoding::XmmRmImm, Some(RmOperand::Reg(source))) => {
+                self.asm.ldr_q_uoff(0, X19, xmm_offset(source.index));
+                self.asm.dup_element(0, 0, 32, insn.imm as u32 & 3);
+                self.asm.str_q_uoff(0, X19, xmm_offset(reg));
                 self.clear_upper(reg);
             }
             // Lane-wise operations: destination = op(VEX.vvvv, ModRM source).
@@ -3708,13 +3821,38 @@ extern "C" fn locked_rmw_helper(
             return 0;
         }
         if (*ctx).shared != 0 {
-            // A read-modify-write must be one atomic step, and a shared
-            // slice's per-access region locks cannot make the pair atomic.
-            // Stop the block before touching memory; the dispatcher runs the
-            // whole instruction under an exclusive window instead.
-            (*ctx).pending_exclusive = 1;
-            fault(ctx, ExitReason::GuestYield);
-            return 0;
+            // A read-modify-write must be one atomic step: perform read,
+            // compute and write under one region or page write lock.
+            // Spans requiring multiple locks retry exclusively.
+            let size_usize = usize::from(size);
+            let shared = SharedMemory::new(&*(*ctx).memory_ptr);
+            note_store(ctx, address, u64::from(size));
+            let outcome = shared.atomic_rmw(address, size_usize, |bytes| {
+                let mut old_buf = [0u8; 8];
+                old_buf[..size_usize].copy_from_slice(bytes);
+                let old = u64::from_le_bytes(old_buf);
+                let value = locked_rmw_result(opcode, old, src, extra, size);
+                bytes.copy_from_slice(&value.to_le_bytes()[..size_usize]);
+                (old, true)
+            });
+            return match outcome {
+                Ok(old) => {
+                    let old_bytes = old.to_le_bytes();
+                    watch_access("load", address, &old_bytes[..size_usize]);
+                    let value = locked_rmw_result(opcode, old, src, extra, size);
+                    watch_access("store", address, &value.to_le_bytes()[..size_usize]);
+                    old
+                }
+                Err(error) if shared_backing_refused(&error) => {
+                    (*ctx).pending_exclusive = 1;
+                    fault(ctx, ExitReason::GuestYield);
+                    0
+                }
+                Err(error) => {
+                    fault(ctx, ExitReason::MemoryFault(error));
+                    0
+                }
+            };
         }
         let mem = &mut *(*ctx).memory_ptr;
         let old = match size {
@@ -3939,6 +4077,7 @@ mod inline_load_tests {
 
     #[test]
     fn locked_cmpxchg_spin_keeps_no_polling_forcing_or_inline_load() {
+        let _exclusive = crate::scheduler::ConcurrentOverride::set(false);
         // L: lock cmpxchg [rcx], edx; jne L — not classified polling (the
         // LOCK prefix disqualifies the body), so nothing is forced shared
         // for freshness; the RMW itself takes the locked path: the
@@ -4182,6 +4321,7 @@ mod inline_load_tests {
 
     #[test]
     fn repeated_stores_then_a_load_round_trip_through_the_inline_cache() {
+        let _exclusive = crate::scheduler::ConcurrentOverride::set(false);
         // mov rax, 0x2000
         // mov dword [rax], 0x11223344     (first store: probe + mark)
         // mov dword [rax+4], 0x55667788   (inline hit)
@@ -4220,6 +4360,7 @@ mod inline_load_tests {
 
     #[test]
     fn indexed_store_load_store_round_trip_through_the_inline_cache() {
+        let _exclusive = crate::scheduler::ConcurrentOverride::set(false);
         // mov rax, 0x2000
         // mov dword [rax+rcx], 0x11223344   (rcx = 8; first store: probe)
         // mov edx, [rax+rcx]                (inline load hit)
@@ -4325,6 +4466,7 @@ mod inline_load_tests {
 
     #[test]
     fn push_then_pop_round_trips_through_the_inline_stack_paths() {
+        let _exclusive = crate::scheduler::ConcurrentOverride::set(false);
         // mov rax, 0x1122334455667788; push rax; pop rcx; hlt
         // The push probes and marks the stack span; the pop reads it back
         // through the inline load cache.
@@ -4638,6 +4780,7 @@ mod inline_load_tests {
 
     #[test]
     fn locked_rmw_forms_are_native_with_exact_results() {
+        let _exclusive = crate::scheduler::ConcurrentOverride::set(false);
         // lock xadd dword [rax], ecx on the probe path (first touch):
         // memory wraps, ecx receives the old value, flags are the add's.
         let (cpu, memory, fallbacks, calls) =
@@ -4804,6 +4947,7 @@ mod inline_load_tests {
 
     #[test]
     fn locked_cmpxchg_memory_match_and_mismatch_are_exact() {
+        let _exclusive = crate::scheduler::ConcurrentOverride::set(false);
         // Match on the CAS path (primed): source lands, accumulator and
         // its upper bits are untouched, ZF set by the comparison. RBX is
         // the address base so RAX can be the pure accumulator.
@@ -4860,6 +5004,45 @@ mod inline_load_tests {
         memory.read_bytes(0x2001, &mut bytes).unwrap();
         // Dword at 0x2001 was 0x00040302; two increments make it 0x00040304.
         assert_eq!(bytes, [0x04, 0x03, 0x04, 0x00]);
+    }
+
+    #[test]
+    fn vex_scalar_moves_lower_natively() {
+        for (prefix, mask, offset) in [
+            (0xfa, u128::from(u32::MAX), 12),
+            (0xfb, u128::from(u64::MAX), 8),
+        ] {
+            // xmm3 = merge(xmm9, xmm3) or merge(xmm9, xmm10), opposite ModRM directions.
+            let merge = 0xaaaa_bbbb_cccc_dddd_eeee_ffff_1111_2222;
+            let scalar = 0x8000_0000_7f80_0001;
+            for code in [
+                [0xc5, prefix & 0xb3, 0x10, 0xdb, 0xf4],
+                [0xc5, prefix & 0x33, 0x11, 0xd3, 0xf4],
+            ] {
+                let (cpu, _, fallbacks, _) = run_both(&code, 0, |cpu| {
+                    cpu.xmm[3] = if code[2] == 0x10 { scalar } else { 0 };
+                    cpu.xmm[9] = merge;
+                    cpu.xmm[10] = scalar;
+                    cpu.ymm_high[3] = u128::MAX;
+                });
+                assert_eq!(fallbacks, 0);
+                assert_eq!(cpu.xmm[3], (merge & !mask) | (scalar & mask));
+                assert_eq!(cpu.ymm_high[3], 0);
+            }
+            // Store xmm1 then load xmm2 at the end of the mapped span.
+            let code = [0xc5, prefix, 0x11, 0x0b, 0xc5, prefix, 0x10, 0x13, 0xf4];
+            let (cpu, _, fallbacks, _) = run_both(&code, 0, |cpu| {
+                cpu.set(Register::Rbx, 0x2000 + offset);
+                cpu.xmm[1] = scalar;
+                cpu.ymm_high[1] = merge;
+                cpu.xmm[2] = u128::MAX;
+                cpu.ymm_high[2] = u128::MAX;
+            });
+            assert_eq!(fallbacks, 0);
+            assert_eq!(cpu.xmm[2], scalar & mask);
+            assert_eq!(cpu.ymm_high[2], 0);
+            assert_eq!(cpu.ymm_high[1], merge);
+        }
     }
 
     /// The VEX scalar broadcasts the shader code repeats: VBROADCASTSS and
@@ -4948,6 +5131,7 @@ mod inline_load_tests {
 
     #[test]
     fn locked_hit_emission_contains_the_casal_word_and_no_shared_call() {
+        let _exclusive = crate::scheduler::ConcurrentOverride::set(false);
         // mov dword [rax], 0x41; lock xadd [rax], ecx; hlt — the hit path
         // carries the CASAL W word and the block needs no shared-semantics
         // instruction (the miss probe is the only helper call).
@@ -4957,6 +5141,11 @@ mod inline_load_tests {
         assert!(!shared, "{words:08x?}");
         assert!(words.contains(&0x88f1_fdd0), "{words:08x?}");
         assert!(words.iter().any(|word| word & 0xffff_fc1f == 0xd63f_0000));
+        let _concurrent = crate::scheduler::ConcurrentOverride::set(true);
+        let (concurrent, _) = emit_block(&[
+            0xC7, 0x00, 0x41, 0x00, 0x00, 0x00, 0xF0, 0x0F, 0xC1, 0x08, 0xF4,
+        ]);
+        assert!(!concurrent.contains(&0x88f1_fdd0), "{concurrent:08x?}");
     }
 
     #[test]

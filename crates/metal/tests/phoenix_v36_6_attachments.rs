@@ -38,6 +38,22 @@ fn expected(format: C, red: bool) -> Vec<u8> {
             }
         }
         C::R8Unorm => vec![if red { 255 } else { 0 }],
+        C::A8Unorm => vec![255],
+        C::Rg8Unorm => {
+            if red {
+                vec![255, 0]
+            } else {
+                vec![0, 255]
+            }
+        }
+        C::R16Float => vec![0, if red { 60 } else { 0 }],
+        C::Rg16Float => {
+            if red {
+                vec![0, 60, 0, 0]
+            } else {
+                vec![0, 0, 0, 60]
+            }
+        }
         C::Rgba16Float => {
             if red {
                 vec![0, 60, 0, 0, 0, 0, 0, 60]
@@ -57,9 +73,9 @@ fn expected(format: C, red: bool) -> Vec<u8> {
 #[test]
 fn phoenix_v36_6_native_depth_and_formats() {
     let gpu = NativeCompute::new().expect("native Metal GPU required");
-    for dxgi in [28, 29, 87, 91, 10, 24, 26, 61] {
+    for dxgi in [28, 29, 87, 91, 10, 24, 26, 61, 34, 49, 54] {
         let format = C::from_dxgi(dxgi).unwrap();
-        let mut desc = PreparedPipelineDesc::single_rgba8(MSL.into(), "v366_vs", "v366_ps");
+        let mut desc = PreparedPipelineDesc::single_rgba8(MSL, "v366_vs", "v366_ps");
         desc.color_formats[0] = format;
         desc.depth_format = Z::Depth32Float;
         let p = gpu
@@ -151,7 +167,7 @@ fn phoenix_v36_6_native_depth_and_formats() {
 #[test]
 fn phoenix_v36_6_combined_depth_attachment() {
     let gpu = NativeCompute::new().unwrap();
-    let mut desc = PreparedPipelineDesc::single_rgba8(MSL.into(), "v366_vs", "v366_ps");
+    let mut desc = PreparedPipelineDesc::single_rgba8(MSL, "v366_vs", "v366_ps");
     desc.depth_format = Z::from_dxgi(20).unwrap();
     let p = gpu
         .prepare_render_pipeline(&desc)

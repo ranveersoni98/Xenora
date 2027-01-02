@@ -1,5 +1,24 @@
 // Phoenix CXLIX: bounded experimental display-resource allocation.
 // Preserve observed resource metadata without claiming Xbox tiling support.
+fn display_texture_flags_supported(flags: u32) -> bool {
+    // Exact guest observations for the default and Series S profiles.
+    // The high bits have no independently established mask semantics.
+    matches!(flags, 0x0030_0005 | 0x00c0_0005)
+}
+
+#[test]
+fn display_texture_flags_accept_only_observed_combinations() {
+    for flags in [0x300005, 0xc00005] {
+        assert!(display_texture_flags_supported(flags));
+        for bit in 0..32 {
+            assert!(!display_texture_flags_supported(flags ^ (1 << bit)));
+        }
+    }
+    for flags in [0, 5, 0xf00005, 0xc00000] {
+        assert!(!display_texture_flags_supported(flags));
+    }
+}
+
 fn cxlix_create_committed_resource3_x(
     state: &ServicesState,
     objects: &Mutex<Objects>,
@@ -94,7 +113,7 @@ fn cxlix_create_committed_resource3_x(
         || read32(&raw, 36) != 1
         || read32(&raw, 40) != 0
         || read32(&raw, 44) != 0
-        || flags != 0x00300005
+        || !display_texture_flags_supported(flags)
         || raw[52..].iter().any(|&b| b != 0)
     {
         eprintln!(
@@ -283,6 +302,11 @@ fn new_resource(
     // cache-coherent UMA both abstract types convert to WRITE_BACK).
     let heap_type = match heap_properties_type {
         1 | 2 | 3 if cpu_page_property == 0 && memory_pool == 0 => heap_properties_type,
+        // Observed Xbox READBACK creation passes the abstract READBACK
+        // type (3) with CPU-page UNKNOWN (0) and UMA pool L0 (1).
+        // Admit only that observed combination; other abstract types
+        // keep requiring the UNKNOWN pool word.
+        3 if cpu_page_property == 0 && memory_pool == 1 => 3,
         4 if memory_pool == 1 => match cpu_page_property {
             1 => 1,
             2 => 2,
@@ -454,9 +478,13 @@ fn new_resource(
     if out == 0 {
         return Ok(1);
     }
+    // Count only resources created through this generic path. Display
+    // surfaces have their own larger budget in CXLIX and must not starve
+    // later committed resources (the title creates its display targets
+    // before its query readback buffers).
     let total: usize =
         o.0.values()
-            .filter(|x| x.cxxviii_placed_desc.is_none())
+            .filter(|x| x.generic_resource_budgeted)
             .filter_map(|x| x.resource.as_ref().map(|r| r.bytes))
             .sum();
     if total.saturating_add(bytes) > MAX_TOTAL_RESOURCE_BYTES
@@ -535,7 +563,8 @@ fn new_resource(
     }
     match allocate(m, &mut o, Kind::Resource, h, Some(a.rcx), vt) {
         Ok(Some(ptr)) => {
-            o.0.get_mut(&ptr).unwrap().resource = Some(ResourceInfo {
+            let object = o.0.get_mut(&ptr).unwrap();
+            object.resource = Some(ResourceInfo {
                 bytes,
                 upload: backing,
                 dimension,
@@ -548,6 +577,7 @@ fn new_resource(
                 device_ptr: a.rcx,
                 maps: 0,
             });
+            object.generic_resource_budgeted = true;
             m.write_u64(out, ptr).map_err(ExitReason::MemoryFault)?;
             Ok(0)
         }

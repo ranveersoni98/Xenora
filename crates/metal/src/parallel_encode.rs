@@ -2,10 +2,8 @@
 
 //! Opt-in parallel render encoding over `MTLParallelRenderCommandEncoder`.
 //!
-//! Today every prepared draw creates its own command buffer and its own
-//! serial render encoder (`render_parts/prepared_impl.rs`,
-//! `render_prepared_color_impl`): one draw, one encoder, one commit, and
-//! (on the synchronous path) one host wait, all on the caller's thread.
+//! The prepared batch path can share a command buffer and render pass.
+//! Independent passes can use [`coordinator`] for ordered submission.
 //! With thousands of guest draws per in-world frame that serial encode
 //! (plus per-draw commit/wait) is the CPU cost parallel encoding targets:
 //! `MTLParallelRenderCommandEncoder` (macOS 10.11+, verified against the
@@ -85,6 +83,8 @@ use objc2_metal::{
 
 use crate::compute::MetalError;
 
+pub mod coordinator;
+
 /// Environment variable that opts in to parallel encoding. Only the exact
 /// value `1` enables it; unset, empty, `0`, or any other value keeps the
 /// serial path byte-for-byte.
@@ -94,10 +94,10 @@ pub const PARALLEL_ENCODE_ENV: &str = "XENORA_PARALLEL_ENCODE";
 /// considered. Below this, one serial encoder's setup cost is cheaper
 /// than spawning segment threads. Menu/splash-scale frames (single-digit
 /// draws) therefore never parallelise.
-pub const DEFAULT_PARALLEL_THRESHOLD: usize = 64;
+pub const DEFAULT_PARALLEL_THRESHOLD: usize = 256;
 
 /// Upper bound on segments (child encoders / encoding threads) per pass.
-pub const MAX_PARALLEL_SEGMENTS: usize = 8;
+pub const MAX_PARALLEL_SEGMENTS: usize = 4;
 
 /// Gate and thresholds for [`plan_parallel_encode`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -670,6 +670,7 @@ where
         )
     })?;
     if !parallel.respondsToSelector(sel!(renderCommandEncoder)) {
+        parallel.endEncoding();
         return Err(MetalError::new(
             "parallelEncode",
             "parallel encoder does not respond to renderCommandEncoder",
@@ -686,9 +687,17 @@ where
         // verified above. A nil result is refused, never encoded into.
         let child: Option<Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>> =
             unsafe { msg_send![&*parallel, renderCommandEncoder] };
-        children.push(child.ok_or_else(|| {
-            MetalError::new("parallelEncode", "renderCommandEncoder returned nil")
-        })?);
+        let Some(child) = child else {
+            for created in &children {
+                created.endEncoding();
+            }
+            parallel.endEncoding();
+            return Err(MetalError::new(
+                "parallelEncode",
+                "renderCommandEncoder returned nil",
+            ));
+        };
+        children.push(child);
     }
 
     if segments.len() == 1 {
@@ -702,10 +711,13 @@ where
         // so the thread count is bounded by the cores available to this
         // process while every child encoder stays confined to one thread.
         let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
-        let workers = plan_segment_workers(segments.len(), cores);
+        let workers = plan_segment_workers(segments.len(), cores.min(MAX_PARALLEL_SEGMENTS));
         std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(workers.len());
-            for worker in &workers {
+            // The submitting thread owns the first range. Start the other
+            // ranges first so their work overlaps the inline encode.
+            let (caller, background) = workers.split_first().expect("nonempty segment plan");
+            let mut handles = Vec::with_capacity(background.len());
+            for worker in background {
                 let worker_segments = &segments[worker.clone()];
                 // Move the child encoders for this worker into the closure as
                 // Send wrappers; the slice itself is not Send because the
@@ -729,6 +741,12 @@ where
                         });
                     }
                 }));
+            }
+            for index in caller.clone() {
+                autoreleasepool(|_| {
+                    encode_segment(&segments[index], &children[index]);
+                    children[index].endEncoding();
+                });
             }
             for handle in handles {
                 // Propagate an encode-closure panic instead of ending the
@@ -787,7 +805,17 @@ mod tests {
         assert!(!ParallelEncodeConfig::from_env_value(None).enabled);
         let config = ParallelEncodeConfig::from_env_value(Some(OsStr::new("1")));
         assert_eq!(config.threshold, DEFAULT_PARALLEL_THRESHOLD);
-        assert_eq!(config.threshold, 64);
+        assert_eq!(config.threshold, 256);
+        assert!(matches!(
+            plan_parallel_encode(&batch(255), &config),
+            EncodePlan::Serial {
+                reason: SerialReason::BelowThreshold
+            }
+        ));
+        assert!(matches!(
+            plan_parallel_encode(&batch(256), &config),
+            EncodePlan::Parallel { .. }
+        ));
         assert_eq!(config.max_segments, MAX_PARALLEL_SEGMENTS);
     }
 

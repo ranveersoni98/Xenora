@@ -11,7 +11,9 @@ const INVALID: u64 = 0x80070057;
 const OOM: u64 = 0x8007000e;
 const BUSY: u64 = 0x800700aa;
 const UNSUPPORTED: u64 = 0x80004001;
-const MAX_LIVE: usize = 32 * 1024 * 1024;
+// The two configured heaps share a device address space. Large blocks use
+// the process heap's demand-backed allocator and its resident-page budget.
+const MAX_LIVE: usize = (DEVICE_END - DEVICE_START) as usize;
 const MAX_BLOCKS: usize = 256;
 const MAX_ALIGNMENT: u64 = 65536;
 const DEVICE_START: u64 = 0x1000_0000;
@@ -89,7 +91,7 @@ impl Apu {
             .filter(|b| b.noncached == noncached)
             .map(|b| b.size)
             .sum();
-        if used + size > budget as usize {
+        if size > (budget as usize).saturating_sub(used) {
             return Err(OOM);
         }
         let start = aligned(self.next_device, alignment)?;
@@ -137,8 +139,17 @@ impl Apu {
             return Err(INVALID);
         }
         let noncached = a.get(4, m).map_err(|_| INVALID)? as u32 & 2 != 0;
-        let (base, device) =
-            self.allocate(m, a.r8 as u32 as usize, a.r9 as u32 as u64, noncached)?;
+        let size = a.r8 as u32 as usize;
+        let alignment = u64::from(a.r9 as u32);
+        let (base, device) = self.allocate(m, size, alignment, noncached).inspect_err(|hr| {
+            eprintln!(
+                "[apu-alloc] rejected size={size:#x} alignment={alignment:#x} noncached={noncached} heaps={:x?} live={:#x} blocks={} next={:#x} hr={hr:#x}",
+                self.configured, self.live, self.blocks.len(), self.next_device
+            );
+        })?;
+        if size > 32 << 20 {
+            eprintln!("[apu-alloc] mapped size={size:#x} base={base:#x} device={device:#x} noncached={noncached}");
+        }
         m.write_u64(a.rcx, base).map_err(|_| INVALID)?;
         if a.rdx != 0 {
             m.write_u32(a.rdx, device).map_err(|_| INVALID)?;
@@ -297,6 +308,25 @@ pub(super) fn register(registry: &mut ImportRegistry) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_audio_pool_respects_configured_heap_and_maps_both_ends() {
+        let mut a = Apu::default();
+        let mut memory = GuestMemory::new();
+        a.configure(0xff00000, 0x226e00).unwrap();
+        a.allocate(&mut memory, 0x222e00, 0x800, true).unwrap();
+        let size = 0xfba26c0;
+        let (base, device) = a.allocate(&mut memory, size, 0x800, false).unwrap();
+        assert_eq!(base % 0x800, 0);
+        assert_eq!(memory.read_u64(base).unwrap(), 0);
+        let last = base + size as u64 - 8;
+        memory.write_u64(last, 42).unwrap();
+        assert_eq!(memory.read_u64(last).unwrap(), 42);
+        assert_eq!(a.to_device(&memory, last), u64::from(device) + size as u64 - 8);
+        assert_eq!(a.plan(0xff00000 - size + 1, 0x800, false), Err(OOM));
+        a.free(&mut memory, base).unwrap();
+        assert_eq!(a.to_device(&memory, last), 0);
+    }
 
     #[test]
     fn wave39_configuration() {

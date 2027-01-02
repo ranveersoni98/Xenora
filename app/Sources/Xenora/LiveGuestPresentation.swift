@@ -316,6 +316,15 @@ struct LiveGuestInputState: Equatable, Sendable {
         state.set(left, pressed: buttons & UInt32(XENORA_INPUT_LEFT) != 0)
         state.set(up, pressed: buttons & UInt32(XENORA_INPUT_UP) != 0)
         state.set(down, pressed: buttons & UInt32(XENORA_INPUT_DOWN) != 0)
+        // Use half travel after dead-zone correction. The D-pad wins per axis.
+        if state.buttons & (left | right) == 0 {
+            state.set(left, pressed: snapshot.x <= -16384)
+            state.set(right, pressed: snapshot.x >= 16384)
+        }
+        if state.buttons & (up | down) == 0 {
+            state.set(down, pressed: snapshot.y <= -16384)
+            state.set(up, pressed: snapshot.y >= 16384)
+        }
         state.set(actionA, pressed: buttons & UInt32(XENORA_INPUT_ACTION_A) != 0)
         state.set(actionB, pressed: buttons & UInt32(XENORA_INPUT_ACTION_B) != 0)
         return state

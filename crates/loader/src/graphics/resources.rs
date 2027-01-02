@@ -1,3 +1,14 @@
+/// Gfx10Lib::Block4K_Log2_3d dimensions for metadata-only tiled views.
+/// RGBA16F lookup tables use their own view and lifetime path.
+pub(crate) fn tiled_view_block(format: u32) -> Option<[u64; 3]> {
+    match format {
+        62 => Some([16, 16, 16]),
+        57 => Some([8, 16, 16]),
+        26 | 28 | 34 | 42 => Some([8, 16, 8]),
+        _ => None,
+    }
+}
+
 /// Plane addresses already logged by `feed_bink_plane` (entry, bound and
 /// unresolved outcomes are logged once per address per process). Bounded:
 /// past the cap, further addresses are fed without logging.
@@ -697,6 +708,67 @@ impl GraphicsContext {
         }
     }
 
+    /// Retain placement and lifetime metadata for typed textures. Keep the
+    /// software texture format absent: a 2D sampler cannot read these bytes.
+    pub(crate) fn place_typed_texture_metadata(
+        &mut self,
+        device: GraphicsHandle,
+        desc: ResourceDesc,
+        base: u64,
+        bytes: u64,
+        dxgi_format: u32,
+    ) -> Result<GraphicsHandle, GraphicsError> {
+        if !self.devices.contains_key(&device) {
+            return Err(GraphicsError::InvalidDeviceHandle);
+        }
+        let end = base.checked_add(bytes).ok_or(GraphicsError::InvalidGpuAddress)?;
+        let supported = match (desc.dimension, dxgi_format) {
+            (ResourceDimension::Texture3D, fmt) => fmt == 10 || tiled_view_block(fmt).is_some(),
+            (ResourceDimension::Texture1D, 41) => desc.width == 4096 && desc.height == 1
+                && desc.depth_or_array_size == 1 && bytes == 65536 && base % 65536 == 0,
+            _ => false,
+        };
+        if !supported
+            || desc.mip_levels != 1
+            || base == 0
+            || base % 4096 != 0
+            || bytes == 0
+            || bytes > 128 * 1024 * 1024
+        {
+            return Err(GraphicsError::InvalidDescriptor);
+        }
+        let overlaps = |start: u64, len: u64| start < end && base < start.saturating_add(len);
+        if self.resources.values().any(|r| {
+            r.device == device && r.guest_backing_addr.is_some_and(|p| overlaps(p, r.shadow_len))
+        }) || self.phoenix_v16_msaa.values().any(|r| {
+            r.device == device && overlaps(r.desc.base, r.desc.bytes)
+        }) {
+            return Err(GraphicsError::Unsupported("volume aliases an existing resource"));
+        }
+        let handle = self.allocate_handle();
+        self.resources.insert(handle, GraphicsResource {
+            handle, device, desc,
+            state: ResourceStates::UNORDERED_ACCESS,
+            guest_backing_addr: Some(base),
+            guest_borrowed: false,
+            data: Vec::new(),
+            shadow_len: bytes,
+            texture_format: None,
+            rendered_epoch: 0,
+            guest_write_epoch: 0,
+            phoenix_v36_4_clear_epoch: 0,
+            presented_epoch: 0,
+            presented_guest_epoch: 0,
+            draw_count_since_present: 0,
+            explicit_clear_since_present: false,
+            last_submitted_ns: 0,
+            last_gpu_completed_ns: 0,
+            dxgi_format,
+        });
+        self.bump_range_table_version();
+        Ok(handle)
+    }
+
     pub fn create_committed_resource(
         &mut self,
         device: GraphicsHandle,
@@ -756,6 +828,12 @@ impl GraphicsContext {
             let stop = base
                 .checked_add(size as u64)
                 .ok_or(GraphicsError::InvalidGpuAddress)?;
+            if self.resources.values().any(|r| {
+                r.device == device && r.desc.dimension == ResourceDimension::Texture3D
+                    && r.guest_backing_addr.is_some_and(|p| p < stop && base < p.saturating_add(r.shadow_len))
+            }) {
+                return Err(GraphicsError::Unsupported("resource overlaps placed volume"));
+            }
             if self.phoenix_v16_msaa.values().any(|r| {
                 r.device == device && base < r.desc.base + r.desc.bytes && r.desc.base < stop
             }) {
@@ -912,14 +990,39 @@ impl GraphicsContext {
         device: GraphicsHandle,
         base: u64,
     ) -> Result<(), GraphicsError> {
+        self.unmap_gpu_addresses(device, &[base])
+    }
+
+    /// Unmap whole reservations atomically. Duplicate bases are conflicts.
+    pub fn unmap_gpu_addresses(
+        &mut self,
+        device: GraphicsHandle,
+        bases: &[u64],
+    ) -> Result<(), GraphicsError> {
         if !self.devices.contains_key(&device) {
             return Err(GraphicsError::InvalidDeviceHandle);
         }
-        let unmapped = self.gpu_addresses.unmap(device, base);
-        if unmapped.is_ok() {
-            self.bump_range_table_version();
+        if bases.is_empty() {
+            return Ok(());
         }
-        unmapped
+        if bases.len() > 1 {
+            let mut seen = std::collections::HashSet::new();
+            for &base in bases {
+                if !seen.insert(base) {
+                    return Err(GraphicsError::GpuAddressConflict);
+                }
+                if !self.gpu_addresses.ranges.get(&base).is_some_and(|r| {
+                    r.device == device && r.mapped.is_some()
+                }) {
+                    return Err(GraphicsError::GpuAddressNotMapped);
+                }
+            }
+        }
+        for &base in bases {
+            self.gpu_addresses.unmap(device, base)?;
+        }
+        self.bump_range_table_version();
+        Ok(())
     }
 
     /// Release an unmapped reservation.

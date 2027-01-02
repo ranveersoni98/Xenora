@@ -22,9 +22,9 @@ use objc2::sel;
 use objc2_foundation::{NSRange, NSString};
 use objc2_metal::{
     MTLAllocation, MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandEncoder,
-    MTLCommandQueue, MTLDevice, MTLHeap, MTLHeapDescriptor, MTLHeapType, MTLLibrary, MTLOrigin,
-    MTLPixelFormat, MTLPurgeableState, MTLRegion, MTLResidencySet, MTLResidencySetDescriptor,
-    MTLResource, MTLResourceOptions, MTLSize, MTLStorageMode, MTLTexture, MTLTextureDescriptor,
+    MTLCommandQueue, MTLDevice, MTLHeap, MTLHeapDescriptor, MTLHeapType, MTLOrigin, MTLPixelFormat,
+    MTLPurgeableState, MTLRegion, MTLResidencySet, MTLResidencySetDescriptor, MTLResource,
+    MTLResourceOptions, MTLSize, MTLStorageMode, MTLTexture, MTLTextureDescriptor,
     MTLTextureSwizzle, MTLTextureSwizzleChannels, MTLTextureUsage,
 };
 use xenora_texture::{
@@ -656,7 +656,29 @@ impl Drop for ArenaState {
     }
 }
 
-static ARENAS: Mutex<Vec<std::sync::Weak<Mutex<ArenaState>>>> = Mutex::new(Vec::new());
+// Sweeps share an immutable list of weak handles. Registration copies the
+// list only when it races a sweep. A snapshot never pins an idle heap.
+struct ArenaRegistry<T>(Mutex<Arc<Vec<std::sync::Weak<T>>>>);
+
+impl<T> ArenaRegistry<T> {
+    fn new() -> Self {
+        Self(Mutex::new(Arc::new(Vec::new())))
+    }
+
+    fn register(&self, arena: &Arc<T>) {
+        let mut entries = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let entries = Arc::make_mut(&mut *entries);
+        entries.retain(|entry| entry.strong_count() != 0);
+        entries.push(Arc::downgrade(arena));
+    }
+
+    fn snapshot(&self) -> Arc<Vec<std::sync::Weak<T>>> {
+        Arc::clone(&self.0.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
+static ARENAS: std::sync::LazyLock<ArenaRegistry<Mutex<ArenaState>>> =
+    std::sync::LazyLock::new(ArenaRegistry::new);
 
 /// Whether an idle-arena sweep may end this arena's residency claim:
 /// resident with no GPU submission in flight. Cached live handles do not
@@ -678,13 +700,8 @@ fn residency_should_renew(resident: bool, in_flight: InFlight) -> bool {
 /// handles do not keep the claim. The next placement requests residency
 /// under the same lock.
 pub fn relieve_idle_heap_residency() {
-    let arenas: Vec<_> = ARENAS
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .iter()
-        .filter_map(std::sync::Weak::upgrade)
-        .collect();
-    for arena in arenas {
+    let arenas = ARENAS.snapshot();
+    for arena in arenas.iter().filter_map(std::sync::Weak::upgrade) {
         let mut state = arena.lock().unwrap_or_else(PoisonError::into_inner);
         if residency_may_end(state.resident, state.in_flight) {
             autoreleasepool(|_| {
@@ -776,13 +793,9 @@ fn keepalive_now_ms() -> u64 {
 /// `relieve_idle_heap_residency`'s policy of not pinning idle heaps;
 /// their next placement re-requests via `alloc_interval`.
 ///
-/// Locking: the `ARENAS` registry is held while each arena is locked
-/// and upgraded in place (no `Vec` snapshot, so the sweep allocates
-/// nothing). This order (`ARENAS` then arena) cannot deadlock: no
-/// path takes `ARENAS` while holding an arena lock — creation pushes
-/// the weak handle after building the state unlocked, and
-/// `relieve_idle_heap_residency` snapshots first, then locks arenas
-/// with `ARENAS` released.
+/// The registry lock is released before any arena lock or final arena
+/// drop (which can drain a command queue). Newly registered arenas have
+/// already requested residency and join the next sweep.
 pub(crate) fn refresh_detached_residency_keepalive() {
     // The first-ever call also initializes the epoch; sweep on it so
     // leases aged before the first present are renewed immediately
@@ -794,7 +807,7 @@ pub(crate) fn refresh_detached_residency_keepalive() {
         return;
     }
     let now = Instant::now();
-    let arenas = ARENAS.lock().unwrap_or_else(PoisonError::into_inner);
+    let arenas = ARENAS.snapshot();
     for weak in arenas.iter() {
         let Some(arena) = weak.upgrade() else {
             continue;
@@ -809,6 +822,23 @@ pub(crate) fn refresh_detached_residency_keepalive() {
 #[cfg(test)]
 mod residency_keepalive_tests {
     use super::*;
+
+    #[test]
+    fn registry_snapshots_share_storage_without_pinning_arenas() {
+        let registry = ArenaRegistry::new();
+        let first = Arc::new(1);
+        registry.register(&first);
+        let sweep = registry.snapshot();
+        assert!(Arc::ptr_eq(&sweep, &registry.snapshot()));
+        drop(first);
+        let second = Arc::new(2);
+        registry.register(&second);
+        assert_eq!(sweep.len(), 1);
+        assert!(sweep[0].upgrade().is_none());
+        let next = registry.snapshot();
+        assert_eq!(next.len(), 1);
+        assert!(Arc::ptr_eq(&next[0].upgrade().unwrap(), &second));
+    }
 
     #[test]
     fn refresh_is_due_exactly_at_cadence_and_not_before() {
@@ -1073,9 +1103,7 @@ impl HeapArena {
                 live: BTreeMap::new(),
             };
             let state = Arc::new(Mutex::new(state));
-            let mut arenas = ARENAS.lock().unwrap_or_else(PoisonError::into_inner);
-            arenas.retain(|arena| arena.strong_count() != 0);
-            arenas.push(Arc::downgrade(&state));
+            ARENAS.register(&state);
             Ok(Self { state })
         })
     }
@@ -2076,6 +2104,18 @@ fn lock_global_staging_buffers() -> MutexGuard<'static, PhoenixStagingPool> {
         .unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Drop every idle buffer in the process-global staging-buffer pool,
+/// releasing its bytes against the process-global pooled-staging budget.
+/// Intended as a memory-pressure hook; it needs no [`PhoenixV16Msaa`]
+/// placement. Buffers checked out by an in-flight staging operation are
+/// not in the pool and are unaffected, and contents are rewritten before
+/// any reuse, so purging is semantics-preserving. Use
+/// [`PhoenixV16Msaa::purge_staging_pool`] to also purge one placement's
+/// own resolve-texture pool.
+pub fn purge_staging_pool() {
+    lock_global_staging_buffers().purge();
+}
+
 impl PhoenixStagingPool {
     /// Bytes currently held idle by this pool.
     fn pooled_bytes(&self) -> u64 {
@@ -2448,7 +2488,8 @@ impl PhoenixV16Msaa {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .purge();
-        lock_global_staging_buffers().purge();
+        // The free function is the process-global buffer pool's purge.
+        purge_staging_pool();
     }
 
     /// Idle pooled staging bytes attributable to this placement: its own
@@ -2811,6 +2852,7 @@ impl NativeCompute {
                         | 63
                         | 64
                         | 65
+                        | 67
                         | 87
                 )
                 | (false, 2 | 4 | 8, 28)
@@ -2913,6 +2955,7 @@ impl NativeCompute {
                 59 => MTLPixelFormat::R16Sint,
                 63 => MTLPixelFormat::R8Snorm,
                 64 => MTLPixelFormat::R8Sint,
+                67 => MTLPixelFormat::RGB9E5Float,
                 _ => MTLPixelFormat::RGBA8Unorm,
             }
         });
@@ -3148,6 +3191,13 @@ fn phoenix_copy_dst_matches(
     dst_format == source_format && dst_extent == extent && dst_sample_count == 1
 }
 
+fn pack_stencil_upload(records: &mut [std::mem::MaybeUninit<[u32; 4]>], writes: &[(u32, u32, u8)]) {
+    assert!(records.len() >= writes.len());
+    for (record, &(x, y, stencil)) in records.iter_mut().zip(writes) {
+        record.write([x, y, u32::from(stencil), 0]);
+    }
+}
+
 impl NativeCompute {
     /// Write stencil bytes at explicit texel coordinates of a retained
     /// depth-stencil placement through its plain `X32_Stencil8` UAV
@@ -3225,28 +3275,31 @@ kernel void xenora_stencil_write(texture2d<uint, access::write> t [[texture(0)]]
                         format!("pipeline creation failed: {}", e.localizedDescription()),
                     )
                 })?;
-            let byte_len = writes.len() * 16;
-            let buffer = self
-                .device()
-                .newBufferWithLength_options(byte_len, MTLResourceOptions::StorageModeShared)
+            let byte_len = writes.len() * size_of::<[u32; 4]>();
+            let device_id = self.device().registryID();
+            let buffer = resource
+                .take_staging_buffer(device_id, byte_len)
+                .or_else(|| {
+                    self.device().newBufferWithLength_options(
+                        byte_len,
+                        MTLResourceOptions::StorageModeShared,
+                    )
+                })
                 .ok_or_else(|| {
                     MetalError::new("V36.8 stencil UAV write", "staging buffer allocation")
                 })?;
-            {
-                let words: Vec<u32> = writes
-                    .iter()
-                    .flat_map(|&(x, y, s)| [x, y, u32::from(s), 0])
-                    .collect();
-                // SAFETY: `buffer` is Shared with `byte_len` bytes and
-                // `words` holds exactly `writes.len() * 4` u32s.
-                unsafe {
-                    copy_nonoverlapping(
-                        NonNull::from(words.as_slice()).cast::<u8>().as_ptr(),
-                        buffer.contents().cast::<u8>().as_ptr(),
-                        byte_len,
-                    );
-                }
+            let base = buffer.contents().cast::<std::mem::MaybeUninit<[u32; 4]>>();
+            if !base.as_ptr().is_aligned() {
+                return Err(MetalError::new(
+                    "V36.8 stencil UAV write",
+                    "unaligned staging buffer",
+                ));
             }
+            // SAFETY: exclusive Shared checkout covers at least byte_len bytes.
+            // Discarded contents may be uninitialized. Fill every dispatched
+            // record before encoding and keep the buffer until completion.
+            let records = unsafe { std::slice::from_raw_parts_mut(base.as_ptr(), writes.len()) };
+            pack_stencil_upload(records, writes);
             let cmd = self
                 .queue()
                 .commandBuffer()
@@ -3272,7 +3325,9 @@ kernel void xenora_stencil_write(texture2d<uint, access::write> t [[texture(0)]]
                 },
             );
             enc.endEncoding();
-            crate::compute::complete_command(&cmd)
+            crate::compute::complete_command(&cmd)?;
+            resource.put_staging_buffer(device_id, buffer);
+            Ok(())
         })
     }
 
@@ -4719,6 +4774,15 @@ mod sampler_tests {
     }
 
     #[test]
+    fn stencil_upload_overwrites_padding_and_leaves_unused_capacity_alone() {
+        let mut records = [std::mem::MaybeUninit::new([u32::MAX; 4]); 3];
+        pack_stencil_upload(&mut records, &[(17, 42, 255), (9, 0, 0)]);
+        // SAFETY: all slots started initialized, including the unused tail.
+        let words = records.map(|record| unsafe { record.assume_init() });
+        assert_eq!(words, [[17, 42, 255, 0], [9, 0, 0, 0], [u32::MAX; 4]]);
+    }
+
+    #[test]
     fn staging_buffer_checkout_is_smallest_sufficient_on_device() {
         // (device, byte_len) in pool order: an oversized buffer returned
         // by an earlier large readback serves smaller later calls, but
@@ -5537,8 +5601,33 @@ kernel void rd_depth(texture2d<float> t [[texture(0)]], texture2d<float, access:
 mod staging_readback_tests {
     use super::*;
 
+    /// Serializes the device tests that share the process-global staging
+    /// buffer pool: Cargo runs a module's tests on parallel threads, so a
+    /// purge in one test could otherwise empty the pool another test is
+    /// asserting reuse against. A poisoned lock still serializes.
+    static STAGING_POOL_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn lock_staging_pool_tests() -> MutexGuard<'static, ()> {
+        STAGING_POOL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    #[test]
+    fn placed_shared_exponent_preserves_native_format() {
+        let gpu = NativeCompute::new().expect("native Metal device");
+        let place = |samples, bytes| {
+            gpu.phoenix_v370_place_typed(1920, 1080, samples, false, bytes, None, 67, 1)
+        };
+        assert!(place(1, 1920 * 1080 * 4 - 1).is_err());
+        assert!(place(2, 0xfe0000).is_err());
+        let placed = place(1, 0x7f0000).expect("shared-exponent placement");
+        assert_eq!(placed._texture.0.pixelFormat(), MTLPixelFormat::RGB9E5Float);
+    }
+
     #[test]
     fn resolve_rgba8_reads_cleared_msaa_into_uninitialized_capacity() {
+        let _guard = lock_staging_pool_tests();
         let gpu = NativeCompute::new().expect("native Metal device");
         let msaa = gpu
             .phoenix_v16_place_msaa(8, 8, 4, false, 4194304, None)
@@ -5560,6 +5649,7 @@ mod staging_readback_tests {
 
     #[test]
     fn staging_buffers_reuse_across_resources_at_different_extents() {
+        let _guard = lock_staging_pool_tests();
         let gpu = NativeCompute::new().expect("native Metal device");
         // Large readback first: its staging buffer returns to the
         // process-global pool sized 256*9 bytes.
@@ -5725,6 +5815,7 @@ mod staging_readback_tests {
 
     #[test]
     fn resolve_into_texture_matches_cpu_readback_without_readback() {
+        let _guard = lock_staging_pool_tests();
         let gpu = NativeCompute::new().expect("native Metal device");
         let msaa = gpu
             .phoenix_v16_place_msaa(8, 8, 4, false, 4194304, None)
@@ -5771,6 +5862,7 @@ mod staging_readback_tests {
 
     #[test]
     fn copy_color_to_texture_matches_cpu_readback_without_readback() {
+        let _guard = lock_staging_pool_tests();
         let gpu = NativeCompute::new().expect("native Metal device");
         let src = gpu
             .phoenix_v370_place_typed(17, 2, 1, false, 65536, None, 28, 1)
@@ -5802,6 +5894,56 @@ mod staging_readback_tests {
         assert!(
             gpu.phoenix_v370_copy_color_to_texture(&src, &short)
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn purge_staging_pool_drops_pooled_bytes_and_resolve_stays_exact() {
+        let _guard = lock_staging_pool_tests();
+        let gpu = NativeCompute::new().expect("native Metal device");
+        let msaa = gpu
+            .phoenix_v16_place_msaa(8, 8, 4, false, 4194304, None)
+            .expect("MSAA placement");
+        gpu.phoenix_v18_clear_msaa(&msaa, Some([64, 128, 192, 255]), None, None)
+            .expect("clear");
+        // The synchronous resolve returns its destination texture to the
+        // placement's resolve-texture pool.
+        let expected = gpu.phoenix_v368_resolve_rgba8(&msaa).expect("resolve");
+        // An upload/readback pair returns its staging buffer to the
+        // process-global buffer pool.
+        let single = gpu
+            .phoenix_v370_place_typed(8, 8, 1, false, 65536, None, 87, 1)
+            .expect("single-sample placement");
+        let pixels: Vec<u8> = (0..8)
+            .flat_map(|y| (0..8).flat_map(move |x| [x, y, 9, 255]))
+            .collect();
+        gpu.phoenix_v370_write_bgra(&single, &pixels)
+            .expect("upload");
+        assert_eq!(
+            gpu.phoenix_v370_read_color(&single).expect("read color"),
+            pixels
+        );
+        assert!(
+            global_pooled_staging_bytes() > 0,
+            "readback pools a staging buffer"
+        );
+        assert!(
+            msaa.staging_pool_bytes() > 0,
+            "resolve pools a resolve texture"
+        );
+        // The free purge needs no placement and empties the process-global
+        // buffer pool; the placement's purge delegates to it and also
+        // empties its own resolve-texture pool.
+        purge_staging_pool();
+        assert_eq!(global_pooled_staging_bytes(), 0, "global pooled bytes");
+        msaa.purge_staging_pool();
+        assert_eq!(msaa.staging_pool_bytes(), 0, "placement pooled bytes");
+        // Purging is semantics-preserving: the next resolve allocates
+        // fresh staging objects and returns byte-identical pixels.
+        assert_eq!(
+            gpu.phoenix_v368_resolve_rgba8(&msaa)
+                .expect("resolve after purge"),
+            expected
         );
     }
 }

@@ -78,11 +78,25 @@ fn cxiii_read_into_guest(
     storage: Option<&SparsePageStorage>,
     position: u64,
 ) -> std::io::Result<CxiiiGuestRead> {
+    try_guest_read(memory, buffer, len, stream, storage, position)
+        .unwrap_or(Ok(CxiiiGuestRead::NotDense))
+}
+
+// Offset reads must reject an invalid destination before any host I/O.
+// Sequential reads retain their staged read's error precedence above.
+fn try_guest_read(
+    memory: &GuestMemory,
+    buffer: u64,
+    len: usize,
+    stream: Option<&std::fs::File>,
+    storage: Option<&SparsePageStorage>,
+    position: u64,
+) -> Option<std::io::Result<CxiiiGuestRead>> {
     if len == 0 || buffer == 0 || memory.check_write(buffer, len).is_err() {
-        return Ok(CxiiiGuestRead::NotDense);
+        return None;
     }
     let Some((host_base, guest_base, _)) = memory.dense_read_span(buffer, len as u64) else {
-        return Ok(CxiiiGuestRead::NotDense);
+        return Some(Ok(CxiiiGuestRead::NotDense));
     };
     // SAFETY: check_write proved `[buffer, +len)` mapped, writable and
     // non-guard, and dense_read_span proved it lies wholly inside one
@@ -94,8 +108,7 @@ fn cxiii_read_into_guest(
             len,
         )
     };
-    cxiii_read_exact_inner(stream, storage, position, dst)?;
-    Ok(CxiiiGuestRead::Landed)
+    Some(cxiii_read_exact_inner(stream, storage, position, dst).map(|()| CxiiiGuestRead::Landed))
 }
 
 // PHOENIX_STREAM_BATCH_V1: pin an already admitted file's backing independently
@@ -111,6 +124,31 @@ pub(super) struct PhoenixReadSource {
 }
 
 impl PhoenixReadSource {
+    pub(super) fn is_host_stream(&self) -> bool {
+        self.stream.is_some()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn advise(&self, offset: u64, len: usize) -> bool {
+        use std::os::fd::AsRawFd;
+        let (Some(file), Some(limit)) = (&self.stream, self.stream_len) else {
+            return false;
+        };
+        if len == 0 || offset.checked_add(len as u64).is_none_or(|end| end > limit) {
+            return false;
+        }
+        let Ok(ra_offset) = i64::try_from(offset) else {
+            return false;
+        };
+        let advice = libc::radvisory {
+            ra_offset,
+            ra_count: len.min(256 * 1024) as i32,
+        };
+        // SAFETY: the descriptor and input structure live through fcntl.
+        // Only read_at determines the guest's bytes and error result.
+        unsafe { libc::fcntl(file.as_raw_fd(), libc::F_RDADVISE, &advice) == 0 }
+    }
+
     pub(super) fn read_at(&self, offset: u64, output: &mut [u8]) -> std::io::Result<()> {
         let end = offset
             .checked_add(output.len() as u64)
@@ -316,6 +354,14 @@ mod phoenix_read_source_tests {
             stream: Some(std::fs::File::open(&path).unwrap()),
             stream_len: Some(admitted),
         });
+        #[cfg(target_os = "macos")]
+        {
+            assert!(!source.advise(admitted, 1));
+            assert!(!source.advise(u64::MAX, 2));
+            assert!(!source.advise(0, 0));
+            // Filesystems may reject advice. Exact reads below must still work.
+            let _ = source.advise(0, CHUNK);
+        }
 
         std::thread::scope(|scope| {
             for index in 0..CHUNKS {
@@ -467,6 +513,39 @@ mod phoenix_read_source_tests {
         let err =
             cxiii_read_exact(Some(&first), &storage, end - CHUNK as u64 / 2, &mut buf).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn staged_page_rereads_source_and_never_publishes_a_short_read() {
+        let path = temp_path("staged-page");
+        let mut writer = std::fs::File::create(&path).unwrap();
+        let stream = std::fs::File::open(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let mut memory = GuestMemory::new();
+        for base in [0x10_000, 0x11_000] {
+            memory
+                .map_region(base, 4096, MemoryPermissions::READ_WRITE)
+                .unwrap();
+        }
+        let mut scratch = Vec::new();
+        let mut back = [0; 4096];
+        for byte in [0xab, 0xcd] {
+            std::io::Seek::rewind(&mut writer).unwrap();
+            std::io::Write::write_all(&mut writer, &[byte; 4096]).unwrap();
+            super::stage_stream_chunk(&mut memory, &stream, 0x10_800, 0, 4096, &mut scratch)
+                .unwrap();
+            assert_eq!(scratch.capacity(), 0);
+            memory.read_bytes(0x10_800, &mut back).unwrap();
+            assert_eq!(back, [byte; 4096]);
+        }
+        memory.write_bytes(0x10_800, &[0xee; 4096]).unwrap();
+        writer.set_len(4095).unwrap();
+        let error =
+            super::stage_stream_chunk(&mut memory, &stream, 0x10_800, 0, 4096, &mut scratch)
+                .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+        memory.read_bytes(0x10_800, &mut back).unwrap();
+        assert_eq!(back, [0xee; 4096]);
     }
 
     /// Dense guest spans are filled in place (sparse and stream alike,
